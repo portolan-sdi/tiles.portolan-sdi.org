@@ -1,0 +1,50 @@
+import { Template } from 'aws-cdk-lib/assertions';
+import { buildStacks } from './helpers/build-app';
+
+/**
+ * Regression guard for the drift the review caught: the test helper used to
+ * duplicate bin/app.ts's wiring by hand and had silently stopped applying
+ * `Tags.of(app).add('project', 'portolan-tiles')`. Both now call the same
+ * `buildApp()` from lib/, so this asserts the tag actually lands on real
+ * resources, in every stack, through that shared path.
+ */
+describe('project tag', () => {
+  const { dns, edge, data, compute, cdn, ops, oidc } = buildStacks();
+
+  // CloudFront Distribution does not support CFN-level tags at all via its
+  // DistributionConfig; it is tagged through the generic `AWS::CloudFront::Distribution`
+  // `Tags` top-level property instead (same shape as everything else here except
+  // HostedZone, which uses the differently-named `HostedZoneTags`).
+  const representative: Record<string, { resourceType: string; tagsProperty: string }> = {
+    DnsStack: { resourceType: 'AWS::Route53::HostedZone', tagsProperty: 'HostedZoneTags' },
+    EdgeStack: { resourceType: 'AWS::WAFv2::WebACL', tagsProperty: 'Tags' },
+    DataStack: { resourceType: 'AWS::S3::Bucket', tagsProperty: 'Tags' },
+    ComputeStack: { resourceType: 'AWS::Lambda::Function', tagsProperty: 'Tags' },
+    CdnStack: { resourceType: 'AWS::CloudFront::Distribution', tagsProperty: 'Tags' },
+    OpsStack: { resourceType: 'AWS::SNS::Topic', tagsProperty: 'Tags' },
+    OidcStack: { resourceType: 'AWS::IAM::Role', tagsProperty: 'Tags' },
+  };
+
+  const stacksByName = {
+    DnsStack: dns,
+    EdgeStack: edge,
+    DataStack: data,
+    ComputeStack: compute,
+    CdnStack: cdn,
+    OpsStack: ops,
+    OidcStack: oidc,
+  };
+
+  it.each(Object.entries(stacksByName))('tags a representative resource in %s with project=portolan-tiles', (name, stack) => {
+    const template = Template.fromStack(stack);
+    const { resourceType, tagsProperty } = representative[name];
+    const resources = Object.values(template.findResources(resourceType)) as Array<{
+      Properties?: Record<string, Array<{ Key: string; Value: string }> | undefined>;
+    }>;
+    expect(resources.length).toBeGreaterThan(0);
+    const tagged = resources.some((resource) =>
+      (resource.Properties?.[tagsProperty] ?? []).some((tag) => tag.Key === 'project' && tag.Value === 'portolan-tiles'),
+    );
+    expect(tagged).toBe(true);
+  });
+});

@@ -104,36 +104,68 @@ section header). The AWS CLI resolves that profile without trouble; cdk's
 own JavaScript config loader did not. `scripts/cdk.sh` works around this by
 never passing `--profile` to cdk at all -- it exports short-lived
 credentials from the AWS CLI (`aws configure export-credentials`) straight
-into the `cdk` child process's environment instead. Use it for every
-workstation `cdk` command against the real account:
+into the `cdk` child process's environment instead. It supports only
+short-lived (session) credentials: a profile backed by permanent IAM user
+keys (no `AWS_SESSION_TOKEN`) is refused. Use it for every workstation
+`cdk` command against the real account:
 
 ```bash
 scripts/cdk.sh bootstrap aws://<ACCOUNT_ID>/us-west-2 -c alertEmail=<ADDR>
 scripts/cdk.sh bootstrap aws://<ACCOUNT_ID>/us-east-1 -c alertEmail=<ADDR>
 ```
 
-(`-c account=<ACCOUNT_ID>` is added automatically if omitted; pass
-`--profile NAME` as the first argument, or set `$PORTOLAN_TILES_PROFILE`, to
-use a profile other than the default `portolan-tiles`.)
+(`-c account=<ACCOUNT_ID>` is added automatically if the arguments don't
+already supply it with `-c account=...`/`--context account=...` -- even
+when an `aws://<ACCOUNT_ID>/<region>` argument is present, since that alone
+doesn't supply the `account` context value `infra/lib/config.ts` requires.
+Pass `--profile NAME` as the wrapper's first argument, or set
+`$PORTOLAN_TILES_PROFILE`, to use a profile other than the default
+`portolan-tiles`.)
 
-Deploy order (also the dependency order `cdk deploy --all` will use):
+Deploy order, each stack its own command so delegation can be checked
+between `DnsStack` and `EdgeStack` (DNS validation of the certificate hangs
+until it's live):
 
-1. `DnsStack` - then add the four NS records for `tiles` at the registrar
-   (Spaceship) from its `NameServers` output, and wait for delegation to
-   propagate before deploying `EdgeStack` (DNS validation of the certificate
-   will otherwise hang).
-2. `EdgeStack`
-3. `DataStack`
-4. `ComputeStack` - requires `engines/pmtiles-gateway` to have been built
-   (`cargo lambda build --release --arm64`, producing
-   `target/lambda/lambda/bootstrap.zip`) and `gatewayAssetPath` to point at
-   that real file; otherwise this deploys a non-functional placeholder.
-5. `CdnStack`
-6. `OpsStack` - requires a real `alertEmail` (the SNS subscription needs
-   confirming by that address).
-7. `OidcStack` - deployed by an administrator with their own credentials
-   (not by `gha-deploy` itself: GitHub Actions never needs to bootstrap its
-   own trust). Re-run after any change to `githubRepo` or the account id.
+```bash
+scripts/cdk.sh deploy DnsStack --exclusively -c alertEmail=<ADDR>
+```
+
+Then add the four NS records for `tiles` at the registrar (Spaceship) from
+`DnsStack`'s `NameServers` output, and wait for delegation to propagate:
+
+```bash
+dig +short NS tiles.portolan-sdi.org @1.1.1.1
+```
+
+(repeat until this returns the same four name servers as the `NameServers`
+output). Then the remaining stacks, in order:
+
+```bash
+scripts/cdk.sh deploy EdgeStack --exclusively -c alertEmail=<ADDR>
+scripts/cdk.sh deploy DataStack --exclusively -c alertEmail=<ADDR>
+```
+
+`ComputeStack` requires `engines/pmtiles-gateway` to have been built first
+(`cargo lambda build --release --arm64`, producing
+`target/lambda/lambda/bootstrap.zip`) and `gatewayAssetPath` to point at
+that real file; otherwise this deploys a non-functional placeholder:
+
+```bash
+scripts/cdk.sh deploy ComputeStack --exclusively -c alertEmail=<ADDR>
+scripts/cdk.sh deploy CdnStack --exclusively -c alertEmail=<ADDR>
+scripts/cdk.sh deploy OpsStack --exclusively -c alertEmail=<ADDR>  # needs a real, confirmable alertEmail
+```
+
+`OidcStack` is deployed by an administrator with their own credentials (not
+by `gha-deploy` itself: GitHub Actions never needs to bootstrap its own
+trust). Re-run after any change to `githubRepo` or the account id:
+
+```bash
+scripts/cdk.sh deploy OidcStack --exclusively -c alertEmail=<ADDR>
+```
+
+After the first deployment, a later redeploy of everything at once (cdk
+diffs each stack and only touches what changed) can use:
 
 ```bash
 scripts/cdk.sh deploy --all -c alertEmail=<ADDR>
@@ -154,7 +186,8 @@ Manual steps outside CDK:
   `repo:<repo>:environment:production` (not `ref:refs/heads/main`) -
   `OidcStack` trusts exactly that subject, so deploys fail to assume
   `gha-deploy` until this environment exists.
-- Delegate the four NS records at the registrar (step 1 above).
+- Delegate the four NS records at the registrar (see the `DnsStack`
+  deployment step above).
 - Subscribe to a CloudFront flat-rate plan (Pro, $15/month) once the
   managed-policy-only distribution has been validated against real traffic
   (see `docs/plan.md`, "Pricing"); this is a Billing Console action, not

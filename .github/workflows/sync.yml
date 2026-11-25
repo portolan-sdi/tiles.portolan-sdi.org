@@ -1,0 +1,98 @@
+name: Sync
+
+on:
+  repository_dispatch:
+    types: [registry-export-updated]
+  schedule:
+    - cron: "23 5 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "sources/**"
+      - "sync/**"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: >-
+          Pass --force to the build command, overriding the circuit breaker
+          that would otherwise refuse to publish a run that changes or
+          removes too many tilesets.
+        type: boolean
+        default: false
+
+# Never run two syncs at once: a second run queues behind the first rather
+# than racing it or cancelling it mid-publish.
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  sync:
+    name: build, fetch basemap assets, publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.GHA_SYNC_ROLE_ARN }}
+          aws-region: us-west-2
+
+      - name: Download previous manifest/full.json
+        id: previous
+        run: |
+          mkdir -p previous
+          if aws s3 cp "s3://${{ vars.SITE_BUCKET_NAME }}/manifest/full.json" previous/full.json; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No previous manifest/full.json found (first run?); building without --previous."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build site
+        id: build
+        run: |
+          set +e
+          args=(--out build/site)
+          if [ "${{ steps.previous.outputs.found }}" = "true" ]; then
+            args+=(--previous previous/full.json)
+          fi
+          if [ "${{ inputs.force }}" = "true" ]; then
+            args+=(--force)
+          fi
+          uv run --project sync portolan-tiles-sync build "${args[@]}"
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - name: Note circuit breaker trip
+        if: always() && steps.build.outputs.exit_code == '2'
+        run: |
+          {
+            echo "## Sync circuit breaker tripped"
+            echo
+            echo "\`build\` exited 2 and wrote nothing: more than 5% of tilesets"
+            echo "(minimum 20), or more than 200, would have changed status or"
+            echo "been removed. See docs/runbook/operations.md, \"Read the"
+            echo "circuit-breaker failure\"."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fetch basemap assets
+        run: bash basemaps/fetch-assets.sh
+
+      - name: Publish
+        run: |
+          uv run --project sync portolan-tiles-sync publish \
+            --site build/site \
+            --bucket "${{ vars.SITE_BUCKET_NAME }}" \
+            --distribution "${{ vars.DISTRIBUTION_ID }}"

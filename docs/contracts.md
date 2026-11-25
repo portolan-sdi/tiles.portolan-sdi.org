@@ -23,7 +23,9 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
   - `{catalog}/{collection path}` when the collection has exactly one PMTiles archive;
   - `{catalog}/{collection path}/{archive stem}` when it has more than one.
 - **style ID**: the style asset key with a leading `styles/` removed, sanitized
-  with the same rule (one segment; `/` becomes `-`).
+  with the same rule (one segment; `/` becomes `-`). Two style assets of one
+  collection that sanitize to the same ID are ordered by asset key; the first
+  keeps the ID, later ones get `-2`, `-3`, … with a note on their records.
 - IDs are **sticky**: the natural key of a tileset is
   `(catalog, original collection id, absolute archive URL)`. If the previous
   manifest has that key, its tileset ID is reused, unconditionally. Every ID in
@@ -253,9 +255,34 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 - `index.json`: `{"schema":1,"service":"tiles.portolan-sdi.org","generated":"…","counts":{…},"endpoints":{…URL templates…},"catalogs":[{"id","title","tilesets","index","page"}]}`.
 - `catalogs/{catalog}/index.json`: every tileset and style of the catalog with
   its ready-to-paste URLs and the publisher's source URL.
-- Sanitized styles: see `docs/plan.md` component 4. Every URL in a published
-  style starts with `PUBLIC_BASE`. `glyphs` is always
-  `{PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`.
+- Sanitized styles are **rebuilt from an allowlist**, never copied and patched.
+  A published style contains only:
+  - top level: `version` (8), `name`, `center`, `zoom`, `bearing`, `pitch`,
+    `light`, `transition`, `sources`, `layers`, `glyphs`, `metadata`;
+    every other publisher key (`sprite`, `terrain`, `sky`, `projection`,
+    unknown keys) is dropped, with a note for `sprite`, `terrain`, `sky`, `projection`;
+  - `sources`: only sources the service rewrote, each exactly
+    `{"type", "tiles": ["{PUBLIC_BASE}/vector/{tileset ID}/{z}/{x}/{y}.{ext}"], "minzoom", "maxzoom"}`
+    plus `attribution` (omitted when empty) and, for raster, `tileSize`;
+  - `layers`: only layers whose `source` survived, each reduced to the keys
+    `id`, `type`, `source`, `source-layer`, `minzoom`, `maxzoom`, `filter`,
+    `layout`, `paint` (a `background` layer has no source and is kept);
+  - `glyphs`: always `{PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`;
+  - `metadata`: only `portolan:source` (the publisher's style URL),
+    `portolan:tilesets` and `portolan:notes`; notes never quote publisher URLs.
+- A style is accepted when at least one source (vector or raster PMTiles of the
+  same catalog) was rewritten and at least one layer remains.
+- Backstop after rebuilding: every string in the document except
+  `metadata.portolan:source` and `sources.*.attribution` is normalized (ASCII
+  whitespace and control characters stripped, `\` → `/`, lower-cased scheme)
+  and the style is rejected if any string then starts with `//`, or matches
+  `^[a-z][a-z0-9+.-]*:/`, or starts with `data:`, `javascript:` or `blob:`,
+  unless it is one of the service's own URLs. A service URL is recognised by
+  parsing, never by string prefix: scheme `https`, host exactly the host of
+  `PUBLIC_BASE`, no userinfo, no port.
+- Attribution text everywhere (style sources, TileJSON, pages) is plain text:
+  HTML tags removed, then `&`, `<`, `>`, `"` escaped, whitespace collapsed,
+  cut to 500 characters.
 
 ## 9. Content types written to the site bucket
 

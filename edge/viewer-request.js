@@ -1,0 +1,221 @@
+// CloudFront Functions (JS runtime 2.0) viewer-request handler.
+// Implements the route table and edge rules of docs/contracts.md sections 2 and 5.
+// No imports/exports, no Node APIs: this file is evaluated directly by CloudFront
+// and, in tests, loaded as source text and run under node:vm.
+
+var SEG_RE = /^[A-Za-z0-9._~:@-]+$/;
+var FONT_RE = /^[A-Za-z0-9 ,._-]+$/;
+var COORD_RE = /^(0|[1-9][0-9]*)$/;
+var RANGE_RE = /^(\d+)-(\d+)\.pbf$/;
+var SIMPLE_FILES = ['/index.json', '/lookup.json', '/robots.txt', '/favicon.ico'];
+
+function isMalformed(uri) {
+  if (typeof uri !== 'string' || uri.length === 0 || uri.length > 1024) return true;
+  if (uri.indexOf('//') !== -1) return true;
+  if (uri.indexOf('..') !== -1) return true;
+  if (uri.indexOf('\\') !== -1) return true;
+  for (var i = 0; i < uri.length; i++) {
+    var c = uri.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return true;
+  }
+  return false;
+}
+
+function allValid(segs) {
+  for (var i = 0; i < segs.length; i++) {
+    if (!SEG_RE.test(segs[i])) return false;
+  }
+  return true;
+}
+
+function stripExt(s, exts) {
+  for (var i = 0; i < exts.length; i++) {
+    var ext = exts[i];
+    if (s.length > ext.length && s.slice(s.length - ext.length) === ext) {
+      return s.slice(0, s.length - ext.length);
+    }
+  }
+  return null;
+}
+
+function isValidCoord(s) {
+  return COORD_RE.test(s);
+}
+
+function validTile(zs, xs, ys) {
+  if (!isValidCoord(zs) || !isValidCoord(xs) || !isValidCoord(ys)) return false;
+  var z = parseInt(zs, 10);
+  if (z < 0 || z > 30) return false;
+  var x = parseInt(xs, 10);
+  var y = parseInt(ys, 10);
+  var max = Math.pow(2, z);
+  return x >= 0 && x < max && y >= 0 && y < max;
+}
+
+function fontFace(decodedStack) {
+  var first = decodedStack.split(',')[0].trim().toLowerCase();
+  if (first.indexOf('italic') !== -1 || first.indexOf('oblique') !== -1) return 'Noto Sans Italic';
+  if (
+    first.indexOf('bold') !== -1 ||
+    first.indexOf('medium') !== -1 ||
+    first.indexOf('semibold') !== -1 ||
+    first.indexOf('black') !== -1 ||
+    first.indexOf('heavy') !== -1
+  ) {
+    return 'Noto Sans Medium';
+  }
+  return 'Noto Sans Regular';
+}
+
+function fontsRoute(rawStack, rawRangeExt) {
+  var decoded;
+  try {
+    decoded = decodeURIComponent(rawStack);
+  } catch (e) {
+    return null;
+  }
+  if (!FONT_RE.test(decoded)) return null;
+  var m = RANGE_RE.exec(rawRangeExt);
+  if (!m) return null;
+  var start = parseInt(m[1], 10);
+  var end = parseInt(m[2], 10);
+  if (start % 256 !== 0 || end !== start + 255 || end > 65535) return null;
+  var face = fontFace(decoded);
+  return '/basemaps/fonts/' + encodeURIComponent(face) + '/' + m[1] + '-' + m[2] + '.pbf';
+}
+
+function routeCatalogs(uri) {
+  var rest = uri.slice('/catalogs/'.length);
+  if (rest === '') return '/catalogs/index.html';
+  if (rest.indexOf('/') === -1) return null;
+  var segs = rest.split('/');
+  if (segs.length === 2 && segs[1] === '') {
+    var catalog = segs[0];
+    return catalog !== '' && SEG_RE.test(catalog) ? '/catalogs/' + catalog + '/index.html' : null;
+  }
+  if (segs.length === 2 && segs[1] === 'index.json') {
+    var catalog2 = segs[0];
+    return catalog2 !== '' && SEG_RE.test(catalog2) ? uri : null;
+  }
+  return null;
+}
+
+function routeAssets(uri) {
+  var file = uri.slice('/assets/'.length);
+  return file.length > 0 && file.indexOf('/') === -1 && SEG_RE.test(file) ? uri : null;
+}
+
+function routeVector(uri) {
+  var rest = uri.slice('/vector/'.length);
+  if (rest.length === 0) return null;
+  var segs = rest.split('/');
+  if (segs[segs.length - 1] === 'tilejson.json') {
+    var idSegs = segs.slice(0, segs.length - 1);
+    return idSegs.length > 0 && allValid(idSegs) ? uri : null;
+  }
+  if (segs.length < 4) return null;
+  var yext = segs[segs.length - 1];
+  var xs = segs[segs.length - 2];
+  var zs = segs[segs.length - 3];
+  var idSegs2 = segs.slice(0, segs.length - 3);
+  if (idSegs2.length === 0 || !allValid(idSegs2)) return null;
+  var y = stripExt(yext, ['.mvt', '.pbf']);
+  return y !== null && validTile(zs, xs, y) ? uri : null;
+}
+
+function routeStyles(uri) {
+  var rest = uri.slice('/styles/'.length);
+  var segs = rest.split('/');
+  if (segs.length < 3) return null;
+  var styleId = stripExt(segs[segs.length - 1], ['.json']);
+  if (styleId === null || !SEG_RE.test(styleId)) return null;
+  var catalog = segs[0];
+  var collSegs = segs.slice(1, segs.length - 1);
+  if (!SEG_RE.test(catalog) || collSegs.length === 0 || !allValid(collSegs)) return null;
+  return uri;
+}
+
+function routeBasemaps(uri) {
+  var rest = uri.slice('/basemaps/'.length);
+  if (rest.indexOf('tiles/') === 0) {
+    var segs = rest.slice('tiles/'.length).split('/');
+    if (segs.length !== 5) return null;
+    var set = segs[0];
+    var build = segs[1];
+    if (!SEG_RE.test(set) || !SEG_RE.test(build)) return null;
+    var y = stripExt(segs[4], ['.mvt', '.pbf']);
+    return y !== null && validTile(segs[2], segs[3], y) ? uri : null;
+  }
+  if (rest.indexOf('styles/') === 0) {
+    var nameId = stripExt(rest.slice('styles/'.length), ['.json']);
+    return nameId !== null && nameId.indexOf('/') === -1 && SEG_RE.test(nameId) ? uri : null;
+  }
+  if (rest.indexOf('fonts/') === 0) {
+    var fsegs = rest.slice('fonts/'.length).split('/');
+    if (fsegs.length !== 2) return null;
+    var newUri = fontsRoute(fsegs[0], fsegs[1]);
+    return newUri;
+  }
+  if (rest.indexOf('sprites/') === 0) {
+    // {path} (unlike assets' {file}) may have multiple segments, e.g. a
+    // per-style sprite subdirectory; each segment still gets char-checked.
+    var path = rest.slice('sprites/'.length);
+    if (path.length === 0) return null;
+    return allValid(path.split('/')) ? uri : null;
+  }
+  var setId = stripExt(rest, ['.json']);
+  return setId !== null && setId.indexOf('/') === -1 && SEG_RE.test(setId) ? uri : null;
+}
+
+function route(uri) {
+  if (uri === '/') return '/index.html';
+  if (SIMPLE_FILES.indexOf(uri) !== -1) return uri;
+  if (uri.indexOf('/assets/') === 0) return routeAssets(uri);
+  if (uri.indexOf('/catalogs/') === 0) return routeCatalogs(uri);
+  if (uri.indexOf('/vector/') === 0) return routeVector(uri);
+  if (uri.indexOf('/styles/') === 0) return routeStyles(uri);
+  if (uri.indexOf('/basemaps/') === 0) return routeBasemaps(uri);
+  return null;
+}
+
+function notFoundResponse() {
+  return {
+    statusCode: 404,
+    statusDescription: 'Not Found',
+    headers: {
+      'content-type': { value: 'application/json' },
+      'cache-control': { value: 'public, max-age=300' }
+    },
+    body: '{"error":"not found"}'
+  };
+}
+
+function methodNotAllowedResponse() {
+  return {
+    statusCode: 405,
+    statusDescription: 'Method Not Allowed',
+    headers: {
+      allow: { value: 'GET, HEAD, OPTIONS' },
+      'content-type': { value: 'application/json' }
+    },
+    body: '{"error":"method not allowed"}'
+  };
+}
+
+function handler(event) {
+  var request = event.request;
+
+  if (request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'OPTIONS') {
+    return methodNotAllowedResponse();
+  }
+
+  var uri = request.uri;
+  if (isMalformed(uri)) return notFoundResponse();
+
+  var newUri = route(uri);
+  if (newUri === null) return notFoundResponse();
+
+  request.uri = newUri;
+  request.querystring = {};
+  return request;
+}

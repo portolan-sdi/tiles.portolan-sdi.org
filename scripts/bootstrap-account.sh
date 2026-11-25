@@ -32,12 +32,31 @@ REGIONS=(us-west-2 us-east-1)
 
 MGMT_ACCOUNT_ID="424242424242"
 
+# Resolves ${BASH_SOURCE[0]} through any chain of symlinks (looping on
+# plain `readlink`, handling both absolute and relative link targets) so a
+# symlink to this script still resolves infra/ next to the script's REAL
+# location, not the symlink's own directory. Portable to bash 3.2 / macOS:
+# no `realpath`, no `readlink -f` (neither is available everywhere this
+# runs). Shared, nearly verbatim, with scripts/cdk.sh's own copy.
+resolve_script_path() {
+  local src="$1" dir target
+  while [[ -L "$src" ]]; do
+    dir="$(cd "$(dirname "$src")" && pwd)"
+    target="$(readlink "$src")"
+    case "$target" in
+      /*) src="$target" ;;
+      *) src="$dir/$target" ;;
+    esac
+  done
+  printf '%s\n' "$src"
+}
+
 # Absolute path to infra/, derived from this script's own location (this
 # file lives at <repo>/scripts/bootstrap-account.sh), so step 5 works
 # regardless of the caller's current directory. Overridable via
 # BOOTSTRAP_INFRA_DIR for tests, which need to control whether a fake
 # node_modules/.bin/cdk exists without touching the real repo checkout.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$(resolve_script_path "${BASH_SOURCE[0]}")")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 INFRA_DIR="${BOOTSTRAP_INFRA_DIR:-$REPO_ROOT/infra}"
 SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_NAME"

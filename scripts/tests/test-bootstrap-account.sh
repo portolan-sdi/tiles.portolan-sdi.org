@@ -2216,6 +2216,36 @@ set -e
 assert_contains "a present display name is still shown in parens" "$(cat "$WORKDIR/out-displayname-present.txt")" "Identity Center user: testuser (Test User), id"
 
 # =========================================================================
+# 31. Symlink invocation: the script resolves its real location (and
+#     therefore infra/ next to it) through a symlink, whether the link
+#     target is absolute or relative -- not the symlink's own directory.
+#     Uses a fake repo copy (not the real checkout) so a relative symlink
+#     target is easy to construct; dry run only (no --execute), so this
+#     just checks the printed step 5 commands show the COPY's infra/ path,
+#     not wherever the symlink itself lives.
+# =========================================================================
+FAKE_BOOTSTRAP_REPO="$WORKDIR/fake-bootstrap-repo"
+mkdir -p "$FAKE_BOOTSTRAP_REPO/scripts"
+cp "$SCRIPT" "$FAKE_BOOTSTRAP_REPO/scripts/bootstrap-account.sh"
+chmod +x "$FAKE_BOOTSTRAP_REPO/scripts/bootstrap-account.sh"
+
+SYMLINK_DIR_ABS="$WORKDIR/bootstrap-symlink-abs"
+mkdir -p "$SYMLINK_DIR_ABS"
+ln -s "$FAKE_BOOTSTRAP_REPO/scripts/bootstrap-account.sh" "$SYMLINK_DIR_ABS/bootstrap-account.sh"
+new_log
+run_capture "$WORKDIR/out-symlink-abs.txt" "$SYMLINK_DIR_ABS/bootstrap-account.sh" "root@example.org" < /dev/null
+assert_eq "absolute-symlink invocation exits 0" "0" "$LAST_EXIT_CODE"
+assert_contains "absolute-symlink invocation resolves the real infra dir" "$(cat "$WORKDIR/out-symlink-abs.txt")" "pnpm --dir $FAKE_BOOTSTRAP_REPO/infra install"
+
+SYMLINK_DIR_REL="$WORKDIR/bootstrap-symlink-rel"
+mkdir -p "$SYMLINK_DIR_REL"
+( cd "$SYMLINK_DIR_REL" && ln -s "../fake-bootstrap-repo/scripts/bootstrap-account.sh" "bootstrap-account.sh" )
+new_log
+run_capture "$WORKDIR/out-symlink-rel.txt" "$SYMLINK_DIR_REL/bootstrap-account.sh" "root@example.org" < /dev/null
+assert_eq "relative-symlink invocation exits 0" "0" "$LAST_EXIT_CODE"
+assert_contains "relative-symlink invocation resolves the real infra dir" "$(cat "$WORKDIR/out-symlink-rel.txt")" "pnpm --dir $FAKE_BOOTSTRAP_REPO/infra install"
+
+# =========================================================================
 echo
 echo "$PASS passed, $FAIL failed"
 if [[ "$FAIL" -gt 0 ]]; then

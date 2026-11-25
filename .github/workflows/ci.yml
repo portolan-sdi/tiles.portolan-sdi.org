@@ -8,6 +8,46 @@ on:
 permissions: {}
 
 jobs:
+  lint-workflows:
+    name: lint workflows and scripts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint (checksum-verified, no curl | bash)
+        run: |
+          set -euo pipefail
+          version="1.7.12"
+          url="https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_linux_amd64.tar.gz"
+          # Verified by hand against the release's own
+          # actionlint_1.7.12_checksums.txt before pinning here.
+          expected_sha256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          curl -sL -o actionlint.tar.gz "$url"
+          echo "${expected_sha256}  actionlint.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf actionlint.tar.gz -C "$HOME/.local/bin" actionlint
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: "actionlint (includes embedded shellcheck on run: blocks)"
+        run: actionlint .github/workflows/*.yml
+
+      - name: bash -n on scripts/*.sh
+        run: |
+          for f in scripts/*.sh; do
+            echo "bash -n $f"
+            bash -n "$f"
+          done
+
+      - name: shellcheck on scripts/*.sh
+        run: shellcheck scripts/*.sh
+
+      - name: bootstrap-account.sh tests
+        run: bash scripts/tests/test-bootstrap-account.sh
+
   edge:
     name: edge (CloudFront Function tests)
     runs-on: ubuntu-latest
@@ -15,6 +55,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
@@ -29,6 +71,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable, pinned 2026-11-25
         with:
           toolchain: stable
@@ -50,6 +94,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
@@ -67,6 +113,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: "9"
@@ -88,7 +136,7 @@ jobs:
   summary:
     name: CI summary
     if: always()
-    needs: [edge, gateway, sync, infra]
+    needs: [lint-workflows, edge, gateway, sync, infra]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -99,12 +147,13 @@ jobs:
             echo
             echo "| Job | Result |"
             echo "|---|---|"
+            echo "| lint-workflows | ${{ needs.lint-workflows.result }} |"
             echo "| edge | ${{ needs.edge.result }} |"
             echo "| gateway | ${{ needs.gateway.result }} |"
             echo "| sync | ${{ needs.sync.result }} |"
             echo "| infra | ${{ needs.infra.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
-          for result in "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}"; do
+          for result in "${{ needs.lint-workflows.result }}" "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}"; do
             if [ "$result" != "success" ]; then
               echo "At least one component job did not succeed." >&2
               exit 1

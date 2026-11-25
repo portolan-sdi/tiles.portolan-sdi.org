@@ -674,7 +674,7 @@ step3_permission_set() {
           --instance-arn "$instance_arn" --permission-set-arn "$ps_arn" \
           --target-type ALL_PROVISIONED_ACCOUNTS \
           --query 'PermissionSetProvisioningStatus.RequestId' --output text 2>/dev/null); then
-        echo "warning: provisioning the permission set failed to start (it may have no provisioned accounts yet); continuing -- the account assignment below provisions it anyway." >&2
+        echo "warning: provisioning the permission set failed to start (it may have no provisioned accounts yet); continuing -- if a new account assignment is created below, that provisions it too, but if this account is already assigned, provision it manually: aws sso-admin provision-permission-set --profile $MGMT_PROFILE --instance-arn $instance_arn --permission-set-arn $ps_arn --target-type ALL_PROVISIONED_ACCOUNTS" >&2
       else
         local pv_interval="${BOOTSTRAP_PROVISION_POLL_INTERVAL:-5}"
         local pv_max="${BOOTSTRAP_PROVISION_POLL_MAX_ATTEMPTS:-60}"
@@ -785,7 +785,11 @@ step3_permission_set() {
     exit 0
   fi
 
-  echo "  Identity Center user: $principal_username ($principal_display), id $principal_id"
+  if [[ -z "$principal_display" ]] || [[ "$principal_display" == "None" ]]; then
+    echo "  Identity Center user: $principal_username, id $principal_id"
+  else
+    echo "  Identity Center user: $principal_username ($principal_display), id $principal_id"
+  fi
 
   local already_assigned
   already_assigned=$(aws sso-admin list-account-assignments --profile "$MGMT_PROFILE" \
@@ -922,7 +926,7 @@ step4_lambda_quota() {
   # step 5 still runs. The only way this step stops the run is the
   # operator answering "no" below, which itself just skips the request.
   local manual_increase_cmd="aws service-quotas request-service-quota-increase --profile $WORKLOAD_PROFILE --region us-west-2 --service-code lambda --quota-code $LAMBDA_QUOTA_CODE --desired-value $TARGET_LAMBDA_CONCURRENCY"
-  local current="" got_value=false
+  local current="" got_value=false used_fallback=false
   if current=$(aws service-quotas get-service-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
       --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE" --query 'Quota.Value' --output text 2>/dev/null); then
     got_value=true
@@ -931,6 +935,7 @@ step4_lambda_quota() {
     if current=$(aws lambda get-account-settings --profile "$WORKLOAD_PROFILE" --region us-west-2 \
         --query 'AccountLimit.ConcurrentExecutions' --output text 2>/dev/null); then
       got_value=true
+      used_fallback=true
     fi
   fi
 
@@ -941,15 +946,25 @@ step4_lambda_quota() {
   fi
 
   echo "  Current Lambda concurrent-executions quota: $current"
+  if [[ "$used_fallback" == true ]]; then
+    echo "  (read from Lambda account settings; Service Quotas is not answering in this account yet -- a later increase request through it may also fail.)"
+  fi
   if ! awk -v c="$current" -v t="$TARGET_LAMBDA_CONCURRENCY" 'BEGIN { exit !(c < t) }'; then
     echo "  Already at or above $TARGET_LAMBDA_CONCURRENCY; no request needed."
     return
   fi
 
-  local open_request
-  open_request=$(aws service-quotas list-requested-service-quota-change-history-by-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
-    --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE" \
-    --query "Requests[?Status=='PENDING' || Status=='CASE_OPENED'] | [0].Id" --output text)
+  # A failure here (e.g. the same brand-new-account lag that can affect
+  # the quota read above) must not abort the run either: treat it as
+  # "could not tell" and fall through to offering the request, whose own
+  # failure is already a warning -- AWS rejects a harmless duplicate.
+  local open_request=""
+  if ! open_request=$(aws service-quotas list-requested-service-quota-change-history-by-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
+      --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE" \
+      --query "Requests[?Status=='PENDING' || Status=='CASE_OPENED'] | [0].Id" --output text 2>/dev/null); then
+    echo "warning: could not check for an open quota request; a duplicate request, if one exists, will be rejected by AWS and is harmless." >&2
+    open_request=""
+  fi
   if [[ "$open_request" != "None" ]] && [[ -n "$open_request" ]]; then
     echo "  An increase request is already open ($open_request); not requesting another."
     return

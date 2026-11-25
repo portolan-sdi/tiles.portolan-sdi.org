@@ -336,8 +336,13 @@ if [[ "$joined" == *" lambda get-account-settings "* ]]; then
 fi
 
 # --- service-quotas list-requested-service-quota-change-history-by-quota --
-# Controls: FAKE_QUOTA_OPEN_REQUEST_ID (default None -- no open request).
+# Controls: FAKE_QUOTA_HISTORY_EXIT_CODE (default 0), FAKE_QUOTA_OPEN_REQUEST_ID
+# (default None -- no open request).
 if [[ "$joined" == *" service-quotas list-requested-service-quota-change-history-by-quota "* ]]; then
+  if [[ "${FAKE_QUOTA_HISTORY_EXIT_CODE:-0}" != "0" ]]; then
+    echo "fake aws: injected failure for service-quotas list-requested-service-quota-change-history-by-quota" >&2
+    exit "${FAKE_QUOTA_HISTORY_EXIT_CODE}"
+  fi
   echo "${FAKE_QUOTA_OPEN_REQUEST_ID:-None}"
   exit 0
 fi
@@ -2052,6 +2057,132 @@ assert_not_contains "main() preflight catches it before any sso-admin call" "$lo
 # and still before any sso-admin call, so the exit-code and
 # zero-sso-admin-calls assertions don't by themselves distinguish the
 # mutation -- the wrong-name message does). See the fix-round-2 report.)
+
+# =========================================================================
+# 29. Fix round 3: the open-request lookup failing must not abort the run
+#     (Important), after both a successful get-service-quota read and the
+#     lambda get-account-settings fallback read.
+# =========================================================================
+
+# 29a. Lookup fails after a successful (numeric, below-target)
+#      get-service-quota read: warns, still offers the request, step 4
+#      exits 0 (so step 5 is reached from main()).
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  export FAKE_CONFIGURE_PROFILES="portolan-tiles"
+  export FAKE_QUOTA_HISTORY_EXIT_CODE="254"
+  step4_lambda_quota <<< "yes"
+  echo "STEP4_RETURNED_NORMALLY"
+) > "$WORKDIR/out-quota-history-fail.txt" 2>&1
+quota_history_fail_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assert_eq "open-request lookup failure (direct read): step4 exits 0" "0" "$quota_history_fail_exit"
+assert_contains "open-request lookup failure (direct read): step4 returns normally" "$(cat "$WORKDIR/out-quota-history-fail.txt")" "STEP4_RETURNED_NORMALLY"
+assert_contains "open-request lookup failure (direct read): warns" "$(cat "$WORKDIR/out-quota-history-fail.txt")" "could not check for an open quota request"
+assert_contains "open-request lookup failure (direct read): still offers the request" "$(cat "$WORKDIR/out-quota-history-fail.txt")" "About to request a quota increase"
+assert_contains "open-request lookup failure (direct read): the request is still made" "$log_contents" "service-quotas request-service-quota-increase"
+
+# 29b. Lookup fails after the value came from the lambda
+#      get-account-settings fallback (i.e. Service Quotas itself just
+#      failed on this quota code): same warn-and-offer behavior, exit 0.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  export FAKE_CONFIGURE_PROFILES="portolan-tiles"
+  export FAKE_QUOTA_GET_EXIT_CODE="254"
+  export FAKE_LAMBDA_CONCURRENT_EXECUTIONS="10"
+  export FAKE_QUOTA_HISTORY_EXIT_CODE="254"
+  step4_lambda_quota <<< "yes"
+  echo "STEP4_RETURNED_NORMALLY"
+) > "$WORKDIR/out-quota-history-fail-fallback.txt" 2>&1
+quota_history_fail_fallback_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assert_eq "open-request lookup failure (fallback read): step4 exits 0" "0" "$quota_history_fail_fallback_exit"
+assert_contains "open-request lookup failure (fallback read): step4 returns normally" "$(cat "$WORKDIR/out-quota-history-fail-fallback.txt")" "STEP4_RETURNED_NORMALLY"
+assert_contains "open-request lookup failure (fallback read): warns" "$(cat "$WORKDIR/out-quota-history-fail-fallback.txt")" "could not check for an open quota request"
+assert_contains "open-request lookup failure (fallback read): still offers the request" "$(cat "$WORKDIR/out-quota-history-fail-fallback.txt")" "About to request a quota increase"
+assert_contains "open-request lookup failure (fallback read): the request is still made" "$log_contents" "service-quotas request-service-quota-increase"
+
+# 29c. When the value came from the fallback, the script says so.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  export FAKE_CONFIGURE_PROFILES="portolan-tiles"
+  export FAKE_QUOTA_GET_EXIT_CODE="254"
+  export FAKE_LAMBDA_CONCURRENT_EXECUTIONS="10"
+  step4_lambda_quota <<< "no"
+) > "$WORKDIR/out-quota-fallback-message.txt" 2>&1
+set -e
+assert_contains "fallback-source message is shown" "$(cat "$WORKDIR/out-quota-fallback-message.txt")" "read from Lambda account settings; Service Quotas is not answering"
+
+# 29d. The direct (non-fallback) read does NOT print the fallback-source
+#      message.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  export FAKE_CONFIGURE_PROFILES="portolan-tiles"
+  step4_lambda_quota <<< "no"
+) > "$WORKDIR/out-quota-direct-no-message.txt" 2>&1
+set -e
+assert_not_contains "direct read does not print the fallback-source message" "$(cat "$WORKDIR/out-quota-direct-no-message.txt")" "Service Quotas is not answering"
+
+# =========================================================================
+# 30. Fix round 3, cosmetic: the Identity Center user line shows the
+#     username alone when DisplayName is absent/None.
+# =========================================================================
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="arn:aws:iam::424242424242:user/irrelevant"
+  PRINCIPAL_ID_OVERRIDE="a1b2c3d4-5678-90ab-cdef-1234567890ab"
+  export FAKE_DESCRIBE_USER_ROW=$'realuser\tNone'
+  step3_permission_set < /dev/null
+) > "$WORKDIR/out-displayname-none.txt" 2>&1
+set -e
+assert_contains "empty/None display name shows the username alone" "$(cat "$WORKDIR/out-displayname-none.txt")" "Identity Center user: realuser, id"
+assert_not_contains "empty/None display name never prints empty parens" "$(cat "$WORKDIR/out-displayname-none.txt")" "realuser (None)"
+
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="$DEFAULT_SSO_ARN"
+  step3_permission_set < /dev/null
+) > "$WORKDIR/out-displayname-present.txt" 2>&1
+set -e
+assert_contains "a present display name is still shown in parens" "$(cat "$WORKDIR/out-displayname-present.txt")" "Identity Center user: testuser (Test User), id"
 
 # =========================================================================
 echo

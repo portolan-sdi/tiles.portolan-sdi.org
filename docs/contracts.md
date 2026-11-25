@@ -21,8 +21,15 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
   longer than 200 characters is cut to its first 191 characters followed by `-`
   and the first 8 hex characters of the SHA-256 of the full sanitized segment.
   A segment made only of dots (`.`, `..`, `...`) has each dot replaced by `_`,
-  so no identifier ever contains a `.` or `..` path segment. A collection id
-  with no usable segment at all becomes the single segment `_`.
+  and inside any segment every `.` that is adjacent to another `.` is replaced
+  by `_` (`roads..2024` → `roads__2024`), so no identifier ever contains a `.`
+  or `..` path segment or the substring `..` (the edge answers 404 for any URI
+  containing `..`). A collection id with no usable segment at all becomes the
+  single segment `_`. A collection whose sanitized path is longer than 600
+  characters in total is left out with a warning (every site-bucket key must
+  stay within 1,024 characters).
+- Every pattern in this section is matched against the whole string (a
+  trailing newline never passes).
 - **archive stem**: file name of the PMTiles archive without `.pmtiles`,
   sanitized with the same rule.
 - **tileset ID**:
@@ -49,6 +56,17 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
   to the last segment if it would).
 - The same archive URL reachable from several collections yields one tileset
   entry per collection (each with its own ID) that share `read_url` and `version`.
+
+- **Suffixes and reserved IDs.** A collision suffix (`-2`, `-3`, …) is added
+  to the last segment and the result is passed through the segment rule again,
+  so a suffixed segment never exceeds 200 characters. An ID that has ever been
+  published stays reserved for ever: when a retired tileset's record is
+  removed after its 30 days, its ID moves to `retired_ids` in the full
+  manifest with its natural key, is never given to a different archive, and
+  is given back if the same natural key reappears. A style's collection path
+  is resolved with the same ordering as tileset IDs (desired path, the
+  collection's first archive URL, catalog, collection id) and is sticky
+  through the style record's `collection_id`.
 
 ## 2. URL routes (phase 0–1)
 
@@ -218,10 +236,13 @@ Authority for generated documents; never read by a Lambda.
   },
   "styles": {
     "<catalog>/<collection path>/<style ID>": {
+      "collection_id": "original STAC id",
       "tileset_ids": ["…"], "source_href": "…", "title": "…", "is_default": true,
       "result": "ok|ok_with_notes|rejected", "notes": []
     }
   },
+  "retired_ids": { "<tileset ID>": { "catalog": "…", "collection_id": "…",
+                                     "href": "…", "removed": "…" } },
   "basemaps": { "<set>": { "build": "…", "read_url": "…", "version": "…", "header": {},
                            "vector_layers": [], "attribution": "…", "license": "…",
                            "styles": ["…"],
@@ -238,18 +259,32 @@ previous build is still served (it stays in `gateway.json` next to the current
 one, so a TileJSON cached for up to an hour still resolves).
 
 `partial` is `true` when the run was limited or incomplete on purpose
-(`--catalog`, `--skip-styles`, `--skip-basemaps`, `--skip-pages`). `publish`
-refuses a tree whose manifest says `partial`, and a tree that lacks any of
-`manifest/full.json`, `manifest/gateway.json`, `index.json` or `lookup.json`,
-unless `--allow-partial` is given.
+(`--catalog`, `--skip-styles`, `--skip-basemaps`, `--skip-pages`). A limited
+run carries forward, from the previous manifest, the style records and
+basemap entries it did not process, exactly as tileset records are carried.
+`publish` refuses a tree whose manifest does not state `partial` as the
+boolean `false`, and a tree that lacks any of `manifest/full.json`,
+`manifest/gateway.json`, `index.json` or `lookup.json`, unless
+`--allow-partial` is given (the reasons are then printed as warnings).
+
+A built tree is complete or it is not publishable: `build` refuses an output
+directory that is not empty (`--overwrite` empties it first, and only when it
+holds a previous build), and writes the two `manifest/` files last, after
+every style, document and page has been written. A run that stops early
+therefore leaves no manifest and cannot be published.
+
+Catalog IDs, tileset IDs and style keys read from a previous manifest are
+re-checked against §1 before they are carried forward; an entry that fails is
+dropped with a warning.
 
 Record budgets, measured as the bytes written (`json.dumps(…, ensure_ascii=True)`):
 a tileset record or basemap entry ≤ 400,000 B, a style record ≤ 64,000 B, a
 catalog record ≤ 16,000 B. A record over budget is shrunk deterministically
 (layer `fields`, then layer descriptions, then layers from the end; `notes` /
 `warnings` for the other two) with one warning; if it still cannot fit, the
-warning says by how much. The manifests themselves are never truncated; a run
-warning is raised when either exceeds 64 MiB.
+warning says by how much. The manifests themselves are never truncated and
+have no hard size limit; a run warning is raised when either exceeds 64 MiB
+(the operator's remedy for a catalog that inflates them is `sources/deny.yaml`).
 
 `vector_layers` comes from the archive's metadata JSON. `default_layers` comes
 from the link's `pmtiles:layers` (it is the default-visible list, not the full list).
@@ -322,9 +357,16 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   is displayed, measured in written bytes: title 800, description 4,000,
   licence 400, attribution 2,000, a note 1,200 (≤ 20 notes), a layer id, field
   key or field value 800. Control characters and lone surrogates
-  (U+D800–U+DFFF) are stripped. `vector_layers` as a whole ≤ 262,144 B.
-  At most 20 styles are processed per collection (further ones are skipped
-  with a warning).
+  (U+D800–U+DFFF) are stripped; characters outside the BMP (emoji) are kept.
+  A style document containing a lone surrogate in any string is rejected.
+  JSON written to the tree never decodes to a lone surrogate. A URL (archive,
+  style, catalog, collection) longer than 2,048 written bytes is refused.
+  `vector_layers` as a whole ≤ 262,144 B. At most 20 styles are processed per
+  collection — the default style first, then by asset key; further ones are
+  skipped with a warning.
+- No single item may abort the run: a registry row, collection, archive or
+  style that cannot be parsed, and any site-bucket key the writer refuses, is
+  skipped with a warning and the run continues.
 - A tileset entry in `catalogs/{catalog}/index.json` lists at most 100
   `layers`, 100 `default_layers` and 50 `styles` (each list also ≤ 16,384 B)
   and carries the true totals as `layer_count`, `default_layer_count` and

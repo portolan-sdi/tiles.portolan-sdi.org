@@ -121,6 +121,3 @@ Manual steps outside CDK:
   something CDK manages.
 - Confirm the SNS email subscription and the AWS Budget email subscription
   (both send a confirmation link to `alertEmail`).
-- Activate `project` as a cost allocation tag in the Billing Console (the
-  AWS Budget filters by it); this can take up to 24 hours to take effect
-  after a resource is first tagged.

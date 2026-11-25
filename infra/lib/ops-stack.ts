@@ -48,9 +48,11 @@ export class OpsStack extends Stack {
           amount: config.monthlyBudgetUsd,
           unit: 'USD',
         },
-        costFilters: {
-          TagKeyValue: ['user:project$portolan-tiles'],
-        },
+        // Account-wide, deliberately: this is a dedicated account, and cost
+        // allocation tags are opt-in and not retroactive, so filtering by
+        // `project` here could leave untagged spend (or spend from before the
+        // tag was activated in Billing) outside the budget entirely - a
+        // silently dead $300 ceiling. Review finding (round 1).
       },
       notificationsWithSubscribers: [
         ...[50, 80, 100].map((thresholdPct) => ({

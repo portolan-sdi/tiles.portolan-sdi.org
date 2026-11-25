@@ -12,6 +12,14 @@ describe('OpsStack', () => {
     });
   });
 
+  it('is account-wide: no cost-allocation-tag filter (those are opt-in and not retroactive)', () => {
+    const budgets = Object.values(template.findResources('AWS::Budgets::Budget')) as Array<{
+      Properties: { Budget: { CostFilters?: unknown } };
+    }>;
+    expect(budgets).toHaveLength(1);
+    expect(budgets[0].Properties.Budget.CostFilters).toBeUndefined();
+  });
+
   it('sets the monthly budget to the configured amount with 50/80/100% actual and 100% forecast alerts', () => {
     template.hasResourceProperties(
       'AWS::Budgets::Budget',

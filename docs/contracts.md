@@ -272,8 +272,13 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
     `portolan:tilesets` and `portolan:notes`; notes never quote publisher URLs.
 - A style is accepted when at least one source (vector or raster PMTiles of the
   same catalog) was rewritten and at least one layer remains.
-- Backstop after rebuilding: every string in the document except
-  `metadata.portolan:source` and `sources.*.attribution` is normalized (ASCII
+- A style is only processed when its own URL is `https`; non-finite numbers
+  (including overflow literals such as `1e999`) anywhere in it reject it; the
+  serialized result may not exceed 2 MB. No publisher input may abort the run:
+  any unexpected error while handling one style rejects that style only.
+- Backstop after rebuilding: every string in the document — **object keys as
+  well as values**; a key longer than 200 characters rejects the style — except
+  the values of `metadata.portolan:source` and `sources.*.attribution` is normalized (ASCII
   whitespace and control characters stripped, `\` → `/`, lower-cased scheme)
   and the style is rejected if any string then starts with `//`, or matches
   `^[a-z][a-z0-9+.-]*:/`, or starts with `data:`, `javascript:` or `blob:`,

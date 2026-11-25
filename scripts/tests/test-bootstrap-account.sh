@@ -394,6 +394,28 @@ new_pnpm_log() {
   export FAKE_PNPM_LOG
 }
 
+# A fake scripts/cdk.sh, standing in for the real wrapper so step 5's tests
+# verify bootstrap-account.sh invokes it correctly (path, argument order,
+# per-region failure handling) without re-exercising the wrapper's own
+# credential/account-guard logic -- that is scripts/tests/test-cdk-wrapper.sh's
+# job. Records every invocation's argv (one line per call) to
+# $FAKE_CDKSH_LOG. Controls: FAKE_CDKSH_EXIT_CODE (default 0).
+FAKE_CDK_SH="$WORKDIR/fake-cdk.sh"
+cat > "$FAKE_CDK_SH" <<'FAKE_CDKSH_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+: "${FAKE_CDKSH_LOG:?FAKE_CDKSH_LOG must be set by the test}"
+printf '%s\n' "$*" >> "$FAKE_CDKSH_LOG"
+exit "${FAKE_CDKSH_EXIT_CODE:-0}"
+FAKE_CDKSH_EOF
+chmod +x "$FAKE_CDK_SH"
+
+new_cdksh_log() {
+  FAKE_CDKSH_LOG="$WORKDIR/cdksh-calls-$$-$RANDOM.log"
+  : > "$FAKE_CDKSH_LOG"
+  export FAKE_CDKSH_LOG
+}
+
 # A fake infra/ directory tree, used instead of the real repo's infra/ so
 # tests can deterministically control whether node_modules/.bin/cdk
 # exists, without touching (or depending on the state of) the real
@@ -1546,7 +1568,12 @@ assert_contains "failed quota request: warns but continues" "$(cat "$WORKDIR/out
 # =========================================================================
 # 22. Step 5: works from any directory (BOOTSTRAP_INFRA_DIR override);
 #     missing infra/node_modules/.bin/cdk stops with the install line and
-#     the reconstructed --from-step 5 command; both cdk bootstrap calls
+#     the reconstructed --from-step 5 command (this is bootstrap-account.sh's
+#     own stop, before it ever invokes the wrapper); both cdk bootstrap
+#     calls go through scripts/cdk.sh (faked here via BOOTSTRAP_CDK_SH, so
+#     this test covers bootstrap-account.sh's own invocation -- path,
+#     argument order, per-region failure handling -- not the wrapper's own
+#     credential/account-guard logic, which test-cdk-wrapper.sh covers), and
 #     carry the real account id and both context values when the fake cdk
 #     IS present.
 # =========================================================================
@@ -1562,6 +1589,7 @@ set +e
   ALERT_EMAIL="root@example.org"
   export FAKE_CONFIGURE_PROFILES="portolan-tiles"
   BOOTSTRAP_INFRA_DIR="$FAKE_INFRA_WITHOUT_CDK" INFRA_DIR="$FAKE_INFRA_WITHOUT_CDK" \
+    BOOTSTRAP_CDK_SH="$FAKE_CDK_SH" CDK_SH="$FAKE_CDK_SH" \
     step5_cdk_bootstrap < /dev/null
 ) > "$WORKDIR/out-step5-no-cdk.txt" 2>&1
 step5_no_cdk_exit=$?
@@ -1573,6 +1601,7 @@ assert_contains "missing cdk reconstructs the --from-step 5 command" "$(cat "$WO
 
 new_log
 new_pnpm_log
+new_cdksh_log
 set +e
 # shellcheck disable=SC2030,SC2031,SC2034
 (
@@ -1583,22 +1612,24 @@ set +e
   NEW_ACCOUNT_ID="123456789012"
   ALERT_EMAIL="ops@example.org"
   export FAKE_CONFIGURE_PROFILES="portolan-tiles"
-  INFRA_DIR="$FAKE_INFRA_WITH_CDK" step5_cdk_bootstrap <<< "yes"
+  BOOTSTRAP_CDK_SH="$FAKE_CDK_SH" CDK_SH="$FAKE_CDK_SH" INFRA_DIR="$FAKE_INFRA_WITH_CDK" step5_cdk_bootstrap <<< "yes"
 ) > "$WORKDIR/out-step5-with-cdk.txt" 2>&1
 step5_with_cdk_exit=$?
 set -e
-pnpm_log_contents="$(cat "$FAKE_PNPM_LOG")"
-cdk_calls="$(grep -c 'exec cdk bootstrap' <<< "$pnpm_log_contents" || true)"
+cdksh_log_contents="$(cat "$FAKE_CDKSH_LOG")"
+cdk_calls="$(grep -c '^--profile portolan-tiles bootstrap ' <<< "$cdksh_log_contents" || true)"
 assert_eq "present cdk: step5 exits 0" "0" "$step5_with_cdk_exit"
-assert_eq "present cdk: calls cdk bootstrap exactly twice (two regions)" "2" "$cdk_calls"
-assert_contains "present cdk: us-west-2 call carries the real id" "$pnpm_log_contents" "aws://123456789012/us-west-2"
-assert_contains "present cdk: us-east-1 call carries the real id" "$pnpm_log_contents" "aws://123456789012/us-east-1"
-assert_contains "present cdk: carries -c account=" "$pnpm_log_contents" "-c account=123456789012"
-assert_contains "present cdk: carries -c alertEmail=" "$pnpm_log_contents" "-c alertEmail=ops@example.org"
+assert_eq "present cdk: calls the wrapper exactly twice (two regions)" "2" "$cdk_calls"
+assert_eq "present cdk: never invokes pnpm directly (the wrapper owns that)" "" "$(cat "$FAKE_PNPM_LOG")"
+assert_contains "present cdk: us-west-2 call carries the real id" "$cdksh_log_contents" "aws://123456789012/us-west-2"
+assert_contains "present cdk: us-east-1 call carries the real id" "$cdksh_log_contents" "aws://123456789012/us-east-1"
+assert_contains "present cdk: carries -c account=" "$cdksh_log_contents" "-c account=123456789012"
+assert_contains "present cdk: carries -c alertEmail=" "$cdksh_log_contents" "-c alertEmail=ops@example.org"
+assert_contains "present cdk: calls the wrapper with --profile portolan-tiles" "$cdksh_log_contents" "--profile portolan-tiles bootstrap"
 
 # A region failure exits non-zero and says re-running --from-step 5 is safe.
 new_log
-new_pnpm_log
+new_cdksh_log
 set +e
 # shellcheck disable=SC2030,SC2031,SC2034
 (
@@ -1609,8 +1640,8 @@ set +e
   NEW_ACCOUNT_ID="123456789012"
   ALERT_EMAIL="root@example.org"
   export FAKE_CONFIGURE_PROFILES="portolan-tiles"
-  export FAKE_PNPM_EXIT_CODE="1"
-  INFRA_DIR="$FAKE_INFRA_WITH_CDK" step5_cdk_bootstrap <<< "yes"
+  export FAKE_CDKSH_EXIT_CODE="1"
+  BOOTSTRAP_CDK_SH="$FAKE_CDK_SH" CDK_SH="$FAKE_CDK_SH" INFRA_DIR="$FAKE_INFRA_WITH_CDK" step5_cdk_bootstrap <<< "yes"
 ) > "$WORKDIR/out-step5-region-fail.txt" 2>&1
 step5_region_fail_exit=$?
 set -e

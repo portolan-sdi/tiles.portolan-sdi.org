@@ -42,6 +42,13 @@ REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 INFRA_DIR="${BOOTSTRAP_INFRA_DIR:-$REPO_ROOT/infra}"
 SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_NAME"
 
+# scripts/cdk.sh is the one way this script (or a human) runs cdk against a
+# real account -- see its own header comment for why (cdk's JS config
+# loader cannot reliably resolve every profile shape the AWS CLI accepts).
+# Overridable via BOOTSTRAP_CDK_SH for tests, the same way BOOTSTRAP_INFRA_DIR
+# overrides INFRA_DIR above.
+CDK_SH="${BOOTSTRAP_CDK_SH:-$SCRIPT_DIR/cdk.sh}"
+
 # Mutable state, given sane defaults here so this file can also be sourced
 # (by scripts/tests/test-bootstrap-account.sh) without running argument
 # parsing or main() -- see the "sourced vs. executed" guard at the bottom.
@@ -992,8 +999,8 @@ step5_cdk_bootstrap() {
   show_command pnpm --dir "$INFRA_DIR" install --frozen-lockfile
   local region
   for region in "${REGIONS[@]}"; do
-    show_command pnpm --dir "$INFRA_DIR" exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
-      --profile "$WORKLOAD_PROFILE" -c "account=${NEW_ACCOUNT_ID}" -c "alertEmail=${ALERT_EMAIL}"
+    show_command "$CDK_SH" --profile "$WORKLOAD_PROFILE" bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
+      -c "account=${NEW_ACCOUNT_ID}" -c "alertEmail=${ALERT_EMAIL}"
   done
 
   [[ "$EXECUTE" == true ]] || return 0
@@ -1014,8 +1021,8 @@ step5_cdk_bootstrap() {
     exit 1
   fi
   for region in "${REGIONS[@]}"; do
-    if ! pnpm --dir "$INFRA_DIR" exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
-        --profile "$WORKLOAD_PROFILE" -c "account=${NEW_ACCOUNT_ID}" -c "alertEmail=${ALERT_EMAIL}"; then
+    if ! "$CDK_SH" --profile "$WORKLOAD_PROFILE" bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
+        -c "account=${NEW_ACCOUNT_ID}" -c "alertEmail=${ALERT_EMAIL}"; then
       echo "error: cdk bootstrap failed for region $region. Re-running --from-step 5 is safe (a region already bootstrapped is a no-op)." >&2
       exit 1
     fi

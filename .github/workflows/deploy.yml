@@ -1,0 +1,78 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "edge/**"
+      - "engines/**"
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: build gateway, cdk deploy
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Builds engines/pmtiles-gateway's Lambda artifact. cargo-lambda needs
+      # Zig to cross-compile for arm64 from the x86_64 runner; installing it
+      # from PyPI brings Zig along automatically (see cargo-lambda's own
+      # installation docs), so no separate Zig setup step is needed.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable, pinned 2026-11-25
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install cargo-lambda
+        run: pip install cargo-lambda==1.9.2
+      - name: Build gateway Lambda artifact
+        working-directory: engines/pmtiles-gateway
+        run: cargo lambda build --release --arm64 --bin lambda --output-format zip
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "9"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: infra/pnpm-lock.yaml
+      - name: pnpm install
+        working-directory: infra
+        run: pnpm install --frozen-lockfile
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.GHA_DEPLOY_ROLE_ARN }}
+          aws-region: us-west-2
+
+      # Deploy order per infra/README.md ("Bootstrap and deploy"). OidcStack
+      # is deliberately not deployed here: it is applied by an administrator
+      # with their own credentials, never by gha-deploy itself.
+      - name: Deploy DnsStack
+        working-directory: infra
+        run: pnpm exec cdk deploy DnsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}
+      - name: Deploy EdgeStack
+        working-directory: infra
+        run: pnpm exec cdk deploy EdgeStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}
+      - name: Deploy DataStack
+        working-directory: infra
+        run: pnpm exec cdk deploy DataStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}
+      - name: Deploy ComputeStack
+        working-directory: infra
+        run: pnpm exec cdk deploy ComputeStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}
+      - name: Deploy CdnStack
+        working-directory: infra
+        run: pnpm exec cdk deploy CdnStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}
+      - name: Deploy OpsStack
+        working-directory: infra
+        run: pnpm exec cdk deploy OpsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}

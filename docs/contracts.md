@@ -1,0 +1,245 @@
+# Interface contracts
+
+Binding for every component. `docs/plan.md` explains why; this file says what.
+If code and this file disagree, this file wins until it is changed in the same
+commit as the code.
+
+Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
+
+## 1. Identifiers
+
+- **catalog**: the registry ID (`portolan_registry:id`), unchanged. Sources added
+  by an admin under `sources/extra/{stem}.yaml` get catalog ID `x-{stem}`.
+  A registry ID that starts with `x-` is rejected by the sync job.
+- **collection path**: the STAC collection `id`, slashes kept. Each
+  `/`-separated segment must match `[A-Za-z0-9._~:-]{1,200}`; any other
+  character is replaced by `-`. Empty segments are dropped.
+- **archive stem**: file name of the PMTiles archive without `.pmtiles`,
+  sanitized with the same rule.
+- **tileset ID**:
+  - `{catalog}/{collection path}` when the collection has exactly one PMTiles archive;
+  - `{catalog}/{collection path}/{archive stem}` when it has more than one.
+- **style ID**: the style asset key with a leading `styles/` removed, sanitized
+  with the same rule (one segment; `/` becomes `-`).
+- IDs are **sticky**: the natural key of a tileset is
+  `(catalog, original collection id, absolute archive URL)`. If the previous
+  manifest has that key, its tileset ID is reused.
+- Collisions (two natural keys, one ID) are resolved deterministically: order
+  the contenders by absolute archive URL, the first keeps the ID, later ones get
+  `-2`, `-3`, … appended to the last segment. Each resolution is recorded as a
+  warning. A tileset ID never ends in three all-digit segments (append `-t` to
+  the last segment if it would).
+- The same archive URL reachable from several collections yields one tileset
+  entry per collection (each with its own ID) that share `read_url` and `version`.
+
+## 2. URL routes (phase 0–1)
+
+| Route | Origin | Notes |
+|---|---|---|
+| `/` | site bucket `index.html` | |
+| `/index.json`, `/lookup.json`, `/robots.txt`, `/favicon.ico` | site bucket | |
+| `/assets/{file}` | site bucket | CSS/JS/images for the pages |
+| `/catalogs/`, `/catalogs/{catalog}/` | site bucket `…/index.html` | catalog pages live under `/catalogs/` so a catalog ID can never collide with a route prefix |
+| `/catalogs/{catalog}/index.json` | site bucket | |
+| `/vector/{tileset ID}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | raster PMTiles use `.png`, `.jpg`, `.webp`, `.avif` |
+| `/vector/{tileset ID}/tilejson.json` | site bucket | |
+| `/styles/{catalog}/{collection path}/{style ID}.json` | site bucket | |
+| `/basemaps/tiles/{set}/{build}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | immutable |
+| `/basemaps/{set}.json` | site bucket | TileJSON pointing at the current build |
+| `/basemaps/styles/{name}.json` | site bucket | |
+| `/basemaps/fonts/{fontstack}/{range}.pbf` | site bucket | fontstack is aliased at the edge (section 5) |
+| `/basemaps/sprites/{path}` | site bucket | |
+| anything else | 404 generated at the edge | includes `/manifest/*` |
+
+Site-bucket keys equal the URL path without the leading slash
+(`vector/{id}/tilejson.json`, `catalogs/{catalog}/index.html`, …).
+
+Tile routes are parsed **from the right**: the last three segments are
+`{z}/{x}/{y}.{ext}`; everything between the route prefix and those three is the
+lookup key. Valid coordinates: `0 ≤ z ≤ 30`, `0 ≤ x,y < 2^z`, decimal digits
+only, no leading zeros except `0` itself.
+
+CloudFront cache behaviors, in order: `*.json` → site bucket; `/vector/*` →
+gateway; `/basemaps/tiles/*` → gateway; default → site bucket. The cache key is
+the path only: no query strings, headers or cookies anywhere.
+
+## 3. Gateway manifest (`manifest/gateway.json` in the site bucket)
+
+Loaded by the gateway at cold start and refreshed in the background at most
+every 60 s with a conditional GET. Never on the request path.
+
+```json
+{
+  "schema": 1,
+  "generated": "2026-11-25T04:31:07Z",
+  "vector": {
+    "<tileset ID>": {
+      "u": "https://… archive URL the gateway reads",
+      "v": "9c1b4f0a72de",
+      "t": "mvt",
+      "z": [0, 12]
+    }
+  },
+  "basemaps": {
+    "<set>/<build>": { "u": "https://…", "v": "…", "t": "mvt", "z": [0, 15] }
+  }
+}
+```
+
+- `u`: HTTPS URL supporting range requests. For data in a public S3 bucket in
+  us-west-2 the sync job writes the direct S3 HTTPS URL
+  (`https://s3.us-west-2.amazonaws.com/{bucket}/{key}`), otherwise the
+  publisher's URL.
+- `v`: version token = first 12 hex characters of SHA-256 over bytes 0–126 of
+  the PMTiles archive (its fixed header).
+- `t`: tile type from the header: `mvt`, `png`, `jpg`, `webp`, `avif`.
+- `z`: `[minzoom, maxzoom]` from the header.
+- Unknown top-level or entry keys must be ignored by readers (forward compatible).
+  A reader that sees `schema` greater than it supports keeps its previous
+  manifest and logs an error.
+
+Location is configured by `MANIFEST_BUCKET` + `MANIFEST_KEY` (S3 API, used in
+Lambda) or `MANIFEST_PATH` (local file, used in development and tests).
+
+## 4. Gateway HTTP behaviour
+
+Methods: `GET`, `HEAD`, `OPTIONS`. Anything else → 405.
+
+| Case | Status | Body | `Cache-Control` |
+|---|---|---|---|
+| tile present | 200 | tile bytes, **decompressed** (no `Content-Encoding`) | mutable or immutable policy below |
+| tile absent but coordinates valid | 204 | empty | same policy |
+| `If-None-Match` matches | 304 | empty | same policy |
+| key not in manifest, bad coordinates, or extension not matching the archive's tile type | 404 | short JSON | `public, max-age=300` |
+| archive unreadable / upstream error | 502 | short JSON | `no-store` |
+| archive changed underneath a cached directory (version mismatch) | 503 | short JSON | `no-store`, after dropping the cached directory |
+
+- Mutable policy (`/vector/*`):
+  `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800`
+- Immutable policy (`/basemaps/tiles/*`): `public, max-age=31536000, immutable`
+- Extension ↔ tile type: `mvt` accepts `.mvt` and `.pbf`; `png` → `.png`;
+  `jpg` → `.jpg` and `.jpeg`; `webp` → `.webp`; `avif` → `.avif`.
+- `Content-Type`: `application/vnd.mapbox-vector-tile`, `image/png`,
+  `image/jpeg`, `image/webp`, `image/avif`. `Content-Length` always set.
+- `ETag`: strong, quoted, first 128 bits of SHA-256 of the response body, hex.
+- Every response carries `Access-Control-Allow-Origin: *`,
+  `Access-Control-Expose-Headers: ETag, Content-Length, Content-Type, X-Portolan-Build`,
+  `Timing-Allow-Origin: *`, `X-Content-Type-Options: nosniff` and
+  `X-Portolan-Build: {manifest generated}`.
+- `OPTIONS` → 204 with `Access-Control-Allow-Methods: GET, HEAD, OPTIONS`,
+  `Access-Control-Allow-Headers: Range, If-None-Match, If-Modified-Since`,
+  `Access-Control-Max-Age: 86400`.
+- Directory cache: per process, bounded by bytes (default 64 MB), keyed by
+  `(u, v)`. An entry whose `v` no longer matches the manifest is never used.
+
+## 5. Edge function (CloudFront Functions, viewer request)
+
+- Method not in `GET`, `HEAD`, `OPTIONS` → 405.
+- URI longer than 1,024 characters, containing `//`, `..`, a backslash or a
+  control character → 404.
+- Percent-encoding is rejected (404) everywhere except in the `{fontstack}`
+  segment of the fonts route.
+- Every segment must match `[A-Za-z0-9._~:@-]+` (after decoding, for fontstack:
+  letters, digits, space, comma, `.`, `_`, `-`).
+- The route table of section 2 is the allowlist. No match → 404 response from
+  the edge with `cache-control: public, max-age=300` and a short JSON body.
+- A path ending in `/` that matches a page route is rewritten to `…/index.html`.
+- The viewer's query string is always removed.
+- Fonts: `{range}` must be `{start}-{end}` with `start` a multiple of 256,
+  `end = start + 255`, `end ≤ 65535`. The fontstack is split on `,`; the first
+  face decides: contains `italic` or `oblique` (case-insensitive) →
+  `Noto Sans Italic`; else contains `bold`, `medium`, `semibold`, `black` or
+  `heavy` → `Noto Sans Medium`; else `Noto Sans Regular`. The URI is rewritten
+  to `/basemaps/fonts/{face, percent-encoded}/{range}.pbf`.
+- Source file `edge/viewer-request.js` must stay under 10,240 bytes.
+
+## 6. Full manifest (`manifest/full.json`)
+
+Authority for generated documents; never read by a Lambda.
+
+```json
+{
+  "schema": 1,
+  "generated": "…",
+  "registry_generated": "…",
+  "catalogs": {
+    "<catalog>": { "title": "…", "source": "registry|extra", "catalog_url": "…",
+                   "stac_valid": true, "tileset_count": 0, "warnings": [] }
+  },
+  "tilesets": {
+    "<tileset ID>": {
+      "catalog": "…", "collection_id": "original STAC id",
+      "collection_href": "…", "title": "…", "description": "…",
+      "kind": "vector|raster",
+      "href": "publisher's absolute archive URL",
+      "read_url": "URL written to gateway.json as u",
+      "version": "12 hex", "size": 0, "etag": "…", "last_modified": "…",
+      "header": { "tile_type": "mvt", "tile_compression": "gzip", "minzoom": 0,
+                  "maxzoom": 12, "bounds": [w, s, e, n], "center": [lon, lat, zoom] },
+      "vector_layers": [ { "id": "…", "fields": {}, "minzoom": 0, "maxzoom": 12 } ],
+      "default_layers": ["…"],
+      "attribution": "…", "license": "…",
+      "status": "ok|degraded|unavailable|retired",
+      "first_seen": "…", "last_ok": "…", "last_probed": "…",
+      "fail_count": 0, "fail_reason": null,
+      "styles": ["<style ID>"]
+    }
+  },
+  "styles": {
+    "<catalog>/<collection path>/<style ID>": {
+      "tileset_ids": ["…"], "source_href": "…", "title": "…", "is_default": true,
+      "result": "ok|ok_with_notes|rejected", "notes": []
+    }
+  },
+  "basemaps": { "<set>": { "build": "…", "read_url": "…", "version": "…", "header": {},
+                           "attribution": "…", "license": "…", "styles": ["…"] } },
+  "warnings": []
+}
+```
+
+`vector_layers` comes from the archive's metadata JSON. `default_layers` comes
+from the link's `pmtiles:layers` (it is the default-visible list, not the full list).
+
+## 7. Status rules
+
+- A failed probe never changes a tileset's `header`, `version`, or
+  `vector_layers`; the previous good values are carried forward, `fail_count`
+  is incremented and `fail_reason` set.
+- `fail_count ≥ 3` → `degraded`. `fail_count ≥ 7` → `unavailable`. A successful
+  probe resets `fail_count` to 0 and status to `ok`.
+- `gateway.json` contains tilesets with status `ok`, `degraded`, `unavailable`
+  and `retired` (they keep answering). A tileset that has never been probed
+  successfully is not written anywhere.
+- A tileset whose natural key disappears from the inputs becomes `retired`,
+  keeps its entry for 30 days counted from the first run that missed it, then is removed.
+- Circuit breaker: compared with the previous manifest, if more than 5% of
+  tilesets (minimum 20) would change status or be removed, or more than 200
+  would be removed, the run fails and writes nothing. `--force` overrides.
+
+## 8. Generated documents (phase 1)
+
+- TileJSON 3.0.0 at `vector/{tileset ID}/tilejson.json`:
+  `tilejson`, `name`, `description`, `attribution`, `scheme: "xyz"`,
+  `tiles: ["{PUBLIC_BASE}/vector/{tileset ID}/{z}/{x}/{y}.mvt"]` (the extension
+  follows the tile type), `minzoom`, `maxzoom`, `bounds`, `center`,
+  `vector_layers`, plus `portolan:source` (publisher's archive URL) and
+  `portolan:version`.
+- `lookup.json`: `{"schema":1,"generated":"…","by_href":{"<publisher archive URL>":["<tileset ID>", …]},"by_collection":{"<catalog>|<original collection id>":["<tileset ID>", …]}}`.
+- `index.json`: `{"schema":1,"service":"tiles.portolan-sdi.org","generated":"…","counts":{…},"endpoints":{…URL templates…},"catalogs":[{"id","title","tilesets","index","page"}]}`.
+- `catalogs/{catalog}/index.json`: every tileset and style of the catalog with
+  its ready-to-paste URLs and the publisher's source URL.
+- Sanitized styles: see `docs/plan.md` component 4. Every URL in a published
+  style starts with `PUBLIC_BASE`. `glyphs` is always
+  `{PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`.
+
+## 9. Content types written to the site bucket
+
+| Suffix | Content-Type | Cache-Control |
+|---|---|---|
+| `.json` | `application/json` | `public, max-age=300, s-maxage=3600, stale-while-revalidate=86400` |
+| `.html` | `text/html; charset=utf-8` | same |
+| `.pbf` (fonts) | `application/protobuf` | `public, max-age=31536000, immutable` |
+| `.png` | `image/png` | `public, max-age=86400` |
+| `.css`, `.js` | `text/css`, `text/javascript` | `public, max-age=86400` |
+
+`manifest/*` objects are private (the edge never routes to them).

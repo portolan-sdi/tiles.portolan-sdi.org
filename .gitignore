@@ -1,0 +1,17 @@
+# build output
+build/
+dist/
+target/
+node_modules/
+cdk.out/
+*.zip
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+# local
+.env
+.DS_Store
+.superpowers/

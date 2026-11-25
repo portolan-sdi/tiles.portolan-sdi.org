@@ -76,7 +76,9 @@ the path only: no query strings, headers or cookies anywhere.
 ## 3. Gateway manifest (`manifest/gateway.json` in the site bucket)
 
 Loaded by the gateway at cold start and refreshed in the background at most
-every 60 s with a conditional GET. Never on the request path.
+every 60 s with a conditional GET. Never on the request path. Missed refresh
+ticks are skipped, never replayed (a Lambda thawed after an idle hour performs
+one refresh, not sixty).
 
 ```json
 {
@@ -123,8 +125,10 @@ Methods: `GET`, `HEAD`, `OPTIONS`. Anything else → 405.
 | tile absent but coordinates valid | 204 | empty | same policy |
 | `If-None-Match` matches | 304 | empty | same policy |
 | key not in manifest, bad coordinates, or extension not matching the archive's tile type | 404 | short JSON | `public, max-age=300` |
-| archive unreadable / upstream error | 502 | short JSON | `no-store` |
-| archive changed underneath a cached directory (version mismatch) | 503 | short JSON | `no-store`, after dropping the cached directory |
+| archive unreadable / upstream error / upstream work exceeding 8 s in total | 502 | short JSON | `no-store` |
+| tile larger than the size limits below | 502 | short JSON | `no-store` |
+| archive changed underneath (header hash ≠ manifest `v`, or header tile type ≠ manifest `t`) | 503 | short JSON | `no-store`, after dropping the cached directory |
+| no manifest has ever been loaded, for any well-formed tile route | 503 | short JSON | `no-store` |
 
 - Mutable policy (`/vector/*`):
   `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800`
@@ -132,7 +136,14 @@ Methods: `GET`, `HEAD`, `OPTIONS`. Anything else → 405.
 - Extension ↔ tile type: `mvt` accepts `.mvt` and `.pbf`; `png` → `.png`;
   `jpg` → `.jpg` and `.jpeg`; `webp` → `.webp`; `avif` → `.avif`.
 - `Content-Type`: `application/vnd.mapbox-vector-tile`, `image/png`,
-  `image/jpeg`, `image/webp`, `image/avif`. `Content-Length` always set.
+  `image/jpeg`, `image/webp`, `image/avif`. `Content-Length` is set on every
+  response that has a body and omitted on 204 and 304.
+- The extension is checked against the manifest's `t` before any upstream read
+  (cheap 404), and the archive header's tile type must equal `t` once read.
+- Size limits (the function URL caps a response at 6 MB after base64): any
+  single upstream read is refused above 8 MiB, and a decompressed tile above
+  4 MiB is refused; decompression stops at the limit rather than after it.
+- Upstream timeouts: connect 3 s, 4 s per read, 8 s for all upstream work of one request.
 - `ETag`: strong, quoted, first 128 bits of SHA-256 of the response body, hex.
 - Every response carries `Access-Control-Allow-Origin: *`,
   `Access-Control-Expose-Headers: ETag, Content-Length, Content-Type, X-Portolan-Build`,

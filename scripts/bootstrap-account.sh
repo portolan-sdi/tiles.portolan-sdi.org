@@ -2,7 +2,9 @@
 #
 # One-time phase 0 account setup for tiles.portolan-sdi.org (docs/plan.md,
 # "Phase 0 -- Foundation"). Run from the Radiant Earth management account
-# (424242424242, AWS CLI profile "radiant-earth").
+# (424242424242, AWS CLI profile "radiant-earth"). May be run from any
+# directory -- infra/ paths below are absolute, derived from this script's
+# own location, not the caller's cwd.
 #
 # Without --execute this prints every command it would run and changes
 # nothing. With --execute, before doing anything irreversible it looks up
@@ -13,10 +15,9 @@
 # with nothing changed. --execute also refuses to run at all unless stdin is
 # an interactive terminal.
 #
-# This script does NOT cover: the organization guard policies, the
-# ~/.aws/config profile block, DNS delegation at the registrar, or the
-# checks that prove phase 0 is done -- see docs/runbook/phase-0-account.md
-# for those.
+# This script does NOT cover: the organization guard policies, DNS
+# delegation at the registrar, or the checks that prove phase 0 is done --
+# see docs/runbook/phase-0-account.md for those.
 set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
@@ -31,20 +32,34 @@ REGIONS=(us-west-2 us-east-1)
 
 MGMT_ACCOUNT_ID="424242424242"
 
+# Absolute path to infra/, derived from this script's own location (this
+# file lives at <repo>/scripts/bootstrap-account.sh), so step 5 works
+# regardless of the caller's current directory. Overridable via
+# BOOTSTRAP_INFRA_DIR for tests, which need to control whether a fake
+# node_modules/.bin/cdk exists without touching the real repo checkout.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+INFRA_DIR="${BOOTSTRAP_INFRA_DIR:-$REPO_ROOT/infra}"
+
 # Mutable state, given sane defaults here so this file can also be sourced
 # (by scripts/tests/test-bootstrap-account.sh) without running argument
 # parsing or main() -- see the "sourced vs. executed" guard at the bottom.
 ROOT_EMAIL=""
 ALERT_EMAIL_OVERRIDE=""
 ALERT_EMAIL=""
+PRINCIPAL_ID_OVERRIDE=""
 EXECUTE=false
 ACCOUNT_ID_OVERRIDE=""
 FROM_STEP=1
 NEW_ACCOUNT_ID="<NEW_ACCOUNT_ID>"
 
+# Set once verify_caller_identity_or_exit has run.
+CALLER_ACCOUNT_ID=""
+CALLER_ARN=""
+
 usage() {
   cat <<EOF
-Usage: $SCRIPT_NAME <root-email> [--execute] [--account-id ID] [--from-step N] [--alert-email ADDR]
+Usage: $SCRIPT_NAME <root-email> [--execute] [--account-id ID] [--from-step N] [--alert-email ADDR] [--principal-id ID]
 
   <root-email>    Root user email for the new "$NEW_ACCOUNT_NAME" AWS
                   account. Required. It can never be reused once the
@@ -54,24 +69,30 @@ Usage: $SCRIPT_NAME <root-email> [--execute] [--account-id ID] [--from-step N] [
                   every command is printed and nothing changes. Requires
                   an interactive terminal on stdin.
   --account-id ID Use this existing account id (exactly 12 digits) instead
-                  of looking one up or creating one. It is still verified
-                  against the organization (must exist, be ACTIVE, and be
-                  named "$NEW_ACCOUNT_NAME") before use. Required alongside
-                  --execute if --from-step is greater than 1 (step 1 is
-                  what would normally discover or create the account id).
+                  of looking one up or creating one. Verified against the
+                  organization (must exist, be ACTIVE, named
+                  "$NEW_ACCOUNT_NAME", not the management account, and have
+                  the root email you gave) before use. Required alongside
+                  --from-step when --from-step is greater than 1, in both
+                  dry-run and --execute mode (step 1, which would normally
+                  discover or create the account id, is being skipped).
   --from-step N   Resume from step N (1-5), skipping the earlier steps
                   entirely. Useful after a partial run.
   --alert-email ADDR
                   Email address passed to the CDK app as the alertEmail
                   context value for step 5 (default: the root email).
+  --principal-id ID
+                  Identity Center user id to grant the account assignment
+                  to in step 3, skipping automatic resolution from your
+                  SSO session.
 
 Runs the one-time phase 0 steps from docs/plan.md against the Radiant
 Earth management account (424242424242, AWS CLI profile "$MGMT_PROFILE"):
   1. Find or create the "$NEW_ACCOUNT_NAME" member account
   2. Create the "$OU_NAME" organizational unit (if needed) and move the
      account into it (if it isn't already there)
-  3. Create an Identity Center permission set (if needed) and print the
-     commands to finish assigning it to the account
+  3. Create an Identity Center permission set (if needed) and grant the
+     account assignment to your SSO user (if not already granted)
   4. Check the new account's Lambda concurrent-executions quota and
      request an increase to $TARGET_LAMBDA_CONCURRENCY (if needed)
   5. cdk bootstrap both workload regions (${REGIONS[*]}) in the new account
@@ -83,8 +104,8 @@ never issues organizations create-account more than once across any
 sequence of runs for the same root email / account name.
 
 See docs/runbook/phase-0-account.md for the organization guard policies,
-the ~/.aws/config profile block, DNS delegation at the registrar, and the
-checks that prove phase 0 is done -- none of that is run by this script.
+DNS delegation at the registrar, and the checks that prove phase 0 is
+done -- none of that is run by this script.
 EOF
 }
 
@@ -95,10 +116,29 @@ is_valid_email() {
   [[ "$1" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]
 }
 
+# Identity Center user id: 1-47 chars of [0-9a-f-], with an optional
+# 10-hex-char dash prefix (matches the UserId pattern in the identitystore
+# API reference).
+is_valid_principal_id() {
+  [[ "$1" =~ ^([0-9a-f]{10}-)?[0-9a-f-]{1,47}$ ]]
+}
+
 # Lowercases via `tr`, not bash's `${var,,}` (bash >=4 only -- macOS ships
 # bash 3.2, which this script must still run under).
 to_lower() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# True if $1 (an account id) appears as the first tab-separated field of
+# any line in $2 (an Id/Name/Email/Status accounts table as produced by
+# the list-accounts query below).
+account_id_in_list() {
+  local needle="$1" haystack="$2" id rest
+  while IFS=$'\t' read -r id rest; do
+    [[ -n "$id" ]] || continue
+    [[ "$id" == "$needle" ]] && return 0
+  done <<< "$haystack"
+  return 1
 }
 
 # Prints each argument individually shell-quoted (bash's own `%q` quoting
@@ -134,18 +174,126 @@ require_tty_if_executing() {
   fi
 }
 
+# Reconstructs the exact command to re-run this script from step $1,
+# using the same %q quoting as show_command (and reusing it, so the
+# output is both consistent with every other printed command and directly
+# testable: strip the "  $ " prefix and `eval "set -- ..."` the rest to
+# recover the arguments). Every stop-and-resume message in this script
+# uses this helper rather than hand-writing the re-run command.
+print_rerun_command() {
+  local step="$1"
+  local args=("$0" "$ROOT_EMAIL")
+  [[ "$EXECUTE" == true ]] && args+=(--execute)
+  if (( step > 1 )); then
+    args+=(--from-step "$step")
+    [[ -n "$NEW_ACCOUNT_ID" ]] && args+=(--account-id "$NEW_ACCOUNT_ID")
+  fi
+  [[ -n "$ALERT_EMAIL_OVERRIDE" ]] && args+=(--alert-email "$ALERT_EMAIL_OVERRIDE")
+  [[ -n "$PRINCIPAL_ID_OVERRIDE" ]] && args+=(--principal-id "$PRINCIPAL_ID_OVERRIDE")
+  show_command "${args[@]}"
+}
+
+# Sets NEW_ACCOUNT_ID from ACCOUNT_ID_OVERRIDE, if one was given. Called
+# both right after argument parsing (so every printed dry-run command
+# shows the real id) and from verify_account_id_override_or_exit (so
+# direct/unit-tested calls that only set ACCOUNT_ID_OVERRIDE still work).
+# Idempotent and side-effect-free otherwise.
+resolve_new_account_id() {
+  [[ -n "$ACCOUNT_ID_OVERRIDE" ]] && NEW_ACCOUNT_ID="$ACCOUNT_ID_OVERRIDE"
+  return 0
+}
+
+# The one function that verifies the management account, used by every
+# path that needs it (step 1 directly, and the pre-step-N-N check in
+# main() when step 1 is skipped). Sets CALLER_ACCOUNT_ID / CALLER_ARN.
+# Aborts if the call fails or the caller isn't signed in to $MGMT_ACCOUNT_ID.
+verify_caller_identity_or_exit() {
+  local out
+  if ! out=$(aws sts get-caller-identity --profile "$MGMT_PROFILE" --query '[Account,Arn]' --output text); then
+    echo "error: could not read the caller identity via --profile $MGMT_PROFILE (aws sts get-caller-identity failed); aborting before anything irreversible." >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r CALLER_ACCOUNT_ID CALLER_ARN <<< "$out"
+  if [[ "$CALLER_ACCOUNT_ID" != "$MGMT_ACCOUNT_ID" ]]; then
+    echo "error: --profile $MGMT_PROFILE is signed in to account $CALLER_ACCOUNT_ID, not the expected management account $MGMT_ACCOUNT_ID; aborting." >&2
+    exit 1
+  fi
+}
+
+# Requires verify_caller_identity_or_exit to have already run. The one
+# function that verifies a --account-id override, used by every path that
+# can enter with one (step 1's override branch, and the resume preflight
+# in main() when step 1 is skipped): the account must exist, be ACTIVE, be
+# named "Portolan Tiles", not be the management account itself, and have
+# the root email given -- before it is used for anything (a mistyped id
+# must never be moved into the OU or have policies attached).
+verify_account_id_override_or_exit() {
+  resolve_new_account_id
+  if [[ "$NEW_ACCOUNT_ID" == "$MGMT_ACCOUNT_ID" ]]; then
+    echo "error: --account-id $NEW_ACCOUNT_ID is the management account itself; refusing to treat it as the workload account." >&2
+    exit 1
+  fi
+  local describe_out d_id d_name d_email d_status
+  describe_out=$(aws organizations describe-account --profile "$MGMT_PROFILE" \
+    --account-id "$NEW_ACCOUNT_ID" --query 'Account.[Id,Name,Email,Status]' --output text)
+  IFS=$'\t' read -r d_id d_name d_email d_status <<< "$describe_out"
+  if [[ "$d_id" != "$NEW_ACCOUNT_ID" ]] || [[ "$d_status" != "ACTIVE" ]] || [[ "$d_name" != "$NEW_ACCOUNT_NAME" ]]; then
+    echo "error: --account-id $NEW_ACCOUNT_ID did not verify: describe-account returned id=\"$d_id\" name=\"$d_name\" email=\"$d_email\" status=\"$d_status\" (expected name=\"$NEW_ACCOUNT_NAME\", status=ACTIVE). Aborting rather than moving a possibly-mistyped account." >&2
+    exit 1
+  fi
+  if [[ "$(to_lower "$d_email")" != "$(to_lower "$ROOT_EMAIL")" ]]; then
+    echo "error: account $NEW_ACCOUNT_ID's root email is \"$d_email\", not the root email you gave ($ROOT_EMAIL); aborting so a wrong root email is never missed." >&2
+    exit 1
+  fi
+  echo "  Verified --account-id $NEW_ACCOUNT_ID: \"$d_name\", $d_email, $d_status."
+}
+
+# Requires $NEW_ACCOUNT_ID to be set to a just-adopted/just-created account
+# and verify_caller_identity_or_exit to have already run. Fetches a fresh
+# describe-account, prints id/name/email/status, and aborts if the email
+# doesn't match $ROOT_EMAIL case-insensitively -- regardless of how the
+# account was adopted (found by lookup, waited-on request, or just
+# created), the operator must see a wrong root email immediately.
+adopt_and_verify_account_email_or_exit() {
+  local describe_out d_id d_name d_email d_status
+  describe_out=$(aws organizations describe-account --profile "$MGMT_PROFILE" \
+    --account-id "$NEW_ACCOUNT_ID" --query 'Account.[Id,Name,Email,Status]' --output text)
+  IFS=$'\t' read -r d_id d_name d_email d_status <<< "$describe_out"
+  echo "  Account: $d_id  \"$d_name\"  $d_email  $d_status"
+  if [[ "$(to_lower "$d_email")" != "$(to_lower "$ROOT_EMAIL")" ]]; then
+    echo "error: account $d_id's root email is \"$d_email\", not the root email you gave ($ROOT_EMAIL); aborting so a wrong root email is never missed." >&2
+    exit 1
+  fi
+}
+
+# Steps 2 and 3 modify organization structure using $NEW_ACCOUNT_ID;
+# refuse to act if it's still the unset placeholder or (defensively) the
+# management account itself.
+require_valid_target_account_or_exit() {
+  if [[ -z "$NEW_ACCOUNT_ID" ]] || [[ "$NEW_ACCOUNT_ID" == "<NEW_ACCOUNT_ID>" ]] || [[ ! "$NEW_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+    echo "error: no valid target account id is set (got '$NEW_ACCOUNT_ID'); aborting rather than acting on a placeholder." >&2
+    exit 1
+  fi
+  if [[ "$NEW_ACCOUNT_ID" == "$MGMT_ACCOUNT_ID" ]]; then
+    echo "error: target account id is the management account ($MGMT_ACCOUNT_ID); refusing to move or modify it." >&2
+    exit 1
+  fi
+}
+
 step1_create_account() {
   show_step 1 "Find or create the \"$NEW_ACCOUNT_NAME\" member account"
+  resolve_new_account_id
 
-  show_command aws sts get-caller-identity --profile "$MGMT_PROFILE" --query 'Account' --output text
+  show_command aws sts get-caller-identity --profile "$MGMT_PROFILE" --query '[Account,Arn]' --output text
 
   if [[ -n "$ACCOUNT_ID_OVERRIDE" ]]; then
-    NEW_ACCOUNT_ID="$ACCOUNT_ID_OVERRIDE"
     show_command aws organizations describe-account --profile "$MGMT_PROFILE" \
       --account-id "$NEW_ACCOUNT_ID" --query 'Account.[Id,Name,Email,Status]' --output text
   else
     show_command aws organizations list-accounts --profile "$MGMT_PROFILE" \
       --query 'Accounts[].[Id,Name,Email,Status]' --output text
+    show_command aws organizations list-create-account-status --profile "$MGMT_PROFILE" \
+      --query 'CreateAccountStatuses[].[Id,AccountName,State,AccountId,FailureReason,RequestedTimestamp]' --output text
     show_command aws organizations create-account --profile "$MGMT_PROFILE" \
       --email "$ROOT_EMAIL" --account-name "$NEW_ACCOUNT_NAME"
     show_command aws organizations describe-create-account-status --profile "$MGMT_PROFILE" \
@@ -157,29 +305,11 @@ step1_create_account() {
   # Everything below is irreversible-adjacent (it decides whether a brand
   # new AWS account gets created), so first confirm we are even pointed at
   # the right management account before doing anything else.
-  local caller_account
-  if ! caller_account=$(aws sts get-caller-identity --profile "$MGMT_PROFILE" --query 'Account' --output text); then
-    echo "error: could not read the caller identity via --profile $MGMT_PROFILE (aws sts get-caller-identity failed); aborting before anything irreversible." >&2
-    exit 1
-  fi
-  if [[ "$caller_account" != "$MGMT_ACCOUNT_ID" ]]; then
-    echo "error: --profile $MGMT_PROFILE is signed in to account $caller_account, not the expected management account $MGMT_ACCOUNT_ID; aborting." >&2
-    exit 1
-  fi
+  verify_caller_identity_or_exit
 
   if [[ -n "$ACCOUNT_ID_OVERRIDE" ]]; then
-    # A --account-id given by the operator is verified the same way a
-    # discovered match is below, before it is used for anything (this
-    # guards against a mistyped id being moved into the OU in step 2).
-    local describe_out d_id d_name d_email d_status
-    describe_out=$(aws organizations describe-account --profile "$MGMT_PROFILE" \
-      --account-id "$NEW_ACCOUNT_ID" --query 'Account.[Id,Name,Email,Status]' --output text)
-    IFS=$'\t' read -r d_id d_name d_email d_status <<< "$describe_out"
-    if [[ "$d_id" != "$NEW_ACCOUNT_ID" ]] || [[ "$d_status" != "ACTIVE" ]] || [[ "$d_name" != "$NEW_ACCOUNT_NAME" ]]; then
-      echo "error: --account-id $NEW_ACCOUNT_ID did not verify: describe-account returned id=\"$d_id\" name=\"$d_name\" email=\"$d_email\" status=\"$d_status\" (expected name=\"$NEW_ACCOUNT_NAME\", status=ACTIVE). Aborting rather than moving a possibly-mistyped account." >&2
-      exit 1
-    fi
-    echo "  Using --account-id $NEW_ACCOUNT_ID; verified it is \"$d_name\" and ACTIVE. Skipping lookup and create-account entirely."
+    verify_account_id_override_or_exit
+    echo "  Using --account-id $NEW_ACCOUNT_ID; skipping lookup and create-account entirely."
     return
   fi
 
@@ -224,23 +354,76 @@ step1_create_account() {
     fi
     NEW_ACCOUNT_ID="$m_id"
     echo "  Found an existing ACTIVE account matching this name or email: $NEW_ACCOUNT_ID. Not creating a new one."
+    adopt_and_verify_account_email_or_exit
     return
   fi
 
+  # 0 matches by name/email: look at every create-account-status request
+  # (ALL states -- no --states filter; auto-pagination preserved) for
+  # "Portolan Tiles", so an in-progress or just-succeeded-but-not-yet-
+  # visible request is never raced into a duplicate create-account.
+  local requests_text
+  requests_text=$(aws organizations list-create-account-status --profile "$MGMT_PROFILE" \
+    --query 'CreateAccountStatuses[].[Id,AccountName,State,AccountId,FailureReason,RequestedTimestamp]' --output text)
+
+  local in_progress_id="" in_progress_ts=""
+  local unlisted_succeeded_id="" unlisted_succeeded_rid=""
+  local last_failed_reason="" last_failed_ts=""
+  if [[ -n "$requests_text" ]]; then
+    local r_id r_name r_state r_acct r_reason r_ts
+    while IFS=$'\t' read -r r_id r_name r_state r_acct r_reason r_ts; do
+      [[ -n "$r_id" ]] || continue
+      [[ "$r_name" == "$NEW_ACCOUNT_NAME" ]] || continue
+      case "$r_state" in
+        IN_PROGRESS)
+          in_progress_id="$r_id"
+          in_progress_ts="$r_ts"
+          ;;
+        SUCCEEDED)
+          if ! account_id_in_list "$r_acct" "$accounts_text"; then
+            unlisted_succeeded_id="$r_acct"
+            unlisted_succeeded_rid="$r_id"
+          fi
+          ;;
+        FAILED)
+          if [[ -z "$last_failed_ts" ]] || [[ "$r_ts" > "$last_failed_ts" ]]; then
+            last_failed_reason="$r_reason"
+            last_failed_ts="$r_ts"
+          fi
+          ;;
+      esac
+    done <<< "$requests_text"
+  fi
+
+  if [[ -n "$unlisted_succeeded_id" ]]; then
+    echo "error: account $unlisted_succeeded_id was created by request $unlisted_succeeded_rid but is not visible yet; wait a minute and re-run." >&2
+    exit 1
+  fi
+
   local create_id
-  create_id=$(aws organizations list-create-account-status --profile "$MGMT_PROFILE" \
-    --states IN_PROGRESS \
-    --query "CreateAccountStatuses[?AccountName=='${NEW_ACCOUNT_NAME}'].Id | [0]" --output text)
-  if [[ "$create_id" != "None" ]] && [[ -n "$create_id" ]]; then
-    echo "  Found an in-progress create-account request: $create_id. Waiting on it instead of starting another."
+  if [[ -n "$in_progress_id" ]]; then
+    echo
+    echo "  Found an in-progress create-account request: $in_progress_id (requested $in_progress_ts)."
+    echo "  Organizations does not return the root email a create-account request"
+    echo "  was made with (CreateAccountStatus has no Email field), so this script"
+    echo "  cannot verify in advance that it matches $ROOT_EMAIL -- the account's"
+    echo "  actual email is checked below once the request completes."
+    if ! confirm_step "Wait on request $in_progress_id instead of starting another?"; then
+      echo "Aborted: not waiting on the in-progress request, and not starting another." >&2
+      exit 1
+    fi
+    create_id="$in_progress_id"
   else
+    if [[ -n "$last_failed_reason" ]]; then
+      echo "  (Most recent failed create-account request for \"$NEW_ACCOUNT_NAME\": $last_failed_reason)"
+    fi
     echo
     echo "  This creates a brand new AWS account."
-    echo "  - Management account: $caller_account (profile $MGMT_PROFILE)"
+    echo "  - Management account: $CALLER_ACCOUNT_ID (profile $MGMT_PROFILE)"
     echo "  - New account name: $NEW_ACCOUNT_NAME"
     echo "  - Root email: $ROOT_EMAIL -- this can never be reused for another AWS account."
     echo "  - The account cannot be fully deleted for at least 90 days after creation."
-    if ! confirm_step "Create the \"$NEW_ACCOUNT_NAME\" account with that root email in management account $caller_account now?"; then
+    if ! confirm_step "Create the \"$NEW_ACCOUNT_NAME\" account with that root email in management account $CALLER_ACCOUNT_ID now?"; then
       echo "Aborted: no account created." >&2
       exit 1
     fi
@@ -251,7 +434,9 @@ step1_create_account() {
   fi
 
   echo "  Waiting for account creation to finish..."
-  local status account_id failure_reason
+  local poll_interval="${BOOTSTRAP_CREATE_POLL_INTERVAL:-10}"
+  local poll_max="${BOOTSTRAP_CREATE_POLL_MAX_ATTEMPTS:-180}"
+  local attempts=0 status account_id failure_reason meaning
   while true; do
     status=$(aws organizations describe-create-account-status --profile "$MGMT_PROFILE" \
       --create-account-request-id "$create_id" \
@@ -267,16 +452,32 @@ step1_create_account() {
         failure_reason=$(aws organizations describe-create-account-status --profile "$MGMT_PROFILE" \
           --create-account-request-id "$create_id" \
           --query 'CreateAccountStatus.FailureReason' --output text)
-        echo "error: account creation failed: $failure_reason" >&2
+        meaning=""
+        case "$failure_reason" in
+          EMAIL_ALREADY_EXISTS) meaning=" -- another AWS account already uses this email" ;;
+          ACCOUNT_LIMIT_EXCEEDED) meaning=" -- this organization has reached its account limit" ;;
+          INVALID_EMAIL) meaning=" -- AWS rejected the email address as invalid" ;;
+          CONCURRENT_ACCOUNT_MODIFICATION) meaning=" -- another operation modified the organization at the same time; safe to retry" ;;
+          INTERNAL_FAILURE) meaning=" -- an AWS-side internal error; safe to retry" ;;
+        esac
+        echo "error: account creation failed: $failure_reason$meaning" >&2
         exit 1
         ;;
       *)
-        sleep 10
+        attempts=$((attempts + 1))
+        if (( attempts >= poll_max )); then
+          echo "error: timed out waiting for create-account request $create_id to finish (still $status after $attempts checks)." >&2
+          echo "Re-run with:" >&2
+          print_rerun_command 1 >&2
+          exit 1
+        fi
+        sleep "$poll_interval"
         ;;
     esac
   done
   NEW_ACCOUNT_ID="$account_id"
   echo "  Created account: $NEW_ACCOUNT_ID"
+  adopt_and_verify_account_email_or_exit
 }
 
 step2_ou_and_move() {
@@ -288,6 +489,8 @@ step2_ou_and_move() {
     --account-id "$NEW_ACCOUNT_ID" --source-parent-id '<CURRENT_PARENT_ID>' --destination-parent-id '<OU_ID>'
 
   [[ "$EXECUTE" == true ]] || return 0
+
+  require_valid_target_account_or_exit
 
   local root_id ou_id current_parent_id need_create_ou=false need_move=false
 
@@ -318,7 +521,13 @@ step2_ou_and_move() {
   echo
   echo "  About to:"
   [[ "$need_create_ou" == true ]] && echo "  - create OU \"$OU_NAME\" under root $root_id"
-  [[ "$need_move" == true ]] && echo "  - move account $NEW_ACCOUNT_ID out of $current_parent_id"
+  if [[ "$need_move" == true ]]; then
+    if [[ "$need_create_ou" == true ]]; then
+      echo "  - move account $NEW_ACCOUNT_ID out of $current_parent_id into the new \"$OU_NAME\" OU (to be created)"
+    else
+      echo "  - move account $NEW_ACCOUNT_ID out of $current_parent_id into OU \"$OU_NAME\" ($ou_id)"
+    fi
+  fi
   if ! confirm_step "Apply the OU change(s) above?"; then
     echo "Aborted: no OU change made." >&2
     exit 1
@@ -346,12 +555,18 @@ step3_permission_set() {
   show_command aws sso-admin attach-managed-policy-to-permission-set --profile "$MGMT_PROFILE" \
     --instance-arn '<SSO_INSTANCE_ARN>' --permission-set-arn '<PERMISSION_SET_ARN>' \
     --managed-policy-arn arn:aws:iam::aws:policy/AdministratorAccess
+  show_command aws identitystore list-users --profile "$MGMT_PROFILE" \
+    --identity-store-id '<IDENTITY_STORE_ID>' --filters AttributePath=UserName,AttributeValue='<your-sso-username>'
+  show_command aws sso-admin list-account-assignments --profile "$MGMT_PROFILE" \
+    --instance-arn '<SSO_INSTANCE_ARN>' --account-id "$NEW_ACCOUNT_ID" --permission-set-arn '<PERMISSION_SET_ARN>'
   show_command aws sso-admin create-account-assignment --profile "$MGMT_PROFILE" \
     --instance-arn '<SSO_INSTANCE_ARN>' --target-id "$NEW_ACCOUNT_ID" --target-type AWS_ACCOUNT \
     --permission-set-arn '<PERMISSION_SET_ARN>' --principal-type USER \
     --principal-id '<YOUR_IDENTITY_CENTER_USER_ID>'
 
   [[ "$EXECUTE" == true ]] || return 0
+
+  require_valid_target_account_or_exit
 
   local instance_arn identity_store_id ps_arn need_create_ps=false need_attach=false
 
@@ -364,15 +579,17 @@ step3_permission_set() {
   local arns_text arn name
   arns_text=$(aws sso-admin list-permission-sets --profile "$MGMT_PROFILE" \
     --instance-arn "$instance_arn" --query 'PermissionSets' --output text)
-  for arn in $arns_text; do
-    name=$(aws sso-admin describe-permission-set --profile "$MGMT_PROFILE" \
-      --instance-arn "$instance_arn" --permission-set-arn "$arn" \
-      --query 'PermissionSet.Name' --output text)
-    if [[ "$name" == "$PERMISSION_SET_NAME" ]]; then
-      ps_arn="$arn"
-      break
-    fi
-  done
+  if [[ -n "$arns_text" ]] && [[ "$arns_text" != "None" ]]; then
+    for arn in $arns_text; do
+      name=$(aws sso-admin describe-permission-set --profile "$MGMT_PROFILE" \
+        --instance-arn "$instance_arn" --permission-set-arn "$arn" \
+        --query 'PermissionSet.Name' --output text)
+      if [[ "$name" == "$PERMISSION_SET_NAME" ]]; then
+        ps_arn="$arn"
+        break
+      fi
+    done
+  fi
 
   if [[ -z "$ps_arn" ]]; then
     need_create_ps=true
@@ -410,14 +627,112 @@ step3_permission_set() {
     echo "  Permission set \"$PERMISSION_SET_NAME\" already exists with AdministratorAccess attached; nothing to change."
   fi
 
-  echo "  This script does not know your Identity Center user id, and does not"
-  echo "  create the account assignment automatically (aws sso-admin"
-  echo "  list-account-assignments will tell you if one already exists). Look"
-  echo "  up the user id and run the assignment by hand, e.g.:"
-  echo "    aws identitystore list-users --identity-store-id $identity_store_id --profile $MGMT_PROFILE"
-  echo "    aws sso-admin create-account-assignment --profile $MGMT_PROFILE \\"
-  echo "      --instance-arn $instance_arn --target-id $NEW_ACCOUNT_ID --target-type AWS_ACCOUNT \\"
-  echo "      --permission-set-arn $ps_arn --principal-type USER --principal-id <your-user-id>"
+  # --- Identity Center account assignment --------------------------------
+  # Resolve the operator's Identity Center user from their SSO session ARN
+  # (arn:...:assumed-role/AWSReservedSSO_<PermissionSet>_<hash>/<session
+  # name>, where the session name is the user's UserName), unless
+  # --principal-id was given. If resolution isn't possible, this prints
+  # the manual commands (as before) and exits 0 rather than guessing.
+  local principal_id="" principal_username="" principal_display=""
+  local resolution_failed_reason=""
+
+  if [[ -n "$PRINCIPAL_ID_OVERRIDE" ]]; then
+    principal_id="$PRINCIPAL_ID_OVERRIDE"
+    principal_username="(given via --principal-id)"
+  elif [[ "$CALLER_ARN" =~ ^arn:aws:sts::[0-9]+:assumed-role/AWSReservedSSO_[^/]+/(.+)$ ]]; then
+    local session_user_name="${BASH_REMATCH[1]}"
+    local users_text=""
+    users_text=$(aws identitystore list-users --profile "$MGMT_PROFILE" \
+      --identity-store-id "$identity_store_id" \
+      --filters AttributePath=UserName,AttributeValue="$session_user_name" \
+      --query 'Users[].[UserId,UserName,DisplayName]' --output text 2>/dev/null) || users_text=""
+    local u_rows=() u_id u_name u_disp
+    if [[ -n "$users_text" ]]; then
+      while IFS=$'\t' read -r u_id u_name u_disp; do
+        [[ -n "$u_id" ]] || continue
+        u_rows+=("$u_id|$u_name|$u_disp")
+      done <<< "$users_text"
+    fi
+    if [[ "${#u_rows[@]}" -eq 0 ]]; then
+      resolution_failed_reason="no Identity Center user found with UserName \"$session_user_name\""
+    elif [[ "${#u_rows[@]}" -gt 1 ]]; then
+      resolution_failed_reason="more than one Identity Center user matched UserName \"$session_user_name\""
+    else
+      IFS='|' read -r principal_id principal_username principal_display <<< "${u_rows[0]}"
+    fi
+  else
+    resolution_failed_reason="the current session is not an Identity Center (AWSReservedSSO) role session, so the signed-in user could not be determined automatically"
+  fi
+
+  if [[ -z "$principal_id" ]]; then
+    echo
+    echo "  Could not automatically resolve your Identity Center user ($resolution_failed_reason)."
+    echo "  This script does not create the account assignment automatically in this"
+    echo "  case (aws sso-admin list-account-assignments will tell you if one already"
+    echo "  exists). Look up your user id and run the assignment by hand, e.g.:"
+    echo "    aws identitystore list-users --identity-store-id $identity_store_id --profile $MGMT_PROFILE \\"
+    echo "      --filters AttributePath=UserName,AttributeValue=<your-sso-username>"
+    echo "    aws sso-admin create-account-assignment --profile $MGMT_PROFILE \\"
+    echo "      --instance-arn $instance_arn --target-id $NEW_ACCOUNT_ID --target-type AWS_ACCOUNT \\"
+    echo "      --permission-set-arn $ps_arn --principal-type USER --principal-id <your-user-id>"
+    echo "  (or re-run with --principal-id <your-user-id> to skip this lookup)."
+    echo
+    echo "  Then add the \"$WORKLOAD_PROFILE\" profile to ~/.aws/config, run"
+    echo "  'aws sso login --profile $WORKLOAD_PROFILE', and re-run with:"
+    print_rerun_command 4
+    exit 0
+  fi
+
+  echo "  Identity Center user: $principal_username ($principal_display), id $principal_id"
+
+  local already_assigned
+  already_assigned=$(aws sso-admin list-account-assignments --profile "$MGMT_PROFILE" \
+    --instance-arn "$instance_arn" --account-id "$NEW_ACCOUNT_ID" --permission-set-arn "$ps_arn" \
+    --query "AccountAssignments[?PrincipalId=='${principal_id}'] | [0]" --output text)
+  if [[ "$already_assigned" != "None" ]] && [[ -n "$already_assigned" ]]; then
+    echo "  $principal_username is already assigned AdministratorAccess on $NEW_ACCOUNT_ID; nothing to change."
+  else
+    if ! confirm_step "Grant AdministratorAccess on account $NEW_ACCOUNT_ID ($NEW_ACCOUNT_NAME) to this user via permission set $PERMISSION_SET_NAME?"; then
+      echo "Aborted: no account assignment made." >&2
+      exit 1
+    fi
+    local assignment_request_id
+    assignment_request_id=$(aws sso-admin create-account-assignment --profile "$MGMT_PROFILE" \
+      --instance-arn "$instance_arn" --target-id "$NEW_ACCOUNT_ID" --target-type AWS_ACCOUNT \
+      --permission-set-arn "$ps_arn" --principal-type USER --principal-id "$principal_id" \
+      --query 'AccountAssignmentCreationStatus.RequestId' --output text)
+
+    local a_interval="${BOOTSTRAP_ASSIGNMENT_POLL_INTERVAL:-5}"
+    local a_max="${BOOTSTRAP_ASSIGNMENT_POLL_MAX_ATTEMPTS:-60}"
+    local a_attempts=0 a_status a_reason
+    while true; do
+      a_status=$(aws sso-admin describe-account-assignment-creation-status --profile "$MGMT_PROFILE" \
+        --instance-arn "$instance_arn" --account-assignment-creation-request-id "$assignment_request_id" \
+        --query 'AccountAssignmentCreationStatus.Status' --output text)
+      case "$a_status" in
+        SUCCEEDED)
+          echo "  Assignment created."
+          break
+          ;;
+        FAILED)
+          a_reason=$(aws sso-admin describe-account-assignment-creation-status --profile "$MGMT_PROFILE" \
+            --instance-arn "$instance_arn" --account-assignment-creation-request-id "$assignment_request_id" \
+            --query 'AccountAssignmentCreationStatus.FailureReason' --output text)
+          echo "error: account assignment failed: $a_reason" >&2
+          exit 1
+          ;;
+        *)
+          a_attempts=$((a_attempts + 1))
+          if (( a_attempts >= a_max )); then
+            echo "error: timed out waiting for account assignment request $assignment_request_id to finish (still $a_status)." >&2
+            exit 1
+          fi
+          sleep "$a_interval"
+          ;;
+      esac
+    done
+  fi
+
   echo "  Then add the \"$WORKLOAD_PROFILE\" profile to ~/.aws/config and run"
   echo "  'aws sso login --profile $WORKLOAD_PROFILE' before step 4 -- see"
   echo "  docs/runbook/phase-0-account.md."
@@ -426,11 +741,14 @@ step3_permission_set() {
 # Called before any step that uses the $WORKLOAD_PROFILE CLI profile
 # (steps 4 and 5): that profile targets the new member account via SSO and
 # this script never creates or edits it (~/.aws/config is never touched
-# here). `aws configure list-profiles` only reads local config files -- no
-# network call, no credentials needed -- so it's safe to run even before
-# step 3's Identity Center assignment exists.
+# here). `aws configure list-profiles` / `aws configure get` only read
+# local config files -- no network call, no credentials needed -- so it's
+# safe to run even before step 3's Identity Center assignment exists.
+# $1 is the step number to use in the printed re-run command.
 require_workload_profile_or_exit() {
+  local step="$1"
   show_command aws configure list-profiles
+  show_command aws configure get sso_session --profile "$MGMT_PROFILE"
 
   [[ "$EXECUTE" == true ]] || return 0
 
@@ -440,34 +758,54 @@ require_workload_profile_or_exit() {
     return
   fi
 
-  cat <<EOF
+  local sso_session_name=""
+  sso_session_name=$(aws configure get sso_session --profile "$MGMT_PROFILE" 2>/dev/null) || sso_session_name=""
 
-  The "$WORKLOAD_PROFILE" AWS CLI profile does not exist yet. This script
-  never edits ~/.aws/config itself -- add this block by hand:
+  echo
+  echo "  The \"$WORKLOAD_PROFILE\" AWS CLI profile does not exist yet. This script"
+  echo "  never edits ~/.aws/config itself -- add this block by hand:"
+  echo
 
+  if [[ -n "$sso_session_name" ]]; then
+    echo "  (your existing [sso-session $sso_session_name] is reused)"
+    echo
+    cat <<EOF
 [profile $WORKLOAD_PROFILE]
-sso_session = $MGMT_PROFILE
+sso_session = $sso_session_name
 sso_account_id = $NEW_ACCOUNT_ID
 sso_role_name = $PERMISSION_SET_NAME
 region = us-west-2
-
-  (Reuse the existing [sso-session $MGMT_PROFILE] block if one is already
-  there; otherwise add one pointing at start URL
-  https://d-1111111111.awsapps.com/start, SSO region us-west-2.)
-
-  Then run:
-    aws sso login --profile $WORKLOAD_PROFILE
-
-  and re-run this script with:
-    --from-step 4 --account-id $NEW_ACCOUNT_ID
 EOF
+  else
+    cat <<EOF
+[sso-session $WORKLOAD_PROFILE]
+sso_start_url = https://d-1111111111.awsapps.com/start
+sso_region = us-west-2
+sso_registration_scopes = sso:account:access
+
+[profile $WORKLOAD_PROFILE]
+sso_session = $WORKLOAD_PROFILE
+sso_account_id = $NEW_ACCOUNT_ID
+sso_role_name = $PERMISSION_SET_NAME
+region = us-west-2
+EOF
+  fi
+
+  echo
+  echo "  Then run:"
+  echo "    aws sso login --profile $WORKLOAD_PROFILE"
+  echo
+  echo "  and re-run this script with:"
+  print_rerun_command "$step"
   exit 0
 }
 
 step4_lambda_quota() {
   show_step 4 "Check and raise the Lambda concurrent-executions quota"
-  require_workload_profile_or_exit
+  require_workload_profile_or_exit 4
   show_command aws service-quotas get-service-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
+    --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE"
+  show_command aws service-quotas list-requested-service-quota-change-history-by-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
     --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE"
   show_command aws service-quotas request-service-quota-increase --profile "$WORKLOAD_PROFILE" --region us-west-2 \
     --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE" --desired-value "$TARGET_LAMBDA_CONCURRENCY"
@@ -478,31 +816,57 @@ step4_lambda_quota() {
   current=$(aws service-quotas get-service-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
     --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE" --query 'Quota.Value' --output text)
   echo "  Current Lambda concurrent-executions quota: $current"
-  if awk -v c="$current" -v t="$TARGET_LAMBDA_CONCURRENCY" 'BEGIN { exit !(c < t) }'; then
-    echo
-    echo "  About to request a quota increase to $TARGET_LAMBDA_CONCURRENCY."
-    if ! confirm_step "Request this quota increase?"; then
-      echo "Aborted: no quota increase requested." >&2
-      exit 1
-    fi
-    aws service-quotas request-service-quota-increase --profile "$WORKLOAD_PROFILE" --region us-west-2 \
-      --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE" --desired-value "$TARGET_LAMBDA_CONCURRENCY"
+  if ! awk -v c="$current" -v t="$TARGET_LAMBDA_CONCURRENCY" 'BEGIN { exit !(c < t) }'; then
+    echo "  Already at or above $TARGET_LAMBDA_CONCURRENCY; no request needed."
+    return
+  fi
+
+  local open_request
+  open_request=$(aws service-quotas list-requested-service-quota-change-history-by-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
+    --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE" \
+    --query "Requests[?Status=='PENDING' || Status=='CASE_OPENED'] | [0].Id" --output text)
+  if [[ "$open_request" != "None" ]] && [[ -n "$open_request" ]]; then
+    echo "  An increase request is already open ($open_request); not requesting another."
+    return
+  fi
+
+  echo
+  echo "  About to request a quota increase to $TARGET_LAMBDA_CONCURRENCY."
+  if ! confirm_step "Request this quota increase?"; then
+    echo "Aborted: no quota increase requested." >&2
+    exit 1
+  fi
+  if aws service-quotas request-service-quota-increase --profile "$WORKLOAD_PROFILE" --region us-west-2 \
+      --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE" --desired-value "$TARGET_LAMBDA_CONCURRENCY"; then
     echo "  Requested an increase to $TARGET_LAMBDA_CONCURRENCY (AWS typically approves this within a few hours)."
   else
-    echo "  Already at or above $TARGET_LAMBDA_CONCURRENCY; no request needed."
+    echo "warning: the quota increase request failed; this does not block step 5. Re-run step 4 later with:" >&2
+    print_rerun_command 4 >&2
   fi
 }
 
 step5_cdk_bootstrap() {
   show_step 5 "cdk bootstrap both workload regions in the new account"
-  require_workload_profile_or_exit
+  require_workload_profile_or_exit 5
+
+  show_command pnpm --dir "$INFRA_DIR" install --frozen-lockfile
   local region
   for region in "${REGIONS[@]}"; do
-    show_command pnpm --prefix infra exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
+    show_command pnpm --prefix "$INFRA_DIR" exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
       --profile "$WORKLOAD_PROFILE" -c "account=${NEW_ACCOUNT_ID}" -c "alertEmail=${ALERT_EMAIL}"
   done
 
   [[ "$EXECUTE" == true ]] || return 0
+
+  if [[ ! -x "$INFRA_DIR/node_modules/.bin/cdk" ]]; then
+    echo
+    echo "  infra/ dependencies are not installed ($INFRA_DIR/node_modules/.bin/cdk not found). Run:"
+    echo "    pnpm --dir $INFRA_DIR install --frozen-lockfile"
+    echo
+    echo "  and re-run this script with:"
+    print_rerun_command 5
+    exit 0
+  fi
 
   echo
   if ! confirm_step "Run cdk bootstrap for both regions above?"; then
@@ -510,13 +874,31 @@ step5_cdk_bootstrap() {
     exit 1
   fi
   for region in "${REGIONS[@]}"; do
-    pnpm --prefix infra exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
-      --profile "$WORKLOAD_PROFILE" -c "account=${NEW_ACCOUNT_ID}" -c "alertEmail=${ALERT_EMAIL}"
+    if ! pnpm --prefix "$INFRA_DIR" exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
+        --profile "$WORKLOAD_PROFILE" -c "account=${NEW_ACCOUNT_ID}" -c "alertEmail=${ALERT_EMAIL}"; then
+      echo "error: cdk bootstrap failed for region $region. Re-running --from-step 5 is safe (a region already bootstrapped is a no-op)." >&2
+      exit 1
+    fi
   done
+}
+
+# Called from main() when --execute and --from-step skips step 1 (which
+# would otherwise have performed these checks itself): verifies the
+# management account and the --account-id override (required by then --
+# enforced at parse time). Exposed as its own function, not inlined in
+# main(), so it can be exercised directly in tests without going through
+# the tty gate that main() starts with.
+preflight_resume_checks() {
+  verify_caller_identity_or_exit
+  verify_account_id_override_or_exit
 }
 
 main() {
   require_tty_if_executing
+
+  if [[ "$EXECUTE" == true ]] && (( FROM_STEP > 1 )); then
+    preflight_resume_checks
+  fi
 
   (( FROM_STEP <= 1 )) && step1_create_account
   (( FROM_STEP <= 2 )) && step2_ou_and_move
@@ -526,10 +908,10 @@ main() {
 
   echo
   echo "Phase 0 script steps done."
-  echo "Next: the organization guard policies, the ~/.aws/config profile"
-  echo "block, DNS delegation at the registrar, and the checks that prove"
-  echo "phase 0 is done -- see docs/runbook/phase-0-account.md -- then"
-  echo "deploy the stacks per infra/README.md."
+  echo "Next: the organization guard policies, DNS delegation at the"
+  echo "registrar, and the checks that prove phase 0 is done -- see"
+  echo "docs/runbook/phase-0-account.md -- then deploy the stacks per"
+  echo "infra/README.md."
 }
 
 # Running directly executes main(); sourcing (scripts/tests/test-bootstrap-account.sh)
@@ -590,6 +972,18 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
           exit 1
         fi
         ;;
+      --principal-id)
+        shift
+        if [[ $# -eq 0 ]] || [[ "$1" == -* ]]; then
+          echo "error: --principal-id requires a value" >&2
+          exit 1
+        fi
+        PRINCIPAL_ID_OVERRIDE="$1"
+        if ! is_valid_principal_id "$PRINCIPAL_ID_OVERRIDE"; then
+          echo "error: '$PRINCIPAL_ID_OVERRIDE' does not look like an Identity Center user id" >&2
+          exit 1
+        fi
+        ;;
       -h|--help)
         usage
         exit 0
@@ -610,10 +1004,13 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 
   ALERT_EMAIL="${ALERT_EMAIL_OVERRIDE:-$ROOT_EMAIL}"
 
-  if (( FROM_STEP > 1 )) && [[ "$EXECUTE" == true ]] && [[ -z "$ACCOUNT_ID_OVERRIDE" ]]; then
-    echo "error: --from-step $FROM_STEP with --execute also requires --account-id (step 1, which would normally find or create the account id, is being skipped)" >&2
+  if (( FROM_STEP > 1 )) && [[ -z "$ACCOUNT_ID_OVERRIDE" ]]; then
+    echo "error: --from-step $FROM_STEP requires --account-id in both dry-run and --execute mode (step 1, which would normally find or create the account id, is being skipped)" >&2
     exit 1
   fi
+
+  # So every printed dry-run command shows the real id, not the placeholder.
+  resolve_new_account_id
 
   if [[ "$EXECUTE" == true ]]; then
     echo "*** --execute given: the commands below WILL run against account $MGMT_ACCOUNT_ID (profile $MGMT_PROFILE). ***"

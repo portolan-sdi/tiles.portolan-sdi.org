@@ -19,6 +19,20 @@ on:
           removes too many tilesets.
         type: boolean
         default: false
+      force_delete:
+        description: >-
+          Pass --force to the publish command, overriding its refusal to
+          delete more than 10% of objects in one run.
+        type: boolean
+        default: false
+      first_run:
+        description: >-
+          Required to proceed when no previous manifest/full.json exists in
+          the site bucket (a genuine first-ever sync). Without this, a run
+          that finds no previous manifest fails instead of silently building
+          without --previous.
+        type: boolean
+        default: false
 
 # Never run two syncs at once: a second run queues behind the first rather
 # than racing it or cancelling it mid-publish.
@@ -38,6 +52,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -48,15 +64,39 @@ jobs:
           role-to-assume: ${{ vars.GHA_SYNC_ROLE_ARN }}
           aws-region: us-west-2
 
-      - name: Download previous manifest/full.json
+      # head-object, not a plain `s3 cp` whose failure we'd otherwise treat
+      # uniformly as "first run": a transient error here (throttling, a
+      # permissions problem, a network blip) must fail the job, not silently
+      # fall through to building without --previous, which would disable the
+      # anti-flap/circuit-breaker comparison against the prior manifest.
+      - name: Check for a previous manifest/full.json
         id: previous
         run: |
-          mkdir -p previous
-          if aws s3 cp "s3://${{ vars.SITE_BUCKET_NAME }}/manifest/full.json" previous/full.json; then
+          set +e
+          err="$(aws s3api head-object --bucket "${{ vars.SITE_BUCKET_NAME }}" --key manifest/full.json 2>&1 1>/dev/null)"
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then
             echo "found=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No previous manifest/full.json found (first run?); building without --previous."
+          elif printf '%s' "$err" | grep -qi '404\|not found'; then
             echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "No previous manifest/full.json found (404)."
+          else
+            echo "::error::head-object on manifest/full.json failed with a non-404 error; aborting before build rather than guessing this is a first run. Details: $err"
+            exit 1
+          fi
+
+      - name: Download previous manifest/full.json
+        if: steps.previous.outputs.found == 'true'
+        run: |
+          mkdir -p previous
+          aws s3 cp "s3://${{ vars.SITE_BUCKET_NAME }}/manifest/full.json" previous/full.json
+
+      - name: Require an explicit first_run opt-in
+        run: |
+          if [ "${{ steps.previous.outputs.found }}" = "false" ] && [ "${{ inputs.first_run }}" != "true" ]; then
+            echo "::error::No previous manifest/full.json exists in the site bucket, and this run was not started with first_run set. If this is genuinely the first-ever sync, re-run via workflow_dispatch with first_run: true. See docs/runbook/operations.md."
+            exit 1
           fi
 
       - name: Build site
@@ -81,9 +121,10 @@ jobs:
           {
             echo "## Sync circuit breaker tripped"
             echo
-            echo "\`build\` exited 2 and wrote nothing: more than 5% of tilesets"
-            echo "(minimum 20), or more than 200, would have changed status or"
-            echo "been removed. See docs/runbook/operations.md, \"Read the"
+            echo "\`build\` exited 2 and wrote nothing: compared with the"
+            echo "previous manifest, more than 5% of tilesets (minimum 20)"
+            echo "would change status or be removed, or more than 200 would"
+            echo "be removed. See docs/runbook/operations.md, \"Read the"
             echo "circuit-breaker failure\"."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -92,7 +133,8 @@ jobs:
 
       - name: Publish
         run: |
-          uv run --project sync portolan-tiles-sync publish \
-            --site build/site \
-            --bucket "${{ vars.SITE_BUCKET_NAME }}" \
-            --distribution "${{ vars.DISTRIBUTION_ID }}"
+          args=(--site build/site --bucket "${{ vars.SITE_BUCKET_NAME }}" --distribution "${{ vars.DISTRIBUTION_ID }}" --delete)
+          if [ "${{ inputs.force_delete }}" = "true" ]; then
+            args+=(--force)
+          fi
+          uv run --project sync portolan-tiles-sync publish "${args[@]}"

@@ -33,8 +33,35 @@ To also override the circuit breaker (see below) on that run:
 gh workflow run sync.yml --ref main -f force=true
 ```
 
+Other `workflow_dispatch` inputs: `force_delete=true` passes `--force` to
+`publish`, overriding its own refusal to delete more than 10% of objects in
+one run (use only after confirming a large deletion is actually intended —
+for example after denying a large number of sources at once); `first_run=true`
+is required to proceed when the site bucket has no previous
+`manifest/full.json` at all (a genuine first-ever sync) — see "A transient
+error vs. a genuine first run" below.
+
 Runs are serialized (`concurrency: { group: sync }`): a forced run queues
 behind anything already in flight rather than racing or cancelling it.
+
+## A transient error vs. a genuine first run
+
+The sync job checks for a previous manifest with `aws s3api head-object`
+before `build` runs, not a plain `aws s3 cp` whose failure it would
+otherwise have to guess the reason for. Only a `404`/"Not Found" response is
+treated as "no previous manifest" (the `build` step then runs without
+`--previous`, and the anti-flap/circuit-breaker comparison in
+`docs/contracts.md` §7 has nothing to compare against for this run). Any
+other failure (throttling, a permissions problem, a network blip) fails the
+job immediately, before `build` ever runs, rather than silently treating a
+transient error as "this must be the first run".
+
+Because building without `--previous` disables the circuit breaker for that
+run, a missing manifest additionally requires the `first_run` input to be
+set on a manual `workflow_dispatch` run (`gh workflow run sync.yml --ref main
+-f first_run=true`). A scheduled, push-triggered, or `repository_dispatch`
+run that finds no previous manifest fails with a message pointing back here,
+rather than proceeding unattended.
 
 ## Read the circuit-breaker failure
 
@@ -100,11 +127,16 @@ aws lambda put-function-concurrency --profile portolan-tiles --region us-west-2 
 ```
 
 This throttles every invocation of the gateway to nothing. CloudFront keeps
-serving whatever it already has cached under `stale-if-error` (up to 7 days
-for `/vector/*`, per the mutable cache policy in `docs/contracts.md` §4;
-indefinitely for the immutable `/basemaps/tiles/*` policy) — viewers mostly
-see cached tiles continue to work, with new/uncached tiles failing instead
-of new requests reaching a broken origin.
+serving whatever it already has cached. For `/vector/*` (the mutable cache
+policy in `docs/contracts.md` §4), that's `stale-if-error` kicking in once
+`max-age` expires, serving the stale cached tile for up to 7 more days
+instead of hitting the broken origin. For `/basemaps/tiles/*` (the immutable
+policy), there is no `stale-if-error` — it doesn't need one: `max-age=31536000,
+immutable` means CloudFront already treats every cached basemap tile as
+valid for a full year regardless of origin health, so an already-cached
+basemap tile just keeps being served as normal, not as a fallback. Either
+way, viewers mostly see cached tiles continue to work, with only
+previously-uncached tiles failing instead of reaching a broken origin.
 
 To restore service, remove the override (this is a plain Lambda API call,
 not a CloudFormation-managed property — `ComputeStack` only sets reserved

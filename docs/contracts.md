@@ -10,10 +10,13 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
 
 - **catalog**: the registry ID (`portolan_registry:id`), unchanged. Sources added
   by an admin under `sources/extra/{stem}.yaml` get catalog ID `x-{stem}`.
-  A registry ID that starts with `x-` is rejected by the sync job.
+  A registry ID that starts with `x-` is rejected by the sync job: the catalog
+  is left out entirely and a run-level warning is recorded.
 - **collection path**: the STAC collection `id`, slashes kept. Each
   `/`-separated segment must match `[A-Za-z0-9._~:-]{1,200}`; any other
-  character is replaced by `-`. Empty segments are dropped.
+  character is replaced by `-`. Empty segments are dropped. A sanitized segment
+  longer than 200 characters is cut to its first 191 characters followed by `-`
+  and the first 8 hex characters of the SHA-256 of the full sanitized segment.
 - **archive stem**: file name of the PMTiles archive without `.pmtiles`,
   sanitized with the same rule.
 - **tileset ID**:
@@ -23,12 +26,19 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
   with the same rule (one segment; `/` becomes `-`).
 - IDs are **sticky**: the natural key of a tileset is
   `(catalog, original collection id, absolute archive URL)`. If the previous
-  manifest has that key, its tileset ID is reused.
-- Collisions (two natural keys, one ID) are resolved deterministically: order
-  the contenders by absolute archive URL, the first keeps the ID, later ones get
-  `-2`, `-3`, … appended to the last segment. Each resolution is recorded as a
-  warning. A tileset ID never ends in three all-digit segments (append `-t` to
-  the last segment if it would).
+  manifest has that key, its tileset ID is reused, unconditionally. Every ID in
+  the previous manifest is reserved for its natural key: a different natural
+  key can never be given it, even when the previous owner is absent from this
+  run's inputs (it may be `retired` and still served).
+- Collisions among natural keys that have no previous ID (two keys wanting one
+  ID, or a key wanting a reserved or already assigned ID) are resolved
+  deterministically: process fresh keys ordered by (desired ID, absolute
+  archive URL, catalog, original collection id); the first contender for a free
+  ID keeps it, others get `-2`, `-3`, … appended to the last segment until the
+  ID is free. **Every** case where the assigned ID differs from the desired ID
+  is recorded as a warning naming the natural key, the desired ID and the
+  assigned ID. A tileset ID never ends in three all-digit segments (append `-t`
+  to the last segment if it would).
 - The same archive URL reachable from several collections yields one tileset
   entry per collection (each with its own ID) that share `read_url` and `version`.
 

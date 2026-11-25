@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.request import urlopen
 
 import httpx
 
@@ -30,6 +29,7 @@ from . import probe as probe_mod
 from .ids import NaturalKey
 from .models import Catalog, TilesetCandidate
 from .probe import ProbeOutcome
+from .textio import read_text
 
 #: Retirement rule (contracts.md §7).
 RETIREMENT_PERIOD = timedelta(days=30)
@@ -75,13 +75,19 @@ def build_tileset_record(
     previous: Mapping[str, Any] | None,
     probe: ProbeOutcome | None,
     now: str,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Build this run's tileset record for one candidate present this run.
 
     ``probe`` is ``None`` when the archive was skipped under the 7-day
     incremental rule: every probe-derived field is then carried forward
     unchanged (including ``last_probed``), while the collection-level fields
     that come straight from the registry crawl are always refreshed.
+
+    Returns ``None`` when ``previous`` is ``None`` and the probe failed: a
+    tileset that has never been probed successfully is not written anywhere
+    (contracts.md §7, literally). The caller (``assemble_manifests``) must
+    turn that into a run-level warning instead of a tileset record, and must
+    not reserve an ID for it.
     """
     first_seen = previous["first_seen"] if previous else now
     styles = list(previous["styles"]) if previous else []
@@ -138,24 +144,26 @@ def build_tileset_record(
             "fail_reason": None,
         }
 
-    # Failed probe: never changes header/version/vector_layers; previous good
-    # values carry forward, fail_count increments (contracts.md §7). A
-    # tileset that has never succeeded has no "previous status" to fall back
-    # on and defaults to unavailable rather than a misleading "ok".
-    fail_count = (previous["fail_count"] if previous else 0) + 1
-    fallback_status = previous["status"] if previous else "unavailable"
+    # Failed probe. A tileset that has never succeeded (no previous record)
+    # is not written at all (contracts.md §7); the caller emits a warning
+    # instead. Otherwise, header/version/vector_layers never change on a
+    # failure -- the previous good values carry forward, fail_count
+    # increments (contracts.md §7).
+    if previous is None:
+        return None
+    fail_count = previous["fail_count"] + 1
     return {
         **base,
-        "kind": previous["kind"] if previous else None,
-        "read_url": previous["read_url"] if previous else probe.read_url,
-        "version": previous["version"] if previous else None,
-        "size": previous["size"] if previous else None,
-        "etag": previous["etag"] if previous else None,
-        "last_modified": previous["last_modified"] if previous else None,
-        "header": previous["header"] if previous else None,
-        "vector_layers": list(previous["vector_layers"]) if previous else [],
-        "status": _status_for_fail_count(fail_count, fallback=fallback_status),
-        "last_ok": previous["last_ok"] if previous else None,
+        "kind": previous["kind"],
+        "read_url": previous["read_url"],
+        "version": previous["version"],
+        "size": previous["size"],
+        "etag": previous["etag"],
+        "last_modified": previous["last_modified"],
+        "header": previous["header"],
+        "vector_layers": list(previous["vector_layers"]),
+        "status": _status_for_fail_count(fail_count, fallback=previous["status"]),
+        "last_ok": previous["last_ok"],
         "last_probed": now,
         "fail_count": fail_count,
         "fail_reason": probe.fail_reason,
@@ -306,16 +314,9 @@ def previous_ids_mapping(full: Mapping[str, Any] | None) -> dict[NaturalKey, str
     }
 
 
-def _read_text(source: str) -> str:
-    if source.startswith("http://") or source.startswith("https://"):
-        with urlopen(source) as response:  # noqa: S310 - trusted registry URL
-            return response.read().decode("utf-8")
-    return Path(source).read_text(encoding="utf-8")
-
-
 def read_registry_generated(catalogs_source: str) -> str | None:
     """The registry's own ``portolan_registry:generated`` timestamp (contracts.md §6)."""
-    document = json.loads(_read_text(catalogs_source))
+    document = json.loads(read_text(catalogs_source))
     return document.get("portolan_registry:generated")
 
 
@@ -367,13 +368,25 @@ def assemble_manifests(
     assigned, collision_warnings = ids.assign_tileset_ids(candidates, previous_map)
 
     new_tilesets: dict[str, dict[str, Any]] = {}
+    never_succeeded_warnings: list[str] = []
     for candidate in candidates:
-        tileset_id = assigned[ids.natural_key(candidate)]
+        key = ids.natural_key(candidate)
+        tileset_id = assigned[key]
         previous_record = previous_tilesets.get(tileset_id)
         probe_outcome = outcomes.get(candidate.href)
-        new_tilesets[tileset_id] = build_tileset_record(
+        record = build_tileset_record(
             candidate=candidate, previous=previous_record, probe=probe_outcome, now=now_iso
         )
+        if record is None:
+            # Never probed successfully (contracts.md §7): not written
+            # anywhere, and its ID is not reserved -- just a warning.
+            reason = probe_outcome.fail_reason if probe_outcome else "not probed"
+            never_succeeded_warnings.append(
+                f"tileset for natural key {key!r} would be {tileset_id!r} but has "
+                f"never been probed successfully (latest failure: {reason}); not written"
+            )
+            continue
+        new_tilesets[tileset_id] = record
 
     for tileset_id, previous_record in previous_tilesets.items():
         if tileset_id in new_tilesets:
@@ -397,7 +410,7 @@ def assemble_manifests(
     for catalog_id, entry in (previous_full or {}).get("catalogs", {}).items():
         catalogs_out.setdefault(catalog_id, entry)
 
-    warnings = [*crawl_warnings, *collision_warnings]
+    warnings = [*crawl_warnings, *collision_warnings, *never_succeeded_warnings]
     full = {
         "schema": 1,
         "generated": now_iso,
@@ -491,5 +504,5 @@ async def prepare_manifests(
 
     if client is not None:
         return await _run(client)
-    async with httpx.AsyncClient() as owned_client:
+    async with httpx.AsyncClient(follow_redirects=False) as owned_client:
         return await _run(owned_client)

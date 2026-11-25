@@ -10,6 +10,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import jsonschema
 import pytest
 from _pmtiles_fixtures import build_archive
@@ -263,16 +264,16 @@ def test_build_tileset_record_success_resets_fail_count_and_status():
     assert record["status"] == "ok"
 
 
-def test_build_tileset_record_brand_new_failure_is_unavailable_and_never_ok():
+def test_build_tileset_record_brand_new_failure_returns_none():
+    # contracts.md §7: "A tileset that has never been probed successfully is
+    # not written anywhere." build_tileset_record signals that by returning
+    # None; assemble_manifests turns it into a warning instead of a record.
     candidate = make_candidate()
     probe = make_probe(
         ok=False, fail_reason="dns error", header=None, version=None, vector_layers=None
     )
     record = build_tileset_record(candidate=candidate, previous=None, probe=probe, now=NOW_ISO)
-    assert record["fail_count"] == 1
-    assert record["status"] == "unavailable"
-    assert record["last_ok"] is None
-    assert record["header"] is None
+    assert record is None
 
 
 # --- build_tileset_record: incremental skip (probe=None) --------------------
@@ -408,6 +409,62 @@ def test_circuit_breaker_trips_when_more_than_200_removed_even_if_small_percenta
     assert result.removed == 201
 
 
+# --- circuit breaker: exact boundaries ------------------------------------------
+
+
+def test_circuit_breaker_changed_or_removed_equal_to_threshold_does_not_trip():
+    previous = {f"t{i}": make_previous_record(status="ok") for i in range(1000)}
+    new = dict(previous)
+    for i in range(50):  # == max(5% of 1000, 20) == 50
+        new[f"t{i}"] = make_previous_record(status="degraded")
+    result = evaluate_circuit_breaker(previous, new)
+    assert result.threshold == 50
+    assert result.changed_or_removed == 50
+    assert result.tripped is False
+
+
+def test_circuit_breaker_changed_or_removed_one_past_threshold_trips():
+    previous = {f"t{i}": make_previous_record(status="ok") for i in range(1000)}
+    new = dict(previous)
+    for i in range(51):  # one past the threshold of 50
+        new[f"t{i}"] = make_previous_record(status="degraded")
+    result = evaluate_circuit_breaker(previous, new)
+    assert result.threshold == 50
+    assert result.changed_or_removed == 51
+    assert result.tripped is True
+
+
+def test_circuit_breaker_removed_exactly_200_does_not_trip():
+    previous = {f"t{i}": make_previous_record(status="ok") for i in range(100_000)}
+    new = {k: v for i, (k, v) in enumerate(previous.items()) if i >= 200}
+    result = evaluate_circuit_breaker(previous, new)
+    assert result.removed == 200
+    # Below the 5%-of-100000 threshold too, so only the >200 rule is at play.
+    assert result.tripped is False
+
+
+def test_circuit_breaker_removed_201_trips():
+    previous = {f"t{i}": make_previous_record(status="ok") for i in range(100_000)}
+    new = {k: v for i, (k, v) in enumerate(previous.items()) if i >= 201}
+    result = evaluate_circuit_breaker(previous, new)
+    assert result.removed == 201
+    assert result.tripped is True
+
+
+def test_circuit_breaker_threshold_uses_the_20_minimum_for_small_totals():
+    previous = {f"t{i}": make_previous_record(status="ok") for i in range(10)}
+    result = evaluate_circuit_breaker(previous, dict(previous))
+    # max(0.05 * 10, 20) == 20, not 0.5.
+    assert result.threshold == 20
+
+
+def test_circuit_breaker_threshold_uses_5_percent_when_it_exceeds_the_minimum():
+    previous = {f"t{i}": make_previous_record(status="ok") for i in range(500)}
+    result = evaluate_circuit_breaker(previous, dict(previous))
+    # max(0.05 * 500, 20) == 25.
+    assert result.threshold == 25
+
+
 def test_should_write_false_when_tripped_and_not_forced():
     breaker = BreakerResult(tripped=True, changed_or_removed=999, removed=0, threshold=20)
     assert should_write(breaker, force=False) is False
@@ -523,6 +580,28 @@ def test_minimal_full_manifest_validates_against_schema():
     jsonschema.validate(full, schema)
 
 
+@pytest.mark.parametrize("field", ["header", "version", "kind"])
+def test_full_schema_rejects_a_tileset_with_null_header_version_or_kind(field):
+    # Every WRITTEN tileset record has succeeded at least once (contracts.md
+    # §7: a never-successful one is never written), so these three fields
+    # are never null for a record that exists at all.
+    schema = _load_schema("manifest-full.schema.json")
+    record = dict(make_previous_record())
+    record[field] = None
+    full = {
+        "schema": 1,
+        "generated": NOW_ISO,
+        "registry_generated": NOW_ISO,
+        "catalogs": {},
+        "tilesets": {"cat/col": record},
+        "styles": {},
+        "basemaps": {},
+        "warnings": [],
+    }
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(full, schema)
+
+
 def test_minimal_gateway_manifest_validates_against_schema():
     schema = _load_schema("manifest-gateway.schema.json")
     gateway = {
@@ -532,6 +611,53 @@ def test_minimal_gateway_manifest_validates_against_schema():
         "basemaps": {},
     }
     jsonschema.validate(gateway, schema)
+
+
+def test_gateway_schema_rejects_an_uppercase_version_token():
+    # The Rust gateway compares `v` byte-for-byte against its own lowercase
+    # computation; an uppercase token would 503 every tile for that archive.
+    schema = _load_schema("manifest-gateway.schema.json")
+    entry = gateway_entry(make_previous_record(version="abcdef012345"))
+    gateway = {
+        "schema": 1,
+        "generated": NOW_ISO,
+        "vector": {"cat/col": {**entry, "v": entry["v"].upper()}},
+        "basemaps": {},
+    }
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(gateway, schema)
+
+
+# --- prepare_manifests: owned HTTP client is safe by default -------------------
+
+
+def test_prepare_manifests_constructs_its_own_client_with_redirects_disabled(monkeypatch):
+    captured: dict = {}
+    real_async_client = httpx.AsyncClient
+
+    class RecordingClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(manifest.httpx, "AsyncClient", RecordingClient)
+
+    async def run():
+        # catalog_filter=set() selects no catalogs, so there are no
+        # candidates and no real HTTP request is ever made -- this only
+        # tests how the client is constructed.
+        return await manifest.prepare_manifests(
+            registry_parquet=COLLECTIONS_PARQUET,
+            registry_catalogs=CATALOGS_JSON,
+            previous_path=None,
+            catalog_filter=set(),
+            full_probe=False,
+            probe_deadline_seconds=5.0,
+            now=NOW,
+        )
+
+    asyncio.run(run())
+    assert captured.get("follow_redirects") is False
 
 
 # --- golden end-to-end build (mocked probes) ------------------------------------
@@ -696,3 +822,92 @@ def test_assemble_manifests_surfaces_tileset_id_collision_warnings():
     assert "cat/a-b" in result.full["tilesets"]
     assert "cat/a-b-2" in result.full["tilesets"]
     assert any("collision" in warning for warning in result.full["warnings"])
+
+
+# --- a never-successfully-probed tileset is never written (contracts.md §7) ---
+
+
+def test_assemble_manifests_excludes_a_brand_new_tileset_whose_first_probe_fails():
+    candidate = make_candidate(catalog="cat", collection_id="col", href="https://x/new.pmtiles")
+    result = manifest.assemble_manifests(
+        all_catalogs=[],
+        candidates=[candidate],
+        previous_full=None,
+        outcomes={
+            "https://x/new.pmtiles": make_probe(
+                href="https://x/new.pmtiles",
+                read_url="https://x/new.pmtiles",
+                ok=False,
+                fail_reason="connection refused",
+                header=None,
+                version=None,
+                vector_layers=None,
+            )
+        },
+        relevant_catalog_ids=None,
+        now=NOW,
+        now_iso=NOW_ISO,
+        crawl_warnings=[],
+        registry_generated=None,
+    )
+    assert result.full["tilesets"] == {}
+    assert result.gateway["vector"] == {}
+    assert len(result.full["warnings"]) == 1
+    warning = result.full["warnings"][0]
+    assert "cat" in warning and "col" in warning
+    assert "cat/col" in warning  # the ID it would have had
+    assert "connection refused" in warning
+    # Its ID is not reserved: nothing in full.json's tilesets maps to it.
+    assert previous_ids_mapping(result.full) == {}
+
+
+def test_assemble_manifests_never_successful_candidate_does_not_trip_the_breaker():
+    # 50 previous tilesets, all unchanged this run, plus one brand-new
+    # candidate whose first probe fails. The brand-new one must not count
+    # as "changed or removed" -- it was never part of the previous manifest.
+    previous_tilesets = {
+        f"t{i}": make_previous_record(
+            status="ok", collection_id=f"col-{i}", href=f"https://x/{i}.pmtiles"
+        )
+        for i in range(50)
+    }
+    previous_full = {"tilesets": previous_tilesets, "catalogs": {}}
+    candidates = [
+        make_candidate(catalog="cat", collection_id=f"col-{i}", href=f"https://x/{i}.pmtiles")
+        for i in range(50)
+    ]
+    candidates.append(
+        make_candidate(catalog="cat", collection_id="brand-new", href="https://x/n.pmtiles")
+    )
+    outcomes = {
+        f"https://x/{i}.pmtiles": make_probe(
+            href=f"https://x/{i}.pmtiles", read_url=f"https://x/{i}.pmtiles"
+        )
+        for i in range(50)
+    }
+    outcomes["https://x/n.pmtiles"] = make_probe(
+        href="https://x/n.pmtiles",
+        read_url="https://x/n.pmtiles",
+        ok=False,
+        fail_reason="boom",
+        header=None,
+        version=None,
+        vector_layers=None,
+    )
+
+    result = manifest.assemble_manifests(
+        all_catalogs=[],
+        candidates=candidates,
+        previous_full=previous_full,
+        outcomes=outcomes,
+        relevant_catalog_ids=None,
+        now=NOW,
+        now_iso=NOW_ISO,
+        crawl_warnings=[],
+        registry_generated=None,
+    )
+    assert result.breaker.tripped is False
+    assert result.breaker.changed_or_removed == 0
+    assert result.breaker.removed == 0
+    assert "cat/brand-new" not in result.full["tilesets"]
+    assert len(result.full["tilesets"]) == 50

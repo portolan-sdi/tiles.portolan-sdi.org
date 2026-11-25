@@ -102,7 +102,7 @@ one refresh, not sixty).
   us-west-2 the sync job writes the direct S3 HTTPS URL
   (`https://s3.us-west-2.amazonaws.com/{bucket}/{key}`), otherwise the
   publisher's URL.
-- `v`: version token = first 12 hex characters of SHA-256 over bytes 0–126 of
+- `v`: version token = first 12 lowercase hex characters of SHA-256 over bytes 0–126 of
   the PMTiles archive (its fixed header).
 - `t`: tile type from the header: 1 → `mvt`, 2 → `png`, 3 → `jpg`, 4 → `webp`,
   5 → `avif`. An archive with any other type fails its probe and is never

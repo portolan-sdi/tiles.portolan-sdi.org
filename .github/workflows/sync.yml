@@ -64,14 +64,28 @@ jobs:
           role-to-assume: ${{ vars.GHA_SYNC_ROLE_ARN }}
           aws-region: us-west-2
 
-      # head-object, not a plain `s3 cp` whose failure we'd otherwise treat
-      # uniformly as "first run": a transient error here (throttling, a
-      # permissions problem, a network blip) must fail the job, not silently
-      # fall through to building without --previous, which would disable the
-      # anti-flap/circuit-breaker comparison against the prior manifest.
+      # head-bucket first, then head-object: a missing *key* in a bucket
+      # that exists (the object-level 404) is "no previous manifest", but a
+      # missing *bucket* (NoSuchBucket, or head-bucket failing outright) is
+      # a configuration error, not a first run -- and head-object's error
+      # text alone can't reliably tell the two apart, since both can
+      # surface as "404" / "not found". A transient error here (throttling,
+      # a permissions problem, a network blip) must fail the job too, not
+      # silently fall through to building without --previous, which would
+      # disable the anti-flap/circuit-breaker comparison against the prior
+      # manifest.
       - name: Check for a previous manifest/full.json
         id: previous
         run: |
+          set +e
+          bucket_err="$(aws s3api head-bucket --bucket "${{ vars.SITE_BUCKET_NAME }}" 2>&1 1>/dev/null)"
+          bucket_code=$?
+          set -e
+          if [ "$bucket_code" -ne 0 ]; then
+            echo "::error::head-bucket on ${{ vars.SITE_BUCKET_NAME }} failed; the site bucket must exist before sync can run. Details: $bucket_err"
+            exit 1
+          fi
+
           set +e
           err="$(aws s3api head-object --bucket "${{ vars.SITE_BUCKET_NAME }}" --key manifest/full.json 2>&1 1>/dev/null)"
           code=$?

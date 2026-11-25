@@ -35,6 +35,26 @@ that prove the phase is done — none of which the script does.
 - The script may be run from any directory (it resolves `infra/` from its
   own location, not your current directory).
 
+### If the verification email never arrives
+
+AWS sends a verification email to the root email address as part of
+account creation; if it doesn't show up:
+
+- If the root email is a Google Group, check its pending-members /
+  moderation queue and spam folder — group settings can silently hold or
+  drop mail from senders outside the group. Confirm the group's "Who can
+  post" setting allows anyone on the web (AWS's sending address isn't a
+  group member).
+- The account and the "Portolan Tiles" Identity Center permission set
+  assignment both work in the meantime — steps 2–5 don't need the root
+  email to be verified, only to have been entered correctly (which the
+  script's own email-match check already confirms against `describe-
+  account`).
+- The root password itself can be set or reset later, whenever the
+  verification email does arrive, from the sign-in page using "Forgot
+  password" with that root email address — there's no deadline tied to
+  phase 0 for doing this.
+
 ## 1–5. Create the account, OU, permission set, quota increase, cdk bootstrap
 
 Run:
@@ -192,6 +212,16 @@ dead `portolan-cdn` stub entry if one is still present) — the script never
 edits that file itself. Commands that need `us-east-1` (the certificate
 and WAF) pass `--region us-east-1` explicitly rather than needing a
 second profile.
+
+If a brand-new `[sso-session portolan-tiles]` was added (the second shape
+above, not reusing `radiant-earth`'s existing session), `aws sso login
+--profile portolan-tiles` opens its **own** browser approval the first
+time, separate from the one you already did for `radiant-earth` — it's a
+distinct SSO session as far as the CLI and your browser are concerned,
+even though it's the same IAM Identity Center instance and the same you
+approving it.
+
+## Organization guard policies
 
 ## Organization guard policies
 

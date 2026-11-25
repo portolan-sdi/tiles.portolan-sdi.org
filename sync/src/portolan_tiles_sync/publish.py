@@ -24,7 +24,9 @@ deleted, collapsed per contracts.md's routes (catalog-level wildcards for
 ``vector/``, ``styles/`` and ``catalogs/``; shared wildcards for the two
 ``basemaps/`` document families; exact paths otherwise), capped at 15 paths
 per run (falling back to ``/*`` beyond that), and counted against a
-monthly cap stored in ``manifest/invalidations.json``.
+monthly cap stored in ``manifest/invalidations.json``. Each path is
+percent-encoded the way a browser would request it (CloudFront matches the
+encoded form), with the trailing ``*`` wildcard itself always left alone.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from botocore.exceptions import ClientError
 
@@ -192,6 +195,19 @@ def _catalog_segment(key: str, prefix: str) -> str | None:
     return rest.split("/", 1)[0]
 
 
+#: Characters CloudFront accepts unencoded in an invalidation path (the same
+#: set a browser would leave alone when requesting the URL).
+_PATH_SAFE_CHARS = "/:~@!$&'()+,;=-._"
+
+
+def _encode_invalidation_path(path: str) -> str:
+    """Percent-encode ``path`` the way a browser would request it (e.g. a
+    space in a font family name becomes ``%20``), without ever encoding a
+    ``*`` -- that's CloudFront's own wildcard syntax, not part of the URL,
+    and our own paths put at most one in (review finding 2)."""
+    return "*".join(quote(part, safe=_PATH_SAFE_CHARS) for part in path.split("*"))
+
+
 def _raw_paths_for_key(key: str) -> list[str]:
     """The URL path for ``key``, plus its directory URL when it's an
     ``index.html`` (the route that rewrites ``…/`` to ``…/index.html``):
@@ -247,7 +263,7 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
 
     if len(paths) > MAX_INVALIDATION_PATHS:
         return ["/*"]
-    return sorted(paths)
+    return sorted(_encode_invalidation_path(path) for path in paths)
 
 
 # ---------------------------------------------------------------------------

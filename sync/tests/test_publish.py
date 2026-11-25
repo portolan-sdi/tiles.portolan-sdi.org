@@ -220,6 +220,30 @@ def test_invalidation_empty_changes_gives_empty_paths():
     assert publish.compute_invalidation_paths(set()) == []
 
 
+def test_invalidation_percent_encodes_spaces_in_font_paths():
+    paths = publish.compute_invalidation_paths(
+        {"basemaps/fonts/Noto Sans Regular/0-255.pbf"}
+    )
+    assert paths == ["/basemaps/fonts/Noto%20Sans%20Regular/0-255.pbf"]
+
+
+def test_invalidation_does_not_encode_colon_in_catalog_wildcard():
+    paths = publish.compute_invalidation_paths({"catalogs/acme:v2/index.json"})
+    assert paths == ["/catalogs/acme:v2/*"]
+
+
+def test_invalidation_wildcard_star_itself_is_never_encoded():
+    paths = publish.compute_invalidation_paths({"vector/acme/coll/tilejson.json"})
+    assert paths == ["/vector/acme/*"]
+    assert "%2A" not in paths[0]
+    assert "*" in paths[0]
+
+
+def test_invalidation_over_cap_wildcard_all_is_not_encoded():
+    keys = {f"catalogs/catalog-{i}/index.json" for i in range(20)}
+    assert publish.compute_invalidation_paths(keys) == ["/*"]
+
+
 # ---------------------------------------------------------------------------
 # monthly invalidation counter (keyed by UTC calendar month, injectable clock)
 # ---------------------------------------------------------------------------

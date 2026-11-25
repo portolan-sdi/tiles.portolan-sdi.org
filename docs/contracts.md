@@ -41,14 +41,14 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
 | `/assets/{file}` | site bucket | CSS/JS/images for the pages |
 | `/catalogs/`, `/catalogs/{catalog}/` | site bucket `…/index.html` | catalog pages live under `/catalogs/` so a catalog ID can never collide with a route prefix |
 | `/catalogs/{catalog}/index.json` | site bucket | |
-| `/vector/{tileset ID}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | raster PMTiles use `.png`, `.jpg`, `.webp`, `.avif` |
+| `/vector/{tileset ID}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | the edge also accepts `.png`, `.jpg`, `.jpeg`, `.webp`, `.avif` on this route (raster PMTiles); the gateway checks the extension against the archive's tile type |
 | `/vector/{tileset ID}/tilejson.json` | site bucket | |
 | `/styles/{catalog}/{collection path}/{style ID}.json` | site bucket | |
 | `/basemaps/tiles/{set}/{build}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | immutable |
 | `/basemaps/{set}.json` | site bucket | TileJSON pointing at the current build |
 | `/basemaps/styles/{name}.json` | site bucket | |
 | `/basemaps/fonts/{fontstack}/{range}.pbf` | site bucket | fontstack is aliased at the edge (section 5) |
-| `/basemaps/sprites/{path}` | site bucket | |
+| `/basemaps/sprites/{path}` | site bucket | `{path}` may have several segments (for example `v4/light@2x.png`) |
 | anything else | 404 generated at the edge | includes `/manifest/*` |
 
 Site-bucket keys equal the URL path without the leading slash

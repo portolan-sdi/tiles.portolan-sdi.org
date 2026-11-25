@@ -37,13 +37,13 @@ jobs:
 
       - name: bash -n on scripts/*.sh
         run: |
-          for f in scripts/*.sh; do
+          for f in scripts/*.sh scripts/tests/*.sh; do
             echo "bash -n $f"
             bash -n "$f"
           done
 
       - name: shellcheck on scripts/*.sh
-        run: shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh scripts/tests/*.sh
 
       - name: bootstrap-account.sh tests
         run: bash scripts/tests/test-bootstrap-account.sh

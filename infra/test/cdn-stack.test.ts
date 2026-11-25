@@ -134,6 +134,24 @@ describe('CdnStack', () => {
     );
   });
 
+  it('maps a bare origin 403 (missing object) to a cached 404 with a JSON body, 300s TTL', () => {
+    template.hasResourceProperties(
+      'AWS::CloudFront::Distribution',
+      Match.objectLike({
+        DistributionConfig: Match.objectLike({
+          CustomErrorResponses: Match.arrayWith([
+            Match.objectLike({
+              ErrorCode: 403,
+              ResponseCode: 404,
+              ResponsePagePath: '/errors/404.json',
+              ErrorCachingMinTTL: 300,
+            }),
+          ]),
+        }),
+      }),
+    );
+  });
+
   it('sets a 10s origin response (read) timeout for the gateway origin', () => {
     template.hasResourceProperties(
       'AWS::CloudFront::Distribution',

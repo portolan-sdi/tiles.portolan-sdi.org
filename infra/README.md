@@ -62,9 +62,19 @@ Every resource is tagged `project=portolan-tiles` (applied once, at the `App` le
 
 Besides the generated documents listed in `docs/contracts.md` §8-9,
 `CdnStack` expects one more object the sync job (a different task) must
-publish: `errors/404.json`, a short JSON body for CloudFront to serve
-whenever the gateway or the site bucket itself has no object at a path that
-otherwise passed the edge allowlist (see "403 to 404" below).
+publish: `errors/404.json`, a short JSON body - see "403 to 404" below.
+
+### 403 to 404
+
+The site bucket's execution role (via CloudFront's OAC grant) has only
+`s3:GetObject`, deliberately not `s3:ListBucket` (see `lib/cdn-stack.ts`).
+That means a request that passed the edge allowlist but has no matching
+object gets S3's bare 403-Forbidden response, not a 404 - and that 403 body
+is S3's XML error page, not JSON. `CdnStack`'s distribution remaps origin
+403s to a real `404` using `responsePagePath: '/errors/404.json'`, cached
+300s. (The pmtiles-gateway origin has its own real 404 logic per
+`docs/contracts.md` §4 and never 403s for a missing tile, so this mapping
+only matters for the site bucket.)
 
 ## Commands
 

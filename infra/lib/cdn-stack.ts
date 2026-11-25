@@ -127,10 +127,26 @@ export class CdnStack extends Stack {
           ...commonBehaviorOptions,
         },
       },
-      errorResponses: [500, 502, 503, 504].map((httpStatus) => ({
-        httpStatus,
-        ttl: Duration.seconds(5),
-      })),
+      errorResponses: [
+        ...[500, 502, 503, 504].map((httpStatus) => ({
+          httpStatus,
+          ttl: Duration.seconds(5),
+        })),
+        {
+          // The gateway's execution role only has s3:GetObject on the
+          // manifest key (and the site bucket policy above now explicitly
+          // denies CloudFront itself on manifest/*), so a request that
+          // passed the edge allowlist but has no object at that key gets a
+          // bare S3 403, not a 404. Remap it to a real, cacheable 404
+          // instead of leaking S3's XML error body. The sync job publishes
+          // this page (see README, "Site bucket contents the sync job must
+          // provide").
+          httpStatus: 403,
+          responseHttpStatus: 404,
+          responsePagePath: '/errors/404.json',
+          ttl: Duration.seconds(300),
+        },
+      ],
       httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,
       enableIpv6: true,
       priceClass: cloudfront.PriceClass.PRICE_CLASS_ALL,

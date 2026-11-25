@@ -35,7 +35,24 @@ describe('ComputeStack', () => {
     expect(alarms).toEqual(expect.arrayContaining(['Errors', 'Throttles', 'Duration']));
   });
 
-  it('every statement in the execution role inline policy avoids a "*" resource', () => {
+  it('attaches the AWS-managed AWSLambdaBasicExecutionRole for CloudWatch Logs (intended, not checked below)', () => {
+    // This managed policy's own statements (not synthesized into this
+    // template - only its ARN is referenced) do use a "*" resource, which is
+    // standard and expected for CreateLogGroup/CreateLogStream/PutLogEvents.
+    // The inline-policy-only check in the next test is deliberately scoped
+    // to what this stack actually writes itself.
+    template.hasResourceProperties('AWS::IAM::Role', {
+      ManagedPolicyArns: Match.arrayWith([
+        Match.objectLike({
+          'Fn::Join': Match.arrayWith([
+            Match.arrayWith([Match.stringLikeRegexp('AWSLambdaBasicExecutionRole$')]),
+          ]),
+        }),
+      ]),
+    });
+  });
+
+  it('every statement in the execution role\'s own inline policy avoids a "*" resource', () => {
     const policies = template.findResources('AWS::IAM::Policy');
     for (const policy of Object.values(policies)) {
       const statements = (

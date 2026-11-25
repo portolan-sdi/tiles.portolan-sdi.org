@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  edge:
+    name: edge (CloudFront Function tests)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: node --test
+        working-directory: edge
+        run: npm test
+
+  gateway:
+    name: gateway (pmtiles-gateway, cargo)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable, pinned 2026-11-25
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - name: cargo test
+        working-directory: engines/pmtiles-gateway
+        run: cargo test
+      - name: cargo clippy
+        working-directory: engines/pmtiles-gateway
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: cargo fmt --check
+        working-directory: engines/pmtiles-gateway
+        run: cargo fmt --check
+
+  sync:
+    name: sync (pytest + ruff)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+      - name: pytest
+        working-directory: sync
+        run: uv run pytest
+      - name: ruff check
+        working-directory: sync
+        run: uv run ruff check .
+
+  infra:
+    name: infra (jest + cdk synth)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "9"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: infra/pnpm-lock.yaml
+      - name: pnpm install
+        working-directory: infra
+        run: pnpm install --frozen-lockfile
+      - name: pnpm test
+        working-directory: infra
+        run: pnpm test
+      - name: cdk synth (dry run, no real account)
+        working-directory: infra
+        run: pnpm exec cdk synth -c account=111111111111 -c alertEmail=alerts@example.org
+
+  summary:
+    name: CI summary
+    if: always()
+    needs: [edge, gateway, sync, infra]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Report
+        run: |
+          {
+            echo "## CI summary"
+            echo
+            echo "| Job | Result |"
+            echo "|---|---|"
+            echo "| edge | ${{ needs.edge.result }} |"
+            echo "| gateway | ${{ needs.gateway.result }} |"
+            echo "| sync | ${{ needs.sync.result }} |"
+            echo "| infra | ${{ needs.infra.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for result in "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}"; do
+            if [ "$result" != "success" ]; then
+              echo "At least one component job did not succeed." >&2
+              exit 1
+            fi
+          done

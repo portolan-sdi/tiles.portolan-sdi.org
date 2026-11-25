@@ -10,8 +10,11 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
 
 - **catalog**: the registry ID (`portolan_registry:id`), unchanged. Sources added
   by an admin under `sources/extra/{stem}.yaml` get catalog ID `x-{stem}`.
-  A registry ID that starts with `x-` is rejected by the sync job: the catalog
-  is left out entirely and a run-level warning is recorded.
+  A registry ID is accepted only if it matches the registry's own entry schema,
+  `^[a-z0-9]+(-[a-z0-9]+)*$`, is at most 100 characters long and does not start
+  with `x-`; otherwise the catalog is left out entirely (no tilesets, styles,
+  documents or pages) and a run-level warning is recorded that does not echo
+  the raw ID.
 - **collection path**: the STAC collection `id`, slashes kept. Each
   `/`-separated segment must match `[A-Za-z0-9._~:-]{1,200}`; any other
   character is replaced by `-`. Empty segments are dropped. A sanitized segment

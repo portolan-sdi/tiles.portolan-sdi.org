@@ -11,15 +11,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable, Mapping
-from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
-from urllib.request import urlopen
 
 import duckdb
 
 from .ids import is_valid_catalog_id
 from .models import AssetRef, Catalog, Collection, StyleCandidate, TilesetCandidate
+from .textio import is_http_url, read_text
 
 # PMTiles asset predicate, ported from
 # ~/repos/portolan-cli/portolan_cli/viz/pmtiles_links.py (pmtiles_asset_hrefs /
@@ -28,17 +27,6 @@ from .models import AssetRef, Catalog, Collection, StyleCandidate, TilesetCandid
 # its rel is "pmtiles".
 _PMTILES_MEDIA_TYPE = "application/vnd.pmtiles"
 _PMTILES_SUFFIX = ".pmtiles"
-
-
-def _is_http_url(source: str) -> bool:
-    return source.startswith("http://") or source.startswith("https://")
-
-
-def _read_text(source: str) -> str:
-    if _is_http_url(source):
-        with urlopen(source) as response:  # noqa: S310 - trusted registry URL
-            return response.read().decode("utf-8")
-    return Path(source).read_text(encoding="utf-8")
 
 
 def _resolve(collection_href: str, href: str) -> str:
@@ -59,7 +47,7 @@ def _is_pmtiles_asset(asset: Mapping[str, Any]) -> bool:
 
 def load_catalog_links(source: str) -> list[dict[str, Any]]:
     """The ``rel: child`` links of ``catalogs.json`` (local path or HTTPS URL)."""
-    document = json.loads(_read_text(source))
+    document = json.loads(read_text(source))
     return [link for link in document.get("links", []) if link.get("rel") == "child"]
 
 
@@ -112,7 +100,7 @@ def load_collection_rows(source: str) -> list[dict[str, Any]]:
     can depend on the parquet file's own row order.
     """
     connection = duckdb.connect()
-    if _is_http_url(source):
+    if is_http_url(source):
         connection.execute("INSTALL httpfs")
         connection.execute("LOAD httpfs")
     escaped_source = source.replace("'", "''")

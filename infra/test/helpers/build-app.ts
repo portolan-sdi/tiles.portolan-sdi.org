@@ -1,6 +1,6 @@
-import { App } from 'aws-cdk-lib';
-import { buildApp } from '../../lib/build-app';
-import { loadConfig } from '../../lib/config';
+import { App } from "aws-cdk-lib";
+import { buildApp } from "../../lib/build-app";
+import { loadConfig } from "../../lib/config";
 
 export interface TestContext {
   readonly account?: string;
@@ -13,10 +13,10 @@ export interface TestContext {
 }
 
 const DEFAULT_TEST_CONTEXT: TestContext = {
-  account: '111111111111',
-  domainName: 'tiles.portolan-sdi.org',
-  alertEmail: 'alerts@example.com',
-  githubRepo: 'portolan-sdi/tiles.portolan-sdi.org',
+  account: "111111111111",
+  domainName: "tiles.portolan-sdi.org",
+  alertEmail: "alerts@example.com",
+  githubRepo: "portolan-sdi/tiles.portolan-sdi.org",
   monthlyBudgetUsd: 300,
 };
 
@@ -26,7 +26,9 @@ const DEFAULT_TEST_CONTEXT: TestContext = {
  * apart (see lib/build-app.ts).
  */
 export function buildStacks(contextOverrides: TestContext = {}) {
-  const app = new App({ context: { ...DEFAULT_TEST_CONTEXT, ...contextOverrides } });
+  const app = new App({
+    context: { ...DEFAULT_TEST_CONTEXT, ...contextOverrides },
+  });
   const config = loadConfig(app);
   return { app, config, ...buildApp(app, config) };
 }

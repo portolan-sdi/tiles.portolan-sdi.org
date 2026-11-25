@@ -1,7 +1,7 @@
-import { Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
-import * as s3 from 'aws-cdk-lib/aws-s3';
-import type { Construct } from 'constructs';
-import type { AppConfig } from './config';
+import { Duration, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
+import * as s3 from "aws-cdk-lib/aws-s3";
+import type { Construct } from "constructs";
+import type { AppConfig } from "./config";
 
 export interface DataStackProps extends StackProps {
   readonly config: AppConfig;
@@ -9,11 +9,11 @@ export interface DataStackProps extends StackProps {
 
 /** Deterministic bucket name, so other stacks can reference it without a CloudFormation export/import. */
 export function siteBucketName(domainName: string): string {
-  return `${domainName.replace(/\./g, '-')}-site`;
+  return `${domainName.replace(/\./g, "-")}-site`;
 }
 
 export function logBucketName(domainName: string): string {
-  return `${domainName.replace(/\./g, '-')}-logs`;
+  return `${domainName.replace(/\./g, "-")}-logs`;
 }
 
 export class DataStack extends Stack {
@@ -24,7 +24,7 @@ export class DataStack extends Stack {
     super(scope, id, props);
     const { config } = props;
 
-    this.logBucket = new s3.Bucket(this, 'LogBucket', {
+    this.logBucket = new s3.Bucket(this, "LogBucket", {
       bucketName: logBucketName(config.domainName),
       removalPolicy: RemovalPolicy.RETAIN,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
@@ -36,14 +36,14 @@ export class DataStack extends Stack {
       accessControl: s3.BucketAccessControl.LOG_DELIVERY_WRITE,
       lifecycleRules: [
         {
-          id: 'ExpireAccessLogs',
+          id: "ExpireAccessLogs",
           enabled: true,
           expiration: Duration.days(90),
         },
       ],
     });
 
-    this.siteBucket = new s3.Bucket(this, 'SiteBucket', {
+    this.siteBucket = new s3.Bucket(this, "SiteBucket", {
       bucketName: siteBucketName(config.domainName),
       removalPolicy: RemovalPolicy.RETAIN,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
@@ -59,7 +59,7 @@ export class DataStack extends Stack {
       versioned: true,
       lifecycleRules: [
         {
-          id: 'ExpireNonCurrentVersions',
+          id: "ExpireNonCurrentVersions",
           enabled: true,
           noncurrentVersionExpiration: Duration.days(30),
         },

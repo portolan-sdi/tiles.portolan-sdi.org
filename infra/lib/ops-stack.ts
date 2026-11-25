@@ -1,12 +1,12 @@
-import { Duration, Stack, type StackProps } from 'aws-cdk-lib';
-import * as budgets from 'aws-cdk-lib/aws-budgets';
-import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
-import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
-import type * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
-import * as sns from 'aws-cdk-lib/aws-sns';
-import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
-import type { Construct } from 'constructs';
-import type { AppConfig } from './config';
+import { Duration, Stack, type StackProps } from "aws-cdk-lib";
+import * as budgets from "aws-cdk-lib/aws-budgets";
+import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
+import * as cwActions from "aws-cdk-lib/aws-cloudwatch-actions";
+import type * as cloudfront from "aws-cdk-lib/aws-cloudfront";
+import * as sns from "aws-cdk-lib/aws-sns";
+import * as subscriptions from "aws-cdk-lib/aws-sns-subscriptions";
+import type { Construct } from "constructs";
+import type { AppConfig } from "./config";
 
 export interface OpsStackProps extends StackProps {
   readonly config: AppConfig;
@@ -33,20 +33,22 @@ export class OpsStack extends Stack {
     super(scope, id, props);
     const { config, distribution } = props;
 
-    this.alertsTopic = new sns.Topic(this, 'AlertsTopic', {
-      topicName: 'tiles-portolan-sdi-org-alerts',
-      displayName: 'tiles.portolan-sdi.org alerts',
+    this.alertsTopic = new sns.Topic(this, "AlertsTopic", {
+      topicName: "tiles-portolan-sdi-org-alerts",
+      displayName: "tiles.portolan-sdi.org alerts",
     });
-    this.alertsTopic.addSubscription(new subscriptions.EmailSubscription(config.alertEmail));
+    this.alertsTopic.addSubscription(
+      new subscriptions.EmailSubscription(config.alertEmail),
+    );
 
-    new budgets.CfnBudget(this, 'MonthlyBudget', {
+    new budgets.CfnBudget(this, "MonthlyBudget", {
       budget: {
-        budgetName: 'tiles-portolan-sdi-org-monthly',
-        budgetType: 'COST',
-        timeUnit: 'MONTHLY',
+        budgetName: "tiles-portolan-sdi-org-monthly",
+        budgetType: "COST",
+        timeUnit: "MONTHLY",
         budgetLimit: {
           amount: config.monthlyBudgetUsd,
-          unit: 'USD',
+          unit: "USD",
         },
         // Account-wide, deliberately: this is a dedicated account, and cost
         // allocation tags are opt-in and not retroactive, so filtering by
@@ -57,50 +59,84 @@ export class OpsStack extends Stack {
       notificationsWithSubscribers: [
         ...[50, 80, 100].map((thresholdPct) => ({
           notification: {
-            notificationType: 'ACTUAL',
-            comparisonOperator: 'GREATER_THAN',
+            notificationType: "ACTUAL",
+            comparisonOperator: "GREATER_THAN",
             threshold: thresholdPct,
-            thresholdType: 'PERCENTAGE',
+            thresholdType: "PERCENTAGE",
           },
-          subscribers: [{ subscriptionType: 'EMAIL', address: config.alertEmail }],
+          subscribers: [
+            { subscriptionType: "EMAIL", address: config.alertEmail },
+          ],
         })),
         {
           notification: {
-            notificationType: 'FORECASTED',
-            comparisonOperator: 'GREATER_THAN',
+            notificationType: "FORECASTED",
+            comparisonOperator: "GREATER_THAN",
             threshold: 100,
-            thresholdType: 'PERCENTAGE',
+            thresholdType: "PERCENTAGE",
           },
-          subscribers: [{ subscriptionType: 'EMAIL', address: config.alertEmail }],
+          subscribers: [
+            { subscriptionType: "EMAIL", address: config.alertEmail },
+          ],
         },
       ],
     });
 
-    const fiveXxErrorRateAlarm = new cloudwatch.Alarm(this, 'FiveXxErrorRateAlarm', {
-      alarmDescription: `${config.domainName}: distribution 5xx error rate above 1% for 10 minutes.`,
-      metric: distribution.metric5xxErrorRate({ period: Duration.minutes(10), statistic: 'Average' }),
-      threshold: 1,
-      evaluationPeriods: 1,
-      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
-    });
-    fiveXxErrorRateAlarm.addAlarmAction(new cwActions.SnsAction(this.alertsTopic));
+    const fiveXxErrorRateAlarm = new cloudwatch.Alarm(
+      this,
+      "FiveXxErrorRateAlarm",
+      {
+        alarmDescription: `${config.domainName}: distribution 5xx error rate above 1% for 10 minutes.`,
+        metric: distribution.metric5xxErrorRate({
+          period: Duration.minutes(10),
+          statistic: "Average",
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      },
+    );
+    fiveXxErrorRateAlarm.addAlarmAction(
+      new cwActions.SnsAction(this.alertsTopic),
+    );
 
-    const hourlyRequestsAlarm = new cloudwatch.Alarm(this, 'HourlyRequestsAlarm', {
-      alarmDescription: `${config.domainName}: more than 2,000,000 requests in an hour.`,
-      metric: distribution.metricRequests({ period: Duration.hours(1), statistic: 'Sum' }),
-      threshold: 2_000_000,
-      evaluationPeriods: 1,
-      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
-    });
-    hourlyRequestsAlarm.addAlarmAction(new cwActions.SnsAction(this.alertsTopic));
+    const hourlyRequestsAlarm = new cloudwatch.Alarm(
+      this,
+      "HourlyRequestsAlarm",
+      {
+        alarmDescription: `${config.domainName}: more than 2,000,000 requests in an hour.`,
+        metric: distribution.metricRequests({
+          period: Duration.hours(1),
+          statistic: "Sum",
+        }),
+        threshold: 2_000_000,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      },
+    );
+    hourlyRequestsAlarm.addAlarmAction(
+      new cwActions.SnsAction(this.alertsTopic),
+    );
 
-    const hourlyBytesDownloadedAlarm = new cloudwatch.Alarm(this, 'HourlyBytesDownloadedAlarm', {
-      alarmDescription: `${config.domainName}: more than 100 GB downloaded in an hour.`,
-      metric: distribution.metricBytesDownloaded({ period: Duration.hours(1), statistic: 'Sum' }),
-      threshold: 100 * ONE_GIGABYTE_BYTES,
-      evaluationPeriods: 1,
-      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
-    });
-    hourlyBytesDownloadedAlarm.addAlarmAction(new cwActions.SnsAction(this.alertsTopic));
+    const hourlyBytesDownloadedAlarm = new cloudwatch.Alarm(
+      this,
+      "HourlyBytesDownloadedAlarm",
+      {
+        alarmDescription: `${config.domainName}: more than 100 GB downloaded in an hour.`,
+        metric: distribution.metricBytesDownloaded({
+          period: Duration.hours(1),
+          statistic: "Sum",
+        }),
+        threshold: 100 * ONE_GIGABYTE_BYTES,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      },
+    );
+    hourlyBytesDownloadedAlarm.addAlarmAction(
+      new cwActions.SnsAction(this.alertsTopic),
+    );
   }
 }

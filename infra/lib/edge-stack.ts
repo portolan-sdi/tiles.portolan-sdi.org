@@ -1,9 +1,9 @@
-import { Stack, type StackProps } from 'aws-cdk-lib';
-import * as acm from 'aws-cdk-lib/aws-certificatemanager';
-import type * as route53 from 'aws-cdk-lib/aws-route53';
-import * as wafv2 from 'aws-cdk-lib/aws-wafv2';
-import type { Construct } from 'constructs';
-import type { AppConfig } from './config';
+import { Stack, type StackProps } from "aws-cdk-lib";
+import * as acm from "aws-cdk-lib/aws-certificatemanager";
+import type * as route53 from "aws-cdk-lib/aws-route53";
+import * as wafv2 from "aws-cdk-lib/aws-wafv2";
+import type { Construct } from "constructs";
+import type { AppConfig } from "./config";
 
 export interface EdgeStackProps extends StackProps {
   readonly config: AppConfig;
@@ -25,24 +25,24 @@ export class EdgeStack extends Stack {
     super(scope, id, { ...props, crossRegionReferences: true });
     const { config, hostedZone } = props;
 
-    this.certificate = new acm.Certificate(this, 'Certificate', {
+    this.certificate = new acm.Certificate(this, "Certificate", {
       domainName: config.domainName,
       subjectAlternativeNames: [`*.${config.domainName}`],
       validation: acm.CertificateValidation.fromDns(hostedZone),
     });
 
-    this.webAcl = new wafv2.CfnWebACL(this, 'WebAcl', {
-      name: 'tiles-portolan-sdi-org',
-      scope: 'CLOUDFRONT',
+    this.webAcl = new wafv2.CfnWebACL(this, "WebAcl", {
+      name: "tiles-portolan-sdi-org",
+      scope: "CLOUDFRONT",
       defaultAction: { allow: {} },
       visibilityConfig: {
         sampledRequestsEnabled: true,
         cloudWatchMetricsEnabled: true,
-        metricName: 'tilesPortolanSdiOrg',
+        metricName: "tilesPortolanSdiOrg",
       },
       rules: [
         {
-          name: 'RateLimitPerIp',
+          name: "RateLimitPerIp",
           priority: 0,
           // Count mode: observe real traffic before this ever blocks anyone (plan.md component 8).
           action: { count: {} },
@@ -50,29 +50,29 @@ export class EdgeStack extends Stack {
             rateBasedStatement: {
               limit: 3000,
               evaluationWindowSec: 300,
-              aggregateKeyType: 'IP',
+              aggregateKeyType: "IP",
             },
           },
           visibilityConfig: {
             sampledRequestsEnabled: true,
             cloudWatchMetricsEnabled: true,
-            metricName: 'RateLimitPerIp',
+            metricName: "RateLimitPerIp",
           },
         },
         {
-          name: 'AmazonIpReputationList',
+          name: "AmazonIpReputationList",
           priority: 1,
           overrideAction: { none: {} },
           statement: {
             managedRuleGroupStatement: {
-              vendorName: 'AWS',
-              name: 'AWSManagedRulesAmazonIpReputationList',
+              vendorName: "AWS",
+              name: "AWSManagedRulesAmazonIpReputationList",
             },
           },
           visibilityConfig: {
             sampledRequestsEnabled: true,
             cloudWatchMetricsEnabled: true,
-            metricName: 'AmazonIpReputationList',
+            metricName: "AmazonIpReputationList",
           },
         },
       ],

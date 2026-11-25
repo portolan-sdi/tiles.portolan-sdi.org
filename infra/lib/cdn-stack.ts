@@ -1,15 +1,15 @@
-import * as path from 'node:path';
-import { Duration, Stack, type StackProps } from 'aws-cdk-lib';
-import type * as acm from 'aws-cdk-lib/aws-certificatemanager';
-import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
-import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
-import * as iam from 'aws-cdk-lib/aws-iam';
-import type * as lambda from 'aws-cdk-lib/aws-lambda';
-import * as route53 from 'aws-cdk-lib/aws-route53';
-import * as targets from 'aws-cdk-lib/aws-route53-targets';
-import * as s3 from 'aws-cdk-lib/aws-s3';
-import type { Construct } from 'constructs';
-import type { AppConfig } from './config';
+import * as path from "node:path";
+import { Duration, Stack, type StackProps } from "aws-cdk-lib";
+import type * as acm from "aws-cdk-lib/aws-certificatemanager";
+import * as cloudfront from "aws-cdk-lib/aws-cloudfront";
+import * as origins from "aws-cdk-lib/aws-cloudfront-origins";
+import * as iam from "aws-cdk-lib/aws-iam";
+import type * as lambda from "aws-cdk-lib/aws-lambda";
+import * as route53 from "aws-cdk-lib/aws-route53";
+import * as targets from "aws-cdk-lib/aws-route53-targets";
+import * as s3 from "aws-cdk-lib/aws-s3";
+import type { Construct } from "constructs";
+import type { AppConfig } from "./config";
 
 export interface CdnStackProps extends StackProps {
   readonly config: AppConfig;
@@ -67,25 +67,52 @@ export class CdnStack extends Stack {
 
   constructor(scope: Construct, id: string, props: CdnStackProps) {
     super(scope, id, { ...props, crossRegionReferences: true });
-    const { config, hostedZone, certificate, webAclArn, siteBucket, logBucket, gatewayFunctionUrl } = props;
+    const {
+      config,
+      hostedZone,
+      certificate,
+      webAclArn,
+      siteBucket,
+      logBucket,
+      gatewayFunctionUrl,
+    } = props;
 
-    const importedSiteBucket = s3.Bucket.fromBucketAttributes(this, 'ImportedSiteBucket', {
-      bucketArn: siteBucket.bucketArn,
-      bucketName: siteBucket.bucketName,
-    });
+    const importedSiteBucket = s3.Bucket.fromBucketAttributes(
+      this,
+      "ImportedSiteBucket",
+      {
+        bucketArn: siteBucket.bucketArn,
+        bucketName: siteBucket.bucketName,
+      },
+    );
 
-    const siteOrigin = origins.S3BucketOrigin.withOriginAccessControl(importedSiteBucket);
-    const gatewayOrigin = origins.FunctionUrlOrigin.withOriginAccessControl(gatewayFunctionUrl, {
-      readTimeout: Duration.seconds(10),
-    });
+    const siteOrigin =
+      origins.S3BucketOrigin.withOriginAccessControl(importedSiteBucket);
+    const gatewayOrigin = origins.FunctionUrlOrigin.withOriginAccessControl(
+      gatewayFunctionUrl,
+      {
+        readTimeout: Duration.seconds(10),
+      },
+    );
 
-    const viewerRequestFunction = new cloudfront.Function(this, 'ViewerRequestFunction', {
-      comment: 'Route table, request validation and rewrites from docs/contracts.md §2 and §5.',
-      runtime: cloudfront.FunctionRuntime.JS_2_0,
-      code: cloudfront.FunctionCode.fromFile({
-        filePath: path.join(__dirname, '..', '..', 'edge', 'viewer-request.js'),
-      }),
-    });
+    const viewerRequestFunction = new cloudfront.Function(
+      this,
+      "ViewerRequestFunction",
+      {
+        comment:
+          "Route table, request validation and rewrites from docs/contracts.md §2 and §5.",
+        runtime: cloudfront.FunctionRuntime.JS_2_0,
+        code: cloudfront.FunctionCode.fromFile({
+          filePath: path.join(
+            __dirname,
+            "..",
+            "..",
+            "edge",
+            "viewer-request.js",
+          ),
+        }),
+      },
+    );
 
     const commonBehaviorOptions = {
       allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
@@ -94,16 +121,20 @@ export class CdnStack extends Stack {
       cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
       compress: true,
       functionAssociations: [
-        { function: viewerRequestFunction, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
+        {
+          function: viewerRequestFunction,
+          eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
+        },
       ],
     };
 
     const siteBehaviorOptions: cloudfront.AddBehaviorOptions = {
       ...commonBehaviorOptions,
-      responseHeadersPolicy: cloudfront.ResponseHeadersPolicy.CORS_ALLOW_ALL_ORIGINS,
+      responseHeadersPolicy:
+        cloudfront.ResponseHeadersPolicy.CORS_ALLOW_ALL_ORIGINS,
     };
 
-    this.distribution = new cloudfront.Distribution(this, 'Distribution', {
+    this.distribution = new cloudfront.Distribution(this, "Distribution", {
       comment: `${config.domainName} - public CDN + tile service`,
       domainNames: [config.domainName],
       certificate,
@@ -114,15 +145,15 @@ export class CdnStack extends Stack {
       },
       // Order matters: evaluated top to bottom, first match wins (contracts.md §2).
       additionalBehaviors: {
-        '*.json': {
+        "*.json": {
           origin: siteOrigin,
           ...siteBehaviorOptions,
         },
-        '/vector/*': {
+        "/vector/*": {
           origin: gatewayOrigin,
           ...commonBehaviorOptions,
         },
-        '/basemaps/tiles/*': {
+        "/basemaps/tiles/*": {
           origin: gatewayOrigin,
           ...commonBehaviorOptions,
         },
@@ -143,7 +174,7 @@ export class CdnStack extends Stack {
           // provide").
           httpStatus: 403,
           responseHttpStatus: 404,
-          responsePagePath: '/errors/404.json',
+          responsePagePath: "/errors/404.json",
           ttl: Duration.seconds(300),
         },
       ],
@@ -152,7 +183,7 @@ export class CdnStack extends Stack {
       priceClass: cloudfront.PriceClass.PRICE_CLASS_ALL,
       enableLogging: true,
       logBucket,
-      logFilePrefix: 'cloudfront-access-logs/',
+      logFilePrefix: "cloudfront-access-logs/",
     });
 
     // The one AWS::S3::BucketPolicy for the site bucket. S3 allows exactly
@@ -161,28 +192,33 @@ export class CdnStack extends Stack {
     // secure-transport deny that `enforceSSL: true` would otherwise have
     // added. Not auto-added by the OAC origin helper because the bucket we
     // handed it is an imported reference - see the module-level comment.
-    new s3.CfnBucketPolicy(this, 'SiteBucketOacPolicy', {
+    new s3.CfnBucketPolicy(this, "SiteBucketOacPolicy", {
       bucket: importedSiteBucket.bucketName,
       policyDocument: new iam.PolicyDocument({
         statements: [
           new iam.PolicyStatement({
-            sid: 'AllowCloudFrontServicePrincipalReadOnly',
+            sid: "AllowCloudFrontServicePrincipalReadOnly",
             effect: iam.Effect.ALLOW,
-            principals: [new iam.ServicePrincipal('cloudfront.amazonaws.com')],
-            actions: ['s3:GetObject'],
-            resources: [importedSiteBucket.arnForObjects('*')],
+            principals: [new iam.ServicePrincipal("cloudfront.amazonaws.com")],
+            actions: ["s3:GetObject"],
+            resources: [importedSiteBucket.arnForObjects("*")],
             conditions: {
-              StringEquals: { 'AWS:SourceArn': this.distribution.distributionArn },
+              StringEquals: {
+                "AWS:SourceArn": this.distribution.distributionArn,
+              },
             },
           }),
           new iam.PolicyStatement({
-            sid: 'DenyInsecureTransport',
+            sid: "DenyInsecureTransport",
             effect: iam.Effect.DENY,
             principals: [new iam.AnyPrincipal()],
-            actions: ['s3:*'],
-            resources: [importedSiteBucket.bucketArn, importedSiteBucket.arnForObjects('*')],
+            actions: ["s3:*"],
+            resources: [
+              importedSiteBucket.bucketArn,
+              importedSiteBucket.arnForObjects("*"),
+            ],
             conditions: {
-              Bool: { 'aws:SecureTransport': 'false' },
+              Bool: { "aws:SecureTransport": "false" },
             },
           }),
           new iam.PolicyStatement({
@@ -191,25 +227,29 @@ export class CdnStack extends Stack {
             // the CDN. This explicit deny keeps them private even if the
             // edge allowlist (edge/viewer-request.js) ever regressed to
             // route /manifest/* somewhere that reaches this origin.
-            sid: 'DenyCloudFrontManifestAccess',
+            sid: "DenyCloudFrontManifestAccess",
             effect: iam.Effect.DENY,
-            principals: [new iam.ServicePrincipal('cloudfront.amazonaws.com')],
-            actions: ['s3:GetObject'],
-            resources: [importedSiteBucket.arnForObjects('manifest/*')],
+            principals: [new iam.ServicePrincipal("cloudfront.amazonaws.com")],
+            actions: ["s3:GetObject"],
+            resources: [importedSiteBucket.arnForObjects("manifest/*")],
           }),
         ],
       }).toJSON(),
     });
 
-    new route53.ARecord(this, 'AliasA', {
+    new route53.ARecord(this, "AliasA", {
       zone: hostedZone,
       recordName: config.domainName,
-      target: route53.RecordTarget.fromAlias(new targets.CloudFrontTarget(this.distribution)),
+      target: route53.RecordTarget.fromAlias(
+        new targets.CloudFrontTarget(this.distribution),
+      ),
     });
-    new route53.AaaaRecord(this, 'AliasAAAA', {
+    new route53.AaaaRecord(this, "AliasAAAA", {
       zone: hostedZone,
       recordName: config.domainName,
-      target: route53.RecordTarget.fromAlias(new targets.CloudFrontTarget(this.distribution)),
+      target: route53.RecordTarget.fromAlias(
+        new targets.CloudFrontTarget(this.distribution),
+      ),
     });
   }
 }

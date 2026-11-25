@@ -1,7 +1,7 @@
-import * as fs from 'node:fs';
-import * as os from 'node:os';
-import * as path from 'node:path';
-import { Code } from 'aws-cdk-lib/aws-lambda';
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Code } from "aws-cdk-lib/aws-lambda";
 
 /**
  * Resolves the pmtiles-gateway Lambda deployment package.
@@ -22,9 +22,15 @@ import { Code } from 'aws-cdk-lib/aws-lambda';
  * A stable path avoids that and is easier to find while debugging. Review
  * finding (round 1, item 7).
  */
-const PLACEHOLDER_DIR = path.join(os.tmpdir(), 'portolan-tiles-infra-pmtiles-gateway-placeholder');
+const PLACEHOLDER_DIR = path.join(
+  os.tmpdir(),
+  "portolan-tiles-infra-pmtiles-gateway-placeholder",
+);
 
-export function resolveGatewayAssetCode(gatewayAssetPath: string, infraRoot: string): Code {
+export function resolveGatewayAssetCode(
+  gatewayAssetPath: string,
+  infraRoot: string,
+): Code {
   const resolved = path.resolve(infraRoot, gatewayAssetPath);
   if (fs.existsSync(resolved)) {
     // A path ending in .zip is used as-is; CDK does not re-zip it.
@@ -33,11 +39,11 @@ export function resolveGatewayAssetCode(gatewayAssetPath: string, infraRoot: str
 
   console.warn(
     `[infra] pmtiles-gateway asset not found at "${resolved}". ` +
-      'Using a placeholder Lambda package so synth works without a Rust build. Do not deploy this stack as-is.',
+      "Using a placeholder Lambda package so synth works without a Rust build. Do not deploy this stack as-is.",
   );
   fs.mkdirSync(PLACEHOLDER_DIR, { recursive: true });
   fs.writeFileSync(
-    path.join(PLACEHOLDER_DIR, 'bootstrap'),
+    path.join(PLACEHOLDER_DIR, "bootstrap"),
     '#!/bin/sh\necho "placeholder pmtiles-gateway - not a real build, do not deploy" >&2\nexit 1\n',
     { mode: 0o755 },
   );

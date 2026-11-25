@@ -1,51 +1,58 @@
-import { Match, Template } from 'aws-cdk-lib/assertions';
-import { buildStacks } from './helpers/build-app';
+import { Match, Template } from "aws-cdk-lib/assertions";
+import { buildStacks } from "./helpers/build-app";
 
-describe('ComputeStack', () => {
+describe("ComputeStack", () => {
   const { compute } = buildStacks();
   const template = Template.fromStack(compute);
 
-  it('runs the gateway on provided.al2023/arm64 with the documented sizing', () => {
-    template.hasResourceProperties('AWS::Lambda::Function', {
-      FunctionName: 'pmtiles-gateway',
-      Runtime: 'provided.al2023',
-      Architectures: ['arm64'],
+  it("runs the gateway on provided.al2023/arm64 with the documented sizing", () => {
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: "pmtiles-gateway",
+      Runtime: "provided.al2023",
+      Architectures: ["arm64"],
       MemorySize: 256,
       Timeout: 9,
       Environment: {
         Variables: Match.objectLike({
-          MANIFEST_KEY: 'manifest/gateway.json',
-          DIRECTORY_CACHE_MB: '64',
+          MANIFEST_KEY: "manifest/gateway.json",
+          DIRECTORY_CACHE_MB: "64",
         }),
       },
     });
   });
 
-  it('retains gateway logs for 14 days', () => {
-    template.hasResourceProperties('AWS::Logs::LogGroup', {
-      LogGroupName: '/aws/lambda/pmtiles-gateway',
+  it("retains gateway logs for 14 days", () => {
+    template.hasResourceProperties("AWS::Logs::LogGroup", {
+      LogGroupName: "/aws/lambda/pmtiles-gateway",
       RetentionInDays: 14,
     });
   });
 
-  it('creates alarms on errors, throttles and p99 duration', () => {
-    const alarms = Object.values(template.findResources('AWS::CloudWatch::Alarm')).map(
-      (alarm) => (alarm as { Properties: { MetricName: string } }).Properties.MetricName,
+  it("creates alarms on errors, throttles and p99 duration", () => {
+    const alarms = Object.values(
+      template.findResources("AWS::CloudWatch::Alarm"),
+    ).map(
+      (alarm) =>
+        (alarm as { Properties: { MetricName: string } }).Properties.MetricName,
     );
-    expect(alarms).toEqual(expect.arrayContaining(['Errors', 'Throttles', 'Duration']));
+    expect(alarms).toEqual(
+      expect.arrayContaining(["Errors", "Throttles", "Duration"]),
+    );
   });
 
-  it('attaches the AWS-managed AWSLambdaBasicExecutionRole for CloudWatch Logs (intended, not checked below)', () => {
+  it("attaches the AWS-managed AWSLambdaBasicExecutionRole for CloudWatch Logs (intended, not checked below)", () => {
     // This managed policy's own statements (not synthesized into this
     // template - only its ARN is referenced) do use a "*" resource, which is
     // standard and expected for CreateLogGroup/CreateLogStream/PutLogEvents.
     // The inline-policy-only check in the next test is deliberately scoped
     // to what this stack actually writes itself.
-    template.hasResourceProperties('AWS::IAM::Role', {
+    template.hasResourceProperties("AWS::IAM::Role", {
       ManagedPolicyArns: Match.arrayWith([
         Match.objectLike({
-          'Fn::Join': Match.arrayWith([
-            Match.arrayWith([Match.stringLikeRegexp('AWSLambdaBasicExecutionRole$')]),
+          "Fn::Join": Match.arrayWith([
+            Match.arrayWith([
+              Match.stringLikeRegexp("AWSLambdaBasicExecutionRole$"),
+            ]),
           ]),
         }),
       ]),
@@ -53,15 +60,21 @@ describe('ComputeStack', () => {
   });
 
   it('every statement in the execution role\'s own inline policy avoids a "*" resource', () => {
-    const policies = template.findResources('AWS::IAM::Policy');
+    const policies = template.findResources("AWS::IAM::Policy");
     for (const policy of Object.values(policies)) {
       const statements = (
-        policy as { Properties: { PolicyDocument: { Statement: Array<{ Resource: unknown }> } } }
+        policy as {
+          Properties: {
+            PolicyDocument: { Statement: Array<{ Resource: unknown }> };
+          };
+        }
       ).Properties.PolicyDocument.Statement;
       for (const statement of statements) {
-        const resources = Array.isArray(statement.Resource) ? statement.Resource : [statement.Resource];
+        const resources = Array.isArray(statement.Resource)
+          ? statement.Resource
+          : [statement.Resource];
         for (const resource of resources) {
-          expect(resource).not.toBe('*');
+          expect(resource).not.toBe("*");
         }
       }
     }

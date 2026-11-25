@@ -7,15 +7,15 @@ this task: it is designed to synthesize offline and be covered by
 
 ## Stacks
 
-| Stack | Region | Contents |
-|---|---|---|
-| `DnsStack` | us-west-2 | Public hosted zone (retained), CAA records, NS output |
-| `EdgeStack` | us-east-1 | ACM certificate (DNS-validated), WAFv2 web ACL (CLOUDFRONT scope) |
-| `DataStack` | us-west-2 | Site bucket (retained, versioned), log bucket (retained) |
-| `ComputeStack` | us-west-2 | `pmtiles-gateway` Lambda, its function URL, log group, alarms |
-| `CdnStack` | us-west-2 | The one CloudFront distribution, OAC grants, viewer-request Function, DNS aliases |
-| `OpsStack` | us-west-2 | Alerts SNS topic, AWS Budget, distribution-level CloudWatch alarms |
-| `OidcStack` | us-west-2 | GitHub OIDC provider + `gha-deploy` / `gha-sync` / `gha-plan` roles |
+| Stack          | Region    | Contents                                                                          |
+| -------------- | --------- | --------------------------------------------------------------------------------- |
+| `DnsStack`     | us-west-2 | Public hosted zone (retained), CAA records, NS output                             |
+| `EdgeStack`    | us-east-1 | ACM certificate (DNS-validated), WAFv2 web ACL (CLOUDFRONT scope)                 |
+| `DataStack`    | us-west-2 | Site bucket (retained, versioned), log bucket (retained)                          |
+| `ComputeStack` | us-west-2 | `pmtiles-gateway` Lambda, its function URL, log group, alarms                     |
+| `CdnStack`     | us-west-2 | The one CloudFront distribution, OAC grants, viewer-request Function, DNS aliases |
+| `OpsStack`     | us-west-2 | Alerts SNS topic, AWS Budget, distribution-level CloudWatch alarms                |
+| `OidcStack`    | us-west-2 | GitHub OIDC provider + `gha-deploy` / `gha-sync` / `gha-plan` roles               |
 
 ### Why the A/AAAA records and the gateway function URL live where they do
 
@@ -32,7 +32,7 @@ full reasoning):
   alias records are created in `CdnStack` instead (`lib/cdn-stack.ts`).
 - The gateway's function URL is still defined in `ComputeStack`, as the brief
   asks. `aws-cdk-lib@2.278.0`'s `S3BucketOrigin.withOriginAccessControl()`
-  grants bucket access by writing a resource policy into the *bucket's own*
+  grants bucket access by writing a resource policy into the _bucket's own_
   stack - which would make `DataStack` depend on `CdnStack`'s distribution
   ARN while `CdnStack` already depends on `DataStack` for the bucket. To
   avoid that specific cycle, `CdnStack` imports the site bucket via
@@ -46,15 +46,15 @@ full reasoning):
 
 ## Context (`cdk.json`, override with `-c key=value`)
 
-| Key | Default | Notes |
-|---|---|---|
-| `account` | `REPLACE_WITH_AWS_ACCOUNT_ID` (invalid) | **Required.** Synth fails with a clear error until a real 12-digit account id is passed. |
-| `domainName` | `tiles.portolan-sdi.org` | |
-| `alertEmail` | `REPLACE_WITH_ALERT_EMAIL@example.invalid` (invalid) | **Required.** Subscribed to the ops SNS topic and the AWS Budget. Synth fails with a clear error until a real address is passed. |
-| `githubRepo` | `portolan-sdi/tiles.portolan-sdi.org` | Used in the OIDC trust conditions. |
-| `monthlyBudgetUsd` | `300` | Account-wide; not filtered by cost allocation tag (those are opt-in and not retroactive, which could leave the budget silently blind to untagged spend). |
-| `gatewayAssetPath` | `../engines/pmtiles-gateway/target/lambda/lambda/bootstrap.zip` | Rust Lambda zip, owned by a different task. If missing, `ComputeStack` uses a placeholder package (prints a warning) so synth and tests work without a Rust build. |
-| `gatewayReservedConcurrency` | unset | Optional circuit breaker; omitted unless passed. |
+| Key                          | Default                                                         | Notes                                                                                                                                                              |
+| ---------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `account`                    | `REPLACE_WITH_AWS_ACCOUNT_ID` (invalid)                         | **Required.** Synth fails with a clear error until a real 12-digit account id is passed.                                                                           |
+| `domainName`                 | `tiles.portolan-sdi.org`                                        |                                                                                                                                                                    |
+| `alertEmail`                 | `REPLACE_WITH_ALERT_EMAIL@example.invalid` (invalid)            | **Required.** Subscribed to the ops SNS topic and the AWS Budget. Synth fails with a clear error until a real address is passed.                                   |
+| `githubRepo`                 | `portolan-sdi/tiles.portolan-sdi.org`                           | Used in the OIDC trust conditions.                                                                                                                                 |
+| `monthlyBudgetUsd`           | `300`                                                           | Account-wide; not filtered by cost allocation tag (those are opt-in and not retroactive, which could leave the budget silently blind to untagged spend).           |
+| `gatewayAssetPath`           | `../engines/pmtiles-gateway/target/lambda/lambda/bootstrap.zip` | Rust Lambda zip, owned by a different task. If missing, `ComputeStack` uses a placeholder package (prints a warning) so synth and tests work without a Rust build. |
+| `gatewayReservedConcurrency` | unset                                                           | Optional circuit breaker; omitted unless passed.                                                                                                                   |
 
 Every resource is tagged `project=portolan-tiles` (applied once, at the `App` level, in `lib/build-app.ts`).
 

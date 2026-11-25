@@ -1,13 +1,13 @@
-import { Tags, type App } from 'aws-cdk-lib';
-import { CdnStack } from './cdn-stack';
-import type { AppConfig } from './config';
-import { COMPUTE_REGION, EDGE_REGION } from './config';
-import { ComputeStack } from './compute-stack';
-import { DataStack } from './data-stack';
-import { DnsStack } from './dns-stack';
-import { EdgeStack } from './edge-stack';
-import { OidcStack } from './oidc-stack';
-import { OpsStack } from './ops-stack';
+import { Tags, type App } from "aws-cdk-lib";
+import { CdnStack } from "./cdn-stack";
+import type { AppConfig } from "./config";
+import { COMPUTE_REGION, EDGE_REGION } from "./config";
+import { ComputeStack } from "./compute-stack";
+import { DataStack } from "./data-stack";
+import { DnsStack } from "./dns-stack";
+import { EdgeStack } from "./edge-stack";
+import { OidcStack } from "./oidc-stack";
+import { OpsStack } from "./ops-stack";
 
 /**
  * Builds and wires every stack onto `app`. This is the single source of
@@ -21,24 +21,24 @@ export function buildApp(app: App, config: AppConfig) {
   const computeEnv = { account: config.account, region: COMPUTE_REGION };
   const edgeEnv = { account: config.account, region: EDGE_REGION };
 
-  const dns = new DnsStack(app, 'DnsStack', { config, env: computeEnv });
+  const dns = new DnsStack(app, "DnsStack", { config, env: computeEnv });
 
-  const edge = new EdgeStack(app, 'EdgeStack', {
+  const edge = new EdgeStack(app, "EdgeStack", {
     config,
     env: edgeEnv,
     hostedZone: dns.hostedZone,
     crossRegionReferences: true,
   });
 
-  const data = new DataStack(app, 'DataStack', { config, env: computeEnv });
+  const data = new DataStack(app, "DataStack", { config, env: computeEnv });
 
-  const compute = new ComputeStack(app, 'ComputeStack', {
+  const compute = new ComputeStack(app, "ComputeStack", {
     config,
     env: computeEnv,
     manifestBucket: data.siteBucket,
   });
 
-  const cdn = new CdnStack(app, 'CdnStack', {
+  const cdn = new CdnStack(app, "CdnStack", {
     config,
     env: computeEnv,
     crossRegionReferences: true,
@@ -50,20 +50,20 @@ export function buildApp(app: App, config: AppConfig) {
     gatewayFunctionUrl: compute.gatewayFunctionUrl,
   });
 
-  const ops = new OpsStack(app, 'OpsStack', {
+  const ops = new OpsStack(app, "OpsStack", {
     config,
     env: computeEnv,
     distribution: cdn.distribution,
   });
 
-  const oidc = new OidcStack(app, 'OidcStack', {
+  const oidc = new OidcStack(app, "OidcStack", {
     config,
     env: computeEnv,
     siteBucket: data.siteBucket,
     distribution: cdn.distribution,
   });
 
-  Tags.of(app).add('project', 'portolan-tiles');
+  Tags.of(app).add("project", "portolan-tiles");
 
   return { dns, edge, data, compute, cdn, ops, oidc };
 }

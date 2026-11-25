@@ -12,6 +12,9 @@ export const EDGE_REGION = 'us-east-1';
 /** Obviously-wrong placeholder so an un-set account fails loudly instead of deploying. */
 const PLACEHOLDER_ACCOUNT = 'REPLACE_WITH_AWS_ACCOUNT_ID';
 
+/** Obviously-wrong placeholder so an un-set alert email fails loudly instead of deploying. */
+const PLACEHOLDER_ALERT_EMAIL = 'REPLACE_WITH_ALERT_EMAIL@example.invalid';
+
 export interface AppConfig {
   /** AWS account ID every stack deploys into. Must be passed with -c account=... until phase 0 creates the real account. */
   readonly account: string;
@@ -57,7 +60,15 @@ export function loadConfig(app: App): AppConfig {
     throw new Error('Missing CDK context "domainName" (see cdk.json).');
   }
 
-  const alertEmail = app.node.tryGetContext('alertEmail') ?? 'REPLACE_WITH_ALERT_EMAIL@example.invalid';
+  const alertEmail = app.node.tryGetContext('alertEmail');
+  if (!alertEmail || alertEmail === PLACEHOLDER_ALERT_EMAIL) {
+    throw new Error(
+      'Missing CDK context "alertEmail": pass -c alertEmail=<address> (see infra/README.md). ' +
+        'OpsStack subscribes this address to budget and distribution alarms, so refusing to ' +
+        'synthesize with the placeholder silently in place.',
+    );
+  }
+
   const githubRepo = app.node.tryGetContext('githubRepo') ?? 'portolan-sdi/tiles.portolan-sdi.org';
 
   const monthlyBudgetUsdRaw = app.node.tryGetContext('monthlyBudgetUsd');

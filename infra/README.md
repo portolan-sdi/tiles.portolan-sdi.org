@@ -50,13 +50,21 @@ full reasoning):
 |---|---|---|
 | `account` | `REPLACE_WITH_AWS_ACCOUNT_ID` (invalid) | **Required.** Synth fails with a clear error until a real 12-digit account id is passed. |
 | `domainName` | `tiles.portolan-sdi.org` | |
-| `alertEmail` | `REPLACE_WITH_ALERT_EMAIL@example.invalid` | Subscribed to the ops SNS topic and the AWS Budget. Not yet known; update before deploying `OpsStack`. |
+| `alertEmail` | `REPLACE_WITH_ALERT_EMAIL@example.invalid` (invalid) | **Required.** Subscribed to the ops SNS topic and the AWS Budget. Synth fails with a clear error until a real address is passed. |
 | `githubRepo` | `portolan-sdi/tiles.portolan-sdi.org` | Used in the OIDC trust conditions. |
-| `monthlyBudgetUsd` | `300` | |
+| `monthlyBudgetUsd` | `300` | Account-wide; not filtered by cost allocation tag (those are opt-in and not retroactive, which could leave the budget silently blind to untagged spend). |
 | `gatewayAssetPath` | `../engines/pmtiles-gateway/target/lambda/lambda/bootstrap.zip` | Rust Lambda zip, owned by a different task. If missing, `ComputeStack` uses a placeholder package (prints a warning) so synth and tests work without a Rust build. |
 | `gatewayReservedConcurrency` | unset | Optional circuit breaker; omitted unless passed. |
 
-Every resource is tagged `project=portolan-tiles` (applied once, at the `App` level, in `bin/app.ts`).
+Every resource is tagged `project=portolan-tiles` (applied once, at the `App` level, in `lib/build-app.ts`).
+
+## Site bucket contents the sync job must provide
+
+Besides the generated documents listed in `docs/contracts.md` §8-9,
+`CdnStack` expects one more object the sync job (a different task) must
+publish: `errors/404.json`, a short JSON body for CloudFront to serve
+whenever the gateway or the site bucket itself has no object at a path that
+otherwise passed the edge allowlist (see "403 to 404" below).
 
 ## Commands
 
@@ -64,11 +72,13 @@ Every resource is tagged `project=portolan-tiles` (applied once, at the `App` le
 pnpm install
 pnpm test                               # jest + aws-cdk-lib/assertions, no AWS calls, no network
 pnpm exec tsc --noEmit                  # type-check
-pnpm exec cdk synth -c account=111111111111   # dry-run synth with a dummy account; succeeds offline
+pnpm lint                               # tsc --noEmit && prettier --check .
+pnpm exec cdk synth -c account=111111111111 -c alertEmail=alerts@example.org   # dry-run synth; succeeds offline
 ```
 
-`cdk synth` with no `-c account=...` and no real value in `cdk.json` fails
-immediately with an explanatory error, by design.
+`cdk synth` with no `-c account=...` or no `-c alertEmail=...`, and no real
+value for either in `cdk.json`, fails immediately with an explanatory
+error, by design.
 
 ## Bootstrap and deploy (not run by this task)
 

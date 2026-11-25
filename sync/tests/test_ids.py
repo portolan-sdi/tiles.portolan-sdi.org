@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import itertools
 
+import pytest
+
 from portolan_tiles_sync.ids import (
     archive_stem,
     assign_tileset_ids,
@@ -248,6 +250,32 @@ def test_sticky_id_is_kept_even_when_archive_count_changed():
     assigned, warnings = assign_tileset_ids([old, new], previous=previous)
     assert assigned[natural_key(old)] == "cat/col"
     assert assigned[natural_key(new)] == "cat/col/new"
+    assert warnings == []
+
+
+def test_previous_manifest_with_duplicate_ids_raises_value_error():
+    # A corrupt (e.g. hand-edited) previous manifest where two distinct
+    # natural keys were given the same tileset ID must not be silently
+    # guessed at; it must fail loudly, whether or not either key is among
+    # this run's candidates.
+    key_a = ("cat", "col-a", "https://host/a.pmtiles")
+    key_b = ("cat", "col-b", "https://host/b.pmtiles")
+    previous = {key_a: "cat/dup", key_b: "cat/dup"}
+    with pytest.raises(ValueError) as exc_info:
+        assign_tileset_ids([], previous=previous)
+    message = str(exc_info.value)
+    assert "cat/dup" in message
+    assert repr(key_a) in message
+    assert repr(key_b) in message
+
+
+def test_previous_manifest_without_duplicates_still_works():
+    key_a = ("cat", "col-a", "https://host/a.pmtiles")
+    key_b = ("cat", "col-b", "https://host/b.pmtiles")
+    previous = {key_a: "cat/col-a", key_b: "cat/col-b"}
+    a = make_candidate(catalog="cat", collection_id="col-a", href="https://host/a.pmtiles")
+    assigned, warnings = assign_tileset_ids([a], previous=previous)
+    assert assigned[natural_key(a)] == "cat/col-a"
     assert warnings == []
 
 

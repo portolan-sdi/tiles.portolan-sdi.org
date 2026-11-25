@@ -127,10 +127,25 @@ def assign_tileset_ids(
       assigned ID differs from the desired ID is recorded as a warning naming
       the natural key, the desired ID and the assigned ID.
 
+    Raises ``ValueError`` if ``previous`` itself maps two distinct natural
+    keys to the same tileset ID: that is a corrupt input, and guessing which
+    natural key keeps it would be worse than stopping.
+
     Returns ``(assigned, warnings)`` where ``assigned`` maps each candidate's
     natural key to its final tileset ID.
     """
     previous = previous or {}
+
+    previous_keys_by_id: dict[str, list[NaturalKey]] = defaultdict(list)
+    for key, tileset_id in previous.items():
+        previous_keys_by_id[tileset_id].append(key)
+    for tileset_id in sorted(previous_keys_by_id):
+        duplicate_keys = previous_keys_by_id[tileset_id]
+        if len(duplicate_keys) > 1:
+            raise ValueError(
+                f"previous manifest has duplicate tileset ID {tileset_id!r} "
+                f"for natural keys {sorted(duplicate_keys)!r}"
+            )
 
     by_collection: dict[tuple[str, str], list[TilesetCandidate]] = defaultdict(list)
     for candidate in candidates:

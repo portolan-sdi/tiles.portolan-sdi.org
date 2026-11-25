@@ -48,6 +48,9 @@ jobs:
       - name: bootstrap-account.sh tests
         run: bash scripts/tests/test-bootstrap-account.sh
 
+      - name: cdk.sh wrapper tests
+        run: bash scripts/tests/test-cdk-wrapper.sh
+
   edge:
     name: edge (CloudFront Function tests)
     runs-on: ubuntu-latest

@@ -1,0 +1,83 @@
+# pmtiles-gateway
+
+Serves z/x/y tiles out of remote PMTiles archives. Routes, the manifest shape,
+and HTTP behaviour are defined in `docs/contracts.md` §2–4 at the repository
+root; that document is binding — this crate implements it.
+
+All behaviour lives in the library's `handle(req, state) -> Response` (plain
+`http` types), called from two binaries:
+
+- `src/bin/local.rs` — a small development server.
+- `src/bin/lambda.rs` — a Lambda Function URL handler (`lambda_http`).
+
+## Running locally
+
+Point `MANIFEST_PATH` at a `gateway.json` manifest file (contracts §3) on
+disk:
+
+```sh
+MANIFEST_PATH=./gateway.json PORT=8080 cargo run --bin local
+```
+
+Then request a tile, e.g.:
+
+```sh
+curl -i http://localhost:8080/vector/some-tileset-id/5/9/12.mvt
+```
+
+Other environment variables (all optional):
+
+- `DIRECTORY_CACHE_MB` — directory cache budget in MB (default 64).
+- `PORT` — local server port (default 8080).
+
+## Building for Lambda
+
+```sh
+cargo lambda build --release --arm64 --bin lambda
+```
+
+This is **not run in this environment** (`cargo-lambda` is not installed
+here); `cargo build` / `cargo test` / `cargo clippy` for the native host
+target are what this crate's development loop relies on instead. The
+`lambda` binary uses `rustls` throughout (via `reqwest` and `pmtiles`'
+`http-async` backend) and the AWS SDK's default rustls-backed HTTP client, so
+it needs no system OpenSSL — a requirement for the `aarch64-unknown-linux-gnu`
+Lambda target.
+
+In Lambda, configure:
+
+- `MANIFEST_BUCKET` + `MANIFEST_KEY` — where `gateway.json` lives in the site
+  bucket (contracts §3).
+- `AWS_REGION` — region for the S3 `GetObject` (and is already set by the
+  Lambda runtime).
+- `DIRECTORY_CACHE_MB` — optional, default 64.
+
+Credentials come from the Lambda execution role via the default AWS
+credential chain (the official `aws-sdk-s3` client); no static keys are ever
+configured.
+
+## Tests
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+Tests build small PMTiles fixtures in-process and serve them from a
+localhost range-capable HTTP server (`tests/common/`); nothing in the default
+test run touches the network beyond `127.0.0.1`.
+
+## Origin of the ported code
+
+The tile-route-parsing ideas (parsing coordinates from the right, rejecting
+non-canonical numeric spellings), `tile_etag`, `if_none_match_matches`, and
+the archive-error-to-status mapping are ported, with adaptation to this
+service's own routes and manifest, from the wasm-free half of `src/tiles.rs`
+in [`source-cooperative/data.source.coop` pull request
+#228](https://github.com/source-cooperative/data.source.coop/pull/228) (by
+this project's owner; that repository is Apache-2.0 licensed). Everything
+Workers-, `multistore`-, or Source-API-specific — the edge cache, the
+`PmTilesMiddleware`, TileJSON generation, the public-product gate — was left
+behind; this gateway doesn't need it. See the module docs on `src/route.rs`
+and `src/respond.rs` for exactly what carried over.

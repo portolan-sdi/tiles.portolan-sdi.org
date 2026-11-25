@@ -1,0 +1,210 @@
+//! Shared test support: PMTiles fixtures built in-process, a localhost
+//! range-capable HTTP server to serve them from, and small manifest/state
+//! helpers. Nothing here touches the network beyond localhost.
+
+use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use pmtiles::{PmTilesWriter, TileCoord, TileType};
+
+/// Deterministic, easy-to-recognize content for a tile at `(z, x, y)`. Chosen
+/// so it never happens to start with `0x1f` (the gzip magic byte) — a
+/// decompressed MVT tile read back as these exact bytes is proof the gateway
+/// actually decompressed it rather than relaying the stored gzip bytes.
+pub fn tile_bytes(z: u8, x: u32, y: u32) -> Vec<u8> {
+    format!("tile-{z}-{x}-{y}").into_bytes()
+}
+
+/// A small gzip-compressed MVT archive, zooms 0-3, with a handful of tiles
+/// and at least one missing coordinate within that range (z3/3/3).
+pub fn build_mvt_archive() -> Vec<u8> {
+    let mut buffer = Cursor::new(Vec::new());
+    let mut writer = PmTilesWriter::new(TileType::Mvt)
+        .min_zoom(0)
+        .max_zoom(3)
+        .create(&mut buffer)
+        .expect("writer should create");
+    for (z, x, y) in [
+        (0u8, 0u32, 0u32),
+        (1, 0, 0),
+        (1, 1, 1),
+        (2, 1, 1),
+        (3, 2, 2),
+        // (3, 3, 3) deliberately absent.
+    ] {
+        writer
+            .add_tile(TileCoord::new(z, x, y).unwrap(), &tile_bytes(z, x, y))
+            .expect("add_tile should succeed");
+    }
+    writer.finalize().expect("finalize should succeed");
+    buffer.into_inner()
+}
+
+/// A small raster (PNG-typed) archive, zoom 0-1, one tile.
+pub fn build_png_archive() -> Vec<u8> {
+    let mut buffer = Cursor::new(Vec::new());
+    let mut writer = PmTilesWriter::new(TileType::Png)
+        .min_zoom(0)
+        .max_zoom(1)
+        .create(&mut buffer)
+        .expect("writer should create");
+    writer
+        .add_tile(TileCoord::new(0, 0, 0).unwrap(), &tile_bytes(0, 0, 0))
+        .expect("add_tile should succeed");
+    writer.finalize().expect("finalize should succeed");
+    buffer.into_inner()
+}
+
+struct ServerState {
+    bytes: Vec<u8>,
+    /// `etag` to answer with for the `nth` request it serves, by index
+    /// (0-based); the last entry answers every request past the end of the
+    /// list. A single-element list means a constant ETag.
+    etags: Vec<Option<String>>,
+}
+
+/// A localhost HTTP server that answers range (`bytes=start-end`) `GET`
+/// requests over an in-memory archive, the way pmtiles' `HttpBackend`
+/// expects: it only ever sends bounded ranges, and only ever accepts a `206`.
+pub struct TestArchiveServer {
+    addr: std::net::SocketAddr,
+    state: Arc<Mutex<ServerState>>,
+    _thread: std::thread::JoinHandle<()>,
+}
+
+impl TestArchiveServer {
+    /// Serve `bytes` with a constant ETag (or none).
+    pub fn start(bytes: Vec<u8>) -> Self {
+        Self::start_with_etags(bytes, vec![None])
+    }
+
+    /// Serve `bytes`, answering the `i`-th request served (0-based) with
+    /// `etags[min(i, etags.len() - 1)]`. Used to simulate the archive
+    /// changing mid-request (contracts §4: "archive changed underneath a
+    /// cached directory").
+    pub fn start_with_etags(bytes: Vec<u8>, etags: Vec<Option<String>>) -> Self {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind test server");
+        let addr = server.server_addr().to_ip().expect("ip address");
+        let state = Arc::new(Mutex::new(ServerState { bytes, etags }));
+        let requests_served = Arc::new(AtomicU64::new(0));
+
+        let thread_state = state.clone();
+        let thread = std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                serve_one(request, &thread_state, &requests_served);
+            }
+        });
+
+        Self {
+            addr,
+            state,
+            _thread: thread,
+        }
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}/archive.pmtiles", self.addr)
+    }
+
+    pub fn replace_bytes(&self, bytes: Vec<u8>) {
+        self.state.lock().unwrap().bytes = bytes;
+    }
+}
+
+fn serve_one(request: tiny_http::Request, state: &Arc<Mutex<ServerState>>, count: &Arc<AtomicU64>) {
+    let range_header = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("range"))
+        .map(|h| h.value.as_str().to_string());
+
+    let index = count.fetch_add(1, Ordering::SeqCst) as usize;
+    let guard = state.lock().unwrap();
+    let bytes = &guard.bytes;
+    let etag = guard
+        .etags
+        .get(index)
+        .or_else(|| guard.etags.last())
+        .cloned()
+        .flatten();
+
+    let Some(range) = range_header.and_then(|h| parse_range(&h, bytes.len())) else {
+        let _ = request.respond(tiny_http::Response::empty(400));
+        return;
+    };
+    let (start, end) = range;
+    let slice = bytes[start..=end].to_vec();
+    let total = bytes.len();
+    drop(guard);
+
+    let mut resp = tiny_http::Response::from_data(slice).with_status_code(206);
+    resp.add_header(
+        format!("Content-Range: bytes {start}-{end}/{total}")
+            .parse::<tiny_http::Header>()
+            .unwrap(),
+    );
+    if let Some(etag) = etag {
+        resp.add_header(
+            format!("ETag: {etag}")
+                .parse::<tiny_http::Header>()
+                .unwrap(),
+        );
+    }
+    let _ = request.respond(resp);
+}
+
+/// Parse a `bytes=start-end` range header, clamped to `len`.
+fn parse_range(header: &str, len: usize) -> Option<(usize, usize)> {
+    let rest = header.strip_prefix("bytes=")?;
+    let (start_s, end_s) = rest.split_once('-')?;
+    let start: usize = start_s.parse().ok()?;
+    let end: usize = if end_s.is_empty() {
+        len.saturating_sub(1)
+    } else {
+        end_s.parse().ok()?
+    };
+    if start >= len {
+        return None;
+    }
+    Some((start, end.min(len.saturating_sub(1))))
+}
+
+/// An address nothing is listening on, for simulating an unreachable origin.
+/// Binds an ephemeral port and immediately drops the listener, so a
+/// connection attempt is refused rather than hanging.
+pub fn unreachable_addr() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    drop(listener);
+    format!("http://{addr}/archive.pmtiles")
+}
+
+/// Write `json` to a fresh temp file and return its path. The containing
+/// directory is never cleaned up; tests run in a fresh process-wide temp
+/// subdirectory per call, which is acceptable for a short-lived test binary.
+pub fn write_manifest(json: &serde_json::Value) -> std::path::PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "pmtiles-gateway-it-{}-{n}.json",
+        std::process::id()
+    ));
+    std::fs::write(&path, serde_json::to_vec(json).unwrap()).expect("write manifest");
+    path
+}
+
+/// A `State` backed by a manifest file, with its manifest already loaded.
+pub async fn state_from_manifest(
+    json: &serde_json::Value,
+) -> (pmtiles_gateway::State, std::path::PathBuf) {
+    let path = write_manifest(json);
+    let state = pmtiles_gateway::State::new(
+        pmtiles_gateway::manifest::ManifestSource::File(path.clone()),
+        1,
+        pmtiles_gateway::build_http_client(),
+    );
+    state.manifest.refresh().await;
+    (state, path)
+}

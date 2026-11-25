@@ -1,0 +1,67 @@
+[package]
+name = "pmtiles-gateway"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "lambda"
+path = "src/bin/lambda.rs"
+
+[[bin]]
+name = "local"
+path = "src/bin/local.rs"
+
+[dependencies]
+http = "1"
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# HTTP client shared by the PMTiles reader and the manifest's S3/file conditional
+# fetch. `rustls` (not `native-tls`), so the Lambda binary never needs OpenSSL.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+
+# PMTiles v3 reader. `http-async` + `reqwest-rustls` give the archive-reading
+# backend over plain HTTPS range requests (the manifest's `u` is always an
+# HTTPS URL); `moka` gives a directory cache that can be bounded by bytes
+# (`SharedMokaCache::with_max_bytes`), which is what `DIRECTORY_CACHE_MB` needs;
+# `brotli` and `zstd` are the other two archive tile compressions this gateway
+# must decompress (contracts/brief: "gzip, brotli, zstd ... handled; unknown
+# compression -> 502"). `tilejson` is left out: this service does not serve
+# TileJSON.
+pmtiles = { version = "0.28", default-features = false, features = [
+  "http-async",
+  "reqwest-rustls",
+  "moka",
+  "brotli",
+  "zstd",
+] }
+
+# Manifest storage in production (`MANIFEST_BUCKET` + `MANIFEST_KEY`). Used only
+# for one small `GetObject`, so this is the heaviest dependency here purely for
+# that; it is the officially maintained client and correctly picks up the
+# Lambda execution role's credentials (env vars injected by the Lambda runtime)
+# through the standard default credential chain, which is what matters most for
+# a service that must work unattended behind CloudFront.
+aws-sdk-s3 = "1"
+aws-config = "1"
+
+# `lambda_http` binary target: Lambda Function URL payloads (API Gateway HTTP
+# API v2 format), decoded into plain `http` types.
+lambda_http = "1"
+http-body-util = "0.1"
+
+# `src/bin/local.rs`'s development server. Synchronous and tiny, so the local
+# binary does not need its own async HTTP server stack on top of the one
+# already pulled in for talking to archives.
+tiny_http = "0.12"
+
+[dev-dependencies]
+# Builds the small PMTiles fixtures tests serve from a localhost range server.
+pmtiles = { version = "0.28", default-features = false, features = ["write"] }

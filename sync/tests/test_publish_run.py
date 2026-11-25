@@ -124,6 +124,21 @@ def test_delete_many_removes_objects(s3):
     assert remaining == {"keep.json"}
 
 
+def test_delete_many_raises_publish_error_when_delete_objects_reports_errors(s3):
+    s3.put_object(Bucket=BUCKET, Key="bad.json", Body=b"{}")
+    real_delete_objects = s3.delete_objects
+
+    def failing_delete_objects(**kwargs):
+        return {"Errors": [{"Key": "bad.json", "Code": "AccessDenied", "Message": "nope"}]}
+
+    s3.delete_objects = failing_delete_objects
+    with pytest.raises(publish.PublishError, match="AccessDenied"):
+        publish.delete_many(s3, BUCKET, ["bad.json"])
+    s3.delete_objects = real_delete_objects
+    # The object is untouched -- delete_objects never actually ran the delete.
+    assert "bad.json" in publish.list_all_keys(s3, BUCKET)
+
+
 def test_read_invalidation_counter_missing_returns_none(s3):
     assert publish.read_invalidation_counter(s3, BUCKET) is None
 
@@ -266,6 +281,48 @@ def test_run_publish_delete_removes_stale_objects_within_guard(s3, tmp_path):
     assert result.deleted == ["stale.json"]
     remaining = publish.list_all_keys(s3, BUCKET)
     assert "stale.json" not in remaining
+
+
+def test_run_publish_delete_failure_stops_before_manifest_objects(s3, tmp_path):
+    old_files = {
+        "kept.json": "{}",
+        "manifest/full.json": "v1",
+        "manifest/gateway.json": "v1",
+    }
+    for i in range(18):
+        old_files[f"other-{i}.json"] = "{}"
+    old_hashes = {
+        key: publish.sha256_of_bytes(content.encode()) for key, content in old_files.items()
+    }
+    previous_objects = {**old_hashes, "stale.json": "deadbeef"}
+    _put_published_index(s3, previous_objects)
+    for key, content in old_files.items():
+        s3.put_object(Bucket=BUCKET, Key=key, Body=content.encode())
+    s3.put_object(Bucket=BUCKET, Key="stale.json", Body=b"{}")
+
+    # The local tree changes full.json/gateway.json -- without the failure,
+    # this run would upload new versions of both.
+    new_files = {**old_files, "manifest/full.json": "v2", "manifest/gateway.json": "v2"}
+    _write_site_tree(tmp_path, new_files)
+
+    def failing_delete_objects(**kwargs):
+        return {"Errors": [{"Key": "stale.json", "Code": "AccessDenied", "Message": "nope"}]}
+
+    s3.delete_objects = failing_delete_objects
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=True, force=False, now=NOW
+    )
+
+    assert code == 1
+    assert result.errors
+    # Neither manifest object was rewritten, and the stale key -- whose
+    # delete failed -- is still both in the bucket and in the old index.
+    assert s3.get_object(Bucket=BUCKET, Key="manifest/full.json")["Body"].read() == b"v1"
+    assert s3.get_object(Bucket=BUCKET, Key="manifest/gateway.json")["Body"].read() == b"v1"
+    assert "stale.json" in publish.list_all_keys(s3, BUCKET)
+    published = publish.load_published_index(s3, BUCKET)
+    assert published == previous_objects
 
 
 def test_run_publish_fallback_uploads_everything_when_index_missing(s3, tmp_path):

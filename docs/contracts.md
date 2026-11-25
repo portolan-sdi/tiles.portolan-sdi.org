@@ -56,6 +56,16 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
   to the last segment if it would).
 - The same archive URL reachable from several collections yields one tileset
   entry per collection (each with its own ID) that share `read_url` and `version`.
+- **An ID follows its collection's archive when the file moves or is renamed.**
+  After exact natural-key matches, a key with no previous ID takes over the ID
+  of a previous record of the same `(catalog, original collection id)` that no
+  current key matched, in this order: (a) *moved* — the previous record's
+  archive file name (last URL path segment) equals this one's, and exactly one
+  such unmatched record and one such unmatched key exist; (b) *replaced* — the
+  collection has exactly one archive in this run and exactly one unmatched
+  previous record. The record's `href` is updated, its natural key becomes the
+  new one, and a warning names the old and new URLs. The same two rules apply
+  to entries in `retired_ids`. Anything else is a fresh key.
 
 - **Suffixes and reserved IDs.** A collision suffix (`-2`, `-3`, …) is added
   to the last segment and the result is passed through the segment rule again,
@@ -66,7 +76,8 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
   is given back if the same natural key reappears. A style's collection path
   is resolved with the same ordering as tileset IDs (desired path, the
   collection's first archive URL, catalog, collection id) and is sticky
-  through the style record's `collection_id`.
+  through the style record's `collection_id`; a collection with no archive
+  sorts after every collection that has one.
 
 ## 2. URL routes (phase 0–1)
 
@@ -274,8 +285,26 @@ every style, document and page has been written. A run that stops early
 therefore leaves no manifest and cannot be published.
 
 Catalog IDs, tileset IDs and style keys read from a previous manifest are
-re-checked against §1 before they are carried forward; an entry that fails is
-dropped with a warning.
+re-checked against §1 before they are carried forward, and every record's
+shape is checked (an object with the members and types this section shows);
+an entry that fails either check is dropped with a warning. A previous
+manifest that cannot be parsed, or is not an object, is an error: the run
+stops before writing anything (it is never treated as "no previous manifest",
+which would discard every sticky and reserved ID).
+
+`retired_ids` only grows; it is the one section with no bound.
+
+Files the run could not write (an item skipped under §8's "no single item may
+abort the run") are listed by site-bucket key in `"skipped": []` (at most
+1,000, with the true total in `"skipped_count"`), and their warnings are part
+of `warnings`. `publish` never deletes a key listed in `skipped`. If more than
+50 keys, or more than 1% of the keys the run set out to write, were skipped,
+the run fails without writing the manifests.
+
+`build` exit codes: 0 complete; 2 circuit breaker tripped; 3 previous manifest
+unusable; 4 `lookup.json` or `index.json` over its hard limit; 5 too many
+items skipped; 6 output directory not empty. Command-line usage errors are
+argparse's own.
 
 Record budgets, measured as the bytes written (`json.dumps(…, ensure_ascii=True)`):
 a tileset record or basemap entry ≤ 400,000 B, a style record ≤ 64,000 B, a

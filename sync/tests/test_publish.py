@@ -304,3 +304,19 @@ def test_plan_invalidation_exactly_at_cap_is_allowed():
     )
     assert allowed is True
     assert new_total == 800
+
+
+def test_never_delete_keeps_the_documents_a_client_cannot_do_without():
+    # review fix round 5, ruling 6: lookup.json and index.json are how a
+    # client finds anything, and documents.py can now decline to rewrite a
+    # document for its size -- so --delete must never be what removes one
+    # of these from the bucket.
+    published = [
+        "lookup.json",
+        "index.json",
+        "errors/404.json",
+        "robots.txt",
+        "vector/cat/col/tilejson.json",
+    ]
+    deletions = publish.plan_deletions(local_keys=[], previous_keys=published)
+    assert deletions == ["vector/cat/col/tilejson.json"]

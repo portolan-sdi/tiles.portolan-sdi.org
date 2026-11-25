@@ -1,0 +1,597 @@
+"""Generated public JSON documents (contracts.md §8, task-6 brief part B):
+TileJSON per tileset, ``lookup.json``, ``index.json``, each catalog's
+``catalogs/{catalog}/index.json``, and ``errors/404.json``.
+
+Every builder here is pure (no I/O); ``write_documents`` is the thin
+orchestrator ``cli.py`` calls, which writes everything through
+``siteio.write_json`` -- the one confining writer (contracts.md §8). The
+``generated`` timestamp is taken from the manifest's own ``full["generated"]``
+rather than computed again here, and appears only in ``lookup.json`` and
+``index.json`` -- never in a per-tileset TileJSON document or a catalog
+index -- so an unchanged tileset or catalog never re-uploads on an
+otherwise quiet night.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import sanitize, siteio
+from .ids import collection_path
+from .pmtiles import tile_extension
+from .styles import PUBLIC_BASE
+
+#: contracts.md task-6 decisions: only these tileset statuses appear in
+#: index.json, catalog indexes and pages. lookup.json and TileJSON are
+#: written for every tileset present in gateway.json instead (see
+#: ``write_documents``), regardless of status.
+ELIGIBLE_TILESET_STATUSES = frozenset({"ok", "degraded"})
+
+#: A style's ``result`` that means it has a published document to link to.
+_PUBLISHED_STYLE_RESULTS = frozenset({"ok", "ok_with_notes"})
+
+#: Review fix round 4, item 1c: how many ``layers``/``default_layers`` ids
+#: one tileset entry of a catalog index carries. A page shows at most 100
+#: anyway (``pages.MAX_LAYERS_SHOWN_ON_PAGE``) and uses the accompanying
+#: ``layer_count``/``default_layer_count`` integers for its "+N more" text,
+#: so carrying more here only grew the document -- 62 hostile tilesets'
+#: worth of 1,000 ids each made ``catalogs/{catalog}/index.json`` 26.2MB.
+MAX_LAYERS_IN_INDEX_ENTRY = 100
+
+#: And at most this many bytes of serialized output per list (review fix
+#: round 5, ruling 2): 100 ids is 100 ids whatever alphabet they are in, and
+#: 100 non-BMP ids of 200 characters each measured 204,850 bytes in one
+#: entry. Whichever bound comes first stops the list; the counts stay true.
+MAX_LAYERS_BYTES_IN_INDEX_ENTRY = 16_384
+
+#: URL templates a client can fill in itself (contracts.md §8 ``index.json``).
+ENDPOINTS = {
+    "tilejson": f"{PUBLIC_BASE}/vector/{{tileset_id}}/tilejson.json",
+    "tiles": f"{PUBLIC_BASE}/vector/{{tileset_id}}/{{z}}/{{x}}/{{y}}.{{ext}}",
+    "style": f"{PUBLIC_BASE}/styles/{{catalog}}/{{collection_path}}/{{style_id}}.json",
+    "catalog_index": f"{PUBLIC_BASE}/catalogs/{{catalog}}/index.json",
+    "catalog_page": f"{PUBLIC_BASE}/catalogs/{{catalog}}/",
+    "basemap_tilejson": f"{PUBLIC_BASE}/basemaps/{{set}}.json",
+    "basemap_style": f"{PUBLIC_BASE}/basemaps/styles/{{name}}.json",
+}
+
+
+def _tile_extension(record: Mapping[str, Any]) -> str:
+    """The route extension for one tileset record. Raises ``ValueError``
+    for a tile type outside ``pmtiles.TILE_EXTENSIONS`` (review fix round
+    1, item 5): every record here came from this run's own validated
+    manifest, so an unknown tile type is a bug, never silently ``mvt``."""
+    return tile_extension(record["header"]["tile_type"])
+
+
+def tiles_url(tileset_id: str, record: Mapping[str, Any]) -> str:
+    """The XYZ tile URL template for one tileset (contracts.md §2/§8)."""
+    ext = _tile_extension(record)
+    return f"{PUBLIC_BASE}/vector/{tileset_id}/{{z}}/{{x}}/{{y}}.{ext}"
+
+
+def tilejson_url(tileset_id: str) -> str:
+    return f"{PUBLIC_BASE}/vector/{tileset_id}/tilejson.json"
+
+
+def style_url(catalog: str, collection_id: str, style_id: str) -> str:
+    return f"{PUBLIC_BASE}/styles/{catalog}/{collection_path(collection_id)}/{style_id}.json"
+
+
+# ---------------------------------------------------------------------------
+# TileJSON (contracts.md §8)
+# ---------------------------------------------------------------------------
+
+
+def build_tilejson(tileset_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    """TileJSON 3.0.0 for one tileset. No ``generated`` field: this document
+    changes only when the tileset itself changes (task-6 decisions).
+
+    A raster tileset's document omits ``vector_layers`` entirely (review
+    fix round 1, item 5), rather than carrying an always-empty list."""
+    header = record["header"]
+    doc = {
+        "tilejson": "3.0.0",
+        "name": record.get("title") or tileset_id,
+        "description": record.get("description") or "",
+        "attribution": sanitize.plain_attribution(record.get("attribution")),
+        "scheme": "xyz",
+        "tiles": [tiles_url(tileset_id, record)],
+        "minzoom": header["minzoom"],
+        "maxzoom": header["maxzoom"],
+        "bounds": list(header["bounds"]),
+        "center": list(header["center"]),
+        "portolan:source": record["href"],
+        "portolan:version": record["version"],
+    }
+    if record["kind"] != "raster":
+        doc["vector_layers"] = list(record.get("vector_layers") or [])
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# lookup.json (contracts.md §8)
+# ---------------------------------------------------------------------------
+
+
+def build_lookup(
+    full: Mapping[str, Any], gateway: Mapping[str, Any], now_iso: str
+) -> dict[str, Any]:
+    """``lookup.json``: every tileset present in ``gateway.json`` (any
+    status), grouped by publisher archive URL and by original collection."""
+    tilesets = full.get("tilesets", {})
+    by_href: dict[str, list[str]] = defaultdict(list)
+    by_collection: dict[str, list[str]] = defaultdict(list)
+    for tileset_id in gateway.get("vector", {}):
+        record = tilesets[tileset_id]
+        by_href[record["href"]].append(tileset_id)
+        key = f"{record['catalog']}|{record['collection_id']}"
+        by_collection[key].append(tileset_id)
+    return {
+        "schema": 1,
+        "generated": now_iso,
+        "by_href": {href: sorted(ids) for href, ids in by_href.items()},
+        "by_collection": {key: sorted(ids) for key, ids in by_collection.items()},
+    }
+
+
+# ---------------------------------------------------------------------------
+# index.json (contracts.md §8)
+# ---------------------------------------------------------------------------
+
+
+def _eligible_tilesets_by_catalog(full: Mapping[str, Any]) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = defaultdict(list)
+    for tileset_id, record in full.get("tilesets", {}).items():
+        if record.get("status") in ELIGIBLE_TILESET_STATUSES:
+            grouped[record["catalog"]].append(tileset_id)
+    return grouped
+
+
+def build_index(full: Mapping[str, Any], now_iso: str) -> dict[str, Any]:
+    grouped = _eligible_tilesets_by_catalog(full)
+    catalogs = full.get("catalogs", {})
+    catalogs_out = []
+    for catalog_id in sorted(catalogs):
+        entry = catalogs[catalog_id]
+        catalogs_out.append(
+            {
+                "id": catalog_id,
+                "title": sanitize.display_text(
+                    entry.get("title") or catalog_id,
+                    sanitize.MAX_TITLE_LENGTH,
+                    byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+                ),
+                "tilesets": len(grouped.get(catalog_id, [])),
+                "index": ENDPOINTS["catalog_index"].format(catalog=catalog_id),
+                "page": ENDPOINTS["catalog_page"].format(catalog=catalog_id),
+            }
+        )
+    style_results = [s.get("result") for s in full.get("styles", {}).values()]
+    return {
+        "schema": 1,
+        "service": "tiles.portolan-sdi.org",
+        "generated": now_iso,
+        "counts": {
+            "catalogs": len(catalogs_out),
+            "tilesets": sum(len(ids) for ids in grouped.values()),
+            "styles": len(style_results),
+            "styles_published": sum(
+                1 for result in style_results if result in _PUBLISHED_STYLE_RESULTS
+            ),
+        },
+        "endpoints": dict(ENDPOINTS),
+        "catalogs": catalogs_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# catalogs/{catalog}/index.json (contracts.md §8)
+# ---------------------------------------------------------------------------
+
+
+def _layer_ids(record: Mapping[str, Any]) -> list[str]:
+    """Every layer id from the archive's ``vector_layers``, in archive
+    order (review fix round 1, item 2) -- the full list, distinct from
+    ``default_layers`` (the subset a style shows by default)."""
+    vector_layers = record.get("vector_layers") or []
+    return [vl["id"] for vl in vector_layers if isinstance(vl, dict) and "id" in vl]
+
+
+def _build_tileset_style_index(
+    catalog_id: str, styles: Mapping[str, Mapping[str, Any]]
+) -> dict[str, list[str]]:
+    """``{tileset_id: [full style keys]}`` for every *published*
+    (``ok``/``ok_with_notes``) style of this catalog, built once from a
+    single pass over ``styles`` (review fix round 3, item 3: a per-tileset
+    rescan of every style made ``build_catalog_index`` O(tilesets ×
+    styles) -- measured by the reviewer at 3.4s for 5,000 tilesets x 5,000
+    styles -- so this builds the index exactly once per catalog instead).
+
+    A rejected style is excluded even if its ``tileset_ids`` still names a
+    tileset (e.g. it resolved to one that has since become unavailable):
+    only a style a client can actually fetch belongs in a tileset's list.
+    Keyed by the full style key -- never the bare style id -- because two
+    collections in the same catalog commonly both publish a style called
+    ``default``; the bare id alone cannot tell them apart (review fix
+    round 2, item 3).
+    """
+    index: dict[str, list[str]] = defaultdict(list)
+    for style_key, style_record in styles.items():
+        if not style_key.startswith(f"{catalog_id}/"):
+            continue
+        if style_record.get("result") not in _PUBLISHED_STYLE_RESULTS:
+            continue
+        for tileset_id in style_record.get("tileset_ids") or []:
+            index[tileset_id].append(style_key)
+    return {tileset_id: sorted(keys) for tileset_id, keys in index.items()}
+
+
+def _catalog_tileset_entry(
+    tileset_id: str,
+    record: Mapping[str, Any],
+    *,
+    tileset_style_index: Mapping[str, list[str]],
+) -> dict[str, Any]:
+    header = record["header"]
+    layer_ids = _layer_ids(record)
+    default_layer_ids = [
+        layer_id
+        for layer_id in (record.get("default_layers") or [])
+        if isinstance(layer_id, str)
+    ]
+    return {
+        "id": tileset_id,
+        "collection_id": record["collection_id"],
+        "title": sanitize.display_text(
+            record.get("title") or tileset_id,
+            sanitize.MAX_TITLE_LENGTH,
+            byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+        ),
+        "description": sanitize.display_text(
+            record.get("description") or "",
+            sanitize.MAX_DESCRIPTION_LENGTH,
+            byte_limit=sanitize.MAX_DESCRIPTION_JSON_BYTES,
+            preserve_newlines=True,
+        ),
+        "status": record["status"],
+        "kind": record["kind"],
+        "minzoom": header["minzoom"],
+        "maxzoom": header["maxzoom"],
+        "bounds": list(header["bounds"]),
+        # review fix round 4, item 1c: at most MAX_LAYERS_IN_INDEX_ENTRY ids
+        # each (and each already cut to 200 characters), plus the true total
+        # as an integer -- a page needs the count to say "+N more", not the
+        # ids themselves, and the full list is in this tileset's TileJSON.
+        "layers": sanitize.display_layers(
+            layer_ids,
+            count_limit=MAX_LAYERS_IN_INDEX_ENTRY,
+            total_byte_limit=MAX_LAYERS_BYTES_IN_INDEX_ENTRY,
+        ),
+        "layer_count": len(layer_ids),
+        "default_layers": sanitize.display_layers(
+            default_layer_ids,
+            count_limit=MAX_LAYERS_IN_INDEX_ENTRY,
+            total_byte_limit=MAX_LAYERS_BYTES_IN_INDEX_ENTRY,
+        ),
+        "default_layer_count": len(default_layer_ids),
+        "tilejson_url": tilejson_url(tileset_id),
+        "tiles_url": tiles_url(tileset_id, record),
+        "source_url": record["href"],
+        "attribution": sanitize.plain_attribution(record.get("attribution")),
+        "license": sanitize.display_text(
+            record.get("license") or "",
+            sanitize.MAX_LICENSE_LENGTH,
+            byte_limit=sanitize.MAX_LICENSE_JSON_BYTES,
+        ),
+        "styles": list(tileset_style_index.get(tileset_id, [])),
+    }
+
+
+def _catalog_style_entry(
+    style_key: str, catalog_id: str, style_record: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    parts = style_key.split("/")
+    if not parts or parts[0] != catalog_id or len(parts) < 2:
+        return None
+    style_id = parts[-1]
+    collection_path_part = "/".join(parts[1:-1])
+    entry: dict[str, Any] = {
+        "key": style_key,
+        "id": style_id,
+        "collection_path": collection_path_part,
+        "title": sanitize.display_text(
+            style_record.get("title") or style_id,
+            sanitize.MAX_TITLE_LENGTH,
+            byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+        ),
+        "is_default": bool(style_record.get("is_default")),
+        "result": style_record.get("result"),
+        "notes": sanitize.display_notes(style_record.get("notes")),
+        "source_url": style_record.get("source_href"),
+        "tileset_ids": sorted(style_record.get("tileset_ids") or []),
+    }
+    if entry["result"] in _PUBLISHED_STYLE_RESULTS:
+        if not collection_path_part:
+            # ids.collection_path never returns "" (contracts.md §1's
+            # dot-only/empty-segment fallback), so a style key reaching
+            # here always has a real collection-path segment; this is a
+            # defensive raise, not a silent /styles/{catalog}/{id}.json
+            # URL pointing at a route that doesn't exist (review fix
+            # round 1, item 5).
+            raise ValueError(f"style key {style_key!r} has no collection path segment")
+        entry["url"] = f"{PUBLIC_BASE}/styles/{catalog_id}/{collection_path_part}/{style_id}.json"
+    return entry
+
+
+def build_catalog_index(catalog_id: str, full: Mapping[str, Any]) -> dict[str, Any]:
+    """``catalogs/{catalog}/index.json``: every tileset and style of the
+    catalog (contracts.md §8). Only ``ok``/``degraded`` tilesets are listed
+    (task-6 decisions); styles are listed regardless of result, including
+    rejected ones, so their notes stay visible.
+
+    No ``generated`` field: unlike ``index.json`` and ``lookup.json``, a
+    catalog index changes only when the catalog itself changes (task-6
+    decisions -- otherwise every catalog's document would re-upload every
+    night along with the manifests)."""
+    catalog_entry = full.get("catalogs", {}).get(catalog_id, {})
+    styles = full.get("styles", {})
+    tileset_style_index = _build_tileset_style_index(catalog_id, styles)
+
+    tilesets_out = [
+        _catalog_tileset_entry(tileset_id, record, tileset_style_index=tileset_style_index)
+        for tileset_id, record in sorted(full.get("tilesets", {}).items())
+        if record["catalog"] == catalog_id and record["status"] in ELIGIBLE_TILESET_STATUSES
+    ]
+
+    styles_out = []
+    for style_key, style_record in sorted(styles.items()):
+        entry = _catalog_style_entry(style_key, catalog_id, style_record)
+        if entry is not None:
+            styles_out.append(entry)
+
+    return {
+        "schema": 1,
+        "catalog": catalog_id,
+        "title": sanitize.display_text(
+            catalog_entry.get("title") or catalog_id,
+            sanitize.MAX_TITLE_LENGTH,
+            byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+        ),
+        "catalog_url": catalog_entry.get("catalog_url"),
+        "stac_valid": catalog_entry.get("stac_valid"),
+        "tilesets": tilesets_out,
+        "styles": styles_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# errors/404.json (contracts.md §8)
+# ---------------------------------------------------------------------------
+
+
+def errors_404() -> dict[str, str]:
+    return {"error": "not found"}
+
+
+# ---------------------------------------------------------------------------
+# orchestration
+# ---------------------------------------------------------------------------
+
+
+#: Review fix round 4: the last line of defence on the *output* side. Every
+#: other bound in this package is on an input; this one holds whatever
+#: happens upstream -- a bug here, a manifest left by an older build, a
+#: shape nobody anticipated. A public JSON document larger than this is not
+#: written at all; the run records a warning naming the document and its
+#: size and carries on (a catalog index gets a truncated stand-in instead,
+#: so the page's "see index.json" links still resolve).
+MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
+
+#: ``lookup.json`` and ``index.json`` are the two documents a client needs
+#: to find anything at all, and ``publish.py --delete`` removes from the
+#: bucket whatever this run did not write -- so refusing to write one for
+#: its size would delete it from production (review fix round 5, ruling 6:
+#: the reviewer measured ``lookup.json`` at 15,196,029 bytes for 5,002
+#: tilesets with 2,048-character hrefs, i.e. gone). They are exempt from
+#: ``MAX_DOCUMENT_BYTES`` and bounded by this far higher hard limit instead;
+#: past it the documents step raises and the build stops, having written
+#: nothing, rather than publishing a site missing its index.
+MAX_CRITICAL_DOCUMENT_BYTES = 64 * 1024 * 1024
+
+
+class DocumentTooLargeError(RuntimeError):
+    """A document that must always be written is past the hard limit
+    (``MAX_CRITICAL_DOCUMENT_BYTES``). The documents step raises this
+    before writing anything, so a partial site is never published."""
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentsWritten:
+    """What ``write_documents`` did: the site-bucket keys it wrote, and any
+    run-level warnings (a document refused for its size, or truncated)."""
+
+    keys: list[str]
+    warnings: list[str]
+
+
+#: How much indentation one entry of the ``tilesets``/``styles`` array
+#: gains from its place in the document: the array is a member of the root
+#: object (indent 2) and its elements sit one level deeper again (indent 4),
+#: so every line of an entry encoded on its own is prefixed by four spaces.
+_ENTRY_INDENT = 4
+
+
+def _entry_cost(entry: Any) -> int:
+    """An upper bound on the bytes one list entry adds to a document
+    ``siteio.json_body`` encodes: its own indented encoding, plus the
+    indentation every one of its lines gains from its place in the
+    document, plus its separating comma and newline."""
+    encoded = siteio.json_body(entry)
+    return len(encoded.encode("utf-8")) + _ENTRY_INDENT * (encoded.count("\n") + 1) + 2
+
+
+def _fit_entries(entries: list[Any], remaining: int) -> tuple[list[Any], int]:
+    """As many leading ``entries`` as ``remaining`` bytes allow, in order,
+    and what is left of the allowance afterwards."""
+    kept: list[Any] = []
+    for entry in entries:
+        cost = _entry_cost(entry)
+        if cost > remaining:
+            break
+        remaining -= cost
+        kept.append(entry)
+    return kept, remaining
+
+
+def truncated_catalog_index(doc: Mapping[str, Any], *, limit: int = MAX_DOCUMENT_BYTES) -> dict:
+    """A stand-in for a catalog index that does not fit in ``limit`` bytes:
+    the same document with only as many leading ``tilesets`` (then
+    ``styles``) entries as fit, ``"truncated": true``, and the true totals
+    as ``tileset_count``/``style_count``."""
+    base = {key: value for key, value in doc.items() if key not in ("tilesets", "styles")}
+    tilesets = list(doc.get("tilesets") or [])
+    styles = list(doc.get("styles") or [])
+    base["truncated"] = True
+    base["tileset_count"] = len(tilesets)
+    base["style_count"] = len(styles)
+    base["tilesets"] = []
+    base["styles"] = []
+    remaining = limit - len(siteio.json_body(base).encode("utf-8"))
+    kept_tilesets, remaining = _fit_entries(tilesets, remaining)
+    kept_styles, _remaining = _fit_entries(styles, remaining)
+    base["tilesets"] = kept_tilesets
+    base["styles"] = kept_styles
+    # ``_entry_cost`` is an upper bound, so this loop is not expected to
+    # run; it is here so that a wrong bound could only ever cost a few
+    # entries, never a document over the limit. (In review fix round 4 it
+    # did run, and caught exactly that: the first version of _entry_cost
+    # allowed two spaces of nesting indentation where an array element in
+    # the root object gains four.)
+    while len(siteio.json_body(base).encode("utf-8")) > limit and (
+        base["styles"] or base["tilesets"]
+    ):
+        (base["styles"] or base["tilesets"]).pop()
+    return base
+
+
+def _write_bounded(
+    out_dir: Path, key: str, doc: Any, *, keys: list[str], warnings: list[str]
+) -> bool:
+    """Write ``doc`` unless it would exceed ``MAX_DOCUMENT_BYTES``. Returns
+    whether it was written; a refusal is a warning, never an exception."""
+    body = siteio.json_body(doc)
+    size = len(body.encode("utf-8"))
+    if size > MAX_DOCUMENT_BYTES:
+        warnings.append(
+            f"{key} not written: {size} bytes exceeds the {MAX_DOCUMENT_BYTES}-byte "
+            f"per-document limit"
+        )
+        return False
+    siteio.write_site_file(out_dir, key, body)
+    keys.append(key)
+    return True
+
+
+def catalog_index_document(
+    catalog_id: str, full: Mapping[str, Any]
+) -> tuple[dict[str, Any], str | None]:
+    """The catalog index exactly as it will be written: the full document
+    when it fits in ``MAX_DOCUMENT_BYTES``, else the truncated stand-in,
+    with a warning describing what was cut.
+
+    ``pages.py`` builds its page from this same function (review fix round
+    5, ruling 5) rather than from ``full`` directly, so a truncated index
+    and the page that links to it can never disagree about how many
+    tilesets there are -- previously the page paginated over tilesets the
+    index no longer listed, leaving them unreachable with no indication.
+    It is a pure function of ``(catalog_id, full)``, so both callers get the
+    identical document."""
+    doc = build_catalog_index(catalog_id, full)
+    body_size = len(siteio.json_body(doc).encode("utf-8"))
+    if body_size <= MAX_DOCUMENT_BYTES:
+        return doc, None
+    truncated = truncated_catalog_index(doc, limit=MAX_DOCUMENT_BYTES)
+    warning = (
+        f"catalogs/{catalog_id}/index.json is {body_size} bytes, over the "
+        f"{MAX_DOCUMENT_BYTES}-byte per-document limit; wrote a truncated index "
+        f"({len(truncated['tilesets'])} of {truncated['tileset_count']} tilesets, "
+        f"{len(truncated['styles'])} of {truncated['style_count']} styles)"
+    )
+    return truncated, warning
+
+
+def _write_critical(out_dir: Path, key: str, doc: Any, *, keys: list[str]) -> None:
+    """Write a document that must always exist (``lookup.json``,
+    ``index.json``), exempt from ``MAX_DOCUMENT_BYTES``. Past
+    ``MAX_CRITICAL_DOCUMENT_BYTES`` it raises ``DocumentTooLargeError``
+    instead of writing anything."""
+    body = siteio.json_body(doc)
+    size = len(body.encode("utf-8"))
+    if size > MAX_CRITICAL_DOCUMENT_BYTES:
+        raise DocumentTooLargeError(
+            f"{key} is {size} bytes, over the {MAX_CRITICAL_DOCUMENT_BYTES}-byte hard "
+            "limit for a document that must always be written; nothing was written "
+            "this step"
+        )
+    siteio.write_site_file(out_dir, key, body)
+    keys.append(key)
+
+
+def write_documents(
+    out_dir: Path, full: Mapping[str, Any], gateway: Mapping[str, Any]
+) -> DocumentsWritten:
+    """Write every generated JSON document into ``out_dir`` (contracts.md §8),
+    through ``siteio``. Returns the keys written and any run-level warnings;
+    a document over ``MAX_DOCUMENT_BYTES`` is skipped (a catalog index is
+    replaced by a truncated one) rather than written or raised over.
+
+    ``lookup.json`` and ``index.json`` are the exception (review fix round
+    5, ruling 6): they are always written, and ``DocumentTooLargeError`` is
+    raised *before anything is written at all* when either is past
+    ``MAX_CRITICAL_DOCUMENT_BYTES``, so the build stops with a complete
+    previous site rather than publishing one without its index."""
+    now_iso = full["generated"]
+    tilesets = full.get("tilesets", {})
+    written: list[str] = []
+    warnings: list[str] = []
+
+    # Built and measured first: if either is impossibly large this step
+    # writes nothing, rather than part of a site.
+    lookup_doc = build_lookup(full, gateway, now_iso)
+    index_doc = build_index(full, now_iso)
+    for key, doc in (("lookup.json", lookup_doc), ("index.json", index_doc)):
+        size = len(siteio.json_body(doc).encode("utf-8"))
+        if size > MAX_CRITICAL_DOCUMENT_BYTES:
+            raise DocumentTooLargeError(
+                f"{key} is {size} bytes, over the {MAX_CRITICAL_DOCUMENT_BYTES}-byte "
+                "hard limit for a document that must always be written; nothing was "
+                "written this step"
+            )
+
+    for tileset_id in sorted(gateway.get("vector", {})):
+        _write_bounded(
+            out_dir,
+            f"vector/{tileset_id}/tilejson.json",
+            build_tilejson(tileset_id, tilesets[tileset_id]),
+            keys=written,
+            warnings=warnings,
+        )
+
+    _write_critical(out_dir, "lookup.json", lookup_doc, keys=written)
+    _write_critical(out_dir, "index.json", index_doc, keys=written)
+
+    for catalog_id in sorted(full.get("catalogs", {})):
+        key = f"catalogs/{catalog_id}/index.json"
+        doc, warning = catalog_index_document(catalog_id, full)
+        if warning is not None:
+            warnings.append(warning)
+        _write_bounded(out_dir, key, doc, keys=written, warnings=warnings)
+
+    _write_bounded(out_dir, "errors/404.json", errors_404(), keys=written, warnings=warnings)
+
+    return DocumentsWritten(keys=written, warnings=warnings)

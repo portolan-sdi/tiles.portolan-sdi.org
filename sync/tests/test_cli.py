@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 
 from portolan_tiles_sync import cli, manifest, probe
+from portolan_tiles_sync import documents as documents_mod
+from portolan_tiles_sync import pages as pages_mod
 from portolan_tiles_sync import sources as sources_mod
 from portolan_tiles_sync import styles as styles_mod
 from portolan_tiles_sync.manifest import BreakerResult, PrepareResult
@@ -60,6 +62,7 @@ def test_build_parser_defaults():
     assert args.full_probe is False
     assert args.force is False
     assert args.skip_styles is False
+    assert args.skip_pages is False
     assert args.probe_deadline_seconds == probe.DEFAULT_PROBE_DEADLINE_SECONDS
     assert args.sources == Path("sources")
 
@@ -74,6 +77,12 @@ def test_build_parser_accepts_skip_styles_flag():
     parser = cli._build_arg_parser()
     args = parser.parse_args(["build", "--out", "x", "--skip-styles"])
     assert args.skip_styles is True
+
+
+def test_build_parser_accepts_skip_pages_flag():
+    parser = cli._build_arg_parser()
+    args = parser.parse_args(["build", "--out", "x", "--skip-pages"])
+    assert args.skip_pages is True
 
 
 def test_build_parser_accepts_repeated_catalog_flag():
@@ -258,6 +267,93 @@ def test_main_build_prints_no_style_summary_when_there_are_no_styles(tmp_path, m
     assert "Style status counts" not in out
 
 
+# --- document/page generation wiring (task 6) --------------------------------
+
+
+def _fake_write_documents(**kwargs):
+    _fake_write_documents.calls.append(kwargs)
+    return documents_mod.DocumentsWritten(
+        keys=[], warnings=list(_fake_write_documents.warnings)
+    )
+
+
+_fake_write_documents.warnings = []
+
+
+def _fake_write_pages(**kwargs):
+    _fake_write_pages.calls.append(kwargs)
+    return pages_mod.PagesWritten(keys=[], warnings=list(_fake_write_pages.warnings))
+
+
+_fake_write_pages.warnings = []
+
+
+def test_main_build_calls_write_documents_and_write_pages(tmp_path, monkeypatch):
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    _fake_write_documents.calls = []
+    monkeypatch.setattr(documents_mod, "write_documents", _fake_write_documents)
+    _fake_write_pages.calls = []
+    monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
+
+    exit_code = cli.main(["build", "--out", str(tmp_path)])
+
+    assert exit_code == 0
+    assert len(_fake_write_documents.calls) == 1
+    assert _fake_write_documents.calls[0]["out_dir"] == tmp_path
+    assert _fake_write_documents.calls[0]["full"] is result.full
+    assert _fake_write_documents.calls[0]["gateway"] is result.gateway
+    assert len(_fake_write_pages.calls) == 1
+    assert _fake_write_pages.calls[0]["out_dir"] == tmp_path
+    assert _fake_write_pages.calls[0]["full"] is result.full
+    # review fix round 1, item 5: write_pages dropped its unused gateway arg.
+    assert "gateway" not in _fake_write_pages.calls[0]
+
+
+def test_main_build_skip_pages_skips_only_pages(tmp_path, monkeypatch):
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    _fake_write_documents.calls = []
+    monkeypatch.setattr(documents_mod, "write_documents", _fake_write_documents)
+    _fake_write_pages.calls = []
+    monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
+
+    exit_code = cli.main(["build", "--out", str(tmp_path), "--skip-pages"])
+
+    assert exit_code == 0
+    assert len(_fake_write_documents.calls) == 1
+    assert _fake_write_pages.calls == []
+
+
+def test_main_build_breaker_tripped_never_calls_write_documents_or_pages(tmp_path, monkeypatch):
+    result = make_result(tripped=True)
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_write_documents.calls = []
+    monkeypatch.setattr(documents_mod, "write_documents", _fake_write_documents)
+    _fake_write_pages.calls = []
+    monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
+
+    exit_code = cli.main(["build", "--out", str(tmp_path)])
+
+    assert exit_code == 2
+    assert _fake_write_documents.calls == []
+    assert _fake_write_pages.calls == []
+
+
 def test_main_build_skip_styles_never_calls_build_styles(tmp_path, monkeypatch):
     result = make_result()
     _fake_prepare.result = result
@@ -407,3 +503,128 @@ def test_validate_sources_probe_failures_never_affect_the_exit_code(monkeypatch,
     exit_code = cli.main(["validate-sources", "--probe"])
 
     assert exit_code == 0
+
+
+def test_main_build_prints_document_warnings(tmp_path, monkeypatch, capsys):
+    # review fix round 4: a public document refused for its size (or
+    # truncated) is reported with the run's other warnings, and the run
+    # still succeeds.
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+    _fake_write_documents.calls = []
+    _fake_write_documents.warnings = ["vector/a/b/tilejson.json not written: 9000000 bytes"]
+    monkeypatch.setattr(documents_mod, "write_documents", _fake_write_documents)
+    _fake_write_pages.calls = []
+    monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
+
+    try:
+        exit_code = cli.main(["build", "--out", str(tmp_path)])
+    finally:
+        _fake_write_documents.warnings = []
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "Document warnings (1):" in out
+    assert "vector/a/b/tilejson.json not written: 9000000 bytes" in out
+
+
+def test_main_build_warns_when_a_manifest_is_over_the_advisory_limit(
+    tmp_path, monkeypatch, capsys
+):
+    # review fix round 5, ruling 7: the manifests are the authorities and are
+    # never truncated, but an outsized one is reported with the run's other
+    # warnings and the run still succeeds.
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+    _fake_write_documents.calls = []
+    monkeypatch.setattr(documents_mod, "write_documents", _fake_write_documents)
+    _fake_write_pages.calls = []
+    monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
+
+    written: list[str] = []
+
+    def fake_write_manifest_json(out_dir, key, data):
+        written.append(key)
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+        return path
+
+    monkeypatch.setattr(manifest, "write_manifest_json", fake_write_manifest_json)
+    monkeypatch.setattr(
+        manifest, "manifest_json_bytes", lambda data: manifest.MANIFEST_ADVISORY_BYTES + 7
+    )
+
+    exit_code = cli.main(["build", "--out", str(tmp_path)])
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert written == ["manifest/full.json", "manifest/gateway.json"]
+    assert "manifest/full.json is" in out
+    assert "manifest/gateway.json is" in out
+    assert "advisory limit" in out
+
+
+def _raising_write_documents(**kwargs):
+    raise documents_mod.DocumentTooLargeError(
+        "lookup.json is 99999999 bytes, over the 67108864-byte hard limit"
+    )
+
+
+def test_main_build_exits_non_zero_when_a_critical_document_is_too_large(
+    tmp_path, monkeypatch, capsys
+):
+    # review fix round 5, ruling 6: rather than publish a site without its
+    # index, the build stops -- non-zero, with the reason, and pages are
+    # never rendered for a tree the documents step abandoned.
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+    monkeypatch.setattr(documents_mod, "write_documents", _raising_write_documents)
+    _fake_write_pages.calls = []
+    monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
+
+    exit_code = cli.main(["build", "--out", str(tmp_path)])
+
+    out = capsys.readouterr().out
+    assert exit_code != 0
+    assert "lookup.json" in out
+    assert "hard limit" in out
+    assert _fake_write_pages.calls == []
+
+
+def test_main_build_prints_page_warnings(tmp_path, monkeypatch, capsys):
+    # review fix round 5, ruling 4: a page replaced for its size is a
+    # run-level warning, and the run still succeeds.
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+    _fake_write_documents.calls = []
+    monkeypatch.setattr(documents_mod, "write_documents", _fake_write_documents)
+    _fake_write_pages.calls = []
+    _fake_write_pages.warnings = ["catalogs/x/index.html rendered to 9999999 bytes"]
+    monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
+
+    try:
+        exit_code = cli.main(["build", "--out", str(tmp_path)])
+    finally:
+        _fake_write_pages.warnings = []
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "Page warnings (1):" in out
+    assert "catalogs/x/index.html rendered to 9999999 bytes" in out

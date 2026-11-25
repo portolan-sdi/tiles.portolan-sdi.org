@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from . import crawl, ids, pmtiles
+from . import crawl, ids, pmtiles, sanitize, siteio
 from . import probe as probe_mod
 from . import sources as sources_mod
 from .ids import NaturalKey
@@ -221,6 +221,154 @@ def catalog_entry(catalog: Catalog, *, tileset_count: int) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# per-record budgets (review fix round 5, ruling 3)
+#
+# Every list inside a record is bounded on its own, but nothing bounded a
+# record as a whole -- and the manifests bypass documents.py's per-document
+# net entirely, since they are the authorities this job writes and must
+# never be truncated. The reviewer measured a 201MB manifest/full.json from
+# 200 hostile tilesets. So each record is bounded instead: when one does not
+# fit, it is shrunk in a fixed order, from the least to the most valuable
+# information it holds, and the run records one warning for it.
+# ---------------------------------------------------------------------------
+
+MAX_TILESET_RECORD_BYTES = 400_000
+MAX_STYLE_RECORD_BYTES = 64_000
+MAX_CATALOG_RECORD_BYTES = 16_000
+
+#: A manifest this large is still written in full (it is the authority), but
+#: the run says so (ruling 7).
+MANIFEST_ADVISORY_BYTES = 64 * 1024 * 1024
+
+
+def record_json_bytes(record: Mapping[str, Any]) -> int:
+    """The serialized size of one record, in the measure the ceilings use."""
+    return len(json.dumps(record, sort_keys=True))
+
+
+def _member_bytes(key: str, value: Any) -> int:
+    """How many bytes ``key: value`` takes inside an object as
+    ``record_json_bytes`` encodes it, separators included."""
+    return len(json.dumps(key)) + 2 + len(json.dumps(value, sort_keys=True)) + 2
+
+
+def bound_tileset_record(
+    tileset_id: str, record: dict[str, Any], *, limit: int = MAX_TILESET_RECORD_BYTES
+) -> tuple[dict[str, Any], str | None]:
+    """``record`` shrunk, if need be, to ``limit`` serialized bytes.
+
+    The shrink order is fixed, so the same record always comes out the same
+    way, and it gives up the least valuable information first: the
+    ``fields`` maps of its vector layers (from the last layer backwards),
+    then those layers' ``description``s, then whole layers from the end --
+    keeping at least the layer ids that fit, since a layer id is what a
+    client needs to render anything at all. TileJSON is generated from this
+    record, so it inherits the bound.
+
+    Returns ``(record, warning)``; the warning is ``None`` when nothing had
+    to go.
+    """
+    size = record_json_bytes(record)
+    if size <= limit:
+        return record, None
+
+    layers = [dict(layer) for layer in record.get("vector_layers") or []]
+    dropped_fields = dropped_descriptions = dropped_layers = 0
+
+    for layer in reversed(layers):
+        if size <= limit:
+            break
+        if "fields" in layer:
+            size -= _member_bytes("fields", layer.pop("fields"))
+            dropped_fields += 1
+    for layer in reversed(layers):
+        if size <= limit:
+            break
+        if "description" in layer:
+            size -= _member_bytes("description", layer.pop("description"))
+            dropped_descriptions += 1
+
+    shrunk = {**record, "vector_layers": layers}
+    while size > limit and layers:
+        layer = layers.pop()
+        size -= len(json.dumps(layer, sort_keys=True)) + 2
+        dropped_layers += 1
+    # The subtractions above are exact for the members removed, but the
+    # record is measured once more here so the bound holds even if some
+    # other part of the record is what made it oversized.
+    while record_json_bytes(shrunk) > limit and layers:
+        layers.pop()
+        dropped_layers += 1
+
+    warning = (
+        f"tileset {tileset_id!r}: record shrunk to fit {limit} bytes "
+        f"({dropped_fields} field maps, {dropped_descriptions} layer descriptions "
+        f"and {dropped_layers} layers dropped)"
+    )
+    return shrunk, warning
+
+
+def bound_style_record(
+    style_key: str, record: dict[str, Any], *, limit: int = MAX_STYLE_RECORD_BYTES
+) -> tuple[dict[str, Any], str | None]:
+    """``record`` shrunk to ``limit`` serialized bytes by cutting its
+    ``notes`` from the end (ruling 3) -- everything else in a style record
+    is what a client needs to find or skip the style."""
+    if record_json_bytes(record) <= limit:
+        return record, None
+    notes = list(record.get("notes") or [])
+    shrunk = {**record, "notes": notes}
+    dropped = 0
+    while record_json_bytes(shrunk) > limit and notes:
+        notes.pop()
+        dropped += 1
+    warning = (
+        f"style {style_key!r}: record shrunk to fit {limit} bytes "
+        f"({dropped} notes dropped)"
+    )
+    return shrunk, warning
+
+
+def bound_catalog_record(
+    catalog_id: str, record: dict[str, Any], *, limit: int = MAX_CATALOG_RECORD_BYTES
+) -> tuple[dict[str, Any], str | None]:
+    """``record`` shrunk to ``limit`` serialized bytes (ruling 3): its
+    ``warnings`` from the end first, then its ``title`` cut to whatever
+    room is left -- never its id, URL, counts or ``stac_valid`` flag."""
+    if record_json_bytes(record) <= limit:
+        return record, None
+    warnings_list = list(record.get("warnings") or [])
+    shrunk = {**record, "warnings": warnings_list}
+    dropped = 0
+    while record_json_bytes(shrunk) > limit and warnings_list:
+        warnings_list.pop()
+        dropped += 1
+    if record_json_bytes(shrunk) > limit and isinstance(shrunk.get("title"), str):
+        over = record_json_bytes(shrunk) - limit
+        title_room = max(sanitize.json_len(shrunk["title"]) - over, 0)
+        shrunk["title"] = sanitize.cut_to_json_bytes(shrunk["title"], title_room)
+    warning = (
+        f"catalog {catalog_id!r}: record shrunk to fit {limit} bytes "
+        f"({dropped} warnings dropped)"
+    )
+    return shrunk, warning
+
+
+def oversized_manifest_warning(key: str, size: int) -> str | None:
+    """A run-level warning when a written manifest is larger than
+    ``MANIFEST_ADVISORY_BYTES`` (ruling 7). The manifests are never
+    truncated -- ``gateway.json`` and ``full.json`` are the authorities for
+    the gateway and for the next run -- so this reports rather than acts."""
+    if size <= MANIFEST_ADVISORY_BYTES:
+        return None
+    return (
+        f"{key} is {size} bytes, over the {MANIFEST_ADVISORY_BYTES}-byte advisory "
+        "limit; it is written in full (a manifest is never truncated), but the "
+        "registry's per-record bounds are worth a look"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class BreakerResult:
     """Circuit breaker evaluation (contracts.md §7)."""
@@ -273,8 +421,24 @@ def should_write(breaker: BreakerResult, *, force: bool) -> bool:
 def set_styles(full: dict[str, Any], styles: Mapping[str, dict[str, Any]]) -> None:
     """Replace full.json's ``styles`` section (contracts.md §6). Later tasks
     call this on the dict returned by ``assemble_manifests``/``prepare_manifests``
-    before it is written, so the JSON is never re-parsed from disk."""
-    full["styles"] = dict(styles)
+    before it is written, so the JSON is never re-parsed from disk.
+
+    Each style record is bounded to ``MAX_STYLE_RECORD_BYTES`` on the way in
+    (review fix round 5, ruling 3); a record that had to be shrunk appends a
+    warning to ``full["warnings"]`` -- the same list ``PrepareResult.warnings``
+    carries, so the run reports it."""
+    bounded: dict[str, dict[str, Any]] = {}
+    notes: list[str] = []
+    for style_key, record in styles.items():
+        bounded_record, warning = bound_style_record(style_key, dict(record))
+        if warning is not None:
+            notes.append(warning)
+        bounded[style_key] = bounded_record
+    full["styles"] = bounded
+    if notes:
+        run_warnings = full.get("warnings")
+        if isinstance(run_warnings, list):
+            run_warnings.extend(notes)
 
 
 def set_basemaps(full: dict[str, Any], basemaps: Mapping[str, dict[str, Any]]) -> None:
@@ -292,10 +456,18 @@ def set_gateway_basemaps(gateway: dict[str, Any], basemaps: Mapping[str, dict[st
 # ---------------------------------------------------------------------------
 
 
-def write_manifest_json(path: Path, data: Mapping[str, Any]) -> None:
-    """Write ``data`` with sorted keys and a trailing newline (task brief: stable diffs)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
+def manifest_json_bytes(data: Mapping[str, Any]) -> int:
+    """The size of the manifest document ``write_manifest_json`` would write,
+    measured with the writer's own encoder (review fix round 5, ruling 7)."""
+    return len(siteio.json_body(data).encode("utf-8"))
+
+
+def write_manifest_json(out_dir: Path, key: str, data: Mapping[str, Any]) -> Path:
+    """Write ``data`` as ``out_dir/key`` with sorted keys and a trailing
+    newline (task brief: stable diffs), through ``siteio.write_site_file``
+    -- the one writer every part of the sync job must use (contracts.md §8,
+    task-6 brief part A)."""
+    return siteio.write_json(out_dir, key, data)
 
 
 def load_previous_full(path: Path | None) -> dict[str, Any] | None:
@@ -384,6 +556,7 @@ def assemble_manifests(
 
     new_tilesets: dict[str, dict[str, Any]] = {}
     never_succeeded_warnings: list[str] = []
+    bounded_input_warnings: list[str] = []
     for candidate in candidates:
         key = ids.natural_key(candidate)
         tileset_id = assigned[key]
@@ -401,17 +574,35 @@ def assemble_manifests(
                 f"never been probed successfully (latest failure: {reason}); not written"
             )
             continue
+        record, record_warning = bound_tileset_record(tileset_id, record)
+        if record_warning is not None:
+            bounded_input_warnings.append(record_warning)
         new_tilesets[tileset_id] = record
+        # Review fix round 3, item 1b: a nonzero vector_layers_dropped is a
+        # note on an otherwise-successful probe (sanitize.bounded_vector_layers
+        # rejected some entries at the input boundary), never a failure.
+        if probe_outcome is not None and probe_outcome.vector_layers_dropped:
+            bounded_input_warnings.append(
+                f"tileset {tileset_id!r}: {probe_outcome.vector_layers_dropped} "
+                "vector_layers items (layers or field entries) dropped or cut "
+                "by bounded_vector_layers"
+            )
 
     for tileset_id, previous_record in previous_tilesets.items():
         if tileset_id in new_tilesets:
             continue
         previous_catalog = previous_record["catalog"]
         if relevant_catalog_ids is not None and previous_catalog not in relevant_catalog_ids:
-            new_tilesets[tileset_id] = dict(previous_record)
+            carried, carried_warning = bound_tileset_record(tileset_id, dict(previous_record))
+            if carried_warning is not None:
+                bounded_input_warnings.append(carried_warning)
+            new_tilesets[tileset_id] = carried
             continue
         retired = retire_record(previous_record, now=now_iso, now_dt=now)
         if retired is not None:
+            retired, retired_warning = bound_tileset_record(tileset_id, retired)
+            if retired_warning is not None:
+                bounded_input_warnings.append(retired_warning)
             new_tilesets[tileset_id] = retired
 
     catalogs_out: dict[str, dict[str, Any]] = {}
@@ -421,11 +612,26 @@ def assemble_manifests(
         tileset_count = sum(
             1 for record in new_tilesets.values() if record["catalog"] == catalog.id
         )
-        catalogs_out[catalog.id] = catalog_entry(catalog, tileset_count=tileset_count)
+        bounded_catalog, catalog_warning = bound_catalog_record(
+            catalog.id, catalog_entry(catalog, tileset_count=tileset_count)
+        )
+        if catalog_warning is not None:
+            bounded_input_warnings.append(catalog_warning)
+        catalogs_out[catalog.id] = bounded_catalog
     for catalog_id, entry in (previous_full or {}).get("catalogs", {}).items():
-        catalogs_out.setdefault(catalog_id, entry)
+        if catalog_id in catalogs_out:
+            continue
+        bounded_catalog, catalog_warning = bound_catalog_record(catalog_id, dict(entry))
+        if catalog_warning is not None:
+            bounded_input_warnings.append(catalog_warning)
+        catalogs_out[catalog_id] = bounded_catalog
 
-    warnings = [*crawl_warnings, *collision_warnings, *never_succeeded_warnings]
+    warnings = [
+        *crawl_warnings,
+        *collision_warnings,
+        *never_succeeded_warnings,
+        *bounded_input_warnings,
+    ]
     full = {
         "schema": 1,
         "generated": now_iso,

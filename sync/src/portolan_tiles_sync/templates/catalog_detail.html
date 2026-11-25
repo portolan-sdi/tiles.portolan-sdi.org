@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}{{ catalog.title }} &middot; Portolan Tiles{% endblock %}
+{% block head_extra %}
+<link rel="stylesheet" href="{{ maplibre_css_url }}" integrity="{{ maplibre_css_integrity }}" crossorigin="anonymous">
+{% endblock %}
+{% block content %}
+<h1>{{ catalog.title }}</h1>
+<p>
+Catalog ID: <code>{{ catalog.catalog }}</code>
+{% if catalog.catalog_url and catalog.catalog_url_is_https %}
+&middot; <a href="{{ catalog.catalog_url }}" rel="noopener noreferrer nofollow">publisher catalog metadata</a>
+{% endif %}
+&middot; <a href="/catalogs/{{ catalog.catalog }}/index.json">index.json</a>
+</p>
+{% if truncation_notice %}
+<p class="notice" id="truncated-notice">{{ truncation_notice }}</p>
+{% endif %}
+{% if catalog.stac_valid == false %}
+<p class="notice">This catalog's STAC metadata did not validate against the
+STAC specification; some titles, descriptions or links above may be missing
+or approximate.</p>
+{% endif %}
+
+<section class="preview">
+<h2>Preview</h2>
+{% if sections %}
+<p>
+<label for="tileset-picker">Tileset</label><br>
+<select id="tileset-picker">
+{% for s in sections %}
+{% include "_tileset_option.html" %}
+{% endfor %}
+</select>
+</p>
+<div id="preview-map" class="preview-map"></div>
+<p id="preview-message" class="notice" hidden></p>
+<noscript><p>Enable JavaScript to see a live map preview.</p></noscript>
+{% else %}
+<p>No published tilesets to preview in this catalog yet.</p>
+{% endif %}
+</section>
+
+<p>
+<label for="tileset-search">Search tilesets</label><br>
+<input id="tileset-search" type="search" placeholder="Filter by title, id or status">
+</p>
+
+<div id="tileset-sections">
+{% for s in sections %}
+{% include "_tileset_section.html" %}
+{% endfor %}
+</div>
+
+{% if paginate %}
+<p id="pagination-note">
+Showing {{ shown }} of {{ total }} tilesets.
+<button id="load-more-tilesets" type="button" data-catalog="{{ catalog.catalog }}" data-shown="{{ shown }}">Load the rest</button>
+</p>
+<noscript><p><a href="/catalogs/{{ catalog.catalog }}/index.json">See the full list as JSON</a> (JavaScript is disabled).</p></noscript>
+{% endif %}
+
+{% if rejected_styles %}
+<h2>Styles we could not use</h2>
+<p>Each published style that uses one of this catalog's tilesets is shown
+in that tileset's own section above. These are styles the sync job
+rejected instead, with the reason noted.</p>
+<ul class="styles">
+{% for style in rejected_styles %}
+<li>
+<strong>{{ style.title }}</strong> (<code>{{ style.id }}</code>) &mdash; {{ style.result }}
+{% if style.source_url %}&middot; publisher source: <code>{{ style.source_url_display }}</code>{% endif %}
+{% if style.notes %}
+<ul class="notes">
+{% for note in style.notes %}<li>{{ note }}</li>{% endfor %}
+</ul>
+{% endif %}
+</li>
+{% endfor %}
+</ul>
+{% if rejected_styles_remaining %}
+<p>&hellip;and {{ rejected_styles_remaining }} more; see
+<a href="/catalogs/{{ catalog.catalog }}/index.json">index.json</a> for the full list.</p>
+{% endif %}
+{% endif %}
+{% endblock %}
+{% block scripts_extra %}
+<script src="{{ maplibre_js_url }}" integrity="{{ maplibre_js_integrity }}" crossorigin="anonymous"></script>
+{% endblock %}

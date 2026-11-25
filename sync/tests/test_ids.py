@@ -95,6 +95,33 @@ def test_sanitize_segment_hashes_the_sanitized_form_not_the_raw_input():
     assert result == f"{expected_sanitized[:191]}-{digest}"
 
 
+# --- sanitize_segment: dot-only segments (contracts.md §1 new sentence) -----
+
+
+def test_sanitize_segment_single_dot_becomes_underscore():
+    assert sanitize_segment(".") == "_"
+
+
+def test_sanitize_segment_double_dot_becomes_double_underscore():
+    assert sanitize_segment("..") == "__"
+
+
+def test_sanitize_segment_triple_dot_becomes_triple_underscore():
+    assert sanitize_segment("...") == "___"
+
+
+def test_sanitize_segment_empty_input_stays_empty():
+    # Empty is handled by the "no usable segment" fallback at the call
+    # sites (collection_path, archive_stem, style_id), not here.
+    assert sanitize_segment("") == ""
+
+
+def test_sanitize_segment_mixed_dots_and_other_chars_is_not_dot_only():
+    # "a." is not "made only of dots" -- only the disallowed-character
+    # substitution applies.
+    assert sanitize_segment("a.") == "a."
+
+
 # --- collection_path ----------------------------------------------------------
 
 
@@ -117,6 +144,15 @@ def test_collection_path_four_level_unosat_id_unchanged():
 
 def test_collection_path_geoconnex_colon_id_unchanged():
     assert collection_path("wwdh:usbr:rise") == "wwdh:usbr:rise"
+
+
+def test_collection_path_dot_only_segment_has_dots_replaced():
+    assert collection_path("a/../b") == "a/__/b"
+
+
+def test_collection_path_no_usable_segment_becomes_underscore():
+    assert collection_path("") == "_"
+    assert collection_path("///") == "_"
 
 
 # --- archive_stem --------------------------------------------------------------
@@ -142,6 +178,16 @@ def test_archive_stem_truncates_a_long_name():
     assert result == f"{long_name[:191]}-{digest}"
 
 
+def test_archive_stem_dot_only_name_has_dots_replaced():
+    # ".....pmtiles": the ".pmtiles" suffix strip consumes one of the five
+    # dots, leaving a dot-only name of four dots.
+    assert archive_stem("https://host/.....pmtiles") == "____"
+
+
+def test_archive_stem_empty_name_becomes_underscore():
+    assert archive_stem("https://host/dir/") == "_"
+
+
 # --- style_id --------------------------------------------------------------
 
 
@@ -164,6 +210,15 @@ def test_style_id_truncates_a_long_key():
     assert len(result) == 200
     digest = hashlib.sha256(long_key.encode("utf-8")).hexdigest()[:8]
     assert result == f"{long_key[:191]}-{digest}"
+
+
+def test_style_id_dot_only_key_has_dots_replaced():
+    assert style_id("styles/..") == "__"
+
+
+def test_style_id_empty_key_becomes_underscore():
+    assert style_id("styles/") == "_"
+    assert style_id("") == "_"
 
 
 # --- is_valid_catalog_id --------------------------------------------------------

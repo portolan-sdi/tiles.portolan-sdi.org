@@ -42,6 +42,7 @@ import httpx
 
 from . import ids, manifest, sanitize
 from .models import Collection, StyleCandidate
+from .pmtiles import TILE_EXTENSIONS as _TILE_EXTENSIONS
 from .probe import Limiter
 
 logger = logging.getLogger(__name__)
@@ -58,10 +59,6 @@ STYLE_MAX_BYTES = 2 * 1024 * 1024
 #: Statuses a style's target tileset must have in this run's manifest
 #: (task brief: "the style-level allowlist").
 _ALLOWED_TILESET_STATUSES = frozenset({"ok", "degraded"})
-
-#: Tile-type -> route extension (contracts.md §2; mvt for vector, the image
-#: extensions for raster PMTiles).
-_TILE_EXTENSIONS = {"mvt": "mvt", "png": "png", "jpg": "jpg", "webp": "webp", "avif": "avif"}
 
 #: The one metadata field exempt from the URL-allowlist walk (contracts.md
 #: §8), and the only place it may be written.

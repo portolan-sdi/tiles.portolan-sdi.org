@@ -1,0 +1,535 @@
+"""Human-readable HTML pages (contracts.md §8 last two bullets; task-6
+brief part C): ``index.html``, ``catalogs/index.html``,
+``catalogs/{catalog}/index.html``, plus the shared ``assets/site.css`` and
+``assets/site.js``.
+
+Rendered with Jinja2, ``autoescape=True`` for every template, so no
+publisher-derived string is ever marked safe and no page is built by string
+concatenation. A publisher URL is placed in an ``href`` only after
+``is_https_url`` confirms it is ``https``, and is rendered with
+``rel="noopener noreferrer nofollow"``.
+
+Every page carries a strict Content-Security-Policy meta tag
+(``CSP_CONTENT``): ``default-src 'none'``; scripts and styles load only
+from ``'self'`` and the one pinned CDN origin (``CDN_ORIGIN``, matching the
+pinned MapLibre GL JS version); no inline script anywhere -- the map/search
+glue lives entirely in ``assets/site.js``, loaded with a plain ``<script
+src>``, and the data it needs travels as ``data-*`` attributes on the
+tileset picker's ``<option>`` elements or is fetched from the catalog's own
+``index.json`` (CSP's ``connect-src 'self'``), never as inline JSON.
+
+A page renders tileset sections until it has 50 of them or 250,000 bytes of
+rendered section HTML, whichever comes first; ``assets/site.js`` fetches the
+rest from ``catalogs/{catalog}/index.json`` on demand. Every page here,
+including the sections a paginated catalog does render, is readable with
+JavaScript disabled -- only the live map preview and the search-box
+filtering (and the tilesets past the inline ones) need it.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from jinja2 import Environment, FileSystemLoader, Template
+
+from . import documents, sanitize, siteio
+from .styles import PUBLIC_BASE
+
+TEMPLATES_DIR = Path(__file__).parent / "templates"
+STATIC_DIR = Path(__file__).parent / "static"
+
+#: Pinned MapLibre GL JS release (task-6 brief part C): version, URLs, and
+#: the Subresource Integrity hash of each file as published at that version
+#: (computed once, during development, from the exact files these URLs serve).
+MAPLIBRE_VERSION = "3.6.2"
+CDN_ORIGIN = "https://unpkg.com"
+MAPLIBRE_JS_URL = f"{CDN_ORIGIN}/maplibre-gl@{MAPLIBRE_VERSION}/dist/maplibre-gl.js"
+MAPLIBRE_CSS_URL = f"{CDN_ORIGIN}/maplibre-gl@{MAPLIBRE_VERSION}/dist/maplibre-gl.css"
+MAPLIBRE_JS_INTEGRITY = (
+    "sha384-3WUbXI7T+/GIrWP/5MDMjhzLyHQ+0utF3PnJ7ozD7UeN1/bbZ96Hk+Vvd024VYfW"
+)
+MAPLIBRE_CSS_INTEGRITY = (
+    "sha384-p5cy4wHtKSqjnLUNjQ+8ffCwUp0vlLS+6lg1lc3qqXax2E1EmVCMCAimU+R0MOZH"
+)
+
+#: contracts.md §8 / task-6 brief part C: default-src 'none'; scripts and
+#: styles only from 'self' and the one pinned CDN origin; img-src 'self'
+#: data: blob: (MapLibre draws tiles to a canvas via blob/data URIs);
+#: connect-src 'self' (tile/TileJSON/style fetches never leave this host);
+#: worker-src blob: (MapLibre's web worker is created from a blob: URL);
+#: child-src blob: (the worker above is also a "child" in older engines);
+#: base-uri 'none' and form-action 'none' (review fix round 1, item 5:
+#: nothing on these pages ever needs <base> or a form submission, so both
+#: are shut off rather than left to their default-src fallback).
+CSP_CONTENT = (
+    "default-src 'none'; "
+    f"script-src 'self' {CDN_ORIGIN}; "
+    f"style-src 'self' {CDN_ORIGIN}; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self'; "
+    "worker-src blob:; "
+    "child-src blob:; "
+    "base-uri 'none'; "
+    "form-action 'none'"
+)
+
+#: How much of a catalog a page renders server-side (review fix round 5,
+#: ruling 4): sections are added until either of these is reached, and the
+#: rest are fetched from the catalog's index.json by ``assets/site.js``. The
+#: old rule -- render everything below 200 tilesets, 50 above it -- meant a
+#: 62-tileset catalog rendered all 62, which for worst-case tilesets
+#: measured a 413,797-byte page; a byte budget bounds the page whatever the
+#: tilesets look like, and the count keeps an ordinary page small.
+MAX_INLINE_TILESETS = 50
+MAX_INLINE_SECTION_BYTES = 250_000
+
+#: The last line of defence for a page, the way ``documents.MAX_DOCUMENT_BYTES``
+#: is for a document (ruling 4): a rendered page past this is not written --
+#: a minimal page pointing at the catalog's index.json is written instead,
+#: with a run-level warning.
+MAX_PAGE_BYTES = 2 * 1024 * 1024
+
+#: contracts.md §2 route table; review fix round 1, item 5.
+ROBOTS_TXT = "User-agent: *\nAllow: /\n"
+
+#: Review fix round 1, item 3: the catalog-level "styles we could not use"
+#: list (rejected styles with no tileset section of their own to live in)
+#: is capped in HTML the same way tileset sections are; the full list is
+#: always in catalogs/{catalog}/index.json.
+MAX_INLINE_REJECTED_STYLES = 50
+
+#: Review fix round 2, item 1: a page lists at most this many layer ids per
+#: tileset section, with a "+N more" count taken from the entry's
+#: ``layer_count`` -- the catalog index document itself carries at most
+#: ``documents.MAX_LAYERS_IN_INDEX_ENTRY`` ids (review fix round 4, item 1c).
+MAX_LAYERS_SHOWN_ON_PAGE = 100
+
+#: Review fix round 4, item 3: the only basemap style names index.html will
+#: build a link for -- the characters a ``basemaps/styles/{name}.json``
+#: route can actually carry, unescaped and unambiguous (RFC 3986 unreserved
+#: characters, at most 64 of them). A name outside this gets no link at all.
+BASEMAP_STYLE_NAME_RE = re.compile(r"[A-Za-z0-9._~-]{1,64}")
+
+#: Review fix round 3, item 1d: a publisher URL shown as its own link
+#: text (or as plain display text) is truncated to this length; the
+#: href (where there is one) always keeps the full URL.
+MAX_URL_DISPLAY_LENGTH = 200
+
+
+@dataclass(frozen=True, slots=True)
+class PagesWritten:
+    """What ``write_pages`` did: the site-bucket keys it wrote, and any
+    run-level warnings (a page replaced for its size)."""
+
+    keys: list[str]
+    warnings: list[str]
+
+
+def truncation_notice(index: Mapping[str, Any]) -> str:
+    """The one sentence a page shows when the catalog index it was built
+    from had to be truncated (review fix round 5, ruling 5), or ``""``.
+
+    ``assets/site.js``'s ``truncationNotice`` builds the identical string
+    from the same document, so the server-rendered page and the
+    client-rendered one say the same thing instead of one of them implying
+    the listing is complete."""
+    if not index.get("truncated"):
+        return ""
+    shown = len(index.get("tilesets") or [])
+    total = index.get("tileset_count")
+    return (
+        f"This catalog has {total} tilesets, more than this listing can hold: "
+        f"only the first {shown} appear here and in index.json."
+    )
+
+
+def _environment() -> Environment:
+    return Environment(
+        loader=FileSystemLoader(str(TEMPLATES_DIR)),
+        # Review fix round 1, item 5: unconditionally True, not
+        # select_autoescape(["html"]) -- a future template added under a
+        # different extension must never silently lose escaping.
+        autoescape=True,
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+
+
+def is_https_url(value: str | None) -> bool:
+    """Whether ``value`` is a well-formed ``https`` URL with a hostname and
+    no embedded username/password -- the check a publisher URL must pass
+    before it is placed in an ``href`` (contracts.md §8 / task-6 brief
+    part C; the username/password check is review fix round 2, item 4,
+    matching the equivalent check ``assets/site.js``'s ``isHttpsUrl``
+    performs with the parsed ``URL`` object there)."""
+    if not value:
+        return False
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    return not parsed.username and not parsed.password
+
+
+def _maplibre_source(tileset: Mapping[str, Any]) -> dict[str, Any]:
+    if tileset["kind"] == "raster":
+        return {"type": "raster", "url": tileset["tilejson_url"], "tileSize": 256}
+    return {"type": "vector", "url": tileset["tilejson_url"]}
+
+
+def _qgis_tiles_url(tileset: Mapping[str, Any]) -> str:
+    """The tile URL QGIS's "Vector Tiles" connection actually expects.
+
+    The generic XYZ template and TileJSON correctly keep the ``.mvt``
+    extension (contracts.md §2/§8), but QGIS's Vector Tiles connection
+    dialog wants the real MVT file extension, ``.pbf`` (review fix round
+    1, item 1). A raster tileset keeps its real image extension.
+    """
+    if tileset["kind"] != "vector":
+        return tileset["tiles_url"]
+    prefix, _, _ext = tileset["tiles_url"].rpartition(".")
+    return f"{prefix}.pbf"
+
+
+def _qgis_snippet(tileset: Mapping[str, Any], style_links: list[dict[str, str]]) -> str:
+    lines = [
+        "Layer type: Vector Tiles" if tileset["kind"] == "vector" else "Layer type: Raster",
+        f"URL: {_qgis_tiles_url(tileset)}",
+        f"Min. Zoom Level: {tileset['minzoom']}",
+        f"Max. Zoom Level: {tileset['maxzoom']}",
+    ]
+    if style_links:
+        lines.append("Style(s): " + ", ".join(link["url"] for link in style_links))
+    return "\n".join(lines)
+
+
+def _maplibre_snippet(tileset: Mapping[str, Any]) -> str:
+    """The "Use in MapLibre" snippet text. Deliberately *not*
+    ``sort_keys=True`` (review fix round 1, item 4): ``_maplibre_source``
+    already builds its dict in a fixed, intentional order (``type``,
+    ``url``, then ``tileSize`` for raster), and ``json.dumps`` preserves
+    that -- matching what ``site.js``'s ``JSON.stringify`` (which always
+    preserves insertion order) produces for the exact same object shape,
+    so the server- and client-rendered snippets are byte-identical."""
+    source_id = tileset["id"].replace("/", "-")
+    return json.dumps({"sources": {source_id: _maplibre_source(tileset)}}, indent=2)
+
+
+def _tileset_section(
+    tileset: Mapping[str, Any], styles_by_key: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    # Review fix round 2, item 3: tileset["styles"] is now the list of full
+    # style keys whose tileset_ids include this tileset (documents.py), so
+    # looking them up here by that same full key -- never the bare style
+    # id -- is what keeps two same-named styles in different collections
+    # from being confused with one another.
+    style_links = [
+        {
+            "key": style_key,
+            "id": styles_by_key[style_key]["id"],
+            "url": styles_by_key[style_key]["url"],
+            # already capped by sanitize.display_notes in documents.py.
+            "notes": styles_by_key[style_key].get("notes") or [],
+        }
+        for style_key in tileset.get("styles", [])
+        if style_key in styles_by_key and "url" in styles_by_key[style_key]
+    ]
+
+    layers = tileset.get("layers") or []
+    layers_shown = layers[:MAX_LAYERS_SHOWN_ON_PAGE]
+    # Review fix round 4, item 1c: the catalog-index entry carries at most
+    # documents.MAX_LAYERS_IN_INDEX_ENTRY ids plus the true total, so the
+    # "+N more" count comes from that total -- the length of the capped
+    # list would always say "+0 more".
+    layer_count = tileset.get("layer_count")
+    if not isinstance(layer_count, int) or layer_count < len(layers):
+        layer_count = len(layers)
+    layers_remaining = layer_count - len(layers_shown)
+
+    return {
+        **tileset,
+        "style_links": style_links,
+        "layers_shown": layers_shown,
+        "layers_remaining": layers_remaining,
+        "qgis_snippet": _qgis_snippet(tileset, style_links),
+        "maplibre_snippet": _maplibre_snippet(tileset),
+        "source_is_https": is_https_url(tileset.get("source_url")),
+        # Review fix round 3, item 1d: the href keeps the full URL (the
+        # link must still work); the visible text is truncated like any
+        # other display text, so a hostile-long publisher URL can't bloat
+        # the page just because it's shown as its own link text.
+        "source_url_display": sanitize.display_text(
+            tileset.get("source_url") or "", MAX_URL_DISPLAY_LENGTH
+        ),
+        # Review fix round 2, item 4: plain_attribution's own entity
+        # escaping is for a map-client consumer that renders it as HTML;
+        # a page's own template will escape this value again on its own
+        # (autoescape=True), so decoding first here -- never marking it
+        # "safe" -- is what keeps the server- and client-rendered page
+        # showing the same characters instead of a double-escaped one.
+        "attribution": sanitize.decode_plain_attribution_entities(
+            tileset.get("attribution") or ""
+        ),
+    }
+
+
+def _inline_sections(
+    sections: Sequence[Mapping[str, Any]], templates: Sequence[Template]
+) -> tuple[list[Mapping[str, Any]], int]:
+    """The leading sections a page renders server-side, and their rendered
+    size (review fix round 5, ruling 4): sections are added until either
+    ``MAX_INLINE_TILESETS`` or ``MAX_INLINE_SECTION_BYTES`` of rendered
+    HTML is reached, and the rest are left to ``assets/site.js``.
+
+    Each candidate is rendered with the very templates
+    ``catalog_detail.html`` includes for it -- its section and its entry in
+    the preview picker -- so what is measured here is exactly what the page
+    will carry -- and rendering it twice (once to
+    measure, once inside the page) is what lets the budget be real bytes
+    without any pre-rendered HTML ever being marked safe."""
+    kept: list[Mapping[str, Any]] = []
+    total_bytes = 0
+    for section in sections[:MAX_INLINE_TILESETS]:
+        rendered = sum(
+            len(template.render(s=section).encode("utf-8")) for template in templates
+        )
+        if kept and total_bytes + rendered > MAX_INLINE_SECTION_BYTES:
+            break
+        total_bytes += rendered
+        kept.append(section)
+    return kept, total_bytes
+
+
+def _catalog_detail_context(
+    catalog_id: str, full: Mapping[str, Any], *, env: Environment
+) -> dict[str, Any]:
+    # Review fix round 5, ruling 5: the page is built from the same index
+    # document that gets written -- truncated or not -- so the two can never
+    # disagree about how many tilesets this catalog has. Before, the page
+    # paginated over tilesets a truncated index no longer listed, and
+    # "Load the rest" could not reach them.
+    catalog_doc, _warning = documents.catalog_index_document(catalog_id, full)
+    catalog_doc = dict(catalog_doc)
+    catalog_doc["catalog_url_is_https"] = is_https_url(catalog_doc.get("catalog_url"))
+
+    styles_by_key = {style["key"]: style for style in catalog_doc["styles"]}
+    tilesets = catalog_doc["tilesets"]
+    total = len(tilesets)
+    # The section's own DOM id used to come from the template's loop
+    # counter; it is passed in now, because a section is rendered on its own
+    # to measure it (``_inline_sections``) as well as inside the page, and
+    # the two must be byte-identical.
+    all_sections = [
+        {**_tileset_section(tileset, styles_by_key), "section_index": index}
+        for index, tileset in enumerate(tilesets, start=1)
+    ]
+    # Both of the per-tileset templates the page includes: its section, and
+    # its entry in the preview picker (whose data-layers attribute carries
+    # the same layer ids again, so it is as big as the section itself).
+    sections, _section_bytes = _inline_sections(
+        all_sections,
+        [
+            env.get_template("_tileset_section.html"),
+            env.get_template("_tileset_option.html"),
+        ],
+    )
+    paginate = len(sections) < total
+
+    # Review fix round 1, item 3: an ok/ok_with_notes style already shows
+    # inside the section of the tileset(s) that use it; only "the styles
+    # we could not use" (rejected -- they have no tileset of their own to
+    # live in) get a catalog-level list, and that list is itself capped in
+    # HTML (the full list is always in catalogs/{catalog}/index.json).
+    rejected_styles = [
+        {
+            **s,
+            # Review fix round 3, item 1d: same display-length cap as a
+            # tileset's source_url; this position has no href at all
+            # (shown as plain <code> text), so there's no link to keep
+            # working, but it's still display text that shouldn't carry
+            # a hostile-long URL onto the page.
+            "source_url_display": sanitize.display_text(
+                s.get("source_url") or "", MAX_URL_DISPLAY_LENGTH
+            ),
+        }
+        for s in catalog_doc["styles"]
+        if s.get("result") == "rejected"
+    ]
+    rejected_shown = rejected_styles[:MAX_INLINE_REJECTED_STYLES]
+    rejected_remaining = len(rejected_styles) - len(rejected_shown)
+
+    return {
+        "csp": CSP_CONTENT,
+        "maplibre_js_url": MAPLIBRE_JS_URL,
+        "maplibre_css_url": MAPLIBRE_CSS_URL,
+        "maplibre_js_integrity": MAPLIBRE_JS_INTEGRITY,
+        "maplibre_css_integrity": MAPLIBRE_CSS_INTEGRITY,
+        "catalog": catalog_doc,
+        "truncation_notice": truncation_notice(catalog_doc),
+        "sections": sections,
+        "paginate": paginate,
+        "shown": len(sections),
+        "total": total,
+        "rejected_styles": rejected_shown,
+        "rejected_styles_remaining": rejected_remaining,
+    }
+
+
+def _basemap_style_entries(full: Mapping[str, Any]) -> list[dict[str, str]]:
+    """``{"set", "style", "display_set", "display_style", "url"}`` for
+    every basemap style named in the manifest's ``basemaps`` section
+    (contracts.md §6), for ``index.html``'s Basemaps section (review fix
+    round 1, item 5). Empty when there are no basemaps yet (basemaps.py
+    is a separate task).
+
+    The set/style name is operator/publisher-chosen display text like any
+    other, so ``display_set``/``display_style`` go through
+    ``sanitize.display_text`` the same way (review fix round 3, item 3);
+    the ``url`` keeps the real, un-truncated style name, since the link
+    must still resolve.
+
+    Which is exactly why a style whose name is not ``BASEMAP_STYLE_NAME_RE``
+    is skipped outright (review fix round 4, item 3) -- no link and no text:
+    the ``url`` is built from the real name, so a name carrying a control
+    character, a NUL, a bidi override, a ``/`` or whitespace would land
+    verbatim inside an ``href``. There is no safe way to *show* such a
+    link, and a basemap style route could never resolve for such a name
+    anyway."""
+    entries = []
+    for set_name, entry in sorted(full.get("basemaps", {}).items()):
+        for style_name in entry.get("styles") or []:
+            if not isinstance(style_name, str) or not BASEMAP_STYLE_NAME_RE.fullmatch(style_name):
+                continue
+            entries.append(
+                {
+                    "set": set_name,
+                    "style": style_name,
+                    "display_set": sanitize.display_text(set_name, sanitize.MAX_TITLE_LENGTH),
+                    "display_style": sanitize.display_text(style_name, sanitize.MAX_TITLE_LENGTH),
+                    "url": f"{PUBLIC_BASE}/basemaps/styles/{style_name}.json",
+                }
+            )
+    return entries
+
+
+def _write_page(
+    out_dir: Path,
+    key: str,
+    html: str,
+    *,
+    env: Environment,
+    heading: str,
+    json_url: str,
+    keys: list[str],
+    warnings: list[str],
+) -> None:
+    """Write one rendered page, unless it is past ``MAX_PAGE_BYTES`` (review
+    fix round 5, ruling 4) -- in which case a minimal valid page naming the
+    listing and linking to its JSON is written instead, and the run records
+    a warning. The page is always written: a missing page is a dead link
+    (and, with ``publish --delete``, a deletion), where a short page still
+    takes a reader to the data."""
+    body = html.encode("utf-8")
+    if len(body) > MAX_PAGE_BYTES:
+        warnings.append(
+            f"{key} rendered to {len(body)} bytes, over the {MAX_PAGE_BYTES}-byte page "
+            f"limit; wrote a minimal page linking to {json_url} instead"
+        )
+        html = env.get_template("page_too_large.html").render(
+            csp=CSP_CONTENT, heading=heading, json_url=json_url
+        )
+    siteio.write_site_file(out_dir, key, html)
+    keys.append(key)
+
+
+def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
+    """Render and write every HTML page and the shared static assets into
+    ``out_dir``, through ``siteio.write_site_file``. Returns the site-bucket
+    keys written and any run-level warnings (a page replaced for its size)."""
+    now_iso = full["generated"]
+    env = _environment()
+    index_doc = documents.build_index(full, now_iso)
+    written: list[str] = []
+    warnings: list[str] = []
+
+    index_html = env.get_template("index.html").render(
+        csp=CSP_CONTENT,
+        counts=index_doc["counts"],
+        catalogs=index_doc["catalogs"],
+        basemaps=_basemap_style_entries(full),
+    )
+    _write_page(
+        out_dir,
+        "index.html",
+        index_html,
+        env=env,
+        heading="Portolan Tiles",
+        json_url="/index.json",
+        keys=written,
+        warnings=warnings,
+    )
+
+    catalogs_index_html = env.get_template("catalogs_index.html").render(
+        csp=CSP_CONTENT, catalogs=index_doc["catalogs"]
+    )
+    _write_page(
+        out_dir,
+        "catalogs/index.html",
+        catalogs_index_html,
+        env=env,
+        heading="Catalogs",
+        json_url="/index.json",
+        keys=written,
+        warnings=warnings,
+    )
+
+    detail_template = env.get_template("catalog_detail.html")
+    for catalog_id in sorted(full.get("catalogs", {})):
+        context = _catalog_detail_context(catalog_id, full, env=env)
+        html = detail_template.render(**context)
+        _write_page(
+            out_dir,
+            f"catalogs/{catalog_id}/index.html",
+            html,
+            env=env,
+            heading=context["catalog"]["title"],
+            json_url=f"/catalogs/{catalog_id}/index.json",
+            keys=written,
+            warnings=warnings,
+        )
+
+    for asset_name in ("site.css", "site.js"):
+        content = (STATIC_DIR / asset_name).read_text(encoding="utf-8")
+        key = f"assets/{asset_name}"
+        siteio.write_site_file(out_dir, key, content)
+        written.append(key)
+
+    siteio.write_site_file(out_dir, "robots.txt", ROBOTS_TXT)
+    written.append("robots.txt")
+
+    return PagesWritten(keys=written, warnings=warnings)
+
+
+__all__ = [
+    "CDN_ORIGIN",
+    "CSP_CONTENT",
+    "MAPLIBRE_CSS_INTEGRITY",
+    "MAPLIBRE_CSS_URL",
+    "MAPLIBRE_JS_INTEGRITY",
+    "MAPLIBRE_JS_URL",
+    "MAPLIBRE_VERSION",
+    "MAX_INLINE_SECTION_BYTES",
+    "MAX_INLINE_TILESETS",
+    "MAX_PAGE_BYTES",
+    "PUBLIC_BASE",
+    "is_https_url",
+    "write_pages",
+]

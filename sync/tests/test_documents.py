@@ -1,0 +1,715 @@
+"""Unit tests for ``documents.py``: TileJSON, ``lookup.json``, ``index.json``,
+``catalogs/{catalog}/index.json`` and ``errors/404.json`` (contracts.md §8).
+
+Shape tests run against the hand-built fixture in ``_manifest_fixtures.py``
+(see its module docstring for why), which covers a vector and a raster
+tileset, every tileset status, every style result, and a catalog flagged
+``stac_valid: false``.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, build_full_and_gateway
+
+from portolan_tiles_sync import documents
+
+# --- build_tilejson -----------------------------------------------------------
+
+
+def test_build_tilejson_vector_shape():
+    full, _gateway = build_full_and_gateway()
+    record = full["tilesets"]["trimet/roads"]
+    doc = documents.build_tilejson("trimet/roads", record)
+
+    assert doc["tilejson"] == "3.0.0"
+    assert doc["name"] == "A Tileset"
+    assert doc["description"] == "A tileset description."
+    assert doc["scheme"] == "xyz"
+    assert doc["tiles"] == [f"{PUBLIC_BASE}/vector/trimet/roads/{{z}}/{{x}}/{{y}}.mvt"]
+    assert doc["minzoom"] == 0
+    assert doc["maxzoom"] == 12
+    assert doc["bounds"] == [-122.9, 45.3, -122.4, 45.65]
+    assert doc["center"] == [-122.65, 45.47, 6]
+    assert doc["vector_layers"] == [
+        {"id": "roads", "fields": {"name": "String"}, "minzoom": 0, "maxzoom": 12}
+    ]
+    assert doc["portolan:source"] == record["href"]
+    assert doc["portolan:version"] == record["version"]
+    assert "generated" not in doc
+
+
+def test_build_tilejson_raster_tile_extension_follows_tile_type():
+    full, _gateway = build_full_and_gateway()
+    record = full["tilesets"]["unosat/imagery"]
+    doc = documents.build_tilejson("unosat/imagery", record)
+    assert doc["tiles"] == [f"{PUBLIC_BASE}/vector/unosat/imagery/{{z}}/{{x}}/{{y}}.png"]
+
+
+def test_build_tilejson_raster_omits_vector_layers():
+    # review fix round 1, item 5: a raster TileJSON has no vector_layers
+    # key at all, not an empty list.
+    full, _gateway = build_full_and_gateway()
+    record = full["tilesets"]["unosat/imagery"]
+    doc = documents.build_tilejson("unosat/imagery", record)
+    assert "vector_layers" not in doc
+
+
+def test_build_tilejson_vector_with_no_known_layers_keeps_empty_list():
+    full, _gateway = build_full_and_gateway()
+    record = dict(full["tilesets"]["trimet/roads"])
+    record["vector_layers"] = []
+    doc = documents.build_tilejson("trimet/roads", record)
+    assert doc["vector_layers"] == []
+
+
+def test_build_tilejson_unknown_tile_type_raises():
+    full, _gateway = build_full_and_gateway()
+    record = dict(full["tilesets"]["trimet/roads"])
+    record["header"] = {**record["header"], "tile_type": "mlt"}
+    try:
+        documents.build_tilejson("trimet/roads", record)
+    except ValueError as exc:
+        assert "unknown tile type" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for an unknown tile type")
+
+
+def test_build_tilejson_attribution_is_plain_text_tags_removed_and_escaped():
+    # sanitize.plain_attribution strips the <b> tag entirely, then escapes
+    # the remaining "&" (contracts.md §8, last bullet).
+    full, _gateway = build_full_and_gateway()
+    record = full["tilesets"]["trimet/roads"]
+    doc = documents.build_tilejson("trimet/roads", record)
+    assert doc["attribution"] == "Some Publisher &amp; Co."
+
+
+def test_build_tilejson_falls_back_to_tileset_id_and_empty_strings():
+    full, _gateway = build_full_and_gateway()
+    record = full["tilesets"]["unosat/imagery"]
+    doc = documents.build_tilejson("unosat/imagery", record)
+    assert doc["name"] == "unosat/imagery"
+    assert doc["description"] == ""
+    assert doc["attribution"] == ""
+
+
+# --- build_lookup ---------------------------------------------------------------
+
+
+def test_build_lookup_shape_and_both_maps():
+    full, gateway = build_full_and_gateway()
+    doc = documents.build_lookup(full, gateway, NOW_ISO)
+
+    assert doc["schema"] == 1
+    assert doc["generated"] == NOW_ISO
+    assert doc["by_href"]["https://trimet.example.org/data/roads.pmtiles"] == ["trimet/roads"]
+    assert doc["by_collection"]["trimet|roads"] == ["trimet/roads"]
+    # every tileset present in gateway.json appears, regardless of status.
+    assert set(gateway["vector"]) <= {
+        tid for ids in doc["by_href"].values() for tid in ids
+    }
+
+
+def test_build_lookup_includes_retired_and_unavailable_tilesets():
+    full, gateway = build_full_and_gateway()
+    doc = documents.build_lookup(full, gateway, NOW_ISO)
+    all_ids = {tid for ids in doc["by_href"].values() for tid in ids}
+    assert "trimet/old-routes" in all_ids
+    assert "trimet/retired-layer" in all_ids
+
+
+def test_build_lookup_lists_are_sorted():
+    full, gateway = build_full_and_gateway()
+    doc = documents.build_lookup(full, gateway, NOW_ISO)
+    for ids in {**doc["by_href"], **doc["by_collection"]}.values():
+        assert ids == sorted(ids)
+
+
+# --- build_index ------------------------------------------------------------
+
+
+def test_build_index_shape():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_index(full, NOW_ISO)
+
+    assert doc["schema"] == 1
+    assert doc["service"] == "tiles.portolan-sdi.org"
+    assert doc["generated"] == NOW_ISO
+    assert isinstance(doc["counts"], dict)
+    assert isinstance(doc["endpoints"], dict)
+    catalog_ids = {c["id"] for c in doc["catalogs"]}
+    assert catalog_ids == {"trimet", "unosat", "bad-catalog"}
+
+
+def test_build_index_counts_only_ok_and_degraded_tilesets():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_index(full, NOW_ISO)
+    by_id = {c["id"]: c for c in doc["catalogs"]}
+    # trimet has one "ok" and one "degraded" tileset (counted), plus
+    # "unavailable" and "retired" ones (not counted).
+    assert by_id["trimet"]["tilesets"] == 2
+    assert doc["counts"]["tilesets"] == 4  # 2 trimet + 1 unosat + 1 bad-catalog
+
+
+def test_build_index_catalog_entries_have_urls():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_index(full, NOW_ISO)
+    entry = next(c for c in doc["catalogs"] if c["id"] == "trimet")
+    assert entry["index"] == f"{PUBLIC_BASE}/catalogs/trimet/index.json"
+    assert entry["title"] == "TriMet"
+
+
+def test_build_index_truncates_a_long_catalog_title():
+    # review fix round 2, item 1: display caps weren't applied to catalog
+    # titles in index.json ("documents.py:164" in the reviewer's finding).
+    full, _gateway = build_full_and_gateway()
+    full["catalogs"]["trimet"]["title"] = "T" * 50_000
+    doc = documents.build_index(full, NOW_ISO)
+    entry = next(c for c in doc["catalogs"] if c["id"] == "trimet")
+    assert len(entry["title"]) == 201
+    assert entry["title"].endswith("…")
+
+
+# --- build_catalog_index --------------------------------------------------------
+
+
+def test_build_catalog_index_only_includes_ok_and_degraded_tilesets():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    ids = {t["id"] for t in doc["tilesets"]}
+    assert ids == {"trimet/roads", "trimet/stops"}
+
+
+def test_build_catalog_index_tileset_has_ready_to_paste_urls_and_source():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert entry["tilejson_url"] == f"{PUBLIC_BASE}/vector/trimet/roads/tilejson.json"
+    assert entry["tiles_url"] == f"{PUBLIC_BASE}/vector/trimet/roads/{{z}}/{{x}}/{{y}}.mvt"
+    assert entry["source_url"] == "https://trimet.example.org/data/roads.pmtiles"
+    # review fix round 2, item 3: looked up by full style key (via each
+    # style's own tileset_ids), not the manifest's per-tileset bare-id
+    # list -- which correctly surfaces both styles the fixture ties to
+    # this tileset, "default" and "muted".
+    assert entry["styles"] == ["trimet/roads/default", "trimet/roads/muted"]
+
+
+def test_build_catalog_index_tileset_carries_the_full_layer_list():
+    # review fix round 1, item 2: "layers" is the full vector_layers id
+    # list in archive order, distinct from "default_layers".
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert entry["layers"] == ["roads"]
+    assert entry["default_layers"] == ["roads"]
+
+
+def test_build_catalog_index_raster_tileset_has_empty_layer_list():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("unosat", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "unosat/imagery")
+    assert entry["layers"] == []
+
+
+def test_build_catalog_index_truncates_a_long_title_with_an_ellipsis():
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["title"] = "T" * 250
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert len(entry["title"]) == 201
+    assert entry["title"].endswith("…")
+    assert entry["title"].startswith("T" * 200)
+
+
+def test_build_catalog_index_truncates_a_long_description_with_an_ellipsis():
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["description"] = "D" * 1500
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert len(entry["description"]) == 1001
+    assert entry["description"].endswith("…")
+
+
+def test_build_catalog_index_does_not_truncate_a_short_title_or_description():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert entry["title"] == "A Tileset"
+    assert entry["description"] == "A tileset description."
+
+
+def test_build_catalog_index_description_preserves_newlines():
+    # review fix round 3 (found while verifying byte-identical live
+    # output): a multi-paragraph markdown description must not have its
+    # blank-line paragraph breaks deleted by the display cap.
+    full, _gateway = build_full_and_gateway()
+    description = "Para one.\n\nPara two.\n\nPara three."
+    full["tilesets"]["trimet/roads"]["description"] = description
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert entry["description"] == description
+
+
+def test_build_catalog_index_includes_every_style_result():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    results = {s["id"]: s["result"] for s in doc["styles"]}
+    assert results == {"default": "ok", "muted": "ok_with_notes", "broken": "rejected"}
+
+
+def test_build_catalog_index_rejected_style_has_notes_and_no_url():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    broken = next(s for s in doc["styles"] if s["id"] == "broken")
+    assert broken["notes"] == ["no layers left"]
+    assert "url" not in broken
+
+
+def test_build_catalog_index_ok_style_has_url():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    default = next(s for s in doc["styles"] if s["id"] == "default")
+    assert default["url"] == f"{PUBLIC_BASE}/styles/trimet/roads/default.json"
+
+
+def test_build_catalog_index_style_entry_has_full_key():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    default = next(s for s in doc["styles"] if s["id"] == "default")
+    assert default["key"] == "trimet/roads/default"
+
+
+def test_build_catalog_index_two_collections_with_colliding_bare_style_id():
+    # review fix round 2, item 3: two collections in one catalog each
+    # publish a style with the bare id "default" (the common case --
+    # nearly every collection does). Each tileset's section must show
+    # its own style's URL, never the other one's, which bare-id lookup
+    # cannot tell apart.
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/signals"] = dict(full["tilesets"]["trimet/roads"])
+    full["tilesets"]["trimet/signals"]["collection_id"] = "signals"
+    full["tilesets"]["trimet/signals"]["href"] = "https://trimet.example.org/data/signals.pmtiles"
+    full["styles"]["trimet/signals/default"] = {
+        "tileset_ids": ["trimet/signals"],
+        "source_href": "https://trimet.example.org/styles/signals-default.json",
+        "title": "Default",
+        "is_default": True,
+        "result": "ok",
+        "notes": [],
+    }
+
+    doc = documents.build_catalog_index("trimet", full)
+    roads = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    signals = next(t for t in doc["tilesets"] if t["id"] == "trimet/signals")
+    assert "trimet/roads/default" in roads["styles"]
+    assert "trimet/signals/default" not in roads["styles"]
+    assert "trimet/signals/default" in signals["styles"]
+    assert "trimet/roads/default" not in signals["styles"]
+
+    styles_by_key = {s["key"]: s for s in doc["styles"]}
+    assert (
+        styles_by_key["trimet/roads/default"]["url"]
+        == f"{PUBLIC_BASE}/styles/trimet/roads/default.json"
+    )
+    assert (
+        styles_by_key["trimet/signals/default"]["url"]
+        == f"{PUBLIC_BASE}/styles/trimet/signals/default.json"
+    )
+
+
+def test_build_catalog_index_reports_stac_valid_false():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("bad-catalog", full)
+    assert doc["stac_valid"] is False
+
+
+def test_tileset_styles_list_excludes_a_rejected_style_tied_to_it():
+    # review fix round 3, item 3: a tileset's "styles" array in the
+    # catalog index lists only published styles (ok/ok_with_notes); a
+    # rejected style whose tileset_ids happens to still name it (e.g. it
+    # resolved to a tileset that has since become unavailable) must not
+    # appear there.
+    full, _gateway = build_full_and_gateway()
+    full["styles"]["trimet/roads/broken-too"] = {
+        "tileset_ids": ["trimet/roads"],
+        "source_href": "https://trimet.example.org/styles/broken-too.json",
+        "title": "Broken too",
+        "is_default": False,
+        "result": "rejected",
+        "notes": ["no layers left"],
+    }
+    doc = documents.build_catalog_index("trimet", full)
+    roads = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert "trimet/roads/broken-too" not in roads["styles"]
+    assert "trimet/roads/default" in roads["styles"]  # the ok one stays
+
+
+def test_tileset_style_index_is_built_once_not_rescanned_per_tileset(monkeypatch):
+    # review fix round 3, item 3: the per-tileset rescan of every style
+    # made build_catalog_index O(tilesets * styles), measured by the
+    # reviewer at 3.4s for 5,000 tilesets x 5,000 styles. Spying on
+    # dict.items() calls against the styles mapping during one
+    # build_catalog_index run would be fragile, so this instead asserts
+    # the structural fix directly: _build_tileset_style_index is called
+    # exactly once per build_catalog_index call, not once per tileset.
+    full, _gateway = build_full_and_gateway()
+    calls = []
+    real = documents._build_tileset_style_index
+
+    def spy(catalog_id, styles):
+        calls.append(catalog_id)
+        return real(catalog_id, styles)
+
+    monkeypatch.setattr(documents, "_build_tileset_style_index", spy)
+    documents.build_catalog_index("trimet", full)
+    assert calls == ["trimet"]
+
+
+def test_build_catalog_index_truncates_its_own_catalog_title():
+    # review fix round 2, item 1 ("documents.py:282" in the reviewer's
+    # finding): build_catalog_index's own top-level "title" was uncapped.
+    full, _gateway = build_full_and_gateway()
+    full["catalogs"]["trimet"]["title"] = "T" * 50_000
+    doc = documents.build_catalog_index("trimet", full)
+    assert len(doc["title"]) == 201
+    assert doc["title"].endswith("…")
+
+
+def test_build_catalog_index_truncates_a_long_style_title():
+    # review fix round 2, item 1 ("documents.py:235" in the reviewer's
+    # finding): style titles were uncapped.
+    full, _gateway = build_full_and_gateway()
+    full["styles"]["trimet/roads/default"]["title"] = "T" * 50_000
+    doc = documents.build_catalog_index("trimet", full)
+    default = next(s for s in doc["styles"] if s["id"] == "default")
+    assert len(default["title"]) == 201
+    assert default["title"].endswith("…")
+
+
+def test_build_catalog_index_caps_a_long_style_note_and_the_note_count():
+    # review fix round 2, item 1 ("documents.py:238" in the reviewer's
+    # finding): style notes were uncapped, both in length and in count.
+    full, _gateway = build_full_and_gateway()
+    full["styles"]["trimet/stops/broken"]["notes"] = ["N" * 50_000] + [
+        f"note {i}" for i in range(25)
+    ]
+    doc = documents.build_catalog_index("trimet", full)
+    broken = next(s for s in doc["styles"] if s["id"] == "broken")
+    assert len(broken["notes"][0]) == 301
+    assert broken["notes"][0].endswith("…")
+    assert len(broken["notes"]) == 21  # 20 notes + the "+N more" marker
+    assert broken["notes"][-1].startswith("+")
+
+
+def test_build_catalog_index_caps_the_layer_list_to_100_ids_and_counts_the_rest(tmp_path):
+    # review fix round 4, item 1c: a catalog-index entry carries at most
+    # 100 layer ids (the full list lives in that tileset's TileJSON) plus
+    # the true total as an integer, so a page can still say "+N more"
+    # without the index document carrying N ids.
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["vector_layers"] = [
+        {"id": f"layer-{i}", "fields": {}, "minzoom": 0, "maxzoom": 12} for i in range(1500)
+    ]
+    full["tilesets"]["trimet/roads"]["default_layers"] = [f"layer-{i}" for i in range(1500)]
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert len(entry["layers"]) == 100
+    assert entry["layers"][0] == "layer-0"
+    assert entry["layer_count"] == 1500
+    assert len(entry["default_layers"]) == 100
+    assert entry["default_layer_count"] == 1500
+
+
+def test_build_catalog_index_layer_counts_are_the_full_list_lengths():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert entry["layer_count"] == len(entry["layers"]) == 1
+    assert entry["default_layer_count"] == len(entry["default_layers"]) == 1
+
+
+def test_build_catalog_index_caps_a_long_layer_id():
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["vector_layers"] = [
+        {"id": "L" * 50_000, "fields": {}, "minzoom": 0, "maxzoom": 12}
+    ]
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert len(entry["layers"][0]) == 201
+    assert entry["layers"][0].endswith("…")
+
+
+def test_build_catalog_index_caps_a_long_license():
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["license"] = "L" * 50_000
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert len(entry["license"]) == 101
+    assert entry["license"].endswith("…")
+
+
+def test_catalog_style_entry_raises_rather_than_build_a_nonexistent_route():
+    # review fix round 1, item 5 (documents.py:214-215): a style key with
+    # no collection-path segment has no real /styles/{catalog}/{style}.json
+    # route to point to; the old code built one anyway, silently. Since
+    # ids.collection_path (fix round 1 of the prior review) never returns
+    # "" any more, this is unreachable through build_catalog_index itself
+    # -- so this test calls the private helper directly to pin the raise.
+    style_record = {"result": "ok", "title": "x", "source_href": "https://x", "tileset_ids": []}
+    try:
+        documents._catalog_style_entry("cat/style-id", "cat", style_record)
+    except ValueError as exc:
+        assert "collection path" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for a style key with no collection path")
+
+
+def test_build_catalog_index_has_no_generated_field():
+    # task-6 decisions: a "generated" timestamp appears only in index.json,
+    # lookup.json and the manifests, or every catalog's document would
+    # re-upload every night even when the catalog itself hasn't changed.
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    assert "generated" not in doc
+
+
+# --- errors/404.json ------------------------------------------------------------
+
+
+def test_errors_404_shape():
+    assert documents.errors_404() == {"error": "not found"}
+
+
+# --- write_documents: orchestration ---------------------------------------------
+
+
+def test_write_documents_writes_tilejson_for_every_gateway_tileset(tmp_path):
+    full, gateway = build_full_and_gateway()
+    documents.write_documents(tmp_path, full, gateway)
+    for tileset_id in gateway["vector"]:
+        path = tmp_path / "vector" / tileset_id / "tilejson.json"
+        assert path.exists(), tileset_id
+
+
+def test_write_documents_writes_lookup_index_and_catalog_indexes(tmp_path):
+    full, gateway = build_full_and_gateway()
+    documents.write_documents(tmp_path, full, gateway)
+    assert (tmp_path / "lookup.json").exists()
+    assert (tmp_path / "index.json").exists()
+    for catalog_id in full["catalogs"]:
+        assert (tmp_path / "catalogs" / catalog_id / "index.json").exists()
+    assert (tmp_path / "errors" / "404.json").exists()
+
+
+def test_write_documents_output_is_valid_json_with_trailing_newline(tmp_path):
+    full, gateway = build_full_and_gateway()
+    documents.write_documents(tmp_path, full, gateway)
+    path = tmp_path / "index.json"
+    text = path.read_text()
+    assert text.endswith("\n")
+    json.loads(text)  # does not raise
+
+
+def test_write_documents_is_deterministic_across_two_runs(tmp_path):
+    full, gateway = build_full_and_gateway()
+    out1 = tmp_path / "run1"
+    out2 = tmp_path / "run2"
+    documents.write_documents(out1, full, gateway)
+    documents.write_documents(out2, full, gateway)
+    for path1 in sorted(out1.rglob("*.json")):
+        path2 = out2 / path1.relative_to(out1)
+        assert path1.read_text() == path2.read_text()
+
+
+# --- per-document safety net (review fix round 4) ------------------------------
+#
+# Every bound above is on an input; this is the last line of defence on the
+# output side: whatever happens upstream (a bug here, a manifest written by
+# an older build, a shape nobody anticipated), the run must never write a
+# public document over MAX_DOCUMENT_BYTES, and must not fail either.
+
+
+def _record_with_huge_vector_layers(full, tileset_id, *, layer_count, id_length):
+    # Deliberately bypasses sanitize.bounded_vector_layers: a synthetic
+    # manifest, as if written by an earlier build or a bug, is exactly the
+    # case this net exists for.
+    full["tilesets"][tileset_id]["vector_layers"] = [
+        {"id": f"{i:07d}" + "L" * id_length} for i in range(layer_count)
+    ]
+
+
+def test_write_documents_refuses_to_write_a_document_over_the_limit(tmp_path):
+    full, gateway = build_full_and_gateway()
+    _record_with_huge_vector_layers(full, "trimet/roads", layer_count=20_000, id_length=500)
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    assert not (tmp_path / "vector" / "trimet" / "roads" / "tilejson.json").exists()
+    assert "vector/trimet/roads/tilejson.json" not in result.keys
+    assert any(
+        "vector/trimet/roads/tilejson.json" in warning and str(documents.MAX_DOCUMENT_BYTES)
+        in warning
+        for warning in result.warnings
+    ), result.warnings
+    # the run goes on: every other document is still written.
+    assert (tmp_path / "vector" / "trimet" / "stops" / "tilejson.json").exists()
+    assert (tmp_path / "index.json").exists()
+    assert (tmp_path / "lookup.json").exists()
+    assert (tmp_path / "errors" / "404.json").exists()
+
+
+def test_write_documents_never_writes_a_document_over_the_limit(tmp_path):
+    full, gateway = build_full_and_gateway()
+    for tileset_id in list(full["tilesets"]):
+        _record_with_huge_vector_layers(full, tileset_id, layer_count=20_000, id_length=500)
+    documents.write_documents(tmp_path, full, gateway)
+    for path in tmp_path.rglob("*.json"):
+        assert path.stat().st_size <= documents.MAX_DOCUMENT_BYTES, path
+
+
+def test_write_documents_truncates_an_oversized_catalog_index(tmp_path):
+    full, gateway = _full_with_oversized_catalog_index()
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    path = tmp_path / "catalogs" / "trimet" / "index.json"
+    assert path.stat().st_size <= documents.MAX_DOCUMENT_BYTES
+    doc = json.loads(path.read_text())
+    assert doc["truncated"] is True
+    assert doc["catalog"] == "trimet"
+    # the true totals are kept even though the lists are cut.
+    eligible = sum(
+        1
+        for record in full["tilesets"].values()
+        if record["catalog"] == "trimet" and record["status"] in documents.ELIGIBLE_TILESET_STATUSES
+    )
+    assert doc["tileset_count"] == eligible
+    assert 0 < len(doc["tilesets"]) < eligible
+    assert doc["style_count"] == len(
+        [key for key in full["styles"] if key.startswith("trimet/")]
+    )
+    assert any("catalogs/trimet/index.json" in warning for warning in result.warnings)
+    assert "catalogs/trimet/index.json" in result.keys
+
+
+def test_write_documents_catalog_index_keeps_no_truncated_flag_when_it_fits(tmp_path):
+    full, gateway = build_full_and_gateway()
+    documents.write_documents(tmp_path, full, gateway)
+    doc = json.loads((tmp_path / "catalogs" / "trimet" / "index.json").read_text())
+    assert "truncated" not in doc
+    assert "tileset_count" not in doc
+
+
+def _full_with_oversized_catalog_index():
+    """A synthetic manifest whose trimet catalog index would be ~15MB: 400
+    tilesets, each with the most layer ids a catalog entry can carry."""
+    from copy import deepcopy
+
+    full, gateway = build_full_and_gateway()
+    template = full["tilesets"]["trimet/roads"]
+    for index in range(400):
+        tileset_id = f"trimet/generated-{index}"
+        record = deepcopy(template)
+        record["collection_id"] = f"generated-{index}"
+        record["href"] = f"https://trimet.example.org/data/generated-{index}.pmtiles"
+        record["version"] = f"{index:012x}"
+        record["vector_layers"] = [
+            {"id": f"{i:03d}" + "L" * 500} for i in range(documents.MAX_LAYERS_IN_INDEX_ENTRY)
+        ]
+        record["default_layers"] = [layer["id"] for layer in record["vector_layers"]]
+        full["tilesets"][tileset_id] = record
+        header = record["header"]
+        gateway["vector"][tileset_id] = {
+            "u": record["href"],
+            "v": record["version"],
+            "t": header["tile_type"],
+            "z": [header["minzoom"], header["maxzoom"]],
+        }
+    return full, gateway
+
+
+# --- entry layer lists bounded in bytes (review fix round 5, ruling 2) ----
+
+NON_BMP = "\U0001d54f"
+
+
+def test_catalog_index_entry_layer_lists_are_bounded_in_bytes():
+    full, _gateway = build_full_and_gateway()
+    ids = [f"{i:03d}" + NON_BMP * 60 for i in range(100)]
+    full["tilesets"]["trimet/roads"]["vector_layers"] = [{"id": i} for i in ids]
+    full["tilesets"]["trimet/roads"]["default_layers"] = list(ids)
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert len(json.dumps(entry["layers"])) <= documents.MAX_LAYERS_BYTES_IN_INDEX_ENTRY
+    assert len(json.dumps(entry["default_layers"])) <= documents.MAX_LAYERS_BYTES_IN_INDEX_ENTRY
+    # fewer ids than the 100-id cap would allow, and the counts stay true.
+    assert 0 < len(entry["layers"]) < 100
+    assert entry["layer_count"] == 100
+    assert entry["default_layer_count"] == 100
+
+
+def test_catalog_index_entry_keeps_100_short_ids_within_the_byte_bound():
+    full, _gateway = build_full_and_gateway()
+    ids = [f"layer-{i}" for i in range(150)]
+    full["tilesets"]["trimet/roads"]["vector_layers"] = [{"id": i} for i in ids]
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert len(entry["layers"]) == 100
+    assert entry["layer_count"] == 150
+
+
+# --- lookup.json and index.json are always written (ruling 6) -------------
+
+
+def _full_with_a_huge_lookup(count=5002):
+    """The reviewer's case: enough tilesets with 2,048-character hrefs that
+    lookup.json alone is 15MB -- over the 8 MiB per-document net, which
+    would have removed it from the site bucket."""
+    from copy import deepcopy
+
+    full, gateway = build_full_and_gateway()
+    template = full["tilesets"]["trimet/roads"]
+    for index in range(count):
+        tileset_id = f"trimet/generated-{index}"
+        record = deepcopy(template)
+        record["collection_id"] = f"generated-{index}"
+        record["href"] = (
+            "https://trimet.example.org/data/" + f"{index:06d}" + "a" * 1990 + ".pmtiles"
+        )
+        record["version"] = f"{index:012x}"
+        record["vector_layers"] = [{"id": "roads"}]
+        full["tilesets"][tileset_id] = record
+        header = record["header"]
+        gateway["vector"][tileset_id] = {
+            "u": record["href"],
+            "v": record["version"],
+            "t": header["tile_type"],
+            "z": [header["minzoom"], header["maxzoom"]],
+        }
+    return full, gateway
+
+
+def test_write_documents_always_writes_lookup_json_even_over_the_per_document_net():
+    import tempfile
+    from pathlib import Path as _Path
+
+    full, gateway = _full_with_a_huge_lookup()
+    out_dir = _Path(tempfile.mkdtemp())
+    result = documents.write_documents(out_dir, full, gateway)
+    lookup = out_dir / "lookup.json"
+    assert lookup.exists()
+    assert lookup.stat().st_size > documents.MAX_DOCUMENT_BYTES
+    assert "lookup.json" in result.keys
+    assert (out_dir / "index.json").exists()
+    assert not any("lookup.json not written" in warning for warning in result.warnings)
+
+
+def test_write_documents_raises_and_writes_nothing_when_lookup_json_is_impossibly_large(
+    tmp_path, monkeypatch
+):
+    full, gateway = _full_with_a_huge_lookup(count=50)
+    monkeypatch.setattr(documents, "MAX_CRITICAL_DOCUMENT_BYTES", 1024)
+    with pytest.raises(documents.DocumentTooLargeError, match="lookup.json"):
+        documents.write_documents(tmp_path, full, gateway)
+    # a partial site must not be publishable: nothing at all was written.
+    assert list(tmp_path.rglob("*")) == []

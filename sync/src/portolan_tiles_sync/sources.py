@@ -861,9 +861,16 @@ async def walk_stac_catalog(
             else:
                 row = {"id": raw_id, "href": url, "original": document}
                 try:
-                    collections.append(crawl.build_collection(catalog_id, row))
+                    built, built_warnings = crawl.build_collection(catalog_id, row)
                 except Exception as exc:  # noqa: BLE001 - malformed collection, not a crash
                     warnings.append(f"{catalog_id}: failed to parse collection at {url!r}: {exc}")
+                else:
+                    # build_collection bounds publisher text at intake and
+                    # reports what it refused; a collection it refuses
+                    # outright comes back as None with the reason.
+                    warnings.extend(built_warnings)
+                    if built is not None:
+                        collections.append(built)
 
         if depth >= depth_cap:
             continue

@@ -1,0 +1,1282 @@
+"""Unit and HTML-smoke tests for ``pages.py`` (contracts.md §8 last two
+bullets; task-6 brief part C).
+
+The smoke tests parse every generated page with a small ``html.parser``
+subclass (``_TagBalanceChecker``) that fails on an unbalanced tag, then
+check the specific safety properties the brief calls out: every tileset ID
+present, the publisher URL present, only known hosts in ``src``/``href``,
+no ``on*=`` handler, no ``javascript:`` URL, and no inline ``<script>``
+(every ``<script>`` tag here has a ``src``).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+from _manifest_fixtures import PUBLIC_BASE, build_full_and_gateway
+
+from portolan_tiles_sync import documents, pages, sanitize
+
+VOID_ELEMENTS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+}
+
+
+class _TagBalanceChecker(HTMLParser):
+    """Fails (via ``errors``) on a start tag with no matching end tag, or an
+    end tag with no matching open one -- a minimal, dependency-free
+    stand-in for html5lib's full validation (task-6 brief part C note)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.stack: list[str] = []
+        self.errors: list[str] = []
+        self.on_attrs: list[tuple[str, str]] = []
+        self.javascript_urls: list[str] = []
+        self.scripts: list[dict[str, str | None]] = []
+        self.anchors: list[dict[str, str | None]] = []
+        self.srcs: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_dict = dict(attrs)
+        for name, value in attrs:
+            if name.lower().startswith("on"):
+                self.on_attrs.append((tag, name))
+            if value and value.strip().lower().startswith("javascript:"):
+                self.javascript_urls.append(value)
+        if tag == "script":
+            self.scripts.append(attr_dict)
+        if tag == "a":
+            self.anchors.append(attr_dict)
+        for key in ("src", "href"):
+            if attr_dict.get(key):
+                self.srcs.append(attr_dict[key])
+        if tag not in VOID_ELEMENTS:
+            self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag in VOID_ELEMENTS:
+            return
+        if not self.stack or self.stack[-1] != tag:
+            self.errors.append(f"unbalanced end tag </{tag}> (stack: {self.stack})")
+            return
+        self.stack.pop()
+
+    def close(self):
+        super().close()
+        if self.stack:
+            self.errors.append(f"unclosed tags at end of document: {self.stack}")
+
+
+def _parse(html: str) -> _TagBalanceChecker:
+    checker = _TagBalanceChecker()
+    checker.feed(html)
+    checker.close()
+    return checker
+
+
+ALLOWED_HOSTS = {"tiles.portolan-sdi.org", "unpkg.com"}
+
+
+def _publisher_hosts(full: dict) -> set[str]:
+    """Every host this fixture's own data legitimately points at -- the
+    "publisher hosts" the brief says are expected in src/href alongside
+    PUBLIC_BASE and the pinned CDN."""
+    from urllib.parse import urlsplit
+
+    hosts = set()
+    for record in full.get("tilesets", {}).values():
+        hosts.add(urlsplit(record["href"]).hostname)
+    for entry in full.get("catalogs", {}).values():
+        if entry.get("catalog_url"):
+            hosts.add(urlsplit(entry["catalog_url"]).hostname)
+    for record in full.get("styles", {}).values():
+        if record.get("source_href"):
+            hosts.add(urlsplit(record["source_href"]).hostname)
+    return {h for h in hosts if h}
+
+
+def _assert_only_known_hosts(urls: list[str], *, extra_hosts: set[str]) -> None:
+    from urllib.parse import urlsplit
+
+    allowed = ALLOWED_HOSTS | extra_hosts
+    for url in urls:
+        if url.startswith("#"):
+            continue
+        parsed = urlsplit(url)
+        if not parsed.scheme:
+            # relative/root-relative: must not escape via backslash or "..".
+            assert "\\" not in url, url
+            assert ".." not in url, url
+            continue
+        assert parsed.hostname in allowed, f"unexpected host in {url!r}"
+
+
+def _assert_valid_relative_links(html_text: str) -> None:
+    for href in re.findall(r'href="(/[^"]*)"', html_text):
+        assert "\\" not in href, href
+        assert ".." not in href, href
+        assert "//" not in href[1:], href  # no empty segment past the leading slash
+
+
+# --- shared fixture ----------------------------------------------------------
+
+
+@pytest.fixture
+def built_pages(tmp_path):
+    full, gateway = build_full_and_gateway()
+    pages.write_pages(tmp_path, full)
+    return tmp_path, full, gateway
+
+
+# --- generic page shape: every page -------------------------------------------
+
+
+def _all_html_files(out_dir: Path) -> list[Path]:
+    return sorted(out_dir.rglob("*.html"))
+
+
+def test_write_pages_produces_the_expected_files(built_pages):
+    out_dir, _full, _gateway = built_pages
+    assert (out_dir / "index.html").exists()
+    assert (out_dir / "catalogs" / "index.html").exists()
+    assert (out_dir / "catalogs" / "trimet" / "index.html").exists()
+    assert (out_dir / "catalogs" / "unosat" / "index.html").exists()
+    assert (out_dir / "catalogs" / "bad-catalog" / "index.html").exists()
+    assert (out_dir / "assets" / "site.css").exists()
+    assert (out_dir / "assets" / "site.js").exists()
+
+
+def test_every_page_is_tag_balanced_and_has_no_unsafe_constructs(built_pages):
+    out_dir, _full, _gateway = built_pages
+    for path in _all_html_files(out_dir):
+        text = path.read_text()
+        checker = _parse(text)
+        assert checker.errors == [], f"{path}: {checker.errors}"
+        assert checker.on_attrs == [], f"{path}: on*= handlers: {checker.on_attrs}"
+        assert checker.javascript_urls == [], f"{path}: javascript: urls"
+        for script in checker.scripts:
+            assert script.get("src"), f"{path}: inline <script> with no src: {script}"
+        _assert_valid_relative_links(text)
+
+
+def test_every_page_has_strict_csp_meta_tag(built_pages):
+    out_dir, _full, _gateway = built_pages
+    for path in _all_html_files(out_dir):
+        text = path.read_text()
+        match = re.search(
+            r'<meta http-equiv="Content-Security-Policy" content="([^"]*)"', text
+        )
+        assert match, f"{path}: missing CSP meta tag"
+        # The HTML source may entity-escape "'" (e.g. &#39;); browsers
+        # decode attribute values before evaluating the policy, so the
+        # check below compares against the decoded form too.
+        import html as _html
+
+        csp = _html.unescape(match.group(1))
+        assert "default-src 'none'" in csp
+        assert "connect-src 'self'" in csp
+        assert "worker-src blob:" in csp
+        assert "img-src 'self' data: blob:" in csp
+        # review fix round 1, item 5.
+        assert "child-src blob:" in csp
+        assert "base-uri 'none'" in csp
+        assert "form-action 'none'" in csp
+
+
+def test_jinja_environment_has_autoescape_unconditionally_true():
+    # review fix round 1, item 5: autoescape=True, not select_autoescape,
+    # so a future template with a non-.html extension can never slip
+    # through un-escaped.
+    env = pages._environment()
+    assert env.autoescape is True
+
+
+def test_only_known_hosts_appear_in_src_or_href(built_pages):
+    out_dir, full, _gateway = built_pages
+    publisher_hosts = _publisher_hosts(full)
+    for path in _all_html_files(out_dir):
+        checker = _parse(path.read_text())
+        _assert_only_known_hosts(checker.srcs, extra_hosts=publisher_hosts)
+
+
+# --- index.html ----------------------------------------------------------------
+
+
+def test_index_page_mentions_no_server_required_and_links_catalogs(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "index.html").read_text()
+    assert re.search(r"convenience\s+layer", text, re.IGNORECASE)
+    assert 'href="/catalogs/"' in text
+
+
+# --- catalogs/index.html ---------------------------------------------------
+
+
+def test_catalogs_index_lists_every_catalog(built_pages):
+    out_dir, full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "index.html").read_text()
+    for catalog_id in full["catalogs"]:
+        assert catalog_id in text
+
+
+# --- catalogs/{catalog}/index.html ------------------------------------------
+
+
+def test_catalog_detail_page_lists_eligible_tileset_ids(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    assert "trimet/roads" in text
+    assert "trimet/stops" in text  # degraded: still eligible
+    # not eligible for the page:
+    assert "trimet/old-routes" not in text
+    assert "trimet/retired-layer" not in text
+
+
+def test_catalog_detail_page_shows_publisher_source_url(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    assert "https://trimet.example.org/data/roads.pmtiles" in text
+
+
+def test_catalog_detail_page_truncates_a_long_source_url_as_link_text(tmp_path):
+    # review fix round 3, item 1d: a URL longer than 200 characters is
+    # shown truncated as link TEXT; the href keeps the full URL so the
+    # link still works.
+    full, _gateway = build_full_and_gateway()
+    long_path = "a" * 2000
+    long_url = f"https://trimet.example.org/data/{long_path}.pmtiles"
+    full["tilesets"]["trimet/roads"]["href"] = long_url
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    checker = _parse(text)
+    assert checker.errors == []
+    source_links = [a for a in checker.anchors if a.get("href") == long_url]
+    assert source_links, "the full URL must still be the href"
+    match = re.search(r'<a href="' + re.escape(long_url) + r'"[^>]*>([^<]+)</a>', text)
+    assert match, "source link not found"
+    assert len(match.group(1)) == 201
+    assert match.group(1).endswith("…")
+
+
+def test_catalog_detail_page_shows_attribution_and_license(built_pages):
+    # review fix round 1, item 5 (attribution/license shown at all); review
+    # fix round 2, item 4 (the characters shown match the client exactly,
+    # not double-escaped): sanitize.decode_plain_attribution_entities
+    # reverses plain_attribution's own entity escaping before handing the
+    # text to the template, so Jinja's single autoescape pass produces
+    # "&amp;" in the raw HTML source (rendering as a plain "&"), never the
+    # double-escaped "&amp;amp;" -- and never by marking anything "safe".
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    assert "Some Publisher &amp; Co." in text
+
+
+def test_attribution_with_literal_entity_text_never_becomes_a_real_tag(tmp_path):
+    # review fix round 3, item 2: a publisher attribution that is
+    # literally the text "&lt;script&gt;alert(1)&lt;/script&gt;" (no real
+    # "<"/">" characters, just text that happens to look like entities)
+    # must render as that same inert text, never as a real <script> tag
+    # -- which the old, recursive decode_plain_attribution_entities
+    # (chained .replace() calls) would have produced.
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["attribution"] = "&lt;script&gt;alert(1)&lt;/script&gt;"
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    checker = _parse(text)
+    assert checker.errors == []
+    assert "<script>alert(1)</script>" not in text
+    # the HTML source should carry the text, double-escaped exactly once
+    # by Jinja on top of plain_attribution's own single escaping of the
+    # literal "&"s in "&lt;"/"&gt;": "&amp;lt;script&amp;gt;...".
+    assert "&amp;lt;script&amp;gt;alert(1)&amp;lt;/script&amp;gt;" in text
+    assert "&amp;amp;" not in text
+    assert "CC-BY-4.0" in text
+
+
+def test_catalog_detail_page_shows_the_full_layer_list_not_just_default(built_pages):
+    # review fix round 1, item 2: "Layers" shows the full vector_layers id
+    # list (here, just "roads", same as default_layers in the fixture --
+    # a dedicated fixture with a non-default extra layer pins the
+    # distinction precisely in test_documents.py; this just pins that the
+    # page reads from "layers").
+    out_dir, _full, _gateway = built_pages
+    checker = _parse((out_dir / "catalogs" / "trimet" / "index.html").read_text())
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    assert "roads" in text
+    assert checker.errors == []
+
+
+def test_site_js_shows_the_same_facts_as_the_server_rendered_section(built_pages):
+    # review fix round 1, item 4: a structural check (no browser) that
+    # assets/site.js's client-side renderer presents every fact label the
+    # server template shows for a tileset section. Pulls the labels
+    # straight from the rendered page's first tileset section's <dt>
+    # elements, so this breaks the moment the two ever drift apart again.
+    out_dir, _full, _gateway = built_pages
+    page_text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    section_start = page_text.index("data-tileset-section")
+    section_end = page_text.index("</section>", section_start)
+    section_html = page_text[section_start:section_end]
+    dt_labels = re.findall(r"<dt>([^<]+)</dt>", section_html)
+    assert set(dt_labels) == {
+        "Zoom range",
+        "Layers",
+        "Tile URL",
+        "TileJSON",
+        "Styles",
+        "Attribution",
+        "License",
+        "Publisher source (original archive)",
+    }
+    detail_labels = re.findall(r"<summary>([^<]+)</summary>", section_html)
+    assert set(detail_labels) == {"Use in QGIS", "Use in MapLibre"}
+
+    js_text = (out_dir / "assets" / "site.js").read_text()
+    for label in [*dt_labels, *detail_labels]:
+        assert json.dumps(label) in js_text, f"label {label!r} not found in site.js"
+
+
+def test_catalog_detail_page_layers_differ_from_default_layers_when_they_do(tmp_path):
+    full, gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["vector_layers"] = [
+        {"id": "roads", "fields": {}, "minzoom": 0, "maxzoom": 12},
+        {"id": "bridges", "fields": {}, "minzoom": 0, "maxzoom": 12},
+    ]
+    # default_layers stays just ["roads"] (the fixture default).
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert "roads, bridges" in text  # the full "Layers" row
+    # review fix round 2, item 3: layer ids are JSON-encoded in the
+    # attribute, not comma-joined (a comma inside an id would otherwise
+    # split into bogus source-layer values).
+    assert "data-layers='[\"roads\", \"bridges\"]'" in text
+
+
+def test_data_layers_json_encoding_survives_commas_quotes_and_newlines(tmp_path):
+    # review fix round 2, item 4: a layer id containing a comma used to
+    # split into bogus source-layer values under the old comma-joined
+    # attribute; JSON-encoding (parsed with JSON.parse client-side)
+    # carries any id through intact, including one with a comma, a
+    # double quote, a single quote, "<", and a newline.
+    full, gateway = build_full_and_gateway()
+    hostile_ids = ['a,b', 'a"b', "a'b", "a<b", "a\nb"]
+    full["tilesets"]["trimet/roads"]["vector_layers"] = [
+        {"id": lid, "fields": {}, "minzoom": 0, "maxzoom": 12} for lid in hostile_ids
+    ]
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    checker = _parse(text)
+    assert checker.errors == []
+    assert checker.on_attrs == []
+
+    # Extract the data-layers attribute's raw (single-quoted) value and
+    # confirm it round-trips through json.loads back to the original ids
+    # -- i.e. a real client-side JSON.parse would recover them exactly.
+    import html as _html
+    import json as _json
+
+    match = re.search(r"data-layers='([^']*)'", text)
+    assert match, "data-layers attribute not found"
+    decoded_attr = _html.unescape(match.group(1))
+    # "a\nb"'s control character is deliberately stripped by
+    # sanitize.display_text (item 1), so it survives as "ab"; the other
+    # four -- comma, double quote, single quote, "<" -- are not control
+    # characters and must round-trip exactly.
+    expected = [sanitize.display_text(lid, 200) for lid in hostile_ids]
+    assert _json.loads(decoded_attr) == expected
+    assert expected == ["a,b", 'a"b', "a'b", "a<b", "ab"]
+
+
+def test_preview_data_layers_is_empty_for_a_vector_tileset_with_no_known_layers(tmp_path):
+    # review fix round 1, item 2: a vector tileset asset-discovered with no
+    # pmtiles:layers link carries no known layer ids at all; the preview
+    # must never emit a layer with no source-layer (MapLibre rejects that
+    # at style validation), so the picker option's data-layers is simply
+    # empty and assets/site.js shows "no preview available" instead.
+    full, gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["vector_layers"] = []
+    full["tilesets"]["trimet/roads"]["default_layers"] = []
+    full["tilesets"]["trimet/roads"]["styles"] = []
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert "data-layers='[]'" in text
+
+
+def test_catalog_detail_page_publisher_link_has_safe_rel(built_pages):
+    out_dir, _full, _gateway = built_pages
+    checker = _parse((out_dir / "catalogs" / "trimet" / "index.html").read_text())
+    publisher_links = [
+        a for a in checker.anchors if a.get("href") == "https://trimet.example.org/data/roads.pmtiles"
+    ]
+    assert publisher_links, "publisher source URL not rendered as a link"
+    for link in publisher_links:
+        assert link.get("rel") == "noopener noreferrer nofollow"
+
+
+def test_catalog_detail_page_shows_rejected_style_notes(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    assert "no layers left" in text
+
+
+def test_tileset_section_shows_ok_with_notes_style_notes(tmp_path):
+    # review fix round 2, item 2: "notes for styles that were rejected or
+    # changed" -- an ok_with_notes ("changed") style's own notes must show
+    # next to its link inside the tileset section that uses it, not just
+    # in the catalog-level "could not use" (rejected-only) list.
+    full, _gateway = build_full_and_gateway()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    section_start = text.index("data-tileset-section")
+    section_end = text.index("</section>", section_start)
+    section_html = text[section_start:section_end]
+    assert "muted" in section_html  # the ok_with_notes style's id
+    assert "sprite dropped" in section_html  # its note
+
+
+def test_tileset_section_style_notes_on_a_server_rendered_section_match_js_structure(built_pages):
+    out_dir, _full, _gateway = built_pages
+    checker = _parse((out_dir / "catalogs" / "trimet" / "index.html").read_text())
+    assert checker.errors == []  # the new nested <ul class="notes"> stays tag-balanced
+
+
+def test_catalog_detail_page_flags_invalid_stac(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "bad-catalog" / "index.html").read_text()
+    assert "did not validate" in text.lower()
+
+
+def test_catalog_detail_page_valid_catalog_has_no_stac_notice(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    assert "did not validate" not in text.lower()
+
+
+def test_page_shows_each_collections_own_style_url_despite_a_bare_id_collision(tmp_path):
+    # review fix round 2, item 3: two collections in the same catalog each
+    # publish a style with the bare id "default". The rendered page must
+    # show each tileset's OWN style URL, never the other one's.
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/signals"] = dict(full["tilesets"]["trimet/roads"])
+    full["tilesets"]["trimet/signals"]["collection_id"] = "signals"
+    full["tilesets"]["trimet/signals"]["href"] = "https://trimet.example.org/data/signals.pmtiles"
+    full["styles"]["trimet/signals/default"] = {
+        "tileset_ids": ["trimet/signals"],
+        "source_href": "https://trimet.example.org/styles/signals-default.json",
+        "title": "Default",
+        "is_default": True,
+        "result": "ok",
+        "notes": [],
+    }
+
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    # the tileset picker's <option> elements also carry each tilejson_url
+    # (as data-tilejson-url) earlier in the page, before the actual
+    # <section data-tileset-section> elements -- search from there on.
+    sections_start = text.index('id="tileset-sections"')
+
+    def section_for(tileset_id):
+        idx = text.index(f"/vector/{tileset_id}/tilejson.json", sections_start)
+        start = text.rindex("data-tileset-section", sections_start, idx)
+        end = text.index("</section>", idx)
+        return text[start:end]
+
+    roads_section = section_for("trimet/roads")
+    signals_section = section_for("trimet/signals")
+    assert f"{PUBLIC_BASE}/styles/trimet/roads/default.json" in roads_section
+    assert f"{PUBLIC_BASE}/styles/trimet/signals/default.json" not in roads_section
+    assert f"{PUBLIC_BASE}/styles/trimet/signals/default.json" in signals_section
+    assert f"{PUBLIC_BASE}/styles/trimet/roads/default.json" not in signals_section
+
+
+def test_maplibre_snippet_key_order_matches_what_site_js_would_produce(built_pages):
+    # review fix round 1, item 4 (parity, discovered while implementing
+    # it): Python's json.dumps(sort_keys=True) would put "tileSize" before
+    # "type"/"url" for a raster tileset, but JS's JSON.stringify preserves
+    # insertion order -- so the server and client snippets must agree on
+    # a fixed key order instead of either language's default sort.
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "unosat" / "index.html").read_text()
+    maplibre_start = text.index("Use in MapLibre")
+    snippet_start = text.index("<pre>", maplibre_start) + len("<pre>")
+    snippet_end = text.index("</pre>", snippet_start)
+    import html as _html
+
+    snippet = _html.unescape(text[snippet_start:snippet_end])
+    type_pos = snippet.index('"type"')
+    url_pos = snippet.index('"url"')
+    tile_size_pos = snippet.index('"tileSize"')
+    assert type_pos < url_pos < tile_size_pos
+
+
+def test_catalog_detail_page_has_qgis_and_maplibre_snippets(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    assert "Use in QGIS" in text
+    assert "Use in MapLibre" in text
+    assert f"{PUBLIC_BASE}/vector/trimet/roads/{{z}}/{{x}}/{{y}}.mvt" in text
+
+
+def test_qgis_snippet_uses_pbf_extension_for_a_vector_tileset(built_pages):
+    # review fix round 1, item 1: QGIS's Vector Tiles connection needs the
+    # real MVT extension, .pbf, even though the generic XYZ template and
+    # TileJSON correctly keep .mvt.
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    qgis_start = text.index("Use in QGIS")
+    maplibre_start = text.index("Use in MapLibre")
+    qgis_block = text[qgis_start:maplibre_start]
+    assert f"{PUBLIC_BASE}/vector/trimet/roads/{{z}}/{{x}}/{{y}}.pbf" in qgis_block
+    assert ".mvt" not in qgis_block
+
+
+def test_qgis_snippet_keeps_the_real_extension_for_a_raster_tileset(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "unosat" / "index.html").read_text()
+    qgis_start = text.index("Use in QGIS")
+    maplibre_start = text.index("Use in MapLibre")
+    qgis_block = text[qgis_start:maplibre_start]
+    assert f"{PUBLIC_BASE}/vector/unosat/imagery/{{z}}/{{x}}/{{y}}.png" in qgis_block
+
+
+def test_catalog_detail_page_maplibre_script_has_sri_and_crossorigin(built_pages):
+    out_dir, _full, _gateway = built_pages
+    checker = _parse((out_dir / "catalogs" / "trimet" / "index.html").read_text())
+    maplibre_scripts = [s for s in checker.scripts if "unpkg.com" in (s.get("src") or "")]
+    assert maplibre_scripts
+    for script in maplibre_scripts:
+        assert script.get("integrity", "").startswith("sha384-")
+        assert script.get("crossorigin")
+
+
+# --- pagination ----------------------------------------------------------------
+
+
+def _full_with_many_tilesets(count: int):
+    from copy import deepcopy
+
+    full, gateway = build_full_and_gateway()
+    template = full["tilesets"]["trimet/roads"]
+    for i in range(count):
+        tid = f"trimet/generated-{i}"
+        record = deepcopy(template)
+        record["collection_id"] = f"generated-{i}"
+        record["href"] = f"https://trimet.example.org/data/generated-{i}.pmtiles"
+        record["version"] = f"{i:012x}"
+        full["tilesets"][tid] = record
+        header = record["header"]
+        gateway["vector"][tid] = {
+            "u": record["href"],
+            "v": record["version"],
+            "t": header["tile_type"],
+            "z": [header["minzoom"], header["maxzoom"]],
+        }
+    return full, gateway
+
+
+def test_catalog_with_over_200_tilesets_paginates_at_50(tmp_path):
+    full, gateway = _full_with_many_tilesets(205)
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert text.count('data-tileset-section') == 50
+    assert "load-more-tilesets" in text
+    assert "trimet/generated-0" in text
+    assert "trimet/generated-204" not in text
+
+
+def test_catalog_of_62_tilesets_renders_the_first_50_and_paginates(tmp_path):
+    # review fix round 5, ruling 4: the old rule rendered every section of a
+    # catalog below 200 tilesets, so these 62 all landed in the HTML (which
+    # for worst-case tilesets measured 413,797 bytes). The rule is now a flat
+    # 50 sections / 250,000 bytes for every catalog.
+    full, gateway = _full_with_many_tilesets(60)
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert text.count("data-tileset-section") == 50
+    assert "load-more-tilesets" in text
+
+
+def _full_with_many_tilesets_and_styles(count: int):
+    # review fix round 1, item 3 repro: a catalog with "count" tilesets,
+    # each with its own ok style, plus "count" rejected styles that have
+    # no tileset of their own -- the scenario the reviewer measured at
+    # 1,490,318 bytes before the fix.
+    from copy import deepcopy
+
+    full, gateway = build_full_and_gateway()
+    template = full["tilesets"]["trimet/roads"]
+    for i in range(count):
+        tid = f"trimet/generated-{i}"
+        record = deepcopy(template)
+        record["collection_id"] = f"generated-{i}"
+        record["href"] = f"https://trimet.example.org/data/generated-{i}.pmtiles"
+        record["version"] = f"{i:012x}"
+        record["styles"] = [f"style-{i}"]
+        full["tilesets"][tid] = record
+        header = record["header"]
+        gateway["vector"][tid] = {
+            "u": record["href"],
+            "v": record["version"],
+            "t": header["tile_type"],
+            "z": [header["minzoom"], header["maxzoom"]],
+        }
+        full["styles"][f"trimet/generated-{i}/style-{i}"] = {
+            "tileset_ids": [tid],
+            "source_href": f"https://trimet.example.org/styles/style-{i}.json",
+            "title": f"Style {i}",
+            "is_default": True,
+            "result": "ok",
+            "notes": [],
+        }
+        full["styles"][f"trimet/generated-{i}/rejected-{i}"] = {
+            "tileset_ids": [],
+            "source_href": f"https://trimet.example.org/styles/rejected-{i}.json",
+            "title": f"Rejected {i}",
+            "is_default": False,
+            "result": "rejected",
+            "notes": ["no layers left"],
+        }
+    return full, gateway
+
+
+def test_catalog_page_stays_small_with_5000_tilesets_and_styles(tmp_path):
+    full, _gateway = _full_with_many_tilesets_and_styles(5000)
+    pages.write_pages(tmp_path, full)
+    size = (tmp_path / "catalogs" / "trimet" / "index.html").stat().st_size
+    assert size < 300_000, f"catalog page is {size} bytes"
+
+
+def test_catalog_page_stays_small_with_50000_char_values_everywhere(tmp_path):
+    # review fix round 2, item 1 repro: a 50,000-char catalog title and
+    # style title/note alone produced a 206,248-byte page carrying each
+    # twice. Poisons every capped field at once (catalog title, tileset
+    # title/description/license, a layer id, a style title and note) and
+    # asserts the page stays small.
+    full, _gateway = build_full_and_gateway()
+    huge = "X" * 50_000
+    full["catalogs"]["trimet"]["title"] = huge
+    full["tilesets"]["trimet/roads"]["title"] = huge
+    full["tilesets"]["trimet/roads"]["description"] = huge
+    full["tilesets"]["trimet/roads"]["license"] = huge
+    full["tilesets"]["trimet/roads"]["vector_layers"] = [
+        {"id": huge, "fields": {}, "minzoom": 0, "maxzoom": 12}
+    ]
+    full["styles"]["trimet/roads/default"]["title"] = huge
+    full["styles"]["trimet/stops/broken"]["notes"] = [huge]
+
+    pages.write_pages(tmp_path, full)
+    size = (tmp_path / "catalogs" / "trimet" / "index.html").stat().st_size
+    assert size < 20_000, f"catalog page is {size} bytes"
+
+
+def test_index_json_stays_small_with_a_50000_char_catalog_title(tmp_path):
+    full, _gateway = build_full_and_gateway()
+    full["catalogs"]["trimet"]["title"] = "X" * 50_000
+    documents.write_documents(tmp_path, full, _gateway)
+    size = (tmp_path / "index.json").stat().st_size
+    assert size < 10_000, f"index.json is {size} bytes"
+
+
+def test_catalog_index_json_stays_bounded_with_50000_char_values_everywhere(tmp_path):
+    full, _gateway = build_full_and_gateway()
+    huge = "X" * 50_000
+    full["catalogs"]["trimet"]["title"] = huge
+    full["tilesets"]["trimet/roads"]["title"] = huge
+    full["tilesets"]["trimet/roads"]["description"] = huge
+    full["tilesets"]["trimet/roads"]["license"] = huge
+    full["tilesets"]["trimet/roads"]["vector_layers"] = [
+        {"id": huge, "fields": {}, "minzoom": 0, "maxzoom": 12}
+    ]
+    full["styles"]["trimet/roads/default"]["title"] = huge
+    full["styles"]["trimet/stops/broken"]["notes"] = [huge]
+    documents.write_documents(tmp_path, full, _gateway)
+    size = (tmp_path / "catalogs" / "trimet" / "index.json").stat().st_size
+    assert size < 10_000, f"catalog index.json is {size} bytes"
+
+
+def test_reviewers_exact_hostile_collection_stays_within_concrete_ceilings(tmp_path):
+    # review fix round 3, item 1: the reviewer's exact repro -- 1,500
+    # vector_layers of 50,000 characters each, a 50,000-character
+    # collection id, 50,000-character URLs, and control/bidi characters
+    # in attribution -- run through the *real* input-boundary functions
+    # (sanitize.bounded_vector_layers, sanitize.bounded_url, and the same
+    # cut crawl.py applies to a collection id/title/description/license
+    # at intake) to build the full.json record a real crawl+probe run
+    # would actually produce, then checked against the three ceilings
+    # the controller asked for by name.
+    from portolan_tiles_sync import crawl, sanitize
+
+    full, gateway = build_full_and_gateway()
+
+    # The reviewer's literal repro: 1,500 layers, each only an oversized
+    # id (no description/fields) -- exactly what produced the
+    # 75,389,973-byte TileJSON before this fix.
+    hostile_layers_raw = [{"id": "L" * 50_000} for _ in range(1500)]
+    bounded_layers, dropped = sanitize.bounded_vector_layers(hostile_layers_raw)
+    # review fix round 4, item 1a: the 262,144-byte total budget now stops
+    # this list well before the 1,000-layer cap would (1,000 x a 500-
+    # character id is itself ~0.5MB of output), and every refused layer is
+    # counted in the drop count.
+    assert len(bounded_layers) < sanitize.MAX_VECTOR_LAYERS
+    assert dropped == len(hostile_layers_raw) - len(bounded_layers)
+
+    hostile_collection_id = "C" * 50_000
+    # crawl.py skips a collection id this long entirely (MAX_COLLECTION_ID_LENGTH
+    # = 1,000); a surviving collection id is therefore never longer than that.
+    assert len(hostile_collection_id) > crawl.MAX_COLLECTION_ID_LENGTH
+
+    hostile_url = "https://trimet.example.org/data/" + ("U" * 50_000) + ".pmtiles"
+    # crawl.py's bounded_url rejects this outright (> 2,048 characters);
+    # the longest a URL that actually reaches the manifest can be is 2,048.
+    assert sanitize.bounded_url(hostile_url) is None
+    worst_case_url = "https://trimet.example.org/data/" + ("a" * 2000) + ".pmtiles"
+    assert len(sanitize.bounded_url(worst_case_url)) <= sanitize.MAX_URL_LENGTH
+
+    worst_case_title = sanitize.display_text("T" * 50_000, crawl.MAX_INTAKE_TITLE_LENGTH)
+    worst_case_collection_id = "c" * crawl.MAX_COLLECTION_ID_LENGTH
+
+    full["tilesets"]["trimet/roads"]["collection_id"] = worst_case_collection_id
+    full["tilesets"]["trimet/roads"]["href"] = worst_case_url
+    full["tilesets"]["trimet/roads"]["vector_layers"] = bounded_layers
+    full["tilesets"]["trimet/roads"]["title"] = worst_case_title
+    full["tilesets"]["trimet/roads"]["attribution"] = (
+        "safe‮unsafe⁦ & <b>text</b>"
+    )
+    gateway["vector"]["trimet/roads"]["u"] = worst_case_url
+
+    documents.write_documents(tmp_path, full, gateway)
+    pages.write_pages(tmp_path, full)
+
+    tilejson_path = tmp_path / "vector" / "trimet" / "roads" / "tilejson.json"
+    tilejson_size = tilejson_path.stat().st_size
+    assert tilejson_size < 2 * 1024 * 1024, f"TileJSON is {tilejson_size} bytes"
+    # the control/bidi characters never survive into the published document.
+    tilejson_text = tilejson_path.read_text()
+    assert "‮" not in tilejson_text
+    assert "⁦" not in tilejson_text
+
+    catalog_index = json.loads((tmp_path / "catalogs" / "trimet" / "index.json").read_text())
+    roads_entry = next(t for t in catalog_index["tilesets"] if t["id"] == "trimet/roads")
+    entry_size = len(json.dumps(roads_entry))
+    assert entry_size < 1024 * 1024, f"catalog index tileset entry is {entry_size} bytes"
+
+    page_size = (tmp_path / "catalogs" / "trimet" / "index.html").stat().st_size
+    assert page_size < 300_000, f"catalog page is {page_size} bytes"
+
+
+def test_60_tileset_catalog_page_stays_under_300kb_with_one_hostile_tileset(tmp_path):
+    # the controller's third named ceiling: "a 60-tileset catalog page
+    # under 300 KB" -- with one of those 60 being the reviewer's hostile
+    # tileset (worst case after input bounding), not just 60 ordinary ones.
+    full, gateway = _full_with_many_tilesets(58)  # + the 2 original = 60
+    full["tilesets"]["trimet/roads"]["vector_layers"] = [
+        {"id": f"layer-{i}" * 10, "description": "d" * 1000, "minzoom": 0, "maxzoom": 12}
+        for i in range(1000)
+    ]
+    full["tilesets"]["trimet/roads"]["title"] = "T" * 50_000
+    full["tilesets"]["trimet/roads"]["attribution"] = "safe‮unsafe⁦text"
+    pages.write_pages(tmp_path, full)
+    size = (tmp_path / "catalogs" / "trimet" / "index.html").stat().st_size
+    assert size < 300_000, f"catalog page is {size} bytes"
+
+
+# --- assets --------------------------------------------------------------------
+
+
+def test_site_css_and_site_js_are_copied_verbatim(built_pages):
+    out_dir, _full, _gateway = built_pages
+    package_dir = Path(pages.__file__).parent
+    assert (out_dir / "assets" / "site.css").read_text() == (
+        package_dir / "static" / "site.css"
+    ).read_text()
+    assert (out_dir / "assets" / "site.js").read_text() == (
+        package_dir / "static" / "site.js"
+    ).read_text()
+
+
+def test_write_pages_writes_robots_txt(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "robots.txt").read_text()
+    assert "User-agent: *" in text
+    assert "Allow: /" in text
+
+
+# --- index.html basemaps section ------------------------------------------
+
+
+def test_index_html_has_no_basemaps_section_when_manifest_has_none(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "index.html").read_text()
+    assert "Basemaps" not in text
+
+
+def test_index_html_lists_basemap_style_urls_when_present(tmp_path):
+    full, gateway = build_full_and_gateway()
+    full["basemaps"] = {
+        "streets": {
+            "build": "2026-11-20",
+            "read_url": "https://example.org/streets.pmtiles",
+            "version": "abc123abc123",
+            "header": {},
+            "attribution": "Basemap Co.",
+            "license": "ODbL",
+            "styles": ["light", "dark"],
+        }
+    }
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "index.html").read_text()
+    assert "Basemaps" in text
+    assert f"{PUBLIC_BASE}/basemaps/styles/light.json" in text
+    assert f"{PUBLIC_BASE}/basemaps/styles/dark.json" in text
+
+
+def test_index_html_skips_a_basemap_style_whose_name_is_not_route_safe(tmp_path):
+    # review fix round 4, item 3: pages.py built the basemap style "url"
+    # from the raw style name, so a name with a control character, a NUL or
+    # a bidi override landed verbatim inside an href. A style link is now
+    # emitted only for a name matching ^[A-Za-z0-9._~-]{1,64}$; any other
+    # name is skipped entirely -- no link, no text.
+    full, _gateway = build_full_and_gateway()
+    hostile = ["dark\x00", "da\u202erk", "dark\u0007", "../../etc/passwd", "a b", "x" * 65, ""]
+    full["basemaps"] = {
+        "streets": {
+            "build": "2026-11-20",
+            "read_url": "https://example.org/streets.pmtiles",
+            "version": "abc123abc123",
+            "header": {},
+            "attribution": "Basemap Co.",
+            "license": "ODbL",
+            "styles": [*hostile, "light-v1.0_final~2"],
+        }
+    }
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "index.html").read_text()
+    checker = _parse(text)
+    assert checker.errors == []
+    # the one route-safe name is linked...
+    assert f"{PUBLIC_BASE}/basemaps/styles/light-v1.0_final~2.json" in text
+    # ...and none of the hostile ones appear at all, in an href or as text.
+    assert "passwd" not in text
+    assert "\x00" not in text and "\u202e" not in text and "\x07" not in text
+    assert "x" * 65 not in text
+    assert text.count("/basemaps/styles/") == 1
+
+
+def test_index_html_truncates_a_hostile_basemap_set_name(tmp_path):
+    # review fix round 3, item 3: a basemap *set* name is
+    # operator-chosen display text like any other, so its visible text
+    # goes through sanitize.display_text. (An over-long *style* name no
+    # longer reaches a page at all -- review fix round 4, item 3 skips
+    # it, since its name is what the style URL is built from.)
+    full, _gateway = build_full_and_gateway()
+    huge_set = "S" * 50_000
+    full["basemaps"] = {
+        huge_set: {
+            "build": "2026-11-20",
+            "read_url": "https://example.org/streets.pmtiles",
+            "version": "abc123abc123",
+            "header": {},
+            "attribution": "Basemap Co.",
+            "license": "ODbL",
+            "styles": ["light"],
+        }
+    }
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "index.html").read_text()
+    checker = _parse(text)
+    assert checker.errors == []
+    # the <code> text node is truncated (201 chars = 200 + ellipsis).
+    display_set_match = re.search(r"<code>(S+(?:…)?)</code>", text)
+    assert display_set_match, "basemap set <code> text not found"
+    assert len(display_set_match.group(1)) == 201
+    # the style link itself is unaffected.
+    assert f'{PUBLIC_BASE}/basemaps/styles/light.json' in text
+
+
+# --- hostile manifest: permanent regression test (review fix round 1, item 5) --
+#
+# This is the exact kind of probing the reviewer ran by hand against this
+# page layer (markup, attribute-breakout quotes, template-injection
+# markers, javascript: URLs, and a hostile id), kept as a permanent test
+# across every page type so it can never regress silently.
+
+TEXT_HOSTILE = (
+    '<script>alert(1)</script>"><img src=x onerror=alert(1)>'
+    "{{1337*1337}}{% if true %}pwn{% endif %}"
+)
+# No "/" -- used as a dict key that becomes a single path segment.
+ID_HOSTILE = '<img src=x onerror=alert(1)>"\'{{1337*1337}}'
+JAVASCRIPT_URL = "javascript:alert(document.domain)"
+#: review fix round 2, item 4: a product that cannot occur in this
+#: fixture's own numbers by chance (unlike "49" from "7*7", which is
+#: small enough to collide with an ordinary count/zoom/etc. value) --
+#: if Jinja ever re-parsed a rendered value as a template, "{{1337*1337}}"
+#: would evaluate to this and leak into the page.
+_INJECTION_PRODUCT = str(1337 * 1337)
+
+
+def test_hostile_manifest_strings_never_produce_unescaped_markup_on_any_page(tmp_path):
+    from copy import deepcopy
+
+    full, _gateway = build_full_and_gateway()
+
+    full["tilesets"]["trimet/roads"]["title"] = TEXT_HOSTILE
+    full["tilesets"]["trimet/roads"]["description"] = TEXT_HOSTILE
+    full["tilesets"]["trimet/roads"]["attribution"] = TEXT_HOSTILE
+    full["tilesets"]["trimet/roads"]["license"] = TEXT_HOSTILE
+    full["tilesets"]["trimet/roads"]["href"] = JAVASCRIPT_URL  # must never become an href
+    full["catalogs"]["trimet"]["title"] = TEXT_HOSTILE
+    full["catalogs"]["trimet"]["catalog_url"] = JAVASCRIPT_URL
+    full["styles"]["trimet/stops/broken"]["title"] = TEXT_HOSTILE
+    full["styles"]["trimet/stops/broken"]["notes"] = [TEXT_HOSTILE]
+    full["styles"]["trimet/stops/broken"]["source_href"] = JAVASCRIPT_URL
+
+    # A hostile catalog id: defense in depth against a bug elsewhere in
+    # the pipeline letting an unsanitized id reach the page layer.
+    full["catalogs"][ID_HOSTILE] = deepcopy(full["catalogs"]["bad-catalog"])
+    full["catalogs"][ID_HOSTILE]["title"] = TEXT_HOSTILE
+
+    pages.write_pages(tmp_path, full)
+
+    html_files = sorted(tmp_path.rglob("*.html"))
+    assert len(html_files) >= 4  # index, catalogs index, >=2 catalog detail pages
+
+    saw_injection_marker = False
+    for path in html_files:
+        text = path.read_text()
+        checker = _parse(text)
+        assert checker.errors == [], f"{path}: {checker.errors}"
+        assert checker.on_attrs == [], f"{path}: on*= handlers: {checker.on_attrs}"
+        assert checker.javascript_urls == [], f"{path}: javascript: urls"
+        # the raw markup/attribute-breakout payload never appears unescaped.
+        assert "<script>alert(1)</script>" not in text, path
+        assert "<img src=x onerror=alert(1)>" not in text, path
+        assert '"><img' not in text, path
+        # template injection never evaluates: the product is absent, and
+        # the literal (HTML-escape-safe, since "{"/"}" need no escaping)
+        # marker survives verbatim wherever this hostile string landed.
+        assert _INJECTION_PRODUCT not in text, f"{path}: template injection may have evaluated"
+        if "{{1337*1337}}" in text:
+            saw_injection_marker = True
+        # every href/src found is https:// or root-relative -- never
+        # javascript:, data:, a bare "//host", or any other scheme.
+        for url in checker.srcs:
+            assert url.startswith("https://") or url.startswith("/"), f"{path}: {url!r}"
+
+    assert saw_injection_marker, "the literal template-injection marker never showed up anywhere"
+
+
+def test_catalog_page_counts_the_layers_it_does_not_show_from_layer_count(tmp_path):
+    # review fix round 4, item 1c: the catalog index entry now carries at
+    # most 100 layer ids plus the true total, so the page's "+N more" text
+    # must come from layer_count -- not from the length of the (capped)
+    # list, which would always say "+0 more".
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["vector_layers"] = [
+        {"id": f"layer-{i}", "fields": {}, "minzoom": 0, "maxzoom": 12} for i in range(450)
+    ]
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert "(+350 more" in text
+    assert "layer-99" in text
+    assert "layer-100," not in text
+
+
+# --- the named ceilings, measured against the worst inputs the bounds admit
+# (review fix round 4, item 1d; review fix round 5 adds the non-BMP input,
+# the 200-tileset cases and manifest/full.json) ------------------------------
+
+WORST_NON_BMP = "\U0001d54f"  # MATHEMATICAL DOUBLE-STRUCK CAPITAL X
+
+
+def _worst_case_record(full, gateway, tileset_id, *, alphabet):
+    """Rewrite ``tileset_id``'s record into the worst one a real crawl and
+    probe could produce, in one of the two worst alphabets.
+
+    ``"ascii"``: 1,500 layers each with a 600-character id, a 2,000-character
+    description and 600 fields of 300-character keys and values; 1,500
+    over-long default layers; 50,000-character title/description/licence/
+    attribution; a 2,048-byte URL.
+
+    ``"non-bmp"``: the same shape in U+1D54F, which is one character but
+    twelve bytes of escaped JSON -- the reviewer's input, which measured a
+    996,373-byte record when the caps counted characters.
+
+    Everything goes through the real boundary functions: the probe's
+    ``bounded_vector_layers``/``bounded_layer_ids``, the crawl's intake
+    byte caps and provider-attribution join, ``bounded_url``, and finally
+    ``manifest.bound_tileset_record``, which is what a real run applies to
+    the assembled record.
+    """
+    from portolan_tiles_sync import crawl, manifest, sanitize
+
+    char = "L" if alphabet == "ascii" else WORST_NON_BMP
+    id_length = 600 if alphabet == "ascii" else 250
+    raw_layers = [
+        {
+            "id": f"{index:05d}" + char * id_length,
+            "description": char * 2000,
+            "fields": {f"{i:04d}" + char * 296: char * 300 for i in range(600)},
+        }
+        for index in range(1500)
+    ]
+    bounded_layers, dropped = sanitize.bounded_vector_layers(raw_layers)
+    assert dropped > 0
+
+    record = full["tilesets"][tileset_id]
+    record["vector_layers"] = bounded_layers
+    record["default_layers"] = sanitize.bounded_layer_ids(
+        [f"{index:05d}" + char * id_length for index in range(1500)]
+    )
+    bidi = "\u202e\u2066\x07\x00"
+    record["title"] = sanitize.display_text(
+        char * 50_000 + bidi,
+        crawl.MAX_INTAKE_TITLE_LENGTH,
+        byte_limit=crawl.MAX_INTAKE_TITLE_JSON_BYTES,
+    )
+    record["description"] = sanitize.display_text(
+        char * 50_000 + bidi,
+        crawl.MAX_INTAKE_DESCRIPTION_LENGTH,
+        byte_limit=crawl.MAX_INTAKE_DESCRIPTION_JSON_BYTES,
+        preserve_newlines=True,
+    )
+    record["license"] = sanitize.display_text(
+        char * 50_000 + bidi,
+        crawl.MAX_INTAKE_LICENSE_LENGTH,
+        byte_limit=crawl.MAX_INTAKE_LICENSE_JSON_BYTES,
+    )
+    record["attribution"] = crawl.attribution_from_providers(
+        {"providers": [{"name": char * 50_000 + bidi}, {"name": char * 50_000}]}
+    )
+    record["href"] = "https://trimet.example.org/data/" + ("a" * 2000) + ".pmtiles"
+    assert sanitize.bounded_url(record["href"]) == record["href"]
+    record, _warning = manifest.bound_tileset_record(tileset_id, record)
+    full["tilesets"][tileset_id] = record
+    if tileset_id in gateway["vector"]:
+        gateway["vector"][tileset_id]["u"] = record["href"]
+    return record
+
+
+def _copy_worst_case_over(full, gateway, template_record, tileset_ids):
+    """Give every id in ``tileset_ids`` a copy of ``template_record`` -- the
+    record a worst-case probe produces -- without re-running the boundary
+    functions for each (which would cost minutes for 200 tilesets)."""
+    from copy import deepcopy
+
+    for index, tileset_id in enumerate(tileset_ids):
+        record = deepcopy(template_record)
+        record["collection_id"] = f"worst-{index}"
+        record["href"] = (
+            "https://trimet.example.org/data/" + f"{index:06d}" + "a" * 1994 + ".pmtiles"
+        )
+        record["version"] = f"{index:012x}"
+        full["tilesets"][tileset_id] = record
+        header = record["header"]
+        gateway["vector"][tileset_id] = {
+            "u": record["href"],
+            "v": record["version"],
+            "t": header["tile_type"],
+            "z": [header["minzoom"], header["maxzoom"]],
+        }
+
+
+@pytest.mark.parametrize("alphabet", ["ascii", "non-bmp"])
+def test_worst_case_tileset_stays_within_the_named_document_ceilings(tmp_path, alphabet):
+    full, gateway = build_full_and_gateway()
+    record = _worst_case_record(full, gateway, "trimet/roads", alphabet=alphabet)
+
+    # 2. the manifest record itself.
+    record_size = len(json.dumps(record))
+    assert record_size <= 400_000, f"manifest record is {record_size} bytes"
+
+    result = documents.write_documents(tmp_path, full, gateway)
+    assert result.warnings == []
+    pages.write_pages(tmp_path, full)
+
+    # 1. the tileset's TileJSON.
+    tilejson_size = (tmp_path / "vector" / "trimet" / "roads" / "tilejson.json").stat().st_size
+    assert tilejson_size <= 400_000, f"TileJSON is {tilejson_size} bytes"
+
+    # 3. its entry in the catalog index.
+    catalog_index = json.loads((tmp_path / "catalogs" / "trimet" / "index.json").read_text())
+    entry = next(t for t in catalog_index["tilesets"] if t["id"] == "trimet/roads")
+    entry_size = len(json.dumps(entry))
+    assert entry_size <= 64_000, f"catalog index entry is {entry_size} bytes"
+
+    # no control or bidi character survives into any published document.
+    for path in sorted(tmp_path.rglob("*.json")) + sorted(tmp_path.rglob("*.html")):
+        text = path.read_text()
+        assert "\u202e" not in text and "\u2066" not in text, path
+        assert "\x07" not in text and "\x00" not in text, path
+
+
+@pytest.mark.parametrize("alphabet", ["ascii", "non-bmp"])
+def test_62_worst_case_tilesets_stay_within_the_named_catalog_ceilings(tmp_path, alphabet):
+    full, gateway = _full_with_many_tilesets(60)  # + the 2 original = 62
+    template = _worst_case_record(full, gateway, "trimet/roads", alphabet=alphabet)
+    eligible = [
+        tileset_id
+        for tileset_id, record in full["tilesets"].items()
+        if record["catalog"] == "trimet"
+        and record["status"] in documents.ELIGIBLE_TILESET_STATUSES
+        and tileset_id != "trimet/roads"
+    ]
+    assert len(eligible) == 61
+    _copy_worst_case_over(full, gateway, template, eligible)
+
+    documents.write_documents(tmp_path, full, gateway)
+    page_result = pages.write_pages(tmp_path, full)
+    assert page_result.warnings == []
+
+    # 5. catalogs/{catalog}/index.json for 62 such tilesets.
+    index_size = (tmp_path / "catalogs" / "trimet" / "index.json").stat().st_size
+    assert index_size <= 5 * 1024 * 1024, f"catalog index is {index_size} bytes"
+
+    # 4. the catalog page for 62 such tilesets -- pinned at the measured
+    # value plus 2% (review fix round 5, item 8), not a round number nothing
+    # holds it to: 248,098 bytes for the ASCII input, 250,842 for the
+    # non-BMP one, where the 250,000-byte section budget is what bounds it.
+    page_size = (tmp_path / "catalogs" / "trimet" / "index.html").stat().st_size
+    assert page_size <= 256_000, f"catalog page is {page_size} bytes"
+
+
+@pytest.mark.parametrize("alphabet", ["ascii", "non-bmp"])
+def test_200_worst_case_tilesets_stay_within_the_named_ceilings(tmp_path, alphabet):
+    from portolan_tiles_sync import manifest
+
+    full, gateway = _full_with_many_tilesets(198)  # + the 2 original = 200
+    template = _worst_case_record(full, gateway, "trimet/roads", alphabet=alphabet)
+    eligible = [
+        tileset_id
+        for tileset_id, record in full["tilesets"].items()
+        if record["catalog"] == "trimet"
+        and record["status"] in documents.ELIGIBLE_TILESET_STATUSES
+        and tileset_id != "trimet/roads"
+    ]
+    assert len(eligible) == 199
+    _copy_worst_case_over(full, gateway, template, eligible)
+
+    doc_result = documents.write_documents(tmp_path, full, gateway)
+    page_result = pages.write_pages(tmp_path, full)
+    manifest.write_manifest_json(tmp_path, "manifest/full.json", full)
+
+    # manifest/full.json for 200 such tilesets: never truncated, bounded by
+    # its per-record budgets alone.
+    full_size = (tmp_path / "manifest" / "full.json").stat().st_size
+    assert full_size <= 100 * 1024 * 1024, f"manifest/full.json is {full_size} bytes"
+
+    # catalogs/{catalog}/index.json for 200 such tilesets: under the
+    # per-document limit, or truncated and saying so.
+    index_path = tmp_path / "catalogs" / "trimet" / "index.json"
+    index_size = index_path.stat().st_size
+    index = json.loads(index_path.read_text())
+    if index_size > documents.MAX_DOCUMENT_BYTES:
+        raise AssertionError(f"catalog index is {index_size} bytes and not truncated")
+    if index.get("truncated"):
+        assert index["tileset_count"] == 200
+        assert any("truncated" in warning for warning in doc_result.warnings)
+
+    # the catalog page for 200 such tilesets: the same bound as for 62,
+    # because the section budget -- not the tileset count -- is what stops
+    # it (measured 248,439 ASCII / 251,143 non-BMP).
+    page_size = (tmp_path / "catalogs" / "trimet" / "index.html").stat().st_size
+    assert page_size <= 256_000, f"catalog page is {page_size} bytes"
+    assert page_result.warnings == []
+
+
+# --- how many sections a page renders (review fix round 5, ruling 4) ------
+
+
+def test_catalog_page_renders_at_most_50_sections_whatever_the_catalog_size(tmp_path):
+    # the >200-tileset threshold is replaced by a flat 50-section/250,000-byte
+    # rule, so a 62-tileset catalog is paginated too (it used to render all
+    # 62 inline, and 62 worst-case sections measured 413,797 bytes).
+    full, _gateway = _full_with_many_tilesets(60)  # + the 2 original = 62
+    result = pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert text.count("data-tileset-section") == 50
+    assert "load-more-tilesets" in text
+    assert "Showing 50 of 62 tilesets" in text
+    assert result.warnings == []
+
+
+def test_catalog_page_stops_adding_sections_at_the_byte_budget(tmp_path):
+    full, _gateway = _full_with_many_tilesets(60)
+    for record in full["tilesets"].values():
+        record["description"] = "D" * 3000
+        record["vector_layers"] = [{"id": f"{i:03d}" + "L" * 200} for i in range(100)]
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    sections = text.count("data-tileset-section")
+    assert 0 < sections < 50, sections
+    assert len(text.encode()) <= pages.MAX_INLINE_SECTION_BYTES + 100_000
+    assert "load-more-tilesets" in text
+
+
+def test_catalog_page_renders_every_section_of_a_small_catalog(tmp_path):
+    full, _gateway = build_full_and_gateway()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert text.count("data-tileset-section") == 2
+    assert "load-more-tilesets" not in text
+
+
+# --- the page and the index it links to agree (ruling 5) ------------------
+
+
+def test_catalog_page_shows_the_truncation_notice_from_the_written_index(
+    tmp_path, monkeypatch
+):
+    full, gateway = _full_with_many_tilesets(60)
+    monkeypatch.setattr(documents, "MAX_DOCUMENT_BYTES", 20_000)
+    doc_result = documents.write_documents(tmp_path, full, gateway)
+    page_result = pages.write_pages(tmp_path, full)
+
+    index = json.loads((tmp_path / "catalogs" / "trimet" / "index.json").read_text())
+    assert index["truncated"] is True
+    shown = len(index["tilesets"])
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    # the page says so, with the true and shown counts from that very index.
+    assert pages.truncation_notice(index) in text
+    assert str(index["tileset_count"]) in text
+    # and it never paginates over tilesets the index does not list: at most
+    # the index's own tilesets are rendered, and the pagination line (when
+    # there is one) counts only those.
+    assert text.count("data-tileset-section") == min(shown, pages.MAX_INLINE_TILESETS)
+    if shown > pages.MAX_INLINE_TILESETS:
+        assert f"of {shown} tilesets" in text
+    assert any("truncated" in warning for warning in doc_result.warnings)
+    assert page_result.warnings == []
+
+
+def test_truncation_notice_is_empty_for_a_complete_index():
+    assert pages.truncation_notice({"tilesets": [1, 2], "tileset_count": 2}) == ""
+
+
+# --- the page size net (ruling 4) ----------------------------------------
+
+
+def test_an_oversized_page_is_replaced_by_a_minimal_valid_page(tmp_path, monkeypatch):
+    full, _gateway = _full_with_many_tilesets(60)
+    monkeypatch.setattr(pages, "MAX_PAGE_BYTES", 4_000)
+    result = pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert len(text.encode()) <= pages.MAX_PAGE_BYTES
+    checker = _parse(text)
+    assert checker.errors == []
+    assert "too large" in text
+    assert '/catalogs/trimet/index.json' in text
+    assert "data-tileset-section" not in text
+    assert any(
+        "catalogs/trimet/index.html" in warning and "4000" in warning
+        for warning in result.warnings
+    ), result.warnings
+    # the other pages are still written normally.
+    assert (tmp_path / "index.html").exists()

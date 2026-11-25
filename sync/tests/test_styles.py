@@ -2391,3 +2391,12 @@ def test_build_styles_dedupes_a_collision_note_already_present_in_outcome_notes(
     asyncio.run(run())
     notes = full["styles"]["cat/col/a-b-2"]["notes"]
     assert notes.count(collision_note) == 1
+
+
+# --- shared tile-extension map (review fix round 1, item 5) -----------------
+
+
+def test_tile_extensions_is_the_one_shared_map_from_pmtiles():
+    from portolan_tiles_sync import pmtiles
+
+    assert styles._TILE_EXTENSIONS is pmtiles.TILE_EXTENSIONS

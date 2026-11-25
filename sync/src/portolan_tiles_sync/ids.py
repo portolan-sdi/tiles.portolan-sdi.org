@@ -17,6 +17,9 @@ from .models import TilesetCandidate
 # RFC 3986 "unreserved" characters plus ':' (contracts.md §1).
 _ALLOWED_SEGMENT_CHARS = re.compile(r"[^A-Za-z0-9._~:-]")
 
+#: A sanitized segment made only of dots (contracts.md §1 new sentence).
+_DOT_ONLY_SEGMENT = re.compile(r"^\.+$")
+
 _PMTILES_SUFFIX = ".pmtiles"
 _STYLES_PREFIX = "styles/"
 
@@ -34,11 +37,15 @@ NaturalKey = tuple[str, str, str]
 def sanitize_segment(segment: str) -> str:
     """Replace every character outside ``[A-Za-z0-9._~:-]`` with ``-``.
 
-    A result longer than 200 characters is cut to its first 191 characters,
-    ``-``, and the first 8 hex characters of the SHA-256 of the full
-    sanitized segment (contracts.md §1).
+    A segment made only of dots (``.``, ``..``, ``...``) has each dot
+    replaced by ``_``, so no identifier ever contains a ``.`` or ``..`` path
+    segment (contracts.md §1). A result longer than 200 characters is cut to
+    its first 191 characters, ``-``, and the first 8 hex characters of the
+    SHA-256 of the full sanitized segment (contracts.md §1).
     """
     sanitized = _ALLOWED_SEGMENT_CHARS.sub("-", segment)
+    if _DOT_ONLY_SEGMENT.match(sanitized):
+        sanitized = sanitized.replace(".", "_")
     if len(sanitized) <= _MAX_SEGMENT_LENGTH:
         return sanitized
     digest = hashlib.sha256(sanitized.encode("utf-8")).hexdigest()[:_HASH_SUFFIX_LENGTH]
@@ -46,26 +53,37 @@ def sanitize_segment(segment: str) -> str:
 
 
 def collection_path(collection_id: str) -> str:
-    """STAC collection ``id`` with slashes kept, each segment sanitized, empties dropped."""
+    """STAC collection ``id`` with slashes kept, each segment sanitized, empties dropped.
+
+    A collection id with no usable segment at all becomes the single
+    segment ``_`` (contracts.md §1).
+    """
     segments = [sanitize_segment(segment) for segment in collection_id.split("/") if segment]
-    return "/".join(segments)
+    return "/".join(segments) if segments else "_"
 
 
 def archive_stem(archive_url: str) -> str:
-    """File name of a PMTiles archive without ``.pmtiles``, sanitized as one segment."""
+    """File name of a PMTiles archive without ``.pmtiles``, sanitized as one segment.
+
+    An empty or dot-only result becomes ``_`` (contracts.md §1: the same
+    "no usable segment" fallback as ``collection_path``).
+    """
     path = urlsplit(archive_url).path
     name = path.rsplit("/", 1)[-1]
     if name.lower().endswith(_PMTILES_SUFFIX):
         name = name[: -len(_PMTILES_SUFFIX)]
-    return sanitize_segment(name)
+    return sanitize_segment(name) or "_"
 
 
 def style_id(asset_key: str) -> str:
-    """Style asset key with a leading ``styles/`` removed, sanitized as one segment."""
+    """Style asset key with a leading ``styles/`` removed, sanitized as one segment.
+
+    An empty or dot-only result becomes ``_`` (contracts.md §1).
+    """
     key = asset_key
     if key.startswith(_STYLES_PREFIX):
         key = key[len(_STYLES_PREFIX) :]
-    return sanitize_segment(key)
+    return sanitize_segment(key) or "_"
 
 
 def is_valid_catalog_id(catalog_id: str) -> bool:

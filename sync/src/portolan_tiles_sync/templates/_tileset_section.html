@@ -1,0 +1,55 @@
+<section data-tileset-section class="tileset" id="tileset-{{ s.section_index }}">
+<h3>{{ s.title }} <span class="status status-{{ s.status }}">{{ s.status }}</span></h3>
+{% if s.description %}<p>{{ s.description }}</p>{% endif %}
+<dl>
+<dt>Zoom range</dt><dd>{{ s.minzoom }}&ndash;{{ s.maxzoom }}</dd>
+<dt>Layers</dt>
+<dd>
+{% if s.layers_shown %}
+{{ s.layers_shown|join(', ') }}{% if s.layers_remaining %} (+{{ s.layers_remaining }} more; see the catalog's index.json for the full list){% endif %}
+{% else %}
+&mdash;
+{% endif %}
+</dd>
+<dt>Tile URL</dt><dd><code>{{ s.tiles_url }}</code></dd>
+<dt>TileJSON</dt><dd><a href="{{ s.tilejson_url }}">{{ s.tilejson_url }}</a></dd>
+{% if s.style_links %}
+<dt>Styles</dt>
+<dd>
+<ul class="tileset-styles">
+{% for link in s.style_links %}
+<li><a href="{{ link.url }}">{{ link.id }}</a>
+{% if link.notes %}
+<ul class="notes">{% for note in link.notes %}<li>{{ note }}</li>{% endfor %}</ul>
+{% endif %}
+</li>
+{% endfor %}
+</ul>
+</dd>
+{% endif %}
+{% if s.attribution %}
+<dt>Attribution</dt><dd>{{ s.attribution }}</dd>
+{% endif %}
+{% if s.license %}
+<dt>License</dt><dd>{{ s.license }}</dd>
+{% endif %}
+<dt>Publisher source (original archive)</dt>
+<dd>
+{% if s.source_is_https %}
+<a href="{{ s.source_url }}" rel="noopener noreferrer nofollow">{{ s.source_url_display }}</a>
+{% else %}
+<code>{{ s.source_url_display }}</code>
+{% endif %}
+&mdash; ours: <a href="{{ s.tilejson_url }}">{{ s.tilejson_url }}</a>
+</dd>
+</dl>
+<details>
+<summary>Use in QGIS</summary>
+<pre>{{ s.qgis_snippet }}</pre>
+</details>
+<details>
+<summary>Use in MapLibre</summary>
+<pre>{{ s.maplibre_snippet }}</pre>
+</details>
+</section>
+

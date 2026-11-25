@@ -16,7 +16,9 @@ from pathlib import Path
 import boto3
 import httpx
 
-from . import manifest
+from . import documents as documents_mod
+from . import manifest, siteio
+from . import pages as pages_mod
 from . import probe as probe_mod
 from . import publish as publish_mod
 from . import sources as sources_mod
@@ -57,6 +59,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="skip_styles",
         action="store_true",
         help="Skip style resolution (for tests and development)",
+    )
+    build.add_argument(
+        "--skip-pages",
+        dest="skip_pages",
+        action="store_true",
+        help="Skip HTML page generation (for tests and development)",
     )
     build.add_argument(
         "--probe-deadline",
@@ -145,6 +153,8 @@ async def _run_build(args: argparse.Namespace) -> int:
 
     can_write = manifest.should_write(result.breaker, force=args.force)
 
+    documents: documents_mod.DocumentsWritten | None = None
+    rendered_pages: pages_mod.PagesWritten | None = None
     style_files: dict[str, bytes] = {}
     if can_write and not args.skip_styles:
         async with httpx.AsyncClient(follow_redirects=False) as client:
@@ -155,18 +165,56 @@ async def _run_build(args: argparse.Namespace) -> int:
                 client=client,
             )
 
+    manifest_warnings: list[str] = []
     if can_write:
-        manifest.write_manifest_json(args.out / "manifest" / "full.json", result.full)
-        manifest.write_manifest_json(args.out / "manifest" / "gateway.json", result.gateway)
+        for key, document in (
+            ("manifest/full.json", result.full),
+            ("manifest/gateway.json", result.gateway),
+        ):
+            manifest.write_manifest_json(args.out, key, document)
+            # Review fix round 5, ruling 7: a manifest is the authority for
+            # the gateway and for the next run, so it is always written
+            # whole; an outsized one is reported, never truncated.
+            warning = manifest.oversized_manifest_warning(
+                key, manifest.manifest_json_bytes(document)
+            )
+            if warning is not None:
+                manifest_warnings.append(warning)
         for relative_path, body in style_files.items():
-            path = args.out / relative_path
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(body)
+            siteio.write_site_file(args.out, relative_path, body)
+        try:
+            documents = documents_mod.write_documents(
+                out_dir=args.out, full=result.full, gateway=result.gateway
+            )
+        except documents_mod.DocumentTooLargeError as exc:
+            # Review fix round 5, ruling 6: a site without its lookup.json or
+            # index.json is worse than no new site at all, so the run stops
+            # here -- before any page is rendered -- and says why.
+            print(_summarize(result))
+            print(f"Documents step failed: {exc}")
+            print("Nothing was written for this step; the published site is unchanged.")
+            return 4
+        if not args.skip_pages:
+            rendered_pages = pages_mod.write_pages(out_dir=args.out, full=result.full)
 
     print(_summarize(result))
     styles_summary = _summarize_styles(result.full.get("styles", {}))
     if styles_summary is not None:
         print(styles_summary)
+    # Review fix round 4: a document refused for its size (or truncated) is
+    # a run-level warning, printed with the rest -- never a failed run.
+    if manifest_warnings:
+        print(f"Manifest warnings ({len(manifest_warnings)}):")
+        for warning in manifest_warnings:
+            print(f"  - {warning}")
+    if documents is not None and documents.warnings:
+        print(f"Document warnings ({len(documents.warnings)}):")
+        for warning in documents.warnings:
+            print(f"  - {warning}")
+    if rendered_pages is not None and rendered_pages.warnings:
+        print(f"Page warnings ({len(rendered_pages.warnings)}):")
+        for warning in rendered_pages.warnings:
+            print(f"  - {warning}")
     if not can_write:
         print("Circuit breaker tripped; nothing written. Pass --force to override.")
         return 2

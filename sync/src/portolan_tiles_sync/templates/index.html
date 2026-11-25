@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Portolan Tiles{% endblock %}
+{% block content %}
+<section>
+<h1>Portolan Tiles</h1>
+<p>
+Portolan catalogs are published as plain, public files: PMTiles archives and
+JSON documents that any client can already read directly, with no server
+required. This service does not change that &mdash; it is a convenience layer
+over those same public files, adding a stable XYZ tile endpoint, ready to use
+TileJSON documents and MapLibre styles, so you don't have to work out the
+range-request details of PMTiles yourself.
+</p>
+<ul class="counts">
+<li><strong>{{ counts.catalogs }}</strong> catalogs</li>
+<li><strong>{{ counts.tilesets }}</strong> tilesets</li>
+<li><strong>{{ counts.styles_published }}</strong> published styles</li>
+</ul>
+<p>
+<a href="/catalogs/">Browse all catalogs</a>
+&middot;
+<a href="/index.json">API index</a> (lists the basemap style and tile endpoints too)
+</p>
+</section>
+{% if basemaps %}
+<section>
+<h2>Basemaps</h2>
+<ul class="basemaps">
+{% for basemap in basemaps %}
+<li><code>{{ basemap.display_set }}</code> &mdash; <a href="{{ basemap.url }}">{{ basemap.display_style }}</a></li>
+{% endfor %}
+</ul>
+</section>
+{% endif %}
+{% endblock %}

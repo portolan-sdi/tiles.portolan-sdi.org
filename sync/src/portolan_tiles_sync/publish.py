@@ -56,7 +56,21 @@ FULL_MANIFEST_KEY = "manifest/full.json"
 GATEWAY_MANIFEST_KEY = "manifest/gateway.json"
 
 #: Never deletion candidates, even with ``--delete --force`` (decisions doc).
-NEVER_DELETE_KEYS = frozenset({PUBLISHED_INDEX_KEY, INVALIDATIONS_KEY})
+#: Review fix round 5, ruling 6: ``lookup.json`` and ``index.json`` are how
+#: a client finds anything at all, and ``errors/404.json``/``robots.txt`` are
+#: route fixtures -- since the documents step can now decline to rewrite a
+#: document for its size, ``--delete`` must never be what removes one of
+#: these from the bucket.
+NEVER_DELETE_KEYS = frozenset(
+    {
+        PUBLISHED_INDEX_KEY,
+        INVALIDATIONS_KEY,
+        "lookup.json",
+        "index.json",
+        "errors/404.json",
+        "robots.txt",
+    }
+)
 NEVER_DELETE_PREFIXES = ("basemaps/fonts/", "basemaps/sprites/")
 
 #: ``--delete`` refuses when it would remove more than this fraction of the

@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import pmtiles
+from . import pmtiles, sanitize
 from .urlsafety import Resolver, ensure_safe_to_fetch
 
 #: Required by contracts.md §4 note in the task brief (the gateway's own UA
@@ -38,7 +38,11 @@ _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 #: A host that ignores Range and returns the whole archive is unusable (the
 #: gateway only ever reads by range); refuse to read a metadata body bigger
 #: than this, even if the archive's own header claims one that size.
-MAX_METADATA_LENGTH = 8 * 1024 * 1024
+#: Review fix round 4, item 2: lowered from 8 MiB to 1 MiB. A real metadata
+#: document is a few kilobytes, and what matters more is the *decompressed*
+#: bound (``pmtiles.MAX_METADATA_DECOMPRESSED_BYTES``) -- but reading less
+#: hostile input in the first place is free.
+MAX_METADATA_LENGTH = 1024 * 1024
 
 PER_HOST_LIMIT = 8
 GLOBAL_LIMIT = 64
@@ -75,6 +79,10 @@ class ProbeOutcome:
     version: str | None
     vector_layers: list[dict] | None
     fail_reason: str | None
+    #: How many vector_layers entries sanitize.bounded_vector_layers
+    #: dropped (invalid shape, no usable id, or past the 1,000-layer cap)
+    #: -- review fix round 3, item 1b. 0 for a failed probe.
+    vector_layers_dropped: int = 0
 
 
 class _ResponseTooLarge(Exception):
@@ -321,6 +329,12 @@ async def probe_archive(
         reason = f"invalid metadata: {exc}"
         return _failed(url, status_code=response.status_code, fail_reason=reason)
 
+    # Review fix round 3, item 1b: the probe input boundary. A hostile or
+    # just-malformed metadata document must never let an unbounded
+    # vector_layers reach the manifest; a nonzero drop count is a note on
+    # this (successful) outcome, never a probe failure.
+    bounded_layers, dropped = sanitize.bounded_vector_layers(pmtiles.vector_layers(metadata))
+
     return ProbeOutcome(
         href=url,
         read_url=url,
@@ -332,8 +346,9 @@ async def probe_archive(
         size=size,
         header=header,
         version=pmtiles.version_token(body),
-        vector_layers=pmtiles.vector_layers(metadata),
+        vector_layers=bounded_layers,
         fail_reason=None,
+        vector_layers_dropped=dropped,
     )
 
 

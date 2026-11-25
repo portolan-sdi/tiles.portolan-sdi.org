@@ -507,10 +507,16 @@ def test_set_gateway_basemaps_replaces_gateway_basemaps_section():
 
 def test_write_manifest_json_sorts_keys_and_ends_with_newline(tmp_path):
     data = {"b": 1, "a": {"z": 1, "y": 2}}
-    path = tmp_path / "out.json"
-    write_manifest_json(path, data)
-    text = path.read_text()
+    write_manifest_json(tmp_path, "out.json", data)
+    text = (tmp_path / "out.json").read_text()
     assert text == json.dumps(data, sort_keys=True, indent=2) + "\n"
+
+
+def test_write_manifest_json_writes_through_siteio(tmp_path):
+    # contracts.md §8 / task-6 brief part A: every write into the output
+    # tree goes through the one confining writer.
+    write_manifest_json(tmp_path, "manifest/full.json", {"a": 1})
+    assert (tmp_path / "manifest" / "full.json").read_text() == '{\n  "a": 1\n}\n'
 
 
 # --- load_previous_full / previous_ids_mapping ---------------------------------
@@ -802,6 +808,47 @@ def test_assemble_manifests_includes_crawl_warnings_in_full_manifest():
     assert result.full["warnings"] == [warning]
 
 
+def test_assemble_manifests_warns_about_dropped_vector_layers():
+    # review fix round 3, item 1b: a nonzero ProbeOutcome.vector_layers_dropped
+    # becomes a run-level warning naming the tileset and the count, never a
+    # probe failure.
+    candidate = make_candidate()
+    probe_outcome = make_probe(vector_layers_dropped=3)
+    result = manifest.assemble_manifests(
+        all_catalogs=[],
+        candidates=[candidate],
+        previous_full=None,
+        outcomes={candidate.href: probe_outcome},
+        relevant_catalog_ids=None,
+        now=NOW,
+        now_iso=NOW_ISO,
+        crawl_warnings=[],
+        registry_generated=None,
+    )
+    assert result.full["tilesets"]["cat/col"]["status"] == "ok"
+    assert any(
+        "cat/col" in warning and "3" in warning and "vector_layers" in warning
+        for warning in result.warnings
+    ), result.warnings
+
+
+def test_assemble_manifests_no_warning_when_nothing_dropped():
+    candidate = make_candidate()
+    probe_outcome = make_probe(vector_layers_dropped=0)
+    result = manifest.assemble_manifests(
+        all_catalogs=[],
+        candidates=[candidate],
+        previous_full=None,
+        outcomes={candidate.href: probe_outcome},
+        relevant_catalog_ids=None,
+        now=NOW,
+        now_iso=NOW_ISO,
+        crawl_warnings=[],
+        registry_generated=None,
+    )
+    assert result.warnings == []
+
+
 def test_assemble_manifests_surfaces_tileset_id_collision_warnings():
     candidate_a = make_candidate(catalog="cat", collection_id="a b", href="https://x/a.pmtiles")
     candidate_b = make_candidate(catalog="cat", collection_id="a-b", href="https://x/b.pmtiles")
@@ -1081,3 +1128,152 @@ def test_prepare_manifests_without_sources_dir_is_unaffected(tmp_path):
     result = asyncio.run(run())
     assert result.full["tilesets"] == {}
     assert result.full["catalogs"] == {}
+
+
+# --- per-record budgets (review fix round 5, ruling 3) --------------------
+#
+# Every list in a record is bounded on its own, but nothing bounded the
+# record as a whole, and manifest/full.json bypasses documents.py's net
+# entirely: the reviewer measured a 201MB full.json from 200 hostile
+# tilesets. A record that does not fit is shrunk deterministically.
+
+
+def _huge_layers(count: int, *, fields: int = 20, id_length: int = 200) -> list[dict]:
+    return [
+        {
+            "id": f"{i:05d}" + "L" * id_length,
+            "description": "D" * 500,
+            "fields": {f"{j:04d}" + "k" * 60: "v" * 60 for j in range(fields)},
+        }
+        for i in range(count)
+    ]
+
+
+def test_bound_tileset_record_leaves_a_well_behaved_record_untouched():
+    record = make_previous_record()
+    bounded, note = manifest.bound_tileset_record("cat/col", record)
+    assert bounded == record
+    assert note is None
+
+
+def test_bound_tileset_record_shrinks_an_oversized_record_to_the_budget():
+    record = make_previous_record()
+    record["vector_layers"] = _huge_layers(600)
+    assert len(json.dumps(record)) > manifest.MAX_TILESET_RECORD_BYTES
+    bounded, note = manifest.bound_tileset_record("cat/col", record)
+    assert len(json.dumps(bounded)) <= manifest.MAX_TILESET_RECORD_BYTES
+    assert note is not None
+    assert "cat/col" in note
+
+
+def test_bound_tileset_record_drops_fields_before_descriptions_and_layers():
+    record = make_previous_record()
+    record["vector_layers"] = _huge_layers(300)
+    bounded, _note = manifest.bound_tileset_record("cat/col", record)
+    layers = bounded["vector_layers"]
+    # nothing was dropped from the end before fields were given up: the
+    # first layer keeps its fields, the last has lost them, and every id
+    # is still there.
+    assert len(layers) == 300
+    assert "fields" in layers[0]
+    assert "fields" not in layers[-1]
+    assert [layer["id"] for layer in layers] == [
+        layer["id"] for layer in record["vector_layers"]
+    ]
+
+
+def test_bound_tileset_record_drops_layers_only_as_a_last_resort():
+    record = make_previous_record()
+    record["vector_layers"] = _huge_layers(3000, fields=0, id_length=200)
+    bounded, _note = manifest.bound_tileset_record("cat/col", record)
+    layers = bounded["vector_layers"]
+    assert 0 < len(layers) < 3000
+    assert all("fields" not in layer for layer in layers)
+    assert all("description" not in layer for layer in layers)
+    assert len(json.dumps(bounded)) <= manifest.MAX_TILESET_RECORD_BYTES
+
+
+def test_bound_tileset_record_is_deterministic():
+    first_record = make_previous_record()
+    first_record["vector_layers"] = _huge_layers(600)
+    second_record = make_previous_record()
+    second_record["vector_layers"] = _huge_layers(600)
+    first, first_note = manifest.bound_tileset_record("cat/col", first_record)
+    second, second_note = manifest.bound_tileset_record("cat/col", second_record)
+    assert first == second
+    assert first_note == second_note
+
+
+def test_bound_style_record_cuts_notes_to_its_budget():
+    record = {
+        "tileset_ids": ["cat/col"],
+        "source_href": "https://example.com/style.json",
+        "title": "A style",
+        "is_default": True,
+        "result": "ok_with_notes",
+        "notes": ["n" * 1000 for _ in range(200)],
+    }
+    bounded, note = manifest.bound_style_record("cat/col/default", record)
+    assert len(json.dumps(bounded)) <= manifest.MAX_STYLE_RECORD_BYTES
+    assert note is not None and "cat/col/default" in note
+    assert 0 < len(bounded["notes"]) < 200
+    # the fields a client needs are untouched.
+    assert bounded["result"] == "ok_with_notes"
+    assert bounded["tileset_ids"] == ["cat/col"]
+
+
+def test_bound_catalog_record_shrinks_to_its_budget():
+    record = {
+        "title": "T" * 5000,
+        "source": "registry",
+        "catalog_url": "https://example.org/catalog.json",
+        "stac_valid": True,
+        "tileset_count": 3,
+        "warnings": ["w" * 2000 for _ in range(50)],
+    }
+    bounded, note = manifest.bound_catalog_record("cat", record)
+    assert len(json.dumps(bounded)) <= manifest.MAX_CATALOG_RECORD_BYTES
+    assert note is not None and "cat" in note
+    assert bounded["tileset_count"] == 3
+    assert bounded["catalog_url"] == "https://example.org/catalog.json"
+
+
+def test_assemble_manifests_bounds_every_record_and_warns_once_per_tileset():
+    candidate = make_candidate()
+    probe = make_probe(vector_layers=_huge_layers(600))
+    result = manifest.assemble_manifests(
+        all_catalogs=[
+            Catalog(
+                id="cat",
+                title="Cat",
+                href=None,
+                status="valid",
+                deprecated=False,
+                stac_valid=True,
+            )
+        ],
+        candidates=[candidate],
+        previous_full=None,
+        outcomes={candidate.href: probe},
+        relevant_catalog_ids=None,
+        now=NOW,
+        now_iso=NOW_ISO,
+        crawl_warnings=[],
+        registry_generated=None,
+    )
+    record = next(iter(result.full["tilesets"].values()))
+    assert len(json.dumps(record)) <= manifest.MAX_TILESET_RECORD_BYTES
+    shrink_warnings = [w for w in result.warnings if "record" in w and "shrunk" in w]
+    assert len(shrink_warnings) == 1
+
+
+def test_oversized_manifest_warning():
+    # review fix round 5, ruling 7: the manifests are the authorities and are
+    # never truncated, but an outsized one is reported.
+    assert manifest.oversized_manifest_warning("manifest/full.json", 1000) is None
+    warning = manifest.oversized_manifest_warning(
+        "manifest/full.json", manifest.MANIFEST_ADVISORY_BYTES + 1
+    )
+    assert warning is not None
+    assert "manifest/full.json" in warning
+    assert str(manifest.MANIFEST_ADVISORY_BYTES + 1) in warning

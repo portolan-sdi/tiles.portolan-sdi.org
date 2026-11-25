@@ -121,6 +121,7 @@ def test_probe_archive_success_captures_header_etag_last_modified_size():
     assert outcome.size == len(archive)
     assert outcome.header.tile_type == "mvt"
     assert outcome.vector_layers == [{"id": "roads", "fields": {}, "minzoom": 0, "maxzoom": 5}]
+    assert outcome.vector_layers_dropped == 0
     assert len(outcome.version) == 12
 
 
@@ -186,6 +187,31 @@ def test_probe_many_rejects_an_unsafe_url():
 
     outcomes = asyncio.run(run())
     assert outcomes["http://example.com/a.pmtiles"].ok is False
+
+
+def test_probe_archive_bounds_vector_layers_and_counts_what_was_dropped():
+    # review fix round 3, item 1b (probe boundary): vector_layers parsed
+    # from archive metadata is rebuilt through sanitize.bounded_vector_layers
+    # before being stored on the outcome, so a hostile metadata document
+    # (a 50,000-character layer id, a non-object entry) never reaches the
+    # manifest unbounded; the drop count becomes vector_layers_dropped, a
+    # probe *note*, not a failure.
+    archive = build_archive(
+        tile_type=TileType.MVT,
+        metadata={"vector_layers": [{"id": "x" * 50_000}, "not an object", {"id": "ok"}]},
+    )
+    client = make_client(make_range_server(archive))
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert len(outcome.vector_layers) == 2
+    assert len(outcome.vector_layers[0]["id"]) == 500
+    assert outcome.vector_layers[1] == {"id": "ok"}
+    assert outcome.vector_layers_dropped == 1
 
 
 def test_probe_archive_fails_on_200_without_reading_the_body():
@@ -680,3 +706,76 @@ def test_needs_probe_true_when_previous_status_not_ok():
 def test_needs_probe_true_when_there_is_no_previous_record():
     now = datetime(2026, 11, 25, tzinfo=UTC)
     assert needs_probe(previous_status=None, previous_last_probed=None, now=now, full_probe=False)
+
+
+# --- metadata that is a decompression bomb (review fix round 4, item 2) ----
+
+
+def _bomb_archive() -> bytes:
+    """A valid archive whose (tiny) gzipped metadata expands past the
+    4 MiB decompressed limit."""
+    return build_archive(metadata={"vector_layers": [{"id": "a" * (6 * 1024 * 1024)}]})
+
+
+def test_probe_archive_fails_cleanly_on_metadata_that_expands_past_the_limit():
+    archive = _bomb_archive()
+    client = make_client(make_range_server(archive))
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert "metadata larger than 4 MiB after decompression" in outcome.fail_reason
+
+
+def test_probe_archive_does_not_allocate_for_the_hostile_metadata_size():
+    import tracemalloc
+
+    archive = _bomb_archive()
+    client = make_client(make_range_server(archive))
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    tracemalloc.start()
+    try:
+        outcome = asyncio.run(run())
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert outcome.ok is False
+    assert peak < 32 * 1024 * 1024, f"peak was {peak} bytes"
+
+
+def test_probe_many_completes_the_other_archives_despite_one_metadata_bomb():
+    bomb = _bomb_archive()
+    good = build_archive(metadata={"vector_layers": [{"id": "roads"}]})
+    bomb_url = "https://example.com/bomb.pmtiles"
+    good_url = "https://example.com/good.pmtiles"
+    bodies = {bomb_url: bomb, good_url: good}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        blob = bodies[str(request.url)]
+        return make_range_server(blob)(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_many(client, [bomb_url, good_url], limiter=Limiter())
+
+    results = asyncio.run(run())
+    assert results[bomb_url].ok is False
+    assert "after decompression" in results[bomb_url].fail_reason
+    assert results[good_url].ok is True
+    assert results[good_url].vector_layers == [{"id": "roads"}]
+
+
+def test_compressed_metadata_cap_is_one_mebibyte():
+    # review fix round 4, item 2: lowered from 8 MiB. A metadata document
+    # this job can use never approaches even this, and a host that claims
+    # more is refused before the second ranged GET is made at all.
+    assert probe.MAX_METADATA_LENGTH == 1024 * 1024

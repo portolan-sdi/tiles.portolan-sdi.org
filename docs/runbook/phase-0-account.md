@@ -17,6 +17,19 @@ that prove the phase is done — none of which the script does.
   `https://d-1111111111.awsapps.com/start`.
 - A recent AWS CLI (old versions are missing commands used here).
 
+## Before you run it
+
+- Run `aws sso login --profile radiant-earth` first — step 1 needs a live
+  management-account session to look up or create the account.
+- Run the script once **without** `--execute` and read the output: it
+  prints every AWS CLI / cdk command it would run, in order, before you
+  commit to anything.
+- Have the root email ready, and know it can never be reused for another
+  AWS account once step 1 creates the account with it.
+- Know that step 1 is irreversible: once `organizations create-account`
+  succeeds, the account exists for at least 90 days no matter what you do
+  next. Everything downstream (steps 2–5) is safe to re-run.
+
 ## 1–5. Create the account, OU, permission set, quota increase, cdk bootstrap
 
 Run:
@@ -34,11 +47,34 @@ account assignment (it does not know your Identity Center user id; the
 script prints the two commands needed to look it up and complete the
 assignment by hand).
 
-Once the assignment exists, add a profile for the new account to
-`~/.aws/config` (see "Profile block" below) and run
-`aws sso login --profile portolan-tiles` before continuing: step 4 (the
-Lambda quota check) and step 5 (`cdk bootstrap`) both run as that profile,
-inside the new account, not as `radiant-earth`.
+**Finding or creating the account (step 1).** Before anything else in
+`--execute` mode, the script runs `aws sts get-caller-identity --profile
+radiant-earth` and aborts if that fails or returns anything other than
+`424242424242` — it refuses to guess which management account it's
+pointed at. It then looks up every account in the organization (name,
+email, and **status**) and matches by exact name "Portolan Tiles" or by
+the given root email (case-insensitive):
+- one match with status `ACTIVE` → adopts it, creates nothing;
+- a match whose status is **not** `ACTIVE` (e.g. `SUSPENDED` or
+  `PENDING_CLOSURE`) → aborts, naming the account id and status;
+- more than one match → aborts, listing every match;
+- no match → proceeds to create the account, after confirming (showing
+  the management account id, the new account's name, and the root email
+  together) that no in-progress create-account request is already running.
+
+If you pass `--account-id ID` (exactly 12 digits), the script verifies it
+with `describe-account` the same way — it must exist, be `ACTIVE`, and be
+named "Portolan Tiles" — before adopting it, rather than trusting a
+possibly-mistyped id.
+
+**The `portolan-tiles` profile (before step 4).** Steps 4 and 5 run
+against the new account via the `portolan-tiles` CLI profile, which this
+script never creates or edits. Before either step, it checks (via `aws
+configure list-profiles`, a purely local lookup) whether that profile
+exists. If it doesn't, it prints the exact `~/.aws/config` block to add
+(see "Profile block" below, with the real account id filled in), tells you
+to run `aws sso login --profile portolan-tiles`, and exits 0 — re-run with
+`--from-step 4 --account-id <id>` once you've done that.
 
 Step 4 checks the new account's Lambda concurrent-executions quota and
 requests an increase if it is below 1,000:
@@ -58,7 +94,12 @@ the quota at 1,000 (or the request is at least `CASE_OPENED`).
 
 Step 5 runs `cdk bootstrap` in both workload regions (`us-west-2` for
 everything except the certificate and WAF, which must be in `us-east-1`)
-so CDK has the roles and S3/ECR assets it needs before any `cdk deploy`.
+so CDK has the roles and S3/ECR assets it needs before any `cdk deploy`. It
+passes `-c account=<id>` and `-c alertEmail=<addr>` on every `cdk
+bootstrap` call, since `infra/lib/config.ts` requires both context values;
+`alertEmail` defaults to the root email, or pass `--alert-email ADDR` to
+the script to use a different address (validated the same way as the root
+email).
 
 ## Profile block
 

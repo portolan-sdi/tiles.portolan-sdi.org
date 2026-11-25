@@ -9,18 +9,34 @@ on:
       - "engines/**"
   workflow_dispatch: {}
 
+# Deploys are serialized too: a second push landing mid-deploy queues
+# instead of racing or cancelling a deploy in progress.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
 permissions: {}
 
 jobs:
   deploy:
     name: build gateway, cdk deploy
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: production
     permissions:
       id-token: write
       contents: read
+    env:
+      # Same relative-to-infra/ path as cdk.json's own default
+      # (lib/config.ts); passed explicitly on every cdk command below so a
+      # future change to that default can't silently retarget a production
+      # deploy, and so the artifact-exists check below guards the exact
+      # path CDK will actually read.
+      GATEWAY_ASSET_PATH: ../engines/pmtiles-gateway/target/lambda/lambda/bootstrap.zip
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Builds engines/pmtiles-gateway's Lambda artifact. cargo-lambda needs
       # Zig to cross-compile for arm64 from the x86_64 runner; installing it
@@ -33,10 +49,28 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install cargo-lambda
+        # 1.9.2 confirmed to exist on PyPI (https://pypi.org/pypi/cargo-lambda/json)
+        # and as the cargo-lambda/cargo-lambda GitHub release tag v1.9.2.
         run: pip install cargo-lambda==1.9.2
       - name: Build gateway Lambda artifact
         working-directory: engines/pmtiles-gateway
         run: cargo lambda build --release --arm64 --bin lambda --output-format zip
+
+      - name: Verify the gateway Lambda artifact was actually built
+        working-directory: infra
+        run: |
+          path="$GATEWAY_ASSET_PATH"
+          if [ ! -f "$path" ]; then
+            echo "error: $path does not exist after cargo lambda build; refusing to deploy a placeholder to production." >&2
+            exit 1
+          fi
+          size=$(wc -c < "$path")
+          min=1048576
+          if [ "$size" -lt "$min" ]; then
+            echo "error: $path is only $size bytes (< 1 MiB); that's too small to be the real gateway binary, refusing to deploy it." >&2
+            exit 1
+          fi
+          echo "Gateway artifact OK: $path ($size bytes)."
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -60,19 +94,19 @@ jobs:
       # with their own credentials, never by gha-deploy itself.
       - name: Deploy DnsStack
         working-directory: infra
-        run: pnpm exec cdk deploy DnsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy DnsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
       - name: Deploy EdgeStack
         working-directory: infra
-        run: pnpm exec cdk deploy EdgeStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy EdgeStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
       - name: Deploy DataStack
         working-directory: infra
-        run: pnpm exec cdk deploy DataStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy DataStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
       - name: Deploy ComputeStack
         working-directory: infra
-        run: pnpm exec cdk deploy ComputeStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy ComputeStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
       - name: Deploy CdnStack
         working-directory: infra
-        run: pnpm exec cdk deploy CdnStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy CdnStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
       - name: Deploy OpsStack
         working-directory: infra
-        run: pnpm exec cdk deploy OpsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy OpsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"

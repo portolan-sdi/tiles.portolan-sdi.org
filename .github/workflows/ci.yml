@@ -35,14 +35,14 @@ jobs:
       - name: "actionlint (includes embedded shellcheck on run: blocks)"
         run: actionlint .github/workflows/*.yml
 
-      - name: bash -n on scripts/*.sh
+      - name: bash -n on scripts/*.sh scripts/tests/*.sh
         run: |
           for f in scripts/*.sh scripts/tests/*.sh; do
             echo "bash -n $f"
             bash -n "$f"
           done
 
-      - name: shellcheck on scripts/*.sh
+      - name: shellcheck on scripts/*.sh scripts/tests/*.sh
         run: shellcheck scripts/*.sh scripts/tests/*.sh
 
       - name: bootstrap-account.sh tests

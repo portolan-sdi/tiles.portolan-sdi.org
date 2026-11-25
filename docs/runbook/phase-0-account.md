@@ -117,16 +117,25 @@ creating, it exits with the request id and the exact command to re-run
 (re-running finds that same in-progress request rather than starting a
 second one).
 
-**The Identity Center account assignment (step 3).** After the permission
-set exists, the script resolves your own Identity Center user from your
-current SSO session (the ARN's session name is your Identity Center
-`UserName`) and, after confirming, grants it `AdministratorAccess` on the
-new account — skipping if that assignment already exists. If it can't
-resolve your user automatically (you're not signed in via SSO, or the
-lookup finds zero or multiple matches), it prints the two manual commands
+**The Identity Center account assignment (step 3).** If the permission set
+already existed before this run and the script attaches
+`AdministratorAccess` to it (as opposed to one it just created, which has
+no provisioned accounts yet), it also runs `sso-admin
+provision-permission-set --target-type ALL_PROVISIONED_ACCOUNTS` and waits
+for it to finish, so any account it was already assigned to doesn't keep
+the stale policy set. Then the script resolves your own Identity Center
+user from your current SSO session (the ARN's session name is your
+Identity Center `UserName`, or `aws identitystore describe-user` for
+`--principal-id`) and, after confirming, grants it `AdministratorAccess`
+on the new account — skipping if that assignment already exists. If it
+can't resolve your user automatically (you're not signed in via SSO, the
+lookup finds zero or multiple matches, or the resolved id doesn't look
+like an Identity Center user id), it prints the two manual commands
 instead, explains why, and exits 0 with the re-run hint for step 4 — pass
 `--principal-id <your-identity-center-user-id>` to skip the lookup
-entirely.
+entirely (the script then looks that id up with `describe-user` so it can
+show you its name before granting anything; a lookup failure there
+aborts, since an override it can't show you is not granted).
 
 **The `portolan-tiles` profile (before steps 4 and 5).** Both steps run
 against the new account via the `portolan-tiles` CLI profile, which this
@@ -139,27 +148,37 @@ with the exact re-run command (reconstructed from the arguments you
 actually gave, e.g. `--from-step 4 --account-id <id>`, plus `--execute`,
 `--alert-email`, or `--principal-id` if you used them).
 
-Step 4 checks the new account's Lambda concurrent-executions quota,
-skips if an increase request is already open (`PENDING` or
-`CASE_OPENED`), and otherwise requests an increase to 1,000:
+Step 4 checks the new account's Lambda concurrent-executions quota and
+requests an increase to 1,000 if needed. `aws service-quotas
+get-service-quota` can return `NoSuchResourceException` in a brand-new
+account before Service Quotas has caught up, so the script falls back to
+the account-wide setting, which always works:
 
 ```sh
 aws service-quotas get-service-quota --profile portolan-tiles --region us-west-2 \
   --service-code lambda --quota-code L-B99A9384
+aws lambda get-account-settings --profile portolan-tiles --region us-west-2
 aws service-quotas list-requested-service-quota-change-history-by-quota --profile portolan-tiles --region us-west-2 \
   --service-code lambda --quota-code L-B99A9384
 aws service-quotas request-service-quota-increase --profile portolan-tiles --region us-west-2 \
   --service-code lambda --quota-code L-B99A9384 --desired-value 1000
 ```
 
-New accounts often start at 10, which makes the gateway Lambda's reserved
-concurrency (a circuit breaker, see `docs/plan.md` component 8) impossible
-to set usefully. AWS typically approves this request within a few hours;
-do not proceed to deploying `ComputeStack` until `get-service-quota` shows
-the quota at 1,000 (or the request is at least `CASE_OPENED`). If the
-increase request itself fails, the script warns and moves on to step 5
-rather than blocking on it (a lookup failure, unlike the request, still
-aborts the step).
+When the value came from the fallback, the script says so ("read from
+Lambda account settings; Service Quotas is not answering in this account
+yet") so you understand why a later increase request through Service
+Quotas might also fail. It skips the request if one is already open
+(`PENDING` or `CASE_OPENED`); if it can't even check for an open request,
+it warns and offers to request one anyway (a duplicate request is
+rejected by AWS and is harmless). New accounts often start at 10, which
+makes the gateway Lambda's reserved concurrency (a circuit breaker, see
+`docs/plan.md` component 8) impossible to set usefully. AWS typically
+approves the increase within a few hours. Nothing in step 4 aborts the
+run any more except typing something other than "yes" at its confirmation
+prompt, which itself just skips the request (not the whole run) — a
+failed quota *read* (both the direct call and its fallback), a failed
+*request*, and a failed open-request *check* are all warnings that let
+step 5 run regardless.
 
 Step 5 checks that `infra/node_modules/.bin/cdk` exists (stopping with
 the `pnpm --dir infra install --frozen-lockfile` command and a re-run hint
@@ -220,8 +239,6 @@ time, separate from the one you already did for `radiant-earth` — it's a
 distinct SSO session as far as the CLI and your browser are concerned,
 even though it's the same IAM Identity Center instance and the same you
 approving it.
-
-## Organization guard policies
 
 ## Organization guard policies
 
@@ -354,7 +371,7 @@ environment exists.
 - The GitHub repository has a `production` environment restricted to the
   `main` branch (Settings → Environments), so `deploy.yml` can assume
   `gha-deploy`.
-- `aws service-quotas get-service-quota --profile portolan-tiles --region us-west-2 --service-code lambda --quota-code L-B99A9384` reports `Value: 1000.0` (or the request shows `CASE_OPENED`/`RESOLVED` via `list-requested-service-quota-change-history`).
+- `aws lambda get-account-settings --profile portolan-tiles --region us-west-2 --query AccountLimit.ConcurrentExecutions` reports `1000` — this is the check that works even in a fresh account, where `aws service-quotas get-service-quota --profile portolan-tiles --region us-west-2 --service-code lambda --quota-code L-B99A9384` can still return `NoSuchResourceException` for a while after the increase is applied. To see a still-pending increase request, use `aws service-quotas list-requested-service-quota-change-history-by-quota` with the same `--service-code`/`--quota-code` (status `CASE_OPENED` or `PENDING`, then `RESOLVED` once applied).
 - Both regions are bootstrapped: `aws ssm get-parameter --profile portolan-tiles --region us-west-2 --name /cdk-bootstrap/hnb659fds/version` and the same with `--region us-east-1` both return a value.
 - The three SCPs exist and are attached to the "Portolan" OU:
   `aws organizations list-policies-for-target --profile radiant-earth --target-id <PORTOLAN_OU_ID> --filter SERVICE_CONTROL_POLICY`.

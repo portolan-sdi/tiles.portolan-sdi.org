@@ -1,0 +1,63 @@
+{
+  "version": 8,
+  "name": "Azpiegitura berdea: korridore ekologikoak / Infraestructura verde: corredores ecológicos default",
+  "sources": {
+    "data": {
+      "type": "vector",
+      "url": "../CORREDORES_CAPV.pmtiles"
+    }
+  },
+  "layers": [
+    {
+      "id": "CORREDORES_CAPV-fill",
+      "type": "fill",
+      "source": "data",
+      "source-layer": "CORREDORES_CAPV",
+      "filter": [
+        "==",
+        [
+          "geometry-type"
+        ],
+        "Polygon"
+      ],
+      "paint": {
+        "fill-color": "#00441b",
+        "fill-opacity": 0.4
+      }
+    },
+    {
+      "id": "CORREDORES_CAPV-line",
+      "type": "line",
+      "source": "data",
+      "source-layer": "CORREDORES_CAPV",
+      "filter": [
+        "==",
+        [
+          "geometry-type"
+        ],
+        "LineString"
+      ],
+      "paint": {
+        "line-color": "#00441b",
+        "line-width": 1.0
+      }
+    },
+    {
+      "id": "CORREDORES_CAPV-circle",
+      "type": "circle",
+      "source": "data",
+      "source-layer": "CORREDORES_CAPV",
+      "filter": [
+        "==",
+        [
+          "geometry-type"
+        ],
+        "Point"
+      ],
+      "paint": {
+        "circle-radius": 3.0,
+        "circle-color": "#00441b"
+      }
+    }
+  ]
+}

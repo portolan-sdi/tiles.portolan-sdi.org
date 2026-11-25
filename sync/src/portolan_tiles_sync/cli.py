@@ -14,10 +14,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import boto3
+import httpx
 
 from . import manifest
 from . import probe as probe_mod
 from . import publish as publish_mod
+from . import styles as styles_mod
 
 DEFAULT_REGISTRY_PARQUET = "https://registry.portolan-sdi.org/v0.1/collections.parquet"
 DEFAULT_REGISTRY_CATALOGS = "https://registry.portolan-sdi.org/v0.1/catalogs.json"
@@ -47,6 +49,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     build.add_argument("--full-probe", dest="full_probe", action="store_true")
     build.add_argument("--force", action="store_true")
+    build.add_argument(
+        "--skip-styles",
+        dest="skip_styles",
+        action="store_true",
+        help="Skip style resolution (for tests and development)",
+    )
     build.add_argument(
         "--probe-deadline",
         dest="probe_deadline_seconds",
@@ -85,6 +93,22 @@ def _summarize(result: manifest.PrepareResult) -> str:
     return "\n".join(lines)
 
 
+def _summarize_styles(styles: dict) -> str | None:
+    """A ``Style status counts:`` block, or ``None`` when there is nothing
+    to report (fix round 1: never print an empty header)."""
+    if not styles:
+        return None
+    counts: dict[str, int] = {}
+    for record in styles.values():
+        counts[record["result"]] = counts.get(record["result"], 0) + 1
+    lines = ["Style status counts:"]
+    for status in ("ok", "ok_with_notes", "rejected"):
+        count = counts.get(status, 0)
+        if count:
+            lines.append(f"  {status}: {count}")
+    return "\n".join(lines)
+
+
 async def _run_build(args: argparse.Namespace) -> int:
     now = datetime.now(UTC)
     catalog_filter = set(args.catalogs) if args.catalogs else None
@@ -99,11 +123,29 @@ async def _run_build(args: argparse.Namespace) -> int:
     )
 
     can_write = manifest.should_write(result.breaker, force=args.force)
+
+    style_files: dict[str, bytes] = {}
+    if can_write and not args.skip_styles:
+        async with httpx.AsyncClient(follow_redirects=False) as client:
+            style_files = await styles_mod.build_styles(
+                collections=result.collections,
+                full=result.full,
+                previous_full=result.previous_full,
+                client=client,
+            )
+
     if can_write:
         manifest.write_manifest_json(args.out / "manifest" / "full.json", result.full)
         manifest.write_manifest_json(args.out / "manifest" / "gateway.json", result.gateway)
+        for relative_path, body in style_files.items():
+            path = args.out / relative_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
 
     print(_summarize(result))
+    styles_summary = _summarize_styles(result.full.get("styles", {}))
+    if styles_summary is not None:
+        print(styles_summary)
     if not can_write:
         print("Circuit breaker tripped; nothing written. Pass --force to override.")
         return 2

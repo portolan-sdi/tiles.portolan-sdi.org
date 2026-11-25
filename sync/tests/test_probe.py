@@ -460,6 +460,18 @@ def test_limiter_respects_per_host_concurrency():
     assert max_seen["value"] <= 2
 
 
+def test_limiter_acquire_handles_a_malformed_url_without_raising():
+    # Fix round 2, item 3: Limiter.acquire's urlsplit(url).netloc must never
+    # crash the prober on a malformed archive URL (e.g. bad IPv6 brackets).
+    limiter = Limiter()
+
+    async def run():
+        async with limiter.acquire("http://[bad"):
+            return "entered"
+
+    assert asyncio.run(run()) == "entered"
+
+
 # --- read_url: Source Cooperative rewrite -------------------------------------
 
 

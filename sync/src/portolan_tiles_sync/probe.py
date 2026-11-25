@@ -126,7 +126,14 @@ class Limiter:
         return semaphore
 
     def acquire(self, url: str) -> _LimiterSlot:
-        return _LimiterSlot(self._global, self._host_semaphore(urlsplit(url).netloc))
+        # Fix round 2, item 3: a malformed URL (e.g. bad IPv6 brackets) must
+        # never crash the caller here -- fall back to bucketing by the raw
+        # string itself rather than raising.
+        try:
+            host = urlsplit(url).netloc
+        except ValueError:
+            host = url
+        return _LimiterSlot(self._global, self._host_semaphore(host))
 
 
 @dataclass

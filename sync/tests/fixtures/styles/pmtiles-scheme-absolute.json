@@ -1,0 +1,130 @@
+{
+  "version": 8,
+  "name": "Trazo3 Field Boundaries",
+  "metadata": {
+    "portolan:description": "Default style for Trazo3 agricultural field boundaries. Clustered centroids at low zoom, field polygons from zoom 9."
+  },
+  "sources": {
+    "data": {
+      "type": "vector",
+      "url": "pmtiles://https://data.source.coop/wri-data-lab/trazofields/trazo3-fields/trazo3.pmtiles"
+    }
+  },
+  "layers": [
+    {
+      "id": "trazo-clusters",
+      "type": "circle",
+      "source": "data",
+      "source-layer": "trazo",
+      "maxzoom": 9,
+      "filter": [
+        "==",
+        [
+          "geometry-type"
+        ],
+        "Point"
+      ],
+      "paint": {
+        "circle-color": "#D98C2B",
+        "circle-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          0,
+          0.35,
+          5,
+          0.5,
+          8,
+          0.7
+        ],
+        "circle-radius": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          0,
+          0.4,
+          4,
+          1.1,
+          6,
+          2,
+          8,
+          4.5
+        ],
+        "circle-stroke-color": "#8C5A16",
+        "circle-stroke-width": 0,
+        "circle-stroke-opacity": 0
+      }
+    },
+    {
+      "id": "trazo-fields-fill",
+      "type": "fill",
+      "source": "data",
+      "source-layer": "trazo",
+      "minzoom": 9,
+      "filter": [
+        "==",
+        [
+          "geometry-type"
+        ],
+        "Polygon"
+      ],
+      "paint": {
+        "fill-color": "#E8A33D",
+        "fill-opacity": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          9,
+          0.65,
+          12,
+          0.5
+        ]
+      }
+    },
+    {
+      "id": "trazo-fields-outline",
+      "type": "line",
+      "source": "data",
+      "source-layer": "trazo",
+      "minzoom": 10,
+      "filter": [
+        "==",
+        [
+          "geometry-type"
+        ],
+        "Polygon"
+      ],
+      "paint": {
+        "line-color": "#7A4E12",
+        "line-opacity": 0.85,
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          10,
+          0.2,
+          12,
+          0.6,
+          14,
+          1.2
+        ]
+      }
+    }
+  ]
+}

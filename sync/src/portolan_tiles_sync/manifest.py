@@ -27,7 +27,7 @@ import httpx
 from . import crawl, ids, pmtiles
 from . import probe as probe_mod
 from .ids import NaturalKey
-from .models import Catalog, TilesetCandidate
+from .models import Catalog, Collection, TilesetCandidate
 from .probe import ProbeOutcome
 from .textio import read_text
 
@@ -327,13 +327,25 @@ def read_registry_generated(catalogs_source: str) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class PrepareResult:
-    """The two manifests and their build summary, ready to write."""
+    """The two manifests and their build summary, ready to write.
+
+    ``collections`` (task 5) is this run's crawled collections -- the same
+    ones ``candidates`` were built from -- so a caller can resolve styles
+    (``styles.build_styles``) without re-crawling the registry.
+    ``previous_full`` (fix round 1) is the previous manifest this run already
+    loaded, so a caller doesn't read it from disk a second time. Both are
+    empty/``None`` by default so existing callers that build a
+    ``PrepareResult`` directly (tests, ``assemble_manifests`` call sites) are
+    unaffected.
+    """
 
     full: dict[str, Any]
     gateway: dict[str, Any]
     breaker: BreakerResult
     status_counts: dict[str, int]
     warnings: list[str]
+    collections: Sequence[Collection] = ()
+    previous_full: Mapping[str, Any] | None = None
 
 
 def assemble_manifests(
@@ -347,6 +359,7 @@ def assemble_manifests(
     now_iso: str,
     crawl_warnings: Sequence[str],
     registry_generated: str | None,
+    collections: Sequence[Collection] = (),
 ) -> PrepareResult:
     """Build both manifests from this run's inputs and probe outcomes.
 
@@ -434,7 +447,13 @@ def assemble_manifests(
     breaker = evaluate_circuit_breaker(previous_tilesets, new_tilesets)
     status_counts = dict(Counter(record["status"] for record in new_tilesets.values()))
     return PrepareResult(
-        full=full, gateway=gateway, breaker=breaker, status_counts=status_counts, warnings=warnings
+        full=full,
+        gateway=gateway,
+        breaker=breaker,
+        status_counts=status_counts,
+        warnings=warnings,
+        collections=collections,
+        previous_full=previous_full,
     )
 
 
@@ -500,6 +519,7 @@ async def prepare_manifests(
             now_iso=now_iso,
             crawl_warnings=crawl_warnings,
             registry_generated=registry_generated,
+            collections=collections,
         )
 
     if client is not None:

@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 from portolan_tiles_sync import cli, manifest, probe
+from portolan_tiles_sync import styles as styles_mod
 from portolan_tiles_sync.manifest import BreakerResult, PrepareResult
 
 
@@ -19,6 +20,7 @@ def make_result(
     tripped: bool = False,
     status_counts: dict | None = None,
     warnings: list | None = None,
+    previous_full: dict | None = None,
 ) -> PrepareResult:
     full = {
         "schema": 1,
@@ -38,6 +40,7 @@ def make_result(
         breaker=breaker,
         status_counts=status_counts or {"ok": 10, "degraded": 1},
         warnings=warnings or [],
+        previous_full=previous_full,
     )
 
 
@@ -54,7 +57,14 @@ def test_build_parser_defaults():
     assert args.catalogs is None
     assert args.full_probe is False
     assert args.force is False
+    assert args.skip_styles is False
     assert args.probe_deadline_seconds == probe.DEFAULT_PROBE_DEADLINE_SECONDS
+
+
+def test_build_parser_accepts_skip_styles_flag():
+    parser = cli._build_arg_parser()
+    args = parser.parse_args(["build", "--out", "x", "--skip-styles"])
+    assert args.skip_styles is True
 
 
 def test_build_parser_accepts_repeated_catalog_flag():
@@ -173,3 +183,98 @@ def test_main_build_passes_parsed_args_through_to_prepare_manifests(tmp_path, mo
     assert captured["catalog_filter"] == {"trimet"}
     assert captured["full_probe"] is True
     assert captured["previous_path"] is None
+
+
+# --- style resolution wiring (task 5) ----------------------------------------
+
+
+async def _fake_build_styles(**kwargs):
+    _fake_build_styles.calls.append(kwargs)
+    return _fake_build_styles.files
+
+
+def test_main_build_writes_style_files_returned_by_build_styles(tmp_path, monkeypatch):
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {"styles/cat/col/default.json": b'{"version": 8}\n'}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    exit_code = cli.main(["build", "--out", str(tmp_path)])
+
+    assert exit_code == 0
+    assert len(_fake_build_styles.calls) == 1
+    written = tmp_path / "styles" / "cat" / "col" / "default.json"
+    assert written.read_bytes() == b'{"version": 8}\n'
+
+
+def test_main_build_threads_previous_full_without_rereading(tmp_path, monkeypatch):
+    # Fix round 1, item 11: the previous manifest this run already loaded
+    # (PrepareResult.previous_full) is passed straight to build_styles;
+    # cli.py must never read it from disk a second time.
+    sentinel_previous = {"schema": 1, "styles": {"marker": "sentinel"}}
+    result = make_result(previous_full=sentinel_previous)
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("load_previous_full must not be called a second time")
+
+    monkeypatch.setattr(manifest, "load_previous_full", _boom)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    exit_code = cli.main(["build", "--out", str(tmp_path)])
+
+    assert exit_code == 0
+    assert _fake_build_styles.calls[0]["previous_full"] is sentinel_previous
+
+
+def test_main_build_prints_no_style_summary_when_there_are_no_styles(tmp_path, monkeypatch, capsys):
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    cli.main(["build", "--out", str(tmp_path)])
+
+    out = capsys.readouterr().out
+    assert "Style status counts" not in out
+
+
+def test_main_build_skip_styles_never_calls_build_styles(tmp_path, monkeypatch):
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    exit_code = cli.main(["build", "--out", str(tmp_path), "--skip-styles"])
+
+    assert exit_code == 0
+    assert _fake_build_styles.calls == []
+    assert not (tmp_path / "styles").exists()
+
+
+def test_main_build_breaker_tripped_never_calls_build_styles(tmp_path, monkeypatch):
+    result = make_result(tripped=True)
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    exit_code = cli.main(["build", "--out", str(tmp_path)])
+
+    assert exit_code == 2
+    assert _fake_build_styles.calls == []

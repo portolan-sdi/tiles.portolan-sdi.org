@@ -48,12 +48,20 @@ export class OidcStack extends Stack {
 
     // gha-deploy: may only assume the CDK bootstrap roles (cdk-<qualifier>-*-role-<account>-<region>).
     // Everything it actually does to deploy happens as those roles, not as itself.
+    //
+    // Trusted by GitHub's `environment:production` subject, not `ref:refs/heads/main`:
+    // deploy.yml's job declares `environment: production` (so that GitHub
+    // environment protection rules can gate it), and GitHub changes the OIDC
+    // token's `sub` claim to `repo:<repo>:environment:<name>` whenever a job
+    // references an environment -- it no longer includes the ref at all. A
+    // `ref:refs/heads/main` trust condition would make this role impossible
+    // for that job to assume. (Review finding, round 1: fixed.)
     const deployRole = new iam.Role(this, "GhaDeployRole", {
       roleName: "gha-deploy",
       description:
         "GitHub Actions: deploy tiles.portolan-sdi.org, by assuming CDK bootstrap roles only.",
       assumedBy: githubPrincipal([
-        `repo:${config.githubRepo}:ref:refs/heads/main`,
+        `repo:${config.githubRepo}:environment:production`,
       ]),
     });
     deployRole.addToPolicy(

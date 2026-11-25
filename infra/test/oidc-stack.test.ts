@@ -14,7 +14,11 @@ describe("OidcStack", () => {
     });
   });
 
-  it("gha-deploy may only assume CDK bootstrap roles, trusted only from the main branch", () => {
+  it("gha-deploy may only assume CDK bootstrap roles, trusted only from the production environment", () => {
+    // deploy.yml's job declares `environment: production`, which makes
+    // GitHub mint the OIDC token with sub `repo:<repo>:environment:production`
+    // instead of `repo:<repo>:ref:refs/heads/main` -- trusting the ref form
+    // here would make this role impossible for that job to assume at all.
     template.hasResourceProperties("AWS::IAM::Role", {
       RoleName: "gha-deploy",
       AssumeRolePolicyDocument: Match.objectLike({
@@ -23,7 +27,7 @@ describe("OidcStack", () => {
             Condition: Match.objectLike({
               StringLike: Match.objectLike({
                 "token.actions.githubusercontent.com:sub": [
-                  "repo:portolan-sdi/tiles.portolan-sdi.org:ref:refs/heads/main",
+                  "repo:portolan-sdi/tiles.portolan-sdi.org:environment:production",
                 ],
               }),
             }),

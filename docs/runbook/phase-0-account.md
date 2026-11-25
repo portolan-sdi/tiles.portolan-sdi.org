@@ -194,8 +194,22 @@ from outside returns the same four servers) before deploying `EdgeStack`:
 its ACM certificate uses DNS validation, which hangs until delegation is
 live.
 
+## GitHub `production` environment
+
+Before `OidcStack` is deployed (or re-deployed), create a `production`
+environment in the GitHub repository's settings (Settings → Environments)
+and restrict its deployment branches to `main`. `deploy.yml`'s job declares
+`environment: production`, which makes GitHub mint the `gha-deploy` OIDC
+token's `sub` claim as `repo:portolan-sdi/tiles.portolan-sdi.org:environment:production`
+rather than the ref-based form `gha-sync` uses — `OidcStack` trusts exactly
+that subject for `gha-deploy`, so deploys cannot assume that role until this
+environment exists.
+
 ## Checks that prove phase 0 is done
 
+- The GitHub repository has a `production` environment restricted to the
+  `main` branch (Settings → Environments), so `deploy.yml` can assume
+  `gha-deploy`.
 - `aws service-quotas get-service-quota --profile portolan-tiles --region us-west-2 --service-code lambda --quota-code L-B99A9384` reports `Value: 1000.0` (or the request shows `CASE_OPENED`/`RESOLVED` via `list-requested-service-quota-change-history`).
 - Both regions are bootstrapped: `aws ssm get-parameter --profile portolan-tiles --region us-west-2 --name /cdk-bootstrap/hnb659fds/version` and the same with `--region us-east-1` both return a value.
 - The three SCPs exist and are attached to the "Portolan" OU:

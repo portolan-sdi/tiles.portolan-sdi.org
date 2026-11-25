@@ -124,6 +124,13 @@ pnpm exec cdk deploy --all -c account=<ACCOUNT_ID>
 
 Manual steps outside CDK:
 
+- Create a `production` environment in the GitHub repository's settings
+  (Settings -> Environments) and restrict its deployment branches to `main`.
+  `deploy.yml`'s job declares `environment: production`, which makes GitHub
+  mint the `gha-deploy` OIDC token's `sub` claim as
+  `repo:<repo>:environment:production` (not `ref:refs/heads/main`) -
+  `OidcStack` trusts exactly that subject, so deploys fail to assume
+  `gha-deploy` until this environment exists.
 - Delegate the four NS records at the registrar (step 1 above).
 - Subscribe to a CloudFront flat-rate plan (Pro, $15/month) once the
   managed-policy-only distribution has been validated against real traffic

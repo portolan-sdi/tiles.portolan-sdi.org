@@ -63,7 +63,7 @@ Four workflows under `.github/workflows/`:
 | `ci.yml` | every pull request, push to `main` | edge, gateway, sync and infra tests in parallel; a `summary` job always reports and is the required check |
 | `validate-sources.yml` | pull requests touching `sources/**` | `validate-sources --probe`, report in the job summary; no secrets, no AWS access |
 | `sync.yml` | nightly cron, `repository_dispatch` (`registry-export-updated`), push to `main` touching `sources/**`/`sync/**`, manual | rebuilds the manifest and generated documents and publishes them to the site bucket, by assuming `gha-sync` |
-| `deploy.yml` | push to `main` touching `infra/**`/`edge/**`/`engines/**`, manual | builds the gateway Lambda artifact and runs `cdk deploy` for every stack except `OidcStack`, by assuming `gha-deploy` |
+| `deploy.yml` | push to `main` touching `infra/**`/`edge/**`/`engines/**`, manual | builds the gateway Lambda artifact and runs `cdk deploy` for every stack except `OidcStack`, by assuming `gha-deploy` under the `production` GitHub environment (must exist and be restricted to `main` — see `docs/runbook/phase-0-account.md`) |
 
 `gha-sync` and `gha-deploy` are GitHub OIDC roles defined in
 `infra/lib/oidc-stack.ts` (no long-lived AWS credentials are stored in
@@ -83,10 +83,14 @@ stored:
 | `AWS_ACCOUNT_ID` | `deploy.yml` | the 12-digit "Portolan Tiles" account ID (CDK context `account`) |
 | `GHA_DEPLOY_ROLE_ARN` | `deploy.yml` | `arn:aws:iam::<account>:role/gha-deploy` |
 | `GHA_SYNC_ROLE_ARN` | `sync.yml` | `arn:aws:iam::<account>:role/gha-sync` |
-| `GHA_PLAN_ROLE_ARN` | *(reserved, unused today)* | `arn:aws:iam::<account>:role/gha-plan` |
 | `SITE_BUCKET_NAME` | `sync.yml` | the site bucket's name, from `DataStack` |
 | `DISTRIBUTION_ID` | `sync.yml` | the CloudFront distribution ID, from `CdnStack` |
 | `ALERT_EMAIL` | `deploy.yml` | address subscribed to budget/ops alarms (CDK context `alertEmail`) |
+
+> `GHA_PLAN_ROLE_ARN` (`arn:aws:iam::<account>:role/gha-plan`) is not in the
+> table above because no workflow in this repository consumes it yet — see
+> the `gha-plan` paragraph just above. Set it only once a PR-time `cdk diff`
+> workflow is added that actually reads it.
 
 All actions in these workflows are pinned to full commit SHAs (see the
 trailing comment on each `uses:` line for the tag that SHA corresponds to).

@@ -159,7 +159,20 @@ const CASES = [
   ['leading zero in y is rejected', '/vector/a/b/5/0/01.mvt', 404],
   ['negative coordinate is rejected', '/vector/a/b/5/-1/0.mvt', 404],
   ['non-numeric coordinate is rejected', '/vector/a/b/5/x/0.mvt', 404],
-  ['raster extension on vector route is rejected', '/vector/a/b/5/0/0.png', 404],
+  // /vector/ also serves raster PMTiles archives through the same gateway,
+  // so it must accept the raster extensions too (contracts §2).
+  ['vector route accepts raster .png extension', '/vector/a/b/5/0/0.png', '/vector/a/b/5/0/0.png'],
+  ['vector route accepts raster .jpg extension', '/vector/a/b/5/0/0.jpg', '/vector/a/b/5/0/0.jpg'],
+  ['vector route accepts raster .jpeg extension', '/vector/a/b/5/0/0.jpeg', '/vector/a/b/5/0/0.jpeg'],
+  ['vector route accepts raster .webp extension', '/vector/a/b/5/0/0.webp', '/vector/a/b/5/0/0.webp'],
+  ['vector route accepts raster .avif extension', '/vector/a/b/5/0/0.avif', '/vector/a/b/5/0/0.avif'],
+  [
+    'vector route accepts a raster extension with a nested tileset id',
+    '/vector/unosat/tropical-cyclones/2018/archive1/5/10/20.png',
+    '/vector/unosat/tropical-cyclones/2018/archive1/5/10/20.png'
+  ],
+  ['vector route rejects an unknown extension (.gif)', '/vector/a/b/5/0/0.gif', 404],
+  ['vector route rejects .json as a tile extension', '/vector/a/b/5/0/0.json', 404],
   ['too few segments for a tileset id is rejected', '/vector/5/0/0.mvt', 404],
   ['trailing slash on a tile route is rejected', '/vector/a/b/5/0/0.mvt/', 404],
   ['percent-encoding outside the fonts route is rejected', '/vector/a%20b/5/0/0.mvt', 404],
@@ -187,6 +200,13 @@ const CASES = [
   ],
   ['basemaps tile route with out-of-range x -> 404', '/basemaps/tiles/world/2026-11-20/5/9999999999/20.mvt', 404],
   ['basemaps tile route with trailing slash -> 404', '/basemaps/tiles/world/2026-11-20/5/10/20.mvt/', 404],
+  // Unlike /vector/, /basemaps/tiles/ stays .mvt/.pbf-only: it is never used
+  // for raster PMTiles archives.
+  ['basemaps tile route rejects raster .png extension', '/basemaps/tiles/world/2026-11-20/5/10/20.png', 404],
+  ['basemaps tile route rejects raster .jpg extension', '/basemaps/tiles/world/2026-11-20/5/10/20.jpg', 404],
+  ['basemaps tile route rejects raster .jpeg extension', '/basemaps/tiles/world/2026-11-20/5/10/20.jpeg', 404],
+  ['basemaps tile route rejects raster .webp extension', '/basemaps/tiles/world/2026-11-20/5/10/20.webp', 404],
+  ['basemaps tile route rejects raster .avif extension', '/basemaps/tiles/world/2026-11-20/5/10/20.avif', 404],
 
   // /basemaps/{set}.json
   ['basemaps set json forwarded unchanged', '/basemaps/world.json', '/basemaps/world.json'],

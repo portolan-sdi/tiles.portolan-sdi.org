@@ -42,6 +42,16 @@ function isValidCoord(s) {
   return COORD_RE.test(s);
 }
 
+var MVT_EXTS = ['.mvt', '.pbf'];
+var VECTOR_TILE_EXTS = ['.mvt', '.pbf', '.png', '.jpg', '.jpeg', '.webp', '.avif'];
+
+// Shared by routeVector and routeBasemaps' tiles/ branch: validates the
+// trailing {z}/{x}/{y}.{ext} triple parsed from the right (contracts §2).
+function validTileSuffix(zs, xs, yext, exts) {
+  var y = stripExt(yext, exts);
+  return y !== null && validTile(zs, xs, y);
+}
+
 function validTile(zs, xs, ys) {
   if (!isValidCoord(zs) || !isValidCoord(xs) || !isValidCoord(ys)) return false;
   var z = parseInt(zs, 10);
@@ -119,8 +129,9 @@ function routeVector(uri) {
   var zs = segs[segs.length - 3];
   var idSegs2 = segs.slice(0, segs.length - 3);
   if (idSegs2.length === 0 || !allValid(idSegs2)) return null;
-  var y = stripExt(yext, ['.mvt', '.pbf']);
-  return y !== null && validTile(zs, xs, y) ? uri : null;
+  // /vector/ also serves raster PMTiles archives through the same gateway,
+  // so the raster extensions are accepted here (unlike /basemaps/tiles/).
+  return validTileSuffix(zs, xs, yext, VECTOR_TILE_EXTS) ? uri : null;
 }
 
 function routeStyles(uri) {
@@ -143,8 +154,7 @@ function routeBasemaps(uri) {
     var set = segs[0];
     var build = segs[1];
     if (!SEG_RE.test(set) || !SEG_RE.test(build)) return null;
-    var y = stripExt(segs[4], ['.mvt', '.pbf']);
-    return y !== null && validTile(segs[2], segs[3], y) ? uri : null;
+    return validTileSuffix(segs[2], segs[3], segs[4], MVT_EXTS) ? uri : null;
   }
   if (rest.indexOf('styles/') === 0) {
     var nameId = stripExt(rest.slice('styles/'.length), ['.json']);

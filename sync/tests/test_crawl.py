@@ -6,6 +6,7 @@ registry.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -110,6 +111,14 @@ def test_load_collection_rows_is_offline_for_a_local_path():
     assert len(rows) > 0
 
 
+def test_load_collection_rows_returns_a_deterministic_order():
+    # Nothing downstream should depend on parquet row order; the SQL query
+    # must order its own output.
+    rows = load_collection_rows(COLLECTIONS_PARQUET)
+    expected = sorted(rows, key=lambda row: (row["catalog"], row["id"], row["href"]))
+    assert rows == expected
+
+
 # --- href resolution ---------------------------------------------------------------
 
 
@@ -167,8 +176,6 @@ def test_basinatlas_tileset_fields_from_collection_and_providers():
 def test_pmtiles_candidates_asset_without_link_has_empty_layers():
     row = _row_for("hydroatlas-mirror", "hydroatlas/basinatlas")
     original = row["original"]
-    import json
-
     candidates = pmtiles_candidates(json.loads(original), row["href"])
     assert len(candidates) == 13
 
@@ -211,8 +218,6 @@ def test_styles_present_but_none_marked_default():
 
 def test_style_asset_candidates_requires_style_role():
     row = _row_for("pergamino-ide", "imagenes/ortofotos_10cm_2022")
-    import json
-
     original = json.loads(row["original"])
     assert style_asset_candidates(original, row["href"]) == []
 
@@ -246,8 +251,6 @@ def test_zarr_asset_is_recorded_as_zarr_asset():
 
 def test_raster_and_zarr_candidates_are_pure_functions_over_original_json():
     row = _row_for("pergamino-ide", "imagenes/ortofotos_10cm_2022")
-    import json
-
     original = json.loads(row["original"])
     refs = raster_asset_candidates(original, row["href"])
     assert len(refs) == 1
@@ -305,3 +308,29 @@ def test_crawl_end_to_end_collection_count_matches_admitted_rows():
     # except none are excluded here (bot-open-data contributes no rows), so
     # the count matches the raw row count.
     assert len(collections) == len(load_collection_rows(COLLECTIONS_PARQUET))
+
+
+def test_crawl_propagates_the_x_prefixed_catalog_warning(tmp_path):
+    # contracts.md §1 rule D: a registry catalog whose ID starts with 'x-' is
+    # left out entirely and a run-level warning is recorded; crawl() must
+    # surface that warning to its caller (a later task writes it into
+    # full.json's top-level "warnings").
+    smuggled_catalogs = {
+        "type": "Catalog",
+        "links": [
+            {
+                "rel": "child",
+                "portolan_registry:id": "x-smuggled",
+                "portolan_registry:status": "valid",
+            }
+        ],
+    }
+    catalogs_path = tmp_path / "catalogs.json"
+    catalogs_path.write_text(json.dumps(smuggled_catalogs))
+
+    all_catalogs, collections, warnings = crawl(COLLECTIONS_PARQUET, str(catalogs_path))
+
+    assert all_catalogs == []
+    assert collections == []
+    assert len(warnings) == 1
+    assert "x-smuggled" in warnings[0]

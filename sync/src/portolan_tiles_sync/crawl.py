@@ -108,6 +108,8 @@ def load_collection_rows(source: str) -> list[dict[str, Any]]:
 
     Reads through the ``duckdb`` Python package. ``httpfs`` is only installed
     and loaded for an HTTPS source, so reading a local fixture needs no network.
+    Rows are returned ordered by ``(catalog, id, href)`` so nothing downstream
+    can depend on the parquet file's own row order.
     """
     connection = duckdb.connect()
     if _is_http_url(source):
@@ -116,7 +118,8 @@ def load_collection_rows(source: str) -> list[dict[str, Any]]:
     escaped_source = source.replace("'", "''")
     result = connection.execute(
         "SELECT \"portolan_registry:id\" AS catalog, id, href, original "
-        f"FROM read_parquet('{escaped_source}') WHERE type = 'Collection'"
+        f"FROM read_parquet('{escaped_source}') WHERE type = 'Collection' "
+        "ORDER BY catalog, id, href"
     )
     columns = [column[0] for column in result.description]
     return [dict(zip(columns, row, strict=True)) for row in result.fetchall()]

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import itertools
+
 from portolan_tiles_sync.ids import (
     archive_stem,
     assign_tileset_ids,
@@ -49,6 +52,47 @@ def test_sanitize_segment_keeps_colon_for_geoconnex_style_ids():
     assert sanitize_segment("wwdh:usbr:rise") == "wwdh:usbr:rise"
 
 
+# --- sanitize_segment: length bound (contracts.md §1 rule A) ------------------------
+
+
+def test_sanitize_segment_leaves_a_200_char_segment_unchanged():
+    segment = "a" * 200
+    assert sanitize_segment(segment) == segment
+
+
+def test_sanitize_segment_truncates_a_250_char_segment_to_200():
+    segment = "a" * 250
+    result = sanitize_segment(segment)
+    assert len(result) == 200
+    digest = hashlib.sha256(segment.encode("utf-8")).hexdigest()[:8]
+    assert result == f"{segment[:191]}-{digest}"
+
+
+def test_sanitize_segment_truncation_is_sensitive_to_characters_past_the_cut():
+    # Two 250-char segments that share the same first 191 characters must not
+    # collide: the hash covers the *full* sanitized segment, not just the
+    # truncated prefix.
+    shared_prefix = "a" * 191
+    segment_a = shared_prefix + "b" * 59
+    segment_b = shared_prefix + "c" * 59
+    result_a = sanitize_segment(segment_a)
+    result_b = sanitize_segment(segment_b)
+    assert result_a != result_b
+    assert result_a.startswith(shared_prefix + "-")
+    assert result_b.startswith(shared_prefix + "-")
+
+
+def test_sanitize_segment_hashes_the_sanitized_form_not_the_raw_input():
+    # A 250-char segment containing characters that get replaced: the hash
+    # must be computed over the *sanitized* (post-replacement) string.
+    raw = "a!" * 125  # 250 chars, sanitizes to "a-" * 125
+    expected_sanitized = "a-" * 125  # already only allowed characters
+    digest = hashlib.sha256(expected_sanitized.encode("utf-8")).hexdigest()[:8]
+    result = sanitize_segment(raw)
+    assert len(result) == 200
+    assert result == f"{expected_sanitized[:191]}-{digest}"
+
+
 # --- collection_path ----------------------------------------------------------
 
 
@@ -88,6 +132,14 @@ def test_archive_stem_sanitizes_invalid_characters():
     assert archive_stem("https://host/a b.pmtiles") == "a-b"
 
 
+def test_archive_stem_truncates_a_long_name():
+    long_name = "a" * 250
+    result = archive_stem(f"https://host/{long_name}.pmtiles")
+    assert len(result) == 200
+    digest = hashlib.sha256(long_name.encode("utf-8")).hexdigest()[:8]
+    assert result == f"{long_name[:191]}-{digest}"
+
+
 # --- style_id --------------------------------------------------------------
 
 
@@ -102,6 +154,14 @@ def test_style_id_without_prefix_is_kept():
 
 def test_style_id_is_one_segment_internal_slash_becomes_dash():
     assert style_id("styles/sub/default") == "sub-default"
+
+
+def test_style_id_truncates_a_long_key():
+    long_key = "a" * 250
+    result = style_id(f"styles/{long_key}")
+    assert len(result) == 200
+    digest = hashlib.sha256(long_key.encode("utf-8")).hexdigest()[:8]
+    assert result == f"{long_key[:191]}-{digest}"
 
 
 # --- is_valid_catalog_id --------------------------------------------------------
@@ -220,16 +280,78 @@ def test_collision_resolution_assigns_sequential_suffixes_for_three_way_collisio
     assert len(warnings) == 2
 
 
-def test_sticky_id_wins_collision_over_a_fresh_candidate():
-    # "x" already owns "cat/col" from a previous run; a brand-new, unrelated
-    # collection that would also sanitize to "cat/col" must be bumped instead.
-    x = make_candidate(catalog="cat", collection_id="col/", href="https://host/x.pmtiles")
-    y = make_candidate(catalog="cat", collection_id="col", href="https://host/y.pmtiles")
+def test_sticky_id_wins_collision_even_when_fresh_candidates_href_sorts_first():
+    # Reviewer finding 1: "x" already owns "cat/col" from a previous run. Its
+    # href ('.../z.pmtiles') sorts *after* the fresh collection "y"'s href
+    # ('.../a.pmtiles'). Sorting contenders by href alone (with no priority
+    # for the sticky owner) would let "y" steal "cat/col" and bump "x" to
+    # "cat/col-2" -- that is backwards. Stickiness must win unconditionally.
+    x = make_candidate(catalog="cat", collection_id="col/", href="https://host/z.pmtiles")
+    y = make_candidate(catalog="cat", collection_id="col", href="https://host/a.pmtiles")
     previous = {natural_key(x): "cat/col"}
     assigned, warnings = assign_tileset_ids([x, y], previous=previous)
     assert assigned[natural_key(x)] == "cat/col"
     assert assigned[natural_key(y)] == "cat/col-2"
     assert len(warnings) == 1
+    key_y = natural_key(y)
+    assert repr(key_y) in warnings[0]
+    assert "cat/col" in warnings[0]
+    assert "cat/col-2" in warnings[0]
+
+
+def test_fresh_key_bumped_when_desired_id_reserved_by_absent_previous_owner():
+    # Rule B: every ID in the previous manifest is reserved for its natural
+    # key even if that key is absent from this run's candidates entirely (it
+    # may be retired and still served).
+    absent_owner_key = ("cat", "retired-collection", "https://host/retired.pmtiles")
+    previous = {absent_owner_key: "cat/col"}
+    y = make_candidate(catalog="cat", collection_id="col", href="https://host/y.pmtiles")
+    assigned, warnings = assign_tileset_ids([y], previous=previous)
+    assert assigned[natural_key(y)] == "cat/col-2"
+    assert len(warnings) == 1
+    assert "cat/col-2" in warnings[0]
+    assert "cat/col" in warnings[0]
+
+
+def test_cross_group_bump_collision_against_a_natural_desired_id_still_warns():
+    # Reviewer finding 2: "b" bumps to "cat/col-2" to avoid colliding with
+    # "a". A third, unrelated candidate "c" naturally wants "cat/col-2" by
+    # sanitization alone (its collection ID already is "col-2"); it must be
+    # bumped further AND a warning must be recorded for it too -- not just
+    # for "b".
+    a = make_candidate(catalog="cat", collection_id="col", href="https://host/1.pmtiles")
+    b = make_candidate(catalog="cat", collection_id="col/", href="https://host/2.pmtiles")
+    c = make_candidate(catalog="cat", collection_id="col-2", href="https://host/3.pmtiles")
+    assigned, warnings = assign_tileset_ids([a, b, c])
+    assert assigned[natural_key(a)] == "cat/col"
+    assert assigned[natural_key(b)] == "cat/col-2"
+    assert assigned[natural_key(c)] == "cat/col-2-2"
+    assert len(warnings) == 2
+    warning_for_c = next(w for w in warnings if repr(natural_key(c)) in w)
+    assert "cat/col-2" in warning_for_c
+    assert "cat/col-2-2" in warning_for_c
+
+
+def test_sticky_assignment_is_independent_of_input_order():
+    x = make_candidate(catalog="cat", collection_id="col/", href="https://host/z.pmtiles")
+    y = make_candidate(catalog="cat", collection_id="col", href="https://host/a.pmtiles")
+    previous = {natural_key(x): "cat/col"}
+    results = []
+    for ordering in itertools.permutations([x, y]):
+        assigned, _warnings = assign_tileset_ids(list(ordering), previous=previous)
+        results.append(assigned)
+    assert all(r == results[0] for r in results)
+
+
+def test_fresh_only_collision_assignment_is_independent_of_input_order():
+    a = make_candidate(catalog="cat", collection_id="col", href="https://host/1.pmtiles")
+    b = make_candidate(catalog="cat", collection_id="col/", href="https://host/2.pmtiles")
+    c = make_candidate(catalog="cat", collection_id="col//", href="https://host/3.pmtiles")
+    results = []
+    for ordering in itertools.permutations([a, b, c]):
+        assigned, _warnings = assign_tileset_ids(list(ordering))
+        results.append(assigned)
+    assert all(r == results[0] for r in results)
 
 
 # --- assign_tileset_ids: three-numeric-segments rule --------------------------------------------

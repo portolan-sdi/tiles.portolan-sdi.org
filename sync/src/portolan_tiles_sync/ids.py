@@ -6,6 +6,7 @@ Pure functions only: no I/O. ``crawl.py`` supplies the ``TilesetCandidate`` and
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -19,13 +20,29 @@ _ALLOWED_SEGMENT_CHARS = re.compile(r"[^A-Za-z0-9._~:-]")
 _PMTILES_SUFFIX = ".pmtiles"
 _STYLES_PREFIX = "styles/"
 
+# A sanitized segment longer than this is cut to _TRUNCATED_PREFIX_LENGTH
+# characters, then "-", then the first _HASH_SUFFIX_LENGTH hex characters of
+# the SHA-256 of the full sanitized segment (contracts.md §1).
+_MAX_SEGMENT_LENGTH = 200
+_TRUNCATED_PREFIX_LENGTH = 191
+_HASH_SUFFIX_LENGTH = 8
+
 #: Natural key of a tileset: (catalog, original collection id, absolute archive URL).
 NaturalKey = tuple[str, str, str]
 
 
 def sanitize_segment(segment: str) -> str:
-    """Replace every character outside ``[A-Za-z0-9._~:-]`` with ``-``."""
-    return _ALLOWED_SEGMENT_CHARS.sub("-", segment)
+    """Replace every character outside ``[A-Za-z0-9._~:-]`` with ``-``.
+
+    A result longer than 200 characters is cut to its first 191 characters,
+    ``-``, and the first 8 hex characters of the SHA-256 of the full
+    sanitized segment (contracts.md §1).
+    """
+    sanitized = _ALLOWED_SEGMENT_CHARS.sub("-", segment)
+    if len(sanitized) <= _MAX_SEGMENT_LENGTH:
+        return sanitized
+    digest = hashlib.sha256(sanitized.encode("utf-8")).hexdigest()[:_HASH_SUFFIX_LENGTH]
+    return f"{sanitized[:_TRUNCATED_PREFIX_LENGTH]}-{digest}"
 
 
 def collection_path(collection_id: str) -> str:
@@ -97,11 +114,18 @@ def assign_tileset_ids(
 
     - ``{catalog}/{collection path}`` when a collection has exactly one archive,
       ``.../{archive stem}`` when it has more than one.
-    - Sticky: if ``previous`` has the candidate's natural key, its ID is reused.
-    - Collisions (two natural keys landing on one ID) are resolved by ordering
-      the contenders by absolute archive URL; the first keeps the ID, later ones
-      get ``-2``, ``-3``, … appended to the last segment. Each resolution is
-      recorded as a warning.
+    - Sticky: if ``previous`` has a candidate's natural key, its ID is reused
+      unconditionally. Every ID in ``previous`` is reserved for its natural
+      key -- a different natural key can never be given it, even when its
+      owner is absent from ``candidates`` (it may be retired and still served).
+    - Collisions among natural keys that have no previous ID (two keys
+      wanting one ID, or a key wanting a reserved or already-assigned ID) are
+      resolved deterministically: fresh keys are processed ordered by
+      ``(desired ID, absolute archive URL, catalog, original collection id)``;
+      the first contender for a free ID keeps it, others get ``-2``, ``-3``, …
+      appended to the last segment until the ID is free. Every case where the
+      assigned ID differs from the desired ID is recorded as a warning naming
+      the natural key, the desired ID and the assigned ID.
 
     Returns ``(assigned, warnings)`` where ``assigned`` maps each candidate's
     natural key to its final tileset ID.
@@ -112,39 +136,38 @@ def assign_tileset_ids(
     for candidate in candidates:
         by_collection[(candidate.catalog, candidate.collection_id)].append(candidate)
 
-    desired: dict[NaturalKey, str] = {}
+    assigned: dict[NaturalKey, str] = {}
+    # Every ID ever handed out by the previous manifest is off-limits to
+    # anyone but its own natural key, whether or not that key reappears here.
+    used: set[str] = set(previous.values())
+    warnings: list[str] = []
+
+    fresh: list[tuple[str, TilesetCandidate]] = []
     for group in by_collection.values():
         multi_archive = len(group) > 1
         for candidate in group:
             key = natural_key(candidate)
             if key in previous:
-                desired[key] = previous[key]
+                assigned[key] = previous[key]
             else:
-                desired[key] = _base_tileset_id(candidate, multi_archive)
+                fresh.append((_base_tileset_id(candidate, multi_archive), candidate))
 
-    groups: dict[str, list[NaturalKey]] = defaultdict(list)
-    for key, tileset_id in desired.items():
-        groups[tileset_id].append(key)
+    fresh.sort(key=lambda item: (item[0], item[1].href, item[1].catalog, item[1].collection_id))
 
-    assigned: dict[NaturalKey, str] = {}
-    used: set[str] = set()
-    warnings: list[str] = []
-
-    for tileset_id in sorted(groups):
-        contenders = sorted(groups[tileset_id], key=lambda k: k[2])
-        for rank, key in enumerate(contenders):
-            n = rank + 1
-            candidate_id = tileset_id if rank == 0 else _bump(tileset_id, n)
-            while candidate_id in used:
-                n += 1
-                candidate_id = _bump(tileset_id, n)
-            used.add(candidate_id)
-            assigned[key] = candidate_id
-            if rank > 0:
-                warnings.append(
-                    f"tileset ID collision on {tileset_id!r}: "
-                    f"{key!r} resolved to {candidate_id!r}"
-                )
+    for desired_id, candidate in fresh:
+        key = natural_key(candidate)
+        candidate_id = desired_id
+        n = 1
+        while candidate_id in used:
+            n += 1
+            candidate_id = _bump(desired_id, n)
+        used.add(candidate_id)
+        assigned[key] = candidate_id
+        if candidate_id != desired_id:
+            warnings.append(
+                f"tileset ID collision: natural key {key!r} wanted {desired_id!r}, "
+                f"assigned {candidate_id!r}"
+            )
 
     return assigned, warnings
 

@@ -29,10 +29,14 @@ LAMBDA_QUOTA_CODE="L-B99A9384"
 TARGET_LAMBDA_CONCURRENCY=1000
 REGIONS=(us-west-2 us-east-1)
 
+MGMT_ACCOUNT_ID="424242424242"
+
 # Mutable state, given sane defaults here so this file can also be sourced
 # (by scripts/tests/test-bootstrap-account.sh) without running argument
 # parsing or main() -- see the "sourced vs. executed" guard at the bottom.
 ROOT_EMAIL=""
+ALERT_EMAIL_OVERRIDE=""
+ALERT_EMAIL=""
 EXECUTE=false
 ACCOUNT_ID_OVERRIDE=""
 FROM_STEP=1
@@ -40,7 +44,7 @@ NEW_ACCOUNT_ID="<NEW_ACCOUNT_ID>"
 
 usage() {
   cat <<EOF
-Usage: $SCRIPT_NAME <root-email> [--execute] [--account-id ID] [--from-step N]
+Usage: $SCRIPT_NAME <root-email> [--execute] [--account-id ID] [--from-step N] [--alert-email ADDR]
 
   <root-email>    Root user email for the new "$NEW_ACCOUNT_NAME" AWS
                   account. Required. It can never be reused once the
@@ -49,12 +53,17 @@ Usage: $SCRIPT_NAME <root-email> [--execute] [--account-id ID] [--from-step N]
                   for confirmation before each one. Without this flag
                   every command is printed and nothing changes. Requires
                   an interactive terminal on stdin.
-  --account-id ID Use this existing account id instead of looking one up
-                  or creating one. Required alongside --execute if
-                  --from-step is greater than 1 (step 1 is what would
-                  normally discover or create the account id).
+  --account-id ID Use this existing account id (exactly 12 digits) instead
+                  of looking one up or creating one. It is still verified
+                  against the organization (must exist, be ACTIVE, and be
+                  named "$NEW_ACCOUNT_NAME") before use. Required alongside
+                  --execute if --from-step is greater than 1 (step 1 is
+                  what would normally discover or create the account id).
   --from-step N   Resume from step N (1-5), skipping the earlier steps
                   entirely. Useful after a partial run.
+  --alert-email ADDR
+                  Email address passed to the CDK app as the alertEmail
+                  context value for step 5 (default: the root email).
 
 Runs the one-time phase 0 steps from docs/plan.md against the Radiant
 Earth management account (424242424242, AWS CLI profile "$MGMT_PROFILE"):
@@ -84,6 +93,12 @@ EOF
 # bare "@", and anything containing a space.
 is_valid_email() {
   [[ "$1" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]
+}
+
+# Lowercases via `tr`, not bash's `${var,,}` (bash >=4 only -- macOS ships
+# bash 3.2, which this script must still run under).
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
 
 # Prints each argument individually shell-quoted (bash's own `%q` quoting
@@ -122,27 +137,93 @@ require_tty_if_executing() {
 step1_create_account() {
   show_step 1 "Find or create the \"$NEW_ACCOUNT_NAME\" member account"
 
+  show_command aws sts get-caller-identity --profile "$MGMT_PROFILE" --query 'Account' --output text
+
   if [[ -n "$ACCOUNT_ID_OVERRIDE" ]]; then
     NEW_ACCOUNT_ID="$ACCOUNT_ID_OVERRIDE"
-    echo "  Using --account-id $NEW_ACCOUNT_ID; skipping lookup and create-account entirely."
-    return
+    show_command aws organizations describe-account --profile "$MGMT_PROFILE" \
+      --account-id "$NEW_ACCOUNT_ID" --query 'Account.[Id,Name,Email,Status]' --output text
+  else
+    show_command aws organizations list-accounts --profile "$MGMT_PROFILE" \
+      --query 'Accounts[].[Id,Name,Email,Status]' --output text
+    show_command aws organizations create-account --profile "$MGMT_PROFILE" \
+      --email "$ROOT_EMAIL" --account-name "$NEW_ACCOUNT_NAME"
+    show_command aws organizations describe-create-account-status --profile "$MGMT_PROFILE" \
+      --create-account-request-id '<CREATE_ACCOUNT_REQUEST_ID>'
   fi
-
-  show_command aws organizations list-accounts --profile "$MGMT_PROFILE" \
-    --query "Accounts[?Name=='${NEW_ACCOUNT_NAME}' || Email=='${ROOT_EMAIL}'].Id | [0]" --output text
-  show_command aws organizations create-account --profile "$MGMT_PROFILE" \
-    --email "$ROOT_EMAIL" --account-name "$NEW_ACCOUNT_NAME"
-  show_command aws organizations describe-create-account-status --profile "$MGMT_PROFILE" \
-    --create-account-request-id '<CREATE_ACCOUNT_REQUEST_ID>'
 
   [[ "$EXECUTE" == true ]] || return 0
 
-  local existing_id
-  existing_id=$(aws organizations list-accounts --profile "$MGMT_PROFILE" \
-    --query "Accounts[?Name=='${NEW_ACCOUNT_NAME}' || Email=='${ROOT_EMAIL}'].Id | [0]" --output text)
-  if [[ "$existing_id" != "None" ]] && [[ -n "$existing_id" ]]; then
-    NEW_ACCOUNT_ID="$existing_id"
-    echo "  Found an existing account matching this name or email: $NEW_ACCOUNT_ID. Not creating a new one."
+  # Everything below is irreversible-adjacent (it decides whether a brand
+  # new AWS account gets created), so first confirm we are even pointed at
+  # the right management account before doing anything else.
+  local caller_account
+  if ! caller_account=$(aws sts get-caller-identity --profile "$MGMT_PROFILE" --query 'Account' --output text); then
+    echo "error: could not read the caller identity via --profile $MGMT_PROFILE (aws sts get-caller-identity failed); aborting before anything irreversible." >&2
+    exit 1
+  fi
+  if [[ "$caller_account" != "$MGMT_ACCOUNT_ID" ]]; then
+    echo "error: --profile $MGMT_PROFILE is signed in to account $caller_account, not the expected management account $MGMT_ACCOUNT_ID; aborting." >&2
+    exit 1
+  fi
+
+  if [[ -n "$ACCOUNT_ID_OVERRIDE" ]]; then
+    # A --account-id given by the operator is verified the same way a
+    # discovered match is below, before it is used for anything (this
+    # guards against a mistyped id being moved into the OU in step 2).
+    local describe_out d_id d_name d_email d_status
+    describe_out=$(aws organizations describe-account --profile "$MGMT_PROFILE" \
+      --account-id "$NEW_ACCOUNT_ID" --query 'Account.[Id,Name,Email,Status]' --output text)
+    IFS=$'\t' read -r d_id d_name d_email d_status <<< "$describe_out"
+    if [[ "$d_id" != "$NEW_ACCOUNT_ID" ]] || [[ "$d_status" != "ACTIVE" ]] || [[ "$d_name" != "$NEW_ACCOUNT_NAME" ]]; then
+      echo "error: --account-id $NEW_ACCOUNT_ID did not verify: describe-account returned id=\"$d_id\" name=\"$d_name\" email=\"$d_email\" status=\"$d_status\" (expected name=\"$NEW_ACCOUNT_NAME\", status=ACTIVE). Aborting rather than moving a possibly-mistyped account." >&2
+      exit 1
+    fi
+    echo "  Using --account-id $NEW_ACCOUNT_ID; verified it is \"$d_name\" and ACTIVE. Skipping lookup and create-account entirely."
+    return
+  fi
+
+  local accounts_text
+  accounts_text=$(aws organizations list-accounts --profile "$MGMT_PROFILE" \
+    --query 'Accounts[].[Id,Name,Email,Status]' --output text)
+  if [[ -z "$accounts_text" ]]; then
+    echo "error: organizations list-accounts returned no output at all; the management account itself is always listed, so an empty result means the lookup failed, not that there are no accounts. Aborting rather than guessing." >&2
+    exit 1
+  fi
+
+  local root_email_lower matches=()
+  root_email_lower="$(to_lower "$ROOT_EMAIL")"
+  local a_id a_name a_email a_status
+  while IFS=$'\t' read -r a_id a_name a_email a_status; do
+    [[ -n "$a_id" ]] || continue
+    if [[ ! "$a_id" =~ ^[0-9]{12}$ ]] || [[ -z "$a_status" ]]; then
+      echo "error: organizations list-accounts returned a row this script doesn't understand (expected a 12-digit Id, Name, Email and Status): '$a_id' / '$a_name' / '$a_email' / '$a_status'. Aborting rather than guessing." >&2
+      exit 1
+    fi
+    if [[ "$a_name" == "$NEW_ACCOUNT_NAME" ]] || [[ "$(to_lower "$a_email")" == "$root_email_lower" ]]; then
+      matches+=("$a_id|$a_name|$a_email|$a_status")
+    fi
+  done <<< "$accounts_text"
+
+  if [[ "${#matches[@]}" -gt 1 ]]; then
+    echo "error: found ${#matches[@]} accounts matching name \"$NEW_ACCOUNT_NAME\" or email $ROOT_EMAIL; aborting rather than guessing which one to use:" >&2
+    local m m_id m_name m_email m_status
+    for m in "${matches[@]}"; do
+      IFS='|' read -r m_id m_name m_email m_status <<< "$m"
+      echo "  - $m_id  \"$m_name\"  $m_email  $m_status" >&2
+    done
+    exit 1
+  fi
+
+  if [[ "${#matches[@]}" -eq 1 ]]; then
+    local m_id m_name m_email m_status
+    IFS='|' read -r m_id m_name m_email m_status <<< "${matches[0]}"
+    if [[ "$m_status" != "ACTIVE" ]]; then
+      echo "error: found account $m_id (\"$m_name\", $m_email) matching this name or email, but its status is $m_status, not ACTIVE; aborting rather than adopting it or creating a duplicate." >&2
+      exit 1
+    fi
+    NEW_ACCOUNT_ID="$m_id"
+    echo "  Found an existing ACTIVE account matching this name or email: $NEW_ACCOUNT_ID. Not creating a new one."
     return
   fi
 
@@ -155,9 +236,11 @@ step1_create_account() {
   else
     echo
     echo "  This creates a brand new AWS account."
+    echo "  - Management account: $caller_account (profile $MGMT_PROFILE)"
+    echo "  - New account name: $NEW_ACCOUNT_NAME"
     echo "  - Root email: $ROOT_EMAIL -- this can never be reused for another AWS account."
     echo "  - The account cannot be fully deleted for at least 90 days after creation."
-    if ! confirm_step "Create the \"$NEW_ACCOUNT_NAME\" account with that root email now?"; then
+    if ! confirm_step "Create the \"$NEW_ACCOUNT_NAME\" account with that root email in management account $caller_account now?"; then
       echo "Aborted: no account created." >&2
       exit 1
     fi
@@ -340,8 +423,50 @@ step3_permission_set() {
   echo "  docs/runbook/phase-0-account.md."
 }
 
+# Called before any step that uses the $WORKLOAD_PROFILE CLI profile
+# (steps 4 and 5): that profile targets the new member account via SSO and
+# this script never creates or edits it (~/.aws/config is never touched
+# here). `aws configure list-profiles` only reads local config files -- no
+# network call, no credentials needed -- so it's safe to run even before
+# step 3's Identity Center assignment exists.
+require_workload_profile_or_exit() {
+  show_command aws configure list-profiles
+
+  [[ "$EXECUTE" == true ]] || return 0
+
+  local profiles
+  profiles=$(aws configure list-profiles)
+  if grep -qxF "$WORKLOAD_PROFILE" <<< "$profiles"; then
+    return
+  fi
+
+  cat <<EOF
+
+  The "$WORKLOAD_PROFILE" AWS CLI profile does not exist yet. This script
+  never edits ~/.aws/config itself -- add this block by hand:
+
+[profile $WORKLOAD_PROFILE]
+sso_session = $MGMT_PROFILE
+sso_account_id = $NEW_ACCOUNT_ID
+sso_role_name = $PERMISSION_SET_NAME
+region = us-west-2
+
+  (Reuse the existing [sso-session $MGMT_PROFILE] block if one is already
+  there; otherwise add one pointing at start URL
+  https://d-1111111111.awsapps.com/start, SSO region us-west-2.)
+
+  Then run:
+    aws sso login --profile $WORKLOAD_PROFILE
+
+  and re-run this script with:
+    --from-step 4 --account-id $NEW_ACCOUNT_ID
+EOF
+  exit 0
+}
+
 step4_lambda_quota() {
   show_step 4 "Check and raise the Lambda concurrent-executions quota"
+  require_workload_profile_or_exit
   show_command aws service-quotas get-service-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
     --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE"
   show_command aws service-quotas request-service-quota-increase --profile "$WORKLOAD_PROFILE" --region us-west-2 \
@@ -370,10 +495,11 @@ step4_lambda_quota() {
 
 step5_cdk_bootstrap() {
   show_step 5 "cdk bootstrap both workload regions in the new account"
+  require_workload_profile_or_exit
   local region
   for region in "${REGIONS[@]}"; do
     show_command pnpm --prefix infra exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
-      --profile "$WORKLOAD_PROFILE" -c "account=${NEW_ACCOUNT_ID}"
+      --profile "$WORKLOAD_PROFILE" -c "account=${NEW_ACCOUNT_ID}" -c "alertEmail=${ALERT_EMAIL}"
   done
 
   [[ "$EXECUTE" == true ]] || return 0
@@ -385,7 +511,7 @@ step5_cdk_bootstrap() {
   fi
   for region in "${REGIONS[@]}"; do
     pnpm --prefix infra exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
-      --profile "$WORKLOAD_PROFILE" -c "account=${NEW_ACCOUNT_ID}"
+      --profile "$WORKLOAD_PROFILE" -c "account=${NEW_ACCOUNT_ID}" -c "alertEmail=${ALERT_EMAIL}"
   done
 }
 
@@ -430,15 +556,37 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         ;;
       --account-id)
         shift
-        [[ $# -gt 0 ]] || { echo "error: --account-id requires a value" >&2; exit 1; }
+        if [[ $# -eq 0 ]] || [[ "$1" == -* ]]; then
+          echo "error: --account-id requires a value" >&2
+          exit 1
+        fi
         ACCOUNT_ID_OVERRIDE="$1"
+        if [[ ! "$ACCOUNT_ID_OVERRIDE" =~ ^[0-9]{12}$ ]]; then
+          echo "error: --account-id must be exactly 12 digits, got: '$ACCOUNT_ID_OVERRIDE'" >&2
+          exit 1
+        fi
         ;;
       --from-step)
         shift
-        [[ $# -gt 0 ]] || { echo "error: --from-step requires a value" >&2; exit 1; }
+        if [[ $# -eq 0 ]] || [[ "$1" == -* ]]; then
+          echo "error: --from-step requires a value" >&2
+          exit 1
+        fi
         FROM_STEP="$1"
         if [[ ! "$FROM_STEP" =~ ^[1-5]$ ]]; then
-          echo "error: --from-step must be an integer from 1 to 5, got: $FROM_STEP" >&2
+          echo "error: --from-step must be an integer from 1 to 5, got: '$FROM_STEP'" >&2
+          exit 1
+        fi
+        ;;
+      --alert-email)
+        shift
+        if [[ $# -eq 0 ]] || [[ "$1" == -* ]]; then
+          echo "error: --alert-email requires a value" >&2
+          exit 1
+        fi
+        ALERT_EMAIL_OVERRIDE="$1"
+        if ! is_valid_email "$ALERT_EMAIL_OVERRIDE"; then
+          echo "error: '$ALERT_EMAIL_OVERRIDE' does not look like a valid email address" >&2
           exit 1
         fi
         ;;
@@ -460,13 +608,15 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     exit 1
   fi
 
+  ALERT_EMAIL="${ALERT_EMAIL_OVERRIDE:-$ROOT_EMAIL}"
+
   if (( FROM_STEP > 1 )) && [[ "$EXECUTE" == true ]] && [[ -z "$ACCOUNT_ID_OVERRIDE" ]]; then
     echo "error: --from-step $FROM_STEP with --execute also requires --account-id (step 1, which would normally find or create the account id, is being skipped)" >&2
     exit 1
   fi
 
   if [[ "$EXECUTE" == true ]]; then
-    echo "*** --execute given: the commands below WILL run against account 424242424242 (profile $MGMT_PROFILE). ***"
+    echo "*** --execute given: the commands below WILL run against account $MGMT_ACCOUNT_ID (profile $MGMT_PROFILE). ***"
   else
     echo "*** Dry run: printing commands only. Nothing will be created or changed. Pass --execute to run them. ***"
   fi

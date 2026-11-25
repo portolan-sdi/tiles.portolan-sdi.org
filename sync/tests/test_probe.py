@@ -1,0 +1,431 @@
+"""Unit tests for HTTP probing (``probe.py``), against ``httpx.MockTransport``.
+
+No real network access (global-constraints.md): every test below builds its
+own in-memory archive and transport.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import httpx
+from _pmtiles_fixtures import build_archive
+from pmtiles.tile import TileType
+
+from portolan_tiles_sync import probe
+from portolan_tiles_sync.probe import Limiter, needs_probe, probe_archive, probe_many, probe_tileset
+
+ARCHIVE_URL = "https://example.com/a.pmtiles"
+
+
+def _range_bounds(request: httpx.Request, total: int) -> tuple[int, int]:
+    range_header = request.headers.get("Range", "")
+    assert range_header.startswith("bytes=")
+    start_s, end_s = range_header[len("bytes=") :].split("-")
+    start = int(start_s)
+    end = min(int(end_s), total - 1)
+    return start, end
+
+
+def make_range_server(
+    blob: bytes, *, etag: str = '"etag-1"', last_modified: str = "Mon, 01 Jan 2026 00:00:00 GMT"
+):
+    """A transport handler that honours Range requests like a static file host."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        start, end = _range_bounds(request, len(blob))
+        chunk = blob[start : end + 1]
+        return httpx.Response(
+            206,
+            content=chunk,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{len(blob)}",
+                "ETag": etag,
+                "Last-Modified": last_modified,
+            },
+        )
+
+    return handler
+
+
+def make_no_range_server(blob: bytes):
+    """A transport handler that ignores Range and always returns the whole body."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=blob, headers={"Content-Length": str(len(blob))})
+
+    return handler
+
+
+def make_client(handler) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+# --- probe_archive: success --------------------------------------------------
+
+
+def test_probe_archive_success_captures_header_etag_last_modified_size():
+    archive = build_archive(
+        tile_type=TileType.MVT,
+        metadata={"vector_layers": [{"id": "roads", "fields": {}, "minzoom": 0, "maxzoom": 5}]},
+    )
+    client = make_client(make_range_server(archive, etag='"abc123"'))
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert outcome.fail_reason is None
+    assert outcome.accept_ranges is True
+    assert outcome.etag == '"abc123"'
+    assert outcome.last_modified == "Mon, 01 Jan 2026 00:00:00 GMT"
+    assert outcome.size == len(archive)
+    assert outcome.header.tile_type == "mvt"
+    assert outcome.vector_layers == [{"id": "roads", "fields": {}, "minzoom": 0, "maxzoom": 5}]
+    assert len(outcome.version) == 12
+
+
+def test_probe_archive_succeeds_when_server_ignores_range_requests():
+    archive = build_archive(tile_type=TileType.PNG)
+    client = make_client(make_no_range_server(archive))
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert outcome.accept_ranges is False
+    assert outcome.header.tile_type == "png"
+
+
+def test_probe_archive_fetches_metadata_beyond_the_first_read():
+    metadata_json = b'{"vector_layers": [{"id": "x", "fields": {}, "minzoom": 0, "maxzoom": 1}]}'
+    metadata_offset = probe.INITIAL_RANGE_LENGTH + 500
+    archive = _craft_archive_with_distant_metadata(metadata_offset, metadata_json)
+    client = make_client(make_range_server(archive))
+
+    calls: list[tuple[int, int]] = []
+    inner_handler = make_range_server(archive)
+
+    def counting_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(_range_bounds(request, len(archive)))
+        return inner_handler(request)
+
+    client = make_client(counting_handler)
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert outcome.vector_layers == [{"id": "x", "fields": {}, "minzoom": 0, "maxzoom": 1}]
+    assert len(calls) == 2
+    assert calls[1][0] == metadata_offset
+
+
+def _craft_archive_with_distant_metadata(metadata_offset: int, metadata_json: bytes) -> bytes:
+    """A hand-built header whose metadata sits past the first 16384-byte read.
+
+    Byte layout mirrors pmtiles.py's parser (itself ported from the reference
+    module); this is a test-only construction, not production code.
+    """
+    import struct
+
+    header = bytearray(127)
+    header[0:7] = b"PMTiles"
+    header[7] = 3
+    struct.pack_into("<Q", header, 8, 127)  # root_offset
+    struct.pack_into("<Q", header, 16, 0)  # root_length
+    struct.pack_into("<Q", header, 24, metadata_offset)
+    struct.pack_into("<Q", header, 32, len(metadata_json))
+    header[96] = 1  # clustered
+    header[97] = 1  # internal_compression = none
+    header[98] = 1  # tile_compression = none
+    header[99] = 1  # tile_type = mvt
+    header[100] = 0  # min_zoom
+    header[101] = 5  # max_zoom
+    struct.pack_into("<iiii", header, 102, -100000000, -200000000, 300000000, 400000000)
+    header[118] = 2
+    struct.pack_into("<ii", header, 119, 50000000, 60000000)
+    padding = b"\x00" * (metadata_offset - 127)
+    return bytes(header) + padding + metadata_json
+
+
+# --- probe_archive: failures -------------------------------------------------
+
+
+def test_probe_archive_fails_clearly_on_unsupported_tile_type():
+    archive = build_archive(tile_type=TileType.UNKNOWN)
+    client = make_client(make_range_server(archive))
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert "tile type" in outcome.fail_reason
+    assert outcome.header is None
+
+
+def test_probe_archive_fails_on_timeout():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("simulated timeout")
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert outcome.fail_reason is not None
+    assert outcome.header is None
+
+
+# --- retries ------------------------------------------------------------------
+
+
+def test_probe_archive_retries_on_503_then_succeeds():
+    archive = build_archive()
+    inner = make_range_server(archive)
+    attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            return httpx.Response(503, headers={"Retry-After": "0"})
+        return inner(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert attempts["n"] == 3
+
+
+def test_probe_archive_gives_up_after_exhausting_retries():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, headers={"Retry-After": "0"})
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert "503" in outcome.fail_reason
+
+
+def test_retry_after_is_capped_at_30_seconds():
+    response = httpx.Response(503, headers={"Retry-After": "9999"})
+    assert probe._retry_delay(response) == 30.0
+
+
+def test_retry_after_missing_uses_a_short_default():
+    response = httpx.Response(503)
+    assert probe._retry_delay(response) == 1.0
+
+
+# --- deadline -----------------------------------------------------------------
+
+
+def test_probe_many_marks_unfinished_probes_failed_when_deadline_already_passed():
+    archive = build_archive()
+    client = make_client(make_range_server(archive))
+
+    async def run():
+        async with client:
+            return await probe_many(client, [ARCHIVE_URL], deadline_seconds=0.0)
+
+    results = asyncio.run(run())
+    outcome = results[ARCHIVE_URL]
+    assert outcome.ok is False
+    assert outcome.fail_reason == "probe deadline exceeded"
+
+
+def test_probe_many_cancels_a_probe_that_outlives_the_deadline():
+    async def slow_handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(1.0)
+        return httpx.Response(200, content=b"irrelevant")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(slow_handler))
+
+    async def run():
+        async with client:
+            return await probe_many(client, [ARCHIVE_URL], deadline_seconds=0.05)
+
+    results = asyncio.run(run())
+    outcome = results[ARCHIVE_URL]
+    assert outcome.ok is False
+    assert outcome.fail_reason == "probe deadline exceeded"
+
+
+# --- concurrency limits --------------------------------------------------------
+
+
+def test_limiter_respects_per_host_concurrency():
+    max_seen = {"value": 0}
+    current = {"value": 0}
+    lock = asyncio.Lock()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        async with lock:
+            current["value"] += 1
+            max_seen["value"] = max(max_seen["value"], current["value"])
+        await asyncio.sleep(0.01)
+        async with lock:
+            current["value"] -= 1
+        return httpx.Response(200, content=b"x" * 10)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    limiter = Limiter(per_host=2, overall=64)
+
+    async def run():
+        async with client:
+            urls = (f"https://example.com/{i}.pmtiles" for i in range(6))
+            await asyncio.gather(*(probe_archive(client, url, limiter=limiter) for url in urls))
+
+    asyncio.run(run())
+    assert max_seen["value"] <= 2
+
+
+# --- read_url: Source Cooperative rewrite -------------------------------------
+
+
+def test_source_coop_rewrite_builds_the_s3_url():
+    assert probe.source_coop_rewrite("https://data.source.coop/someone/thing/file.pmtiles") == (
+        "https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/"
+        "someone/thing/file.pmtiles"
+    )
+
+
+def test_source_coop_rewrite_returns_none_for_other_publishers():
+    assert probe.source_coop_rewrite("https://example.com/a.pmtiles") is None
+
+
+def test_probe_tileset_prefers_s3_url_when_header_bytes_match():
+    archive = build_archive()
+    href = "https://data.source.coop/someone/thing/file.pmtiles"
+    s3_url = probe.source_coop_rewrite(href)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return make_range_server(archive)(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_tileset(client, href, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert outcome.read_url == s3_url
+    assert outcome.href == href
+
+
+def test_probe_tileset_falls_back_to_publisher_url_when_s3_header_differs():
+    publisher_archive = build_archive(tile_type=TileType.MVT)
+    s3_archive = build_archive(tile_type=TileType.PNG)  # different header bytes
+    href = "https://data.source.coop/someone/thing/file.pmtiles"
+    s3_url = probe.source_coop_rewrite(href)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == s3_url or str(request.url).startswith(s3_url):
+            return make_range_server(s3_archive)(request)
+        return make_range_server(publisher_archive)(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_tileset(client, href, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert outcome.read_url == href
+
+
+def test_probe_tileset_falls_back_when_s3_candidate_errors():
+    archive = build_archive()
+    href = "https://data.source.coop/someone/thing/file.pmtiles"
+    s3_url = probe.source_coop_rewrite(href)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(s3_url):
+            return httpx.Response(404)
+        return make_range_server(archive)(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_tileset(client, href, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert outcome.read_url == href
+
+
+def test_probe_tileset_does_not_rewrite_non_source_coop_urls():
+    archive = build_archive()
+    client = make_client(make_range_server(archive))
+
+    async def run():
+        async with client:
+            return await probe_tileset(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.read_url == ARCHIVE_URL
+
+
+# --- incremental 7-day rule ----------------------------------------------------
+
+
+def test_needs_probe_true_when_full_probe_requested():
+    now = datetime(2026, 11, 25, tzinfo=UTC)
+    assert needs_probe(
+        previous_status="ok", previous_last_probed=now.isoformat(), now=now, full_probe=True
+    )
+
+
+def test_needs_probe_false_when_ok_and_recently_probed():
+    now = datetime(2026, 11, 25, tzinfo=UTC)
+    recent = (now - timedelta(days=1)).isoformat()
+    assert not needs_probe(
+        previous_status="ok", previous_last_probed=recent, now=now, full_probe=False
+    )
+
+
+def test_needs_probe_true_at_exactly_seven_days():
+    now = datetime(2026, 11, 25, tzinfo=UTC)
+    seven_days_ago = (now - timedelta(days=7)).isoformat()
+    assert needs_probe(
+        previous_status="ok", previous_last_probed=seven_days_ago, now=now, full_probe=False
+    )
+
+
+def test_needs_probe_true_when_previous_status_not_ok():
+    now = datetime(2026, 11, 25, tzinfo=UTC)
+    recent = (now - timedelta(hours=1)).isoformat()
+    assert needs_probe(
+        previous_status="degraded", previous_last_probed=recent, now=now, full_probe=False
+    )
+
+
+def test_needs_probe_true_when_there_is_no_previous_record():
+    now = datetime(2026, 11, 25, tzinfo=UTC)
+    assert needs_probe(previous_status=None, previous_last_probed=None, now=now, full_probe=False)

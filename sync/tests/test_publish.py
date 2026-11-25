@@ -84,6 +84,27 @@ def test_compute_local_hashes_empty_tree(tmp_path: Path):
     assert publish.compute_local_hashes(tmp_path) == {}
 
 
+def test_compute_local_hashes_rejects_symlinked_file(tmp_path: Path):
+    real = tmp_path / "real.json"
+    real.write_text("{}")
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+
+    with pytest.raises(ValueError, match="symlink"):
+        publish.compute_local_hashes(tmp_path)
+
+
+def test_compute_local_hashes_rejects_symlinked_directory(tmp_path: Path):
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "a.json").write_text("{}")
+    link_dir = tmp_path / "linked_dir"
+    link_dir.symlink_to(real_dir, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symlink"):
+        publish.compute_local_hashes(tmp_path)
+
+
 # ---------------------------------------------------------------------------
 # upload planning
 # ---------------------------------------------------------------------------
@@ -221,9 +242,7 @@ def test_invalidation_empty_changes_gives_empty_paths():
 
 
 def test_invalidation_percent_encodes_spaces_in_font_paths():
-    paths = publish.compute_invalidation_paths(
-        {"basemaps/fonts/Noto Sans Regular/0-255.pbf"}
-    )
+    paths = publish.compute_invalidation_paths({"basemaps/fonts/Noto Sans Regular/0-255.pbf"})
     assert paths == ["/basemaps/fonts/Noto%20Sans%20Regular/0-255.pbf"]
 
 

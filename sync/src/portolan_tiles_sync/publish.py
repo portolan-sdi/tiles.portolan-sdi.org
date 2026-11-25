@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -43,6 +44,8 @@ from typing import Any
 from urllib.parse import quote
 
 from botocore.exceptions import ClientError
+
+logger = logging.getLogger(__name__)
 
 #: Site-bucket keys the sync job writes at runtime, not part of the local tree.
 PUBLISHED_INDEX_KEY = "manifest/published.json"
@@ -104,7 +107,9 @@ def headers_for_key(key: str) -> tuple[str, str]:
     """``(Content-Type, Cache-Control)`` for a site-bucket key (contracts.md §9).
 
     Raises ``ValueError`` for an unrecognized (or absent) suffix: refuse to
-    publish rather than guess at a content type (decisions doc).
+    publish rather than guess at a content type (decisions doc). A stray
+    filesystem artifact such as ``.DS_Store`` landing in the built tree hits
+    this and aborts the whole run -- it is not silently skipped.
     """
     suffix = Path(key).suffix
     try:
@@ -135,12 +140,20 @@ def sha256_of_file(path: Path) -> str:
 
 def compute_local_hashes(site_dir: Path) -> dict[str, str]:
     """``{key: sha256 hex}`` for every file under ``site_dir``, keys as
-    POSIX-style relative paths (contracts.md §2: these equal site-bucket keys)."""
-    return {
-        path.relative_to(site_dir).as_posix(): sha256_of_file(path)
-        for path in sorted(site_dir.rglob("*"))
-        if path.is_file()
-    }
+    POSIX-style relative paths (contracts.md §2: these equal site-bucket keys).
+
+    Raises ``ValueError`` naming the path if any file or directory in the
+    tree is a symlink: a symlinked directory could point outside the build
+    tree (or back into it, looping), and we'd rather refuse to publish than
+    upload or hash something unexpected (review finding 4).
+    """
+    hashes: dict[str, str] = {}
+    for path in sorted(site_dir.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"refusing to publish: {path} is a symlink")
+        if path.is_file():
+            hashes[path.relative_to(site_dir).as_posix()] = sha256_of_file(path)
+    return hashes
 
 
 # ---------------------------------------------------------------------------
@@ -381,11 +394,19 @@ def delete_many(s3_client: Any, bucket: str, keys: Sequence[str]) -> None:
 
 def read_invalidation_counter(s3_client: Any, bucket: str) -> dict[str, Any] | None:
     """The current contents of ``manifest/invalidations.json``, or ``None``
-    when it's missing or unreadable (treated as an empty counter)."""
+    when it's missing (nothing to warn about) or unreadable -- malformed
+    JSON logs a warning and is treated as an empty counter rather than
+    aborting the run (review finding 4)."""
     try:
         response = s3_client.get_object(Bucket=bucket, Key=INVALIDATIONS_KEY)
+    except ClientError:
+        return None
+    try:
         return json.loads(response["Body"].read())
-    except (ClientError, json.JSONDecodeError, KeyError, UnicodeDecodeError):
+    except (json.JSONDecodeError, KeyError, UnicodeDecodeError) as exc:
+        logger.warning(
+            "manifest/invalidations.json is unreadable (%s); treating as an empty counter", exc
+        )
         return None
 
 

@@ -143,6 +143,14 @@ def test_read_invalidation_counter_missing_returns_none(s3):
     assert publish.read_invalidation_counter(s3, BUCKET) is None
 
 
+def test_read_invalidation_counter_malformed_treated_as_empty_and_logs_warning(s3, caplog):
+    s3.put_object(Bucket=BUCKET, Key=publish.INVALIDATIONS_KEY, Body=b"not json")
+    with caplog.at_level("WARNING", logger="portolan_tiles_sync.publish"):
+        counter = publish.read_invalidation_counter(s3, BUCKET)
+    assert counter is None
+    assert any("invalidations.json" in record.message for record in caplog.records)
+
+
 def test_create_invalidation_calls_cloudfront(cloudfront):
     dist_id = _make_distribution(cloudfront)
     invalidation_id = publish.create_invalidation(cloudfront, dist_id, ["/a.json", "/b.json"])
@@ -354,6 +362,36 @@ def test_run_publish_fallback_deletions_use_list_objects_v2(s3, tmp_path):
     assert result.deleted == ["stale.json"]
 
 
+def test_run_publish_rejects_symlink_in_site_tree(s3, tmp_path):
+    real = tmp_path / "real.json"
+    real.write_text("{}")
+    (tmp_path / "link.json").symlink_to(real)
+
+    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+
+    assert code == 1
+    assert any("symlink" in error for error in result.errors)
+    assert publish.list_all_keys(s3, BUCKET) == set()
+
+
+def test_run_publish_rejects_stray_filesystem_artifact(s3, tmp_path):
+    """An unknown-suffix file such as a stray ``.DS_Store`` aborts the whole
+    run: the ordinary-upload batch runs concurrently, so a sibling key may
+    still land (acceptable -- the next run simply re-uploads it, same as any
+    other partial-upload failure), but no manifest object is ever written."""
+    _write_site_tree(tmp_path, {"index.html": "<html></html>"})
+    (tmp_path / ".DS_Store").write_bytes(b"\x00\x01")
+
+    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+
+    assert code == 1
+    assert result.errors
+    remaining = publish.list_all_keys(s3, BUCKET)
+    assert publish.FULL_MANIFEST_KEY not in remaining
+    assert publish.GATEWAY_MANIFEST_KEY not in remaining
+    assert publish.PUBLISHED_INDEX_KEY not in remaining
+
+
 def test_run_publish_dry_run_makes_no_writes(s3, tmp_path):
     files = {"index.html": "<html>new</html>"}
     _write_site_tree(tmp_path, files)
@@ -515,6 +553,36 @@ def test_run_publish_second_identical_run_is_a_no_op(s3, tmp_path):
     assert second_code == 0
     assert second_result.uploaded == []
     assert put_calls == []
+
+
+def test_run_publish_delete_feeds_invalidation_paths(s3, cloudfront, tmp_path):
+    _write_site_tree(tmp_path, {"kept.json": "{}"})
+    local_hashes = publish.compute_local_hashes(tmp_path)
+    previous_objects = {**local_hashes, "catalogs/acme/index.json": "deadbeef"}
+    _put_published_index(s3, previous_objects)
+    s3.put_object(Bucket=BUCKET, Key="kept.json", Body=b"{}")
+    s3.put_object(Bucket=BUCKET, Key="catalogs/acme/index.json", Body=b"{}")
+    dist_id = _make_distribution(cloudfront)
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        distribution_id=dist_id,
+        cloudfront_client=cloudfront,
+        delete=True,
+        force=True,
+        now=NOW,
+    )
+
+    assert code == 0
+    assert result.deleted == ["catalogs/acme/index.json"]
+    assert result.invalidation_paths == ["/catalogs/acme/*"]
+    assert result.invalidation_created is True
+    invalidations = cloudfront.list_invalidations(DistributionId=dist_id)["InvalidationList"][
+        "Items"
+    ]
+    assert len(invalidations) == 1
 
 
 def test_run_publish_skips_invalidation_over_monthly_cap(s3, cloudfront, tmp_path):

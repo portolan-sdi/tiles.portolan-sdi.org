@@ -102,7 +102,9 @@ every 60 s with a conditional GET. Never on the request path.
   publisher's URL.
 - `v`: version token = first 12 hex characters of SHA-256 over bytes 0–126 of
   the PMTiles archive (its fixed header).
-- `t`: tile type from the header: `mvt`, `png`, `jpg`, `webp`, `avif`.
+- `t`: tile type from the header: 1 → `mvt`, 2 → `png`, 3 → `jpg`, 4 → `webp`,
+  5 → `avif`. An archive with any other type fails its probe and is never
+  written here. In `full.json`, `kind` is `vector` for `mvt` and `raster` otherwise.
 - `z`: `[minzoom, maxzoom]` from the header.
 - Unknown top-level or entry keys must be ignored by readers (forward compatible).
   A reader that sees `schema` greater than it supports keeps its previous
@@ -191,7 +193,7 @@ Authority for generated documents; never read by a Lambda.
       "attribution": "…", "license": "…",
       "status": "ok|degraded|unavailable|retired",
       "first_seen": "…", "last_ok": "…", "last_probed": "…",
-      "fail_count": 0, "fail_reason": null,
+      "fail_count": 0, "fail_reason": null, "retired_since": null,
       "styles": ["<style ID>"]
     }
   },
@@ -221,7 +223,9 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   and `retired` (they keep answering). A tileset that has never been probed
   successfully is not written anywhere.
 - A tileset whose natural key disappears from the inputs becomes `retired`,
-  keeps its entry for 30 days counted from the first run that missed it, then is removed.
+  keeps its entry for 30 days counted from the first run that missed it
+  (`retired_since`), then is removed. If the key reappears it returns to
+  normal probing with the same ID.
 - Circuit breaker: compared with the previous manifest, if more than 5% of
   tilesets (minimum 20) would change status or be removed, or more than 200
   would be removed, the run fails and writes nothing. `--force` overrides.

@@ -1,0 +1,98 @@
+import { Stack, type StackProps } from 'aws-cdk-lib';
+import type * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import type * as s3 from 'aws-cdk-lib/aws-s3';
+import type { Construct } from 'constructs';
+import type { AppConfig } from './config';
+
+export interface OidcStackProps extends StackProps {
+  readonly config: AppConfig;
+  /** From DataStack (same region): read-only, for the gha-sync role's policy. */
+  readonly siteBucket: s3.IBucket;
+  /** From CdnStack (same region): read-only, for the gha-sync role's policy. */
+  readonly distribution: cloudfront.IDistribution;
+}
+
+const GITHUB_OIDC_URL = 'https://token.actions.githubusercontent.com';
+const GITHUB_OIDC_AUDIENCE = 'sts.amazonaws.com';
+
+/**
+ * GitHub Actions OIDC trust and the three CI roles. Depends on DataStack and
+ * CdnStack (for exact resource ARNs instead of a `*` resource); nothing
+ * depends on this stack in return, so that is not a cycle. In practice an
+ * administrator deploys this (and re-deploys it after the other stacks
+ * exist) with their own credentials - GitHub Actions never needs to
+ * bootstrap this role itself.
+ */
+export class OidcStack extends Stack {
+  constructor(scope: Construct, id: string, props: OidcStackProps) {
+    super(scope, id, props);
+    const { config, siteBucket, distribution } = props;
+
+    const provider = new iam.OpenIdConnectProvider(this, 'GithubOidcProvider', {
+      url: GITHUB_OIDC_URL,
+      clientIds: [GITHUB_OIDC_AUDIENCE],
+    });
+
+    const githubPrincipal = (subClaims: string[]) =>
+      new iam.FederatedPrincipal(
+        provider.openIdConnectProviderArn,
+        {
+          StringEquals: { 'token.actions.githubusercontent.com:aud': GITHUB_OIDC_AUDIENCE },
+          StringLike: { 'token.actions.githubusercontent.com:sub': subClaims },
+        },
+        'sts:AssumeRoleWithWebIdentity',
+      );
+
+    // gha-deploy: may only assume the CDK bootstrap roles (cdk-<qualifier>-*-role-<account>-<region>).
+    // Everything it actually does to deploy happens as those roles, not as itself.
+    const deployRole = new iam.Role(this, 'GhaDeployRole', {
+      roleName: 'gha-deploy',
+      description: 'GitHub Actions: deploy tiles.portolan-sdi.org, by assuming CDK bootstrap roles only.',
+      assumedBy: githubPrincipal([`repo:${config.githubRepo}:ref:refs/heads/main`]),
+    });
+    deployRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'AssumeCdkBootstrapRolesOnly',
+        actions: ['sts:AssumeRole'],
+        resources: [`arn:aws:iam::${config.account}:role/cdk-*`],
+      }),
+    );
+
+    // gha-sync: the sync job writes the generated site and invalidates the one distribution.
+    const syncRole = new iam.Role(this, 'GhaSyncRole', {
+      roleName: 'gha-sync',
+      description: 'GitHub Actions: sync job writes the site bucket and invalidates the CDN.',
+      assumedBy: githubPrincipal([`repo:${config.githubRepo}:ref:refs/heads/main`]),
+    });
+    syncRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadWriteSiteBucketObjects',
+        actions: ['s3:PutObject', 's3:DeleteObject', 's3:GetObject'],
+        resources: [siteBucket.arnForObjects('*')],
+      }),
+    );
+    syncRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ListSiteBucket',
+        actions: ['s3:ListBucket'],
+        resources: [siteBucket.bucketArn],
+      }),
+    );
+    syncRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'InvalidateDistribution',
+        actions: ['cloudfront:CreateInvalidation', 'cloudfront:GetInvalidation'],
+        resources: [distribution.distributionArn],
+      }),
+    );
+
+    // gha-plan: read-only `cdk diff`, pull-request subjects only.
+    new iam.Role(this, 'GhaPlanRole', {
+      roleName: 'gha-plan',
+      description: 'GitHub Actions: read-only `cdk diff` on pull requests.',
+      assumedBy: githubPrincipal([`repo:${config.githubRepo}:pull_request`]),
+      managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('ReadOnlyAccess')],
+    });
+  }
+}

@@ -5,7 +5,12 @@ description = "Sync job for tiles.portolan-sdi.org: reads the Portolan registry 
 requires-python = ">=3.11"
 dependencies = [
     "duckdb>=1.1,<2",
+    "httpx>=0.28.1",
+    "jsonschema>=4.26.0",
 ]
+
+[project.scripts]
+portolan-tiles-sync = "portolan_tiles_sync.cli:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -16,6 +21,7 @@ packages = ["src/portolan_tiles_sync"]
 
 [dependency-groups]
 dev = [
+    "pmtiles>=3.8.1",
     "pytest>=8",
     "ruff>=0.6",
 ]

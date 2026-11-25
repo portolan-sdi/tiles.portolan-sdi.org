@@ -370,6 +370,96 @@ def test_run_publish_creates_invalidation_and_records_counter(s3, cloudfront, tm
     assert counter == {"schema": 1, "month": "2026-11", "count": 2}
 
 
+def test_run_publish_index_retains_untouched_remote_keys_without_delete(s3, tmp_path):
+    """Review finding 1 reproduction: a key this run doesn't touch (not in the
+    local tree, not deleted because --delete wasn't passed) must stay in the
+    new index -- otherwise it can never become a deletion candidate again."""
+    files = {"kept.json": "{}"}
+    _write_site_tree(tmp_path, files)
+    local_hashes = publish.compute_local_hashes(tmp_path)
+    previous_objects = {**local_hashes, "retired/old.json": "old-hash"}
+    _put_published_index(s3, previous_objects)
+    s3.put_object(Bucket=BUCKET, Key="kept.json", Body=b"{}")
+    s3.put_object(Bucket=BUCKET, Key="retired/old.json", Body=b"{}")
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=False, now=NOW
+    )
+
+    assert code == 0
+    published = publish.load_published_index(s3, BUCKET)
+    assert published["retired/old.json"] == "old-hash"
+    assert "retired/old.json" in publish.list_all_keys(s3, BUCKET)
+
+
+def test_run_publish_index_then_lets_a_later_delete_run_remove_the_key(s3, tmp_path):
+    """Once a key survives an untouched run (previous test), a later
+    ``--delete`` run can still find and remove it: it was never dropped from
+    the index."""
+    files = {"kept.json": "{}"}
+    _write_site_tree(tmp_path, files)
+    local_hashes = publish.compute_local_hashes(tmp_path)
+    previous_objects = {**local_hashes, "retired/old.json": "old-hash"}
+    _put_published_index(s3, previous_objects)
+    s3.put_object(Bucket=BUCKET, Key="kept.json", Body=b"{}")
+    s3.put_object(Bucket=BUCKET, Key="retired/old.json", Body=b"{}")
+
+    publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=False, now=NOW)
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=True, force=True, now=NOW
+    )
+
+    assert code == 0
+    assert result.deleted == ["retired/old.json"]
+    published = publish.load_published_index(s3, BUCKET)
+    assert "retired/old.json" not in published
+
+
+def test_run_publish_fallback_seeds_sentinel_for_untouched_remote_keys(s3, tmp_path):
+    """When the index is missing, a remote-only key must still end up in the
+    rebuilt index (with the ``unknown`` sentinel hash) so it stays a
+    deletion candidate for later runs, even though this run didn't touch it."""
+    files = {"kept.json": "{}"}
+    _write_site_tree(tmp_path, files)
+    s3.put_object(Bucket=BUCKET, Key="kept.json", Body=b"{}")
+    s3.put_object(Bucket=BUCKET, Key="remote-only.json", Body=b"{}")
+    # No manifest/published.json at all -> fallback.
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=False, now=NOW
+    )
+
+    assert code == 0
+    published = publish.load_published_index(s3, BUCKET)
+    assert published["remote-only.json"] == publish.UNKNOWN_HASH
+    assert published["kept.json"] == publish.compute_local_hashes(tmp_path)["kept.json"]
+
+
+def test_run_publish_second_identical_run_is_a_no_op(s3, tmp_path):
+    _write_site_tree(tmp_path, {"index.html": "<html></html>"})
+
+    _, first_code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+    assert first_code == 0
+
+    put_calls: list[str] = []
+    real_put_object = s3.put_object
+
+    def recording_put_object(**kwargs):
+        put_calls.append(kwargs["Key"])
+        return real_put_object(**kwargs)
+
+    s3.put_object = recording_put_object
+
+    second_result, second_code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW
+    )
+
+    assert second_code == 0
+    assert second_result.uploaded == []
+    assert put_calls == []
+
+
 def test_run_publish_skips_invalidation_over_monthly_cap(s3, cloudfront, tmp_path):
     files = {"index.html": "<html>new</html>"}
     _write_site_tree(tmp_path, files)

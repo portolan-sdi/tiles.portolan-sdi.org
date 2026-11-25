@@ -65,6 +65,12 @@ INVALIDATION_MONTHLY_CAP = 800
 #: Concurrency for ordinary object uploads (task-9 decisions).
 UPLOAD_CONCURRENCY = 16
 
+#: Recorded in the published-hash index for a key we know is still in the
+#: bucket (from a fallback ``ListObjectsV2`` listing) but didn't touch this
+#: run, so it stays a deletion candidate even though its real hash is
+#: unknown (review finding 1).
+UNKNOWN_HASH = "unknown"
+
 # ---------------------------------------------------------------------------
 # contracts.md §9 content types / cache control
 # ---------------------------------------------------------------------------
@@ -419,7 +425,11 @@ def run_publish(
     ``dry_run`` performs every read (the index ``GetObject``, and the
     ``ListObjectsV2`` when ``delete`` needs it) but no write of any kind.
     """
-    local_hashes = compute_local_hashes(site_dir)
+    try:
+        local_hashes = compute_local_hashes(site_dir)
+    except ValueError as exc:
+        return PublishResult(dry_run=dry_run, fallback_index=False, errors=[str(exc)]), 1
+
     published = load_published_index(s3_client, bucket)
     fallback = published is None
 
@@ -432,15 +442,45 @@ def run_publish(
 
     full_changed = _changed(FULL_MANIFEST_KEY)
     gateway_changed = _changed(GATEWAY_MANIFEST_KEY)
-    published_changed = fallback or published != local_hashes
+
+    # ``previous_keys`` is also this run's view of "everything already known
+    # to be in the bucket" for both the delete guard and the new index below.
+    if fallback:
+        previous_keys: set[str] = list_all_keys(s3_client, bucket)
+        # A key the listing finds that isn't in the local tree: we don't know
+        # its hash, but it must still end up in the new index (sentinel) so
+        # it stays a deletion candidate later -- never inferred as deleted
+        # just because the old index was unreadable (review finding 1).
+        base_index: dict[str, str] = {
+            key: UNKNOWN_HASH for key in previous_keys if key not in local_hashes
+        }
+    else:
+        previous_keys = set(published)
+        base_index = dict(published)
 
     deletions: list[str] = []
     guard_refused = False
     if delete:
-        previous_keys = list_all_keys(s3_client, bucket) if fallback else set(published)
         index_size = len(previous_keys)
         deletions = plan_deletions(local_hashes, previous_keys)
         guard_refused = not check_delete_guard(deletions, index_size, force=force)
+    deletions_to_apply = deletions if (delete and not guard_refused) else []
+
+    # The new published-hash index: the old index (or, in fallback mode, the
+    # sentinel-seeded baseline above), plus every key this run uploads, minus
+    # every key this run actually deletes. A key this run doesn't touch keeps
+    # its old entry -- it is never silently dropped just because it's absent
+    # from this run's local tree (review finding 1).
+    new_index = dict(base_index)
+    for key in to_upload_ordinary:
+        new_index[key] = local_hashes[key]
+    if full_changed:
+        new_index[FULL_MANIFEST_KEY] = local_hashes[FULL_MANIFEST_KEY]
+    if gateway_changed:
+        new_index[GATEWAY_MANIFEST_KEY] = local_hashes[GATEWAY_MANIFEST_KEY]
+    for key in deletions_to_apply:
+        new_index.pop(key, None)
+    published_changed = fallback or new_index != published
 
     manifest_uploads = (
         ([FULL_MANIFEST_KEY] if full_changed else [])
@@ -457,8 +497,7 @@ def run_publish(
         | ({FULL_MANIFEST_KEY} if full_changed else set())
         | ({GATEWAY_MANIFEST_KEY} if gateway_changed else set())
     )
-    deleted_for_invalidation = set(deletions) if delete and not guard_refused else set()
-    changed_for_invalidation = changed_keys | deleted_for_invalidation
+    changed_for_invalidation = changed_keys | set(deletions_to_apply)
     invalidation_paths = (
         compute_invalidation_paths(changed_for_invalidation) if changed_for_invalidation else []
     )
@@ -516,7 +555,7 @@ def run_publish(
                 s3_client, bucket, FULL_MANIFEST_KEY, data, local_hashes[FULL_MANIFEST_KEY]
             )
         if published_changed:
-            index_body = json.dumps({"schema": 1, "objects": local_hashes}, sort_keys=True).encode()
+            index_body = json.dumps({"schema": 1, "objects": new_index}, sort_keys=True).encode()
             upload_object(
                 s3_client, bucket, PUBLISHED_INDEX_KEY, index_body, sha256_of_bytes(index_body)
             )

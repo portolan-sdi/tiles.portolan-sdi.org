@@ -698,11 +698,12 @@ dependencies = [
     { name = "boto3" },
     { name = "duckdb" },
     { name = "httpx" },
+    { name = "jsonschema" },
+    { name = "pyyaml" },
 ]
 
 [package.dev-dependencies]
 dev = [
-    { name = "jsonschema" },
     { name = "moto", extra = ["s3"] },
     { name = "pmtiles" },
     { name = "pytest" },
@@ -714,11 +715,12 @@ requires-dist = [
     { name = "boto3", specifier = ">=1.44.11" },
     { name = "duckdb", specifier = ">=1.1,<2" },
     { name = "httpx", specifier = ">=0.28.1" },
+    { name = "jsonschema", specifier = ">=4.26.0" },
+    { name = "pyyaml", specifier = ">=6.0.2" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "moto", extras = ["cloudfront", "s3"], specifier = ">=5.2.6" },
     { name = "pmtiles", specifier = ">=3.8.1" },
     { name = "pytest", specifier = ">=8" },

@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from . import pmtiles
+from .urlsafety import Resolver, ensure_safe_to_fetch
 
 #: Required by contracts.md §4 note in the task brief (the gateway's own UA
 #: is unrelated; this is the sync job probing publisher archives).
@@ -82,6 +83,12 @@ class _ResponseTooLarge(Exception):
     Protects against a non-range host streaming an entire multi-GB archive
     into memory just because we asked for a 16 KiB range.
     """
+
+
+class _UnsafeUrl(Exception):
+    """``urlsafety.ensure_safe_to_fetch`` rejected a URL before any request
+    was made (fix round 1, finding 1(b)): a registry-supplied archive URL
+    gets the same protection as every admin-supplied one."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,7 +182,7 @@ async def _stream_one(
     body is read up to ``cap`` bytes and aborted past that.
     """
     async with client.stream(
-        "GET", url, headers=headers, timeout=PER_REQUEST_TIMEOUT
+        "GET", url, headers=headers, timeout=PER_REQUEST_TIMEOUT, follow_redirects=False
     ) as response:
         if response.status_code != 206:
             return _RangeResponse(
@@ -190,9 +197,24 @@ async def _stream_one(
 
 
 async def _fetch_range(
-    client: httpx.AsyncClient, url: str, start: int, length: int, *, limiter: Limiter
+    client: httpx.AsyncClient,
+    url: str,
+    start: int,
+    length: int,
+    *,
+    limiter: Limiter,
+    resolver: Resolver | None = None,
 ) -> _RangeResponse:
-    """One ranged GET, retried on 429/5xx honouring ``Retry-After`` (capped)."""
+    """One ranged GET, retried on 429/5xx honouring ``Retry-After`` (capped).
+
+    This is the single choke point every ranged probe request goes
+    through, so the URL-safety check (fix round 1, finding 1(b)) lives
+    here: ``urlsafety.ensure_safe_to_fetch`` runs once before the request
+    is ever attempted, and ``_UnsafeUrl`` is raised instead of making it.
+    """
+    unsafe = await ensure_safe_to_fetch(url, resolver=resolver)
+    if unsafe:
+        raise _UnsafeUrl("; ".join(unsafe))
     headers = {"Range": f"bytes={start}-{start + length - 1}", "User-Agent": USER_AGENT}
     response: _RangeResponse | None = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -216,7 +238,9 @@ def _total_size(response: _RangeResponse) -> int | None:
     return None
 
 
-async def probe_archive(client: httpx.AsyncClient, url: str, *, limiter: Limiter) -> ProbeOutcome:
+async def probe_archive(
+    client: httpx.AsyncClient, url: str, *, limiter: Limiter, resolver: Resolver | None = None
+) -> ProbeOutcome:
     """Probe one archive URL: header, then metadata if not already in hand.
 
     Only a ``206 Partial Content`` answer is trusted: the gateway only ever
@@ -224,9 +248,13 @@ async def probe_archive(client: httpx.AsyncClient, url: str, *, limiter: Limiter
     and that archive is unusable -- its body is never read to find that out.
     """
     try:
-        response = await _fetch_range(client, url, 0, INITIAL_RANGE_LENGTH, limiter=limiter)
+        response = await _fetch_range(
+            client, url, 0, INITIAL_RANGE_LENGTH, limiter=limiter, resolver=resolver
+        )
     except _ResponseTooLarge as exc:
         return _failed(url, fail_reason=str(exc))
+    except _UnsafeUrl as exc:
+        return _failed(url, fail_reason=f"unsafe URL: {exc}")
     except httpx.HTTPError as exc:
         return _failed(url, fail_reason=f"request error: {exc}")
 
@@ -264,10 +292,17 @@ async def probe_archive(client: httpx.AsyncClient, url: str, *, limiter: Limiter
     else:
         try:
             metadata_response = await _fetch_range(
-                client, url, header.metadata_offset, header.metadata_length, limiter=limiter
+                client,
+                url,
+                header.metadata_offset,
+                header.metadata_length,
+                limiter=limiter,
+                resolver=resolver,
             )
         except _ResponseTooLarge as exc:
             return _failed(url, status_code=response.status_code, fail_reason=str(exc))
+        except _UnsafeUrl as exc:
+            return _failed(url, status_code=response.status_code, fail_reason=f"unsafe URL: {exc}")
         except httpx.HTTPError as exc:
             return _failed(
                 url, status_code=response.status_code, fail_reason=f"metadata request error: {exc}"
@@ -310,11 +345,13 @@ def source_coop_rewrite(url: str) -> str | None:
     return f"{SOURCE_COOP_S3_PREFIX}{rest}"
 
 
-async def probe_tileset(client: httpx.AsyncClient, href: str, *, limiter: Limiter) -> ProbeOutcome:
+async def probe_tileset(
+    client: httpx.AsyncClient, href: str, *, limiter: Limiter, resolver: Resolver | None = None
+) -> ProbeOutcome:
     """Probe ``href``; prefer the Source Cooperative S3 URL when it serves the
     identical header (contracts.md §3 ``u``, compared via the §3 ``v`` hash).
     """
-    primary = await probe_archive(client, href, limiter=limiter)
+    primary = await probe_archive(client, href, limiter=limiter, resolver=resolver)
     if not primary.ok:
         return primary
 
@@ -323,8 +360,10 @@ async def probe_tileset(client: httpx.AsyncClient, href: str, *, limiter: Limite
         return primary
 
     try:
-        s3_response = await _fetch_range(client, s3_url, 0, pmtiles.HEADER_LENGTH, limiter=limiter)
-    except (_ResponseTooLarge, httpx.HTTPError):
+        s3_response = await _fetch_range(
+            client, s3_url, 0, pmtiles.HEADER_LENGTH, limiter=limiter, resolver=resolver
+        )
+    except (_ResponseTooLarge, httpx.HTTPError, _UnsafeUrl):
         return primary
     if s3_response.status_code != 206:
         return primary
@@ -343,6 +382,7 @@ async def probe_many(
     limiter: Limiter | None = None,
     deadline_seconds: float = DEFAULT_PROBE_DEADLINE_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    resolver: Resolver | None = None,
 ) -> dict[str, ProbeOutcome]:
     """Probe every URL (``probe_tileset``), bounded by a shared wall-clock deadline.
 
@@ -358,7 +398,7 @@ async def probe_many(
             return _failed(url, fail_reason="probe deadline exceeded")
         try:
             return await asyncio.wait_for(
-                probe_tileset(client, url, limiter=limiter), timeout=remaining
+                probe_tileset(client, url, limiter=limiter, resolver=resolver), timeout=remaining
             )
         except TimeoutError:
             return _failed(url, fail_reason="probe deadline exceeded")

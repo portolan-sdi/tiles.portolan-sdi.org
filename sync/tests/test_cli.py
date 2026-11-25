@@ -11,8 +11,10 @@ import json
 from pathlib import Path
 
 from portolan_tiles_sync import cli, manifest, probe
+from portolan_tiles_sync import sources as sources_mod
 from portolan_tiles_sync import styles as styles_mod
 from portolan_tiles_sync.manifest import BreakerResult, PrepareResult
+from portolan_tiles_sync.sources import SourcesDir
 
 
 def make_result(
@@ -59,6 +61,13 @@ def test_build_parser_defaults():
     assert args.force is False
     assert args.skip_styles is False
     assert args.probe_deadline_seconds == probe.DEFAULT_PROBE_DEADLINE_SECONDS
+    assert args.sources == Path("sources")
+
+
+def test_build_parser_accepts_a_sources_override():
+    parser = cli._build_arg_parser()
+    args = parser.parse_args(["build", "--out", "x", "--sources", "other-sources"])
+    assert args.sources == Path("other-sources")
 
 
 def test_build_parser_accepts_skip_styles_flag():
@@ -278,3 +287,123 @@ def test_main_build_breaker_tripped_never_calls_build_styles(tmp_path, monkeypat
 
     assert exit_code == 2
     assert _fake_build_styles.calls == []
+
+
+def test_main_build_passes_sources_dir_through_to_prepare_manifests(tmp_path, monkeypatch):
+    captured = {}
+
+    async def capturing_prepare(**kwargs):
+        captured.update(kwargs)
+        return make_result()
+
+    monkeypatch.setattr(manifest, "prepare_manifests", capturing_prepare)
+
+    cli.main(["build", "--out", str(tmp_path), "--sources", "my-sources"])
+
+    assert captured["sources_dir"] == Path("my-sources")
+
+
+# --- validate-sources: argument parsing ---------------------------------------
+
+
+def test_validate_sources_parser_defaults():
+    parser = cli._build_arg_parser()
+    args = parser.parse_args(["validate-sources"])
+    assert args.sources == Path("sources")
+    assert args.probe is False
+
+
+def test_validate_sources_parser_accepts_overrides():
+    parser = cli._build_arg_parser()
+    args = parser.parse_args(["validate-sources", "--sources", "x", "--probe"])
+    assert args.sources == Path("x")
+    assert args.probe is True
+
+
+# --- validate-sources: wiring, exit codes -------------------------------------
+
+
+def _empty_sources_dir() -> SourcesDir:
+    return SourcesDir(
+        extra_catalogs=(),
+        extra_tilesets_sources=(),
+        deny=sources_mod.EMPTY_DENY_RULES,
+        overrides=sources_mod.EMPTY_OVERRIDES,
+        schema_errors=(),
+        id_errors=(),
+    )
+
+
+def test_validate_sources_exits_0_with_no_errors(monkeypatch, capsys):
+    monkeypatch.setattr(sources_mod, "load_sources_dir", lambda _path: _empty_sources_dir())
+
+    exit_code = cli.main(["validate-sources"])
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "no schema or id errors" in out.lower()
+
+
+def test_validate_sources_exits_nonzero_with_schema_or_id_errors(monkeypatch, capsys):
+    def fake_load(_path):
+        result = _empty_sources_dir()
+        return sources_mod.SourcesDir(
+            extra_catalogs=result.extra_catalogs,
+            extra_tilesets_sources=result.extra_tilesets_sources,
+            deny=result.deny,
+            overrides=result.overrides,
+            schema_errors=("coolmaps.yaml: bad schema",),
+            id_errors=("deny.yaml: bad id",),
+        )
+
+    monkeypatch.setattr(sources_mod, "load_sources_dir", fake_load)
+
+    exit_code = cli.main(["validate-sources"])
+
+    assert exit_code != 0
+    out = capsys.readouterr().out
+    assert "coolmaps.yaml: bad schema" in out
+    assert "deny.yaml: bad id" in out
+
+
+def test_validate_sources_probe_prints_a_markdown_report_and_still_exits_0(monkeypatch, capsys):
+    monkeypatch.setattr(sources_mod, "load_sources_dir", lambda _path: _empty_sources_dir())
+    monkeypatch.setattr(sources_mod, "collect_probe_urls", lambda _loaded: ["https://x/a.pmtiles"])
+
+    async def fake_probe(_client, url):
+        return sources_mod.ProbeReportRow(
+            url=url,
+            status=206,
+            accept_ranges="bytes",
+            pmtiles_readable=True,
+            access_control_allow_origin="*",
+        )
+
+    monkeypatch.setattr(sources_mod, "probe_url_for_report", fake_probe)
+
+    exit_code = cli.main(["validate-sources", "--probe"])
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "| URL |" in out
+    assert "https://x/a.pmtiles" in out
+
+
+def test_validate_sources_probe_failures_never_affect_the_exit_code(monkeypatch, capsys):
+    monkeypatch.setattr(sources_mod, "load_sources_dir", lambda _path: _empty_sources_dir())
+    monkeypatch.setattr(sources_mod, "collect_probe_urls", lambda _loaded: ["https://x/a.pmtiles"])
+
+    async def fake_probe(_client, url):
+        return sources_mod.ProbeReportRow(
+            url=url,
+            status="error: ConnectError",
+            accept_ranges="",
+            pmtiles_readable=False,
+            access_control_allow_origin="",
+        )
+
+    monkeypatch.setattr(sources_mod, "probe_url_for_report", fake_probe)
+
+    exit_code = cli.main(["validate-sources", "--probe"])
+
+    assert exit_code == 0

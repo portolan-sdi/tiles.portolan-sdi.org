@@ -911,3 +911,173 @@ def test_assemble_manifests_never_successful_candidate_does_not_trip_the_breaker
     assert result.breaker.removed == 0
     assert "cat/brand-new" not in result.full["tilesets"]
     assert len(result.full["tilesets"]) == 50
+
+
+# --- prepare_manifests: sources/ merge (task 7) ---------------------------------
+
+EXTRA_TILESETS_YAML = """\
+kind: tilesets
+title: Cool Maps
+catalog_url: https://example.com/coolmaps/catalog.json
+added_by: alice
+added: "2026-11-20"
+reason: "a reason that is at least twenty characters long"
+tilesets:
+  - id: roads
+    kind: vector
+    href: https://example.com/a.pmtiles
+"""
+
+
+def test_prepare_manifests_merges_an_extra_tilesets_source(tmp_path):
+    archive = build_archive(metadata={"vector_layers": []})
+    client = make_client(make_range_server(archive))
+
+    sources_dir = tmp_path / "sources"
+    (sources_dir / "extra").mkdir(parents=True)
+    (sources_dir / "extra" / "coolmaps.yaml").write_text(EXTRA_TILESETS_YAML)
+
+    async def run():
+        async with client:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=None,
+                catalog_filter={"x-coolmaps"},
+                full_probe=False,
+                probe_deadline_seconds=30.0,
+                now=NOW,
+                client=client,
+                sources_dir=sources_dir,
+            )
+
+    result = asyncio.run(run())
+    assert "x-coolmaps/roads" in result.full["tilesets"]
+    assert result.full["catalogs"]["x-coolmaps"]["source"] == "extra"
+    assert "x-coolmaps/roads" in result.gateway["vector"]
+
+
+def test_prepare_manifests_applies_deny_from_sources_dir(tmp_path):
+    archive = build_archive(metadata={"vector_layers": []})
+    client = make_client(make_range_server(archive))
+
+    sources_dir = tmp_path / "sources"
+    (sources_dir / "extra").mkdir(parents=True)
+    (sources_dir / "extra" / "coolmaps.yaml").write_text(EXTRA_TILESETS_YAML)
+    (sources_dir / "deny.yaml").write_text(
+        'catalogs:\n  - id: x-coolmaps\n    reason: "test deny"\n    added: "2026-11-20"\n'
+    )
+
+    async def run():
+        async with client:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=None,
+                catalog_filter={"x-coolmaps"},
+                full_probe=False,
+                probe_deadline_seconds=30.0,
+                now=NOW,
+                client=client,
+                sources_dir=sources_dir,
+            )
+
+    result = asyncio.run(run())
+    assert "x-coolmaps" not in result.full["catalogs"]
+    assert not any(tid.startswith("x-coolmaps/") for tid in result.full["tilesets"])
+
+
+def test_prepare_manifests_applies_overrides_from_sources_dir(tmp_path):
+    archive = build_archive(metadata={"vector_layers": []})
+    client = make_client(make_range_server(archive))
+
+    sources_dir = tmp_path / "sources"
+    (sources_dir / "extra").mkdir(parents=True)
+    (sources_dir / "extra" / "coolmaps.yaml").write_text(EXTRA_TILESETS_YAML)
+    (sources_dir / "overrides.yaml").write_text(
+        "tilesets:\n  x-coolmaps/roads:\n    title: Nicer Title\n"
+    )
+
+    async def run():
+        async with client:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=None,
+                catalog_filter={"x-coolmaps"},
+                full_probe=False,
+                probe_deadline_seconds=30.0,
+                now=NOW,
+                client=client,
+                sources_dir=sources_dir,
+            )
+
+    result = asyncio.run(run())
+    assert result.full["tilesets"]["x-coolmaps/roads"]["title"] == "Nicer Title"
+
+
+def test_prepare_manifests_shares_one_limiter_between_probing_and_overrides(tmp_path, monkeypatch):
+    # Fix round 1, item 7: apply_overrides must reuse the run's own
+    # limiter instead of constructing a fresh one.
+    from portolan_tiles_sync import probe as probe_mod
+
+    construct_count = {"n": 0}
+    real_limiter_cls = probe_mod.Limiter
+
+    class CountingLimiter(real_limiter_cls):
+        def __init__(self, *args, **kwargs):
+            construct_count["n"] += 1
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(probe_mod, "Limiter", CountingLimiter)
+
+    archive = build_archive(metadata={"vector_layers": []})
+    client = make_client(make_range_server(archive))
+
+    sources_dir = tmp_path / "sources"
+    (sources_dir / "extra").mkdir(parents=True)
+    (sources_dir / "extra" / "coolmaps.yaml").write_text(EXTRA_TILESETS_YAML)
+    (sources_dir / "overrides.yaml").write_text(
+        "tilesets:\n  x-coolmaps/roads:\n    title: Nicer Title\n"
+    )
+
+    async def run():
+        async with client:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=None,
+                catalog_filter={"x-coolmaps"},
+                full_probe=False,
+                probe_deadline_seconds=30.0,
+                now=NOW,
+                client=client,
+                sources_dir=sources_dir,
+            )
+
+    asyncio.run(run())
+    assert construct_count["n"] == 1
+
+
+def test_prepare_manifests_without_sources_dir_is_unaffected(tmp_path):
+    # sources_dir defaults to None: no sources/ directory is ever touched,
+    # and behaviour is identical to before task 7 (regression guard).
+    archive = build_archive(metadata={"vector_layers": []})
+    client = make_client(make_range_server(archive))
+
+    async def run():
+        async with client:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=None,
+                catalog_filter=set(),
+                full_probe=False,
+                probe_deadline_seconds=30.0,
+                now=NOW,
+                client=client,
+            )
+
+    result = asyncio.run(run())
+    assert result.full["tilesets"] == {}
+    assert result.full["catalogs"] == {}

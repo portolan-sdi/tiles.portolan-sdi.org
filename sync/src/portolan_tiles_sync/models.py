@@ -25,6 +25,10 @@ class Catalog:
     status: str | None
     deprecated: bool
     stac_valid: bool | None
+    #: contracts.md §6 full.json ``catalogs[].source``: ``"registry"`` for
+    #: everything crawl.py admits, ``"extra"`` for an admin ``sources/extra/``
+    #: catalog (Task 7). Defaulted so every existing construction keeps working.
+    source: str = "registry"
 
 
 @dataclass(frozen=True, slots=True)

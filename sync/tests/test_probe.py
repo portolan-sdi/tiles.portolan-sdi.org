@@ -124,6 +124,70 @@ def test_probe_archive_success_captures_header_etag_last_modified_size():
     assert len(outcome.version) == 12
 
 
+# --- fix round 1: URL safety at the single archive-fetch choke point -----------
+
+
+def test_probe_archive_fails_on_an_unsafe_url_without_ever_requesting_it():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("must never be requested: the URL is unsafe")
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_archive(client, "http://example.com/a.pmtiles", limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert "unsafe" in outcome.fail_reason.lower()
+
+
+def test_probe_archive_fails_when_the_url_resolves_to_a_private_address():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("must never be requested: resolution is private")
+
+    client = make_client(handler)
+
+    async def private_resolver(_hostname: str) -> list[str]:
+        return ["10.0.0.5"]
+
+    async def run():
+        async with client:
+            return await probe_archive(
+                client, ARCHIVE_URL, limiter=Limiter(), resolver=private_resolver
+            )
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert "unsafe" in outcome.fail_reason.lower()
+
+
+def test_probe_tileset_fails_on_an_unsafe_href_without_ever_requesting_it():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("must never be requested: the URL is unsafe")
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_tileset(client, "http://example.com/a.pmtiles", limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert "unsafe" in outcome.fail_reason.lower()
+
+
+def test_probe_many_rejects_an_unsafe_url():
+    client = make_client(lambda request: (_ for _ in ()).throw(AssertionError("no request")))
+
+    async def run():
+        async with client:
+            return await probe_many(client, ["http://example.com/a.pmtiles"], deadline_seconds=5.0)
+
+    outcomes = asyncio.run(run())
+    assert outcomes["http://example.com/a.pmtiles"].ok is False
+
+
 def test_probe_archive_fails_on_200_without_reading_the_body():
     # A 200 to a ranged request means the host ignored Range: it is unusable
     # (the gateway only ever reads archives by range), so the probe must
@@ -152,6 +216,24 @@ def test_probe_archive_fails_on_redirect_status():
         return httpx.Response(302, headers={"Location": "https://example.com/elsewhere"})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert "302" in outcome.fail_reason
+
+
+def test_probe_archive_fails_on_redirect_even_if_the_client_allows_them():
+    # Fix round 2, item 3: _stream_one must pin follow_redirects=False on
+    # the request itself, never relying on how the caller's client
+    # happens to be configured.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://example.com/elsewhere"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
 
     async def run():
         async with client:
@@ -390,10 +472,10 @@ def test_probe_many_continues_after_one_url_raises(monkeypatch):
 
     real_probe_tileset = probe.probe_tileset
 
-    async def flaky(client_arg, url, *, limiter):
+    async def flaky(client_arg, url, *, limiter, resolver=None):
         if url == "https://example.com/bad.pmtiles":
             raise RuntimeError("boom")
-        return await real_probe_tileset(client_arg, url, limiter=limiter)
+        return await real_probe_tileset(client_arg, url, limiter=limiter, resolver=resolver)
 
     monkeypatch.setattr(probe, "probe_tileset", flaky)
 

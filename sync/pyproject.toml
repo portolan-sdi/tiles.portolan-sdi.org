@@ -7,6 +7,8 @@ dependencies = [
     "boto3>=1.44.11",
     "duckdb>=1.1,<2",
     "httpx>=0.28.1",
+    "jsonschema>=4.26.0",
+    "pyyaml>=6.0.2",
 ]
 
 [project.scripts]
@@ -21,7 +23,6 @@ packages = ["src/portolan_tiles_sync"]
 
 [dependency-groups]
 dev = [
-    "jsonschema>=4.26.0",
     "moto[cloudfront,s3]>=5.2.6",
     "pmtiles>=3.8.1",
     "pytest>=8",

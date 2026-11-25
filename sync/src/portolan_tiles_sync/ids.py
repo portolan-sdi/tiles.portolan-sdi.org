@@ -96,6 +96,17 @@ def _base_tileset_id(candidate: TilesetCandidate, multi_archive: bool) -> str:
     return _avoid_numeric_triplet(tileset_id)
 
 
+def desired_tileset_id(candidate: TilesetCandidate, *, multi_archive: bool) -> str:
+    """The deterministic ID a candidate would get before collision resolution.
+
+    Exposed for ``sources.py``: a ``deny.yaml`` ``tilesets[].id`` entry must be
+    matchable against a candidate that has no sticky previous ID yet, without
+    running full collision resolution (which must never see a denied
+    candidate at all).
+    """
+    return _base_tileset_id(candidate, multi_archive)
+
+
 def _bump(tileset_id: str, n: int) -> str:
     """Append ``-{n}`` to the last segment of ``tileset_id``."""
     if "/" in tileset_id:

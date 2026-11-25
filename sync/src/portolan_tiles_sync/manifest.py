@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,6 +26,7 @@ import httpx
 
 from . import crawl, ids, pmtiles
 from . import probe as probe_mod
+from . import sources as sources_mod
 from .ids import NaturalKey
 from .models import Catalog, Collection, TilesetCandidate
 from .probe import ProbeOutcome
@@ -207,11 +208,12 @@ def gateway_entry(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def catalog_entry(catalog: Catalog, *, tileset_count: int) -> dict[str, Any]:
-    """One entry of full.json's ``catalogs`` (contracts.md §6). Task 4 only
-    ever crawls registry catalogs; admin ``extra`` sources are Task 7."""
+    """One entry of full.json's ``catalogs`` (contracts.md §6). ``catalog.source``
+    is ``"registry"`` for everything crawl.py admits and ``"extra"`` for an
+    admin ``sources/extra/`` catalog merged in by ``sources.py`` (Task 7)."""
     return {
         "title": catalog.title,
-        "source": "registry",
+        "source": catalog.source,
         "catalog_url": catalog.href,
         "stac_valid": catalog.stac_valid,
         "tileset_count": tileset_count,
@@ -472,55 +474,104 @@ async def prepare_manifests(
     probe_deadline_seconds: float = probe_mod.DEFAULT_PROBE_DEADLINE_SECONDS,
     now: datetime,
     client: httpx.AsyncClient | None = None,
+    sources_dir: Path | None = None,
 ) -> PrepareResult:
-    """Crawl the registry, probe what needs probing, and assemble both manifests.
+    """Crawl the registry, merge the admin allowlist, probe what needs
+    probing, and assemble both manifests.
 
     ``client`` lets tests and ``--catalog`` development runs inject an
     ``httpx.AsyncClient`` (e.g. over a ``MockTransport``); when omitted, a
-    real client is created and closed around the probing step.
+    real client is created and closed around the merge/probing step.
+    ``sources_dir`` (task 7) is where ``sources.merge_sources`` reads
+    ``sources/deny.yaml``, ``sources/overrides.yaml`` and
+    ``sources/extra/*.yaml``; when ``None`` (the default) ``sources/`` is
+    never touched and behaviour is unchanged from before task 7.
     """
     all_catalogs, collections, crawl_warnings = crawl.crawl(registry_parquet, registry_catalogs)
-    if catalog_filter is not None:
-        collections = [
-            collection for collection in collections if collection.catalog in catalog_filter
-        ]
-    candidates = [tileset for collection in collections for tileset in collection.tilesets]
 
     previous_full = load_previous_full(previous_path)
     previous_tilesets = (previous_full or {}).get("tilesets", {})
     previous_map = previous_ids_mapping(previous_full)
-    assigned, _ = ids.assign_tileset_ids(candidates, previous_map)
-
-    hrefs_to_probe: set[str] = set()
-    for candidate in candidates:
-        previous_record = previous_tilesets.get(assigned[ids.natural_key(candidate)])
-        if previous_record is None or probe_mod.needs_probe(
-            previous_status=previous_record["status"],
-            previous_last_probed=previous_record["last_probed"],
-            now=now,
-            full_probe=full_probe,
-        ):
-            hrefs_to_probe.add(candidate.href)
 
     now_iso = now.isoformat()
     registry_generated = read_registry_generated(registry_catalogs)
 
     async def _run(active_client: httpx.AsyncClient) -> PrepareResult:
+        # Shared with apply_overrides below (fix round 1, item 7): the run
+        # must have exactly one Limiter, not a second one implicitly
+        # constructed for the overrides' own probing.
+        limiter = probe_mod.Limiter()
+
+        run_catalogs = all_catalogs
+        run_collections = collections
+        sources_overrides = sources_mod.EMPTY_OVERRIDES
+        sources_warnings: list[str] = []
+        denied_hosts: frozenset[str] = frozenset()
+        if sources_dir is not None:
+            merged = await sources_mod.merge_sources(
+                sources_dir,
+                run_catalogs,
+                run_collections,
+                client=active_client,
+                previous_map=previous_map,
+            )
+            run_catalogs = merged.all_catalogs
+            run_collections = merged.collections
+            sources_overrides = merged.overrides
+            sources_warnings = merged.warnings
+            denied_hosts = merged.denied_hosts
+
+        if catalog_filter is not None:
+            run_collections = [c for c in run_collections if c.catalog in catalog_filter]
+        candidates = [tileset for collection in run_collections for tileset in collection.tilesets]
+
+        assigned, _ = ids.assign_tileset_ids(candidates, previous_map)
+        hrefs_to_probe: set[str] = set()
+        for candidate in candidates:
+            previous_record = previous_tilesets.get(assigned[ids.natural_key(candidate)])
+            if previous_record is None or probe_mod.needs_probe(
+                previous_status=previous_record["status"],
+                previous_last_probed=previous_record["last_probed"],
+                now=now,
+                full_probe=full_probe,
+            ):
+                hrefs_to_probe.add(candidate.href)
+
         outcomes = await probe_mod.probe_many(
-            active_client, sorted(hrefs_to_probe), deadline_seconds=probe_deadline_seconds
+            active_client,
+            sorted(hrefs_to_probe),
+            limiter=limiter,
+            deadline_seconds=probe_deadline_seconds,
         )
-        return assemble_manifests(
-            all_catalogs=all_catalogs,
+        result = assemble_manifests(
+            all_catalogs=run_catalogs,
             candidates=candidates,
             previous_full=previous_full,
             outcomes=outcomes,
             relevant_catalog_ids=catalog_filter,
             now=now,
             now_iso=now_iso,
-            crawl_warnings=crawl_warnings,
+            crawl_warnings=[*crawl_warnings, *sources_warnings],
             registry_generated=registry_generated,
             collections=collections,
         )
+
+        if sources_overrides.tilesets:
+            new_full, new_gateway, override_warnings = await sources_mod.apply_overrides(
+                result.full,
+                result.gateway,
+                sources_overrides,
+                client=active_client,
+                limiter=limiter,
+                denied_hosts=denied_hosts,
+            )
+            result = replace(
+                result,
+                full=new_full,
+                gateway=new_gateway,
+                warnings=[*result.warnings, *override_warnings],
+            )
+        return result
 
     if client is not None:
         return await _run(client)

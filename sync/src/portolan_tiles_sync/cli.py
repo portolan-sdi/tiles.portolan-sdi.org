@@ -19,7 +19,10 @@ import httpx
 from . import manifest
 from . import probe as probe_mod
 from . import publish as publish_mod
+from . import sources as sources_mod
 from . import styles as styles_mod
+
+DEFAULT_SOURCES_DIR = Path("sources")
 
 DEFAULT_REGISTRY_PARQUET = "https://registry.portolan-sdi.org/v0.1/collections.parquet"
 DEFAULT_REGISTRY_CATALOGS = "https://registry.portolan-sdi.org/v0.1/catalogs.json"
@@ -60,6 +63,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="probe_deadline_seconds",
         type=float,
         default=probe_mod.DEFAULT_PROBE_DEADLINE_SECONDS,
+    )
+    build.add_argument(
+        "--sources",
+        type=Path,
+        default=DEFAULT_SOURCES_DIR,
+        help="Admin allowlist directory (task 7); a missing directory is not an error",
+    )
+
+    validate_sources = subparsers.add_parser(
+        "validate-sources",
+        help="Validate sources/ (schema + ID rules) and optionally probe its URLs",
+    )
+    validate_sources.add_argument("--sources", type=Path, default=DEFAULT_SOURCES_DIR)
+    validate_sources.add_argument(
+        "--probe",
+        action="store_true",
+        help="Also print a reachability report for every href/catalog_url in sources/",
     )
 
     publish = subparsers.add_parser(
@@ -120,6 +140,7 @@ async def _run_build(args: argparse.Namespace) -> int:
         full_probe=args.full_probe,
         probe_deadline_seconds=args.probe_deadline_seconds,
         now=now,
+        sources_dir=args.sources,
     )
 
     can_write = manifest.should_write(result.breaker, force=args.force)
@@ -150,6 +171,28 @@ async def _run_build(args: argparse.Namespace) -> int:
         print("Circuit breaker tripped; nothing written. Pass --force to override.")
         return 2
     return 0
+
+
+async def _run_validate_sources(args: argparse.Namespace) -> int:
+    loaded = sources_mod.load_sources_dir(args.sources)
+    errors = [*loaded.schema_errors, *loaded.id_errors]
+    if errors:
+        print(f"Errors ({len(errors)}):")
+        for error in errors:
+            print(f"  - {error}")
+    else:
+        print("No schema or ID errors.")
+
+    if args.probe:
+        urls = sources_mod.collect_probe_urls(loaded)
+        async with httpx.AsyncClient(follow_redirects=False) as client:
+            rows = [await sources_mod.probe_url_for_report(client, url) for url in urls]
+        print()
+        print(sources_mod.render_probe_report(rows))
+
+    # Exit code reflects schema/ID errors only (task brief): a URL that
+    # fails to probe never fails the run.
+    return 1 if errors else 0
 
 
 def _summarize_publish(result: publish_mod.PublishResult) -> str:
@@ -197,6 +240,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "build":
         return asyncio.run(_run_build(args))
+    if args.command == "validate-sources":
+        return asyncio.run(_run_validate_sources(args))
     if args.command == "publish":
         return _run_publish(args)
     parser.error(f"unknown command {args.command!r}")

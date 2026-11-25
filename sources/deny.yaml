@@ -1,0 +1,42 @@
+# sources/deny.yaml
+#
+# Deny rules for the admin allowlist (see sources/README.md). Each list
+# below is optional and starts empty; nothing is denied until you add an
+# entry. Deny rules are applied before probing and before tileset IDs are
+# assigned, but a tileset that was already being served when it gets
+# denied is retired like any other removal (kept, marked retired, dropped
+# after 30 days) -- it never disappears from the site instantly.
+#
+# - catalogs: hide a whole catalog that's otherwise in the Portolan
+#   registry (not one you added yourself under sources/extra/ -- just
+#   delete that file instead).
+# - collections: hide one collection within an otherwise-admitted catalog.
+#   "collection" is the original STAC collection id, not the sanitized
+#   path you see in a tileset ID.
+# - tilesets: hide one specific tileset by its stable tileset ID (the ID
+#   you see in an existing manifest/full.json or on the site).
+# - hosts: hide every tileset whose archive is served from this exact
+#   hostname (matched case-insensitively; never matched as a suffix, so
+#   "example.com" does not also match "mirror.example.com").
+#
+# Example (uncomment and edit to activate):
+#
+# catalogs:
+#   - id: some-catalog
+#     reason: "duplicates a dataset we already mirror better elsewhere"
+#     added: "2026-11-25"
+# collections:
+#   - catalog: some-catalog
+#     collection: some/collection
+#     reason: "wrong projection; publisher confirmed native CRS differs"
+# tilesets:
+#   - id: some-catalog/some/collection
+#     reason: "archive is corrupt; publisher notified 2026-11-20"
+# hosts:
+#   - host: unreliable-host.example.com
+#     reason: "serves 5xx more often than not; revisit once it's fixed"
+
+catalogs: []
+collections: []
+tilesets: []
+hosts: []

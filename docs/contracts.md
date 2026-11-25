@@ -17,6 +17,9 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
   character is replaced by `-`. Empty segments are dropped. A sanitized segment
   longer than 200 characters is cut to its first 191 characters followed by `-`
   and the first 8 hex characters of the SHA-256 of the full sanitized segment.
+  A segment made only of dots (`.`, `..`, `...`) has each dot replaced by `_`,
+  so no identifier ever contains a `.` or `..` path segment. A collection id
+  with no usable segment at all becomes the single segment `_`.
 - **archive stem**: file name of the PMTiles archive without `.pmtiles`,
   sanitized with the same rule.
 - **tileset ID**:
@@ -288,6 +291,15 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 - Attribution text everywhere (style sources, TileJSON, pages) is plain text:
   HTML tags removed, then `&`, `<`, `>`, `"` escaped, whitespace collapsed,
   cut to 500 characters.
+
+- `errors/404.json`: `{"error":"not found"}` — served by CloudFront when the
+  site bucket has no object for a routed path.
+- Everything the sync job writes into the output tree goes through one writer
+  that takes a site-bucket key and refuses a key that is absolute, has an empty,
+  `.` or `..` segment, a backslash or a control character, or would resolve
+  outside the output directory.
+- Every value placed in an HTML page is escaped (template auto-escaping on);
+  pages load scripts only from the service itself and one pinned CDN URL.
 
 ## 9. Content types written to the site bucket
 

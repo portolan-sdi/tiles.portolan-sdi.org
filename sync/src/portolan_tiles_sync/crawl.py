@@ -10,7 +10,7 @@ an HTTPS URL.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -174,7 +174,7 @@ def style_asset_candidates(
 
 
 def _assets_matching(
-    original: Mapping[str, Any], collection_href: str, matches: Any
+    original: Mapping[str, Any], collection_href: str, matches: Callable[[str], bool]
 ) -> list[AssetRef]:
     refs: list[AssetRef] = []
     for key, asset in (original.get("assets") or {}).items():

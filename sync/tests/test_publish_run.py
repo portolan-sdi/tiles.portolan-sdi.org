@@ -1,0 +1,402 @@
+"""Tests for the S3/CloudFront-touching parts of ``publish.py``: the small
+I/O helpers and the ``run_publish`` orchestrator. Uses ``moto`` to mock AWS
+(no network, per global-constraints.md).
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import boto3
+import pytest
+from moto import mock_aws
+
+from portolan_tiles_sync import publish
+
+BUCKET = "test-site-bucket"
+REGION = "us-west-2"
+NOW = datetime(2026, 11, 25, 4, 0, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def s3():
+    with mock_aws():
+        client = boto3.client("s3", region_name=REGION)
+        client.create_bucket(
+            Bucket=BUCKET, CreateBucketConfiguration={"LocationConstraint": REGION}
+        )
+        yield client
+
+
+@pytest.fixture
+def cloudfront():
+    with mock_aws():
+        client = boto3.client("cloudfront", region_name="us-east-1")
+        yield client
+
+
+def _make_distribution(cloudfront_client) -> str:
+    resp = cloudfront_client.create_distribution(
+        DistributionConfig={
+            "CallerReference": "test-ref",
+            "Comment": "test",
+            "Enabled": True,
+            "DefaultCacheBehavior": {
+                "TargetOriginId": "origin1",
+                "ViewerProtocolPolicy": "allow-all",
+                "TrustedSigners": {"Enabled": False, "Quantity": 0},
+            },
+            "Origins": {
+                "Quantity": 1,
+                "Items": [
+                    {
+                        "Id": "origin1",
+                        "DomainName": f"{BUCKET}.s3.amazonaws.com",
+                        "S3OriginConfig": {"OriginAccessIdentity": ""},
+                    }
+                ],
+            },
+        }
+    )
+    return resp["Distribution"]["Id"]
+
+
+def _write_site_tree(root: Path, files: dict[str, str]) -> None:
+    for key, content in files.items():
+        path = root / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+
+def _put_published_index(s3_client, objects: dict[str, str]) -> None:
+    body = json.dumps({"schema": 1, "objects": objects})
+    s3_client.put_object(
+        Bucket=BUCKET,
+        Key=publish.PUBLISHED_INDEX_KEY,
+        Body=body.encode(),
+        ContentType="application/json",
+        CacheControl="no-store",
+    )
+
+
+# ---------------------------------------------------------------------------
+# small I/O helpers
+# ---------------------------------------------------------------------------
+
+
+def test_load_published_index_missing_returns_none(s3):
+    assert publish.load_published_index(s3, BUCKET) is None
+
+
+def test_load_published_index_malformed_returns_none(s3):
+    s3.put_object(Bucket=BUCKET, Key=publish.PUBLISHED_INDEX_KEY, Body=b"not json")
+    assert publish.load_published_index(s3, BUCKET) is None
+
+
+def test_load_published_index_returns_objects(s3):
+    _put_published_index(s3, {"a.json": "hash-a"})
+    assert publish.load_published_index(s3, BUCKET) == {"a.json": "hash-a"}
+
+
+def test_list_all_keys_lists_bucket(s3):
+    for key in ("a.json", "b/c.json", "manifest/full.json"):
+        s3.put_object(Bucket=BUCKET, Key=key, Body=b"{}")
+    assert publish.list_all_keys(s3, BUCKET) == {"a.json", "b/c.json", "manifest/full.json"}
+
+
+def test_upload_object_sets_content_type_cache_control_and_hash_metadata(s3):
+    data = b'{"hello":true}'
+    digest = publish.sha256_of_bytes(data)
+    publish.upload_object(s3, BUCKET, "index.json", data, digest)
+    head = s3.head_object(Bucket=BUCKET, Key="index.json")
+    assert head["ContentType"] == "application/json"
+    assert head["CacheControl"] == publish.JSON_CACHE_CONTROL
+    assert head["Metadata"]["sha256"] == digest
+
+
+def test_delete_many_removes_objects(s3):
+    for key in ("stale1.json", "stale2.json", "keep.json"):
+        s3.put_object(Bucket=BUCKET, Key=key, Body=b"{}")
+    publish.delete_many(s3, BUCKET, ["stale1.json", "stale2.json"])
+    remaining = publish.list_all_keys(s3, BUCKET)
+    assert remaining == {"keep.json"}
+
+
+def test_read_invalidation_counter_missing_returns_none(s3):
+    assert publish.read_invalidation_counter(s3, BUCKET) is None
+
+
+def test_create_invalidation_calls_cloudfront(cloudfront):
+    dist_id = _make_distribution(cloudfront)
+    invalidation_id = publish.create_invalidation(cloudfront, dist_id, ["/a.json", "/b.json"])
+    invalidations = cloudfront.list_invalidations(DistributionId=dist_id)["InvalidationList"][
+        "Items"
+    ]
+    assert len(invalidations) == 1
+    assert invalidations[0]["Id"] == invalidation_id
+
+
+# ---------------------------------------------------------------------------
+# run_publish orchestration
+# ---------------------------------------------------------------------------
+
+
+def test_run_publish_unchanged_tree_uploads_nothing(s3, tmp_path):
+    files = {
+        "index.html": "<html></html>",
+        "manifest/full.json": "{}",
+        "manifest/gateway.json": "{}",
+    }
+    _write_site_tree(tmp_path, files)
+    local_hashes = publish.compute_local_hashes(tmp_path)
+    _put_published_index(s3, local_hashes)
+    for key, content in files.items():
+        publish.upload_object(s3, BUCKET, key, content.encode(), local_hashes[key])
+
+    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+
+    assert code == 0
+    assert result.uploaded == []
+    assert result.deleted == []
+
+
+def test_run_publish_changed_file_uploads_once_with_right_headers(s3, tmp_path):
+    files = {
+        "index.html": "<html>old</html>",
+        "manifest/full.json": "{}",
+        "manifest/gateway.json": "{}",
+    }
+    _write_site_tree(tmp_path, files)
+    old_hashes = publish.compute_local_hashes(tmp_path)
+    _put_published_index(s3, old_hashes)
+    for key, content in files.items():
+        publish.upload_object(s3, BUCKET, key, content.encode(), old_hashes[key])
+
+    (tmp_path / "index.html").write_text("<html>new</html>")
+
+    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+
+    assert code == 0
+    # index.html changed, so the published-hash index changes too.
+    assert result.uploaded == sorted(["index.html", publish.PUBLISHED_INDEX_KEY])
+    head = s3.head_object(Bucket=BUCKET, Key="index.html")
+    assert head["ContentType"] == "text/html; charset=utf-8"
+    assert head["CacheControl"] == publish.JSON_CACHE_CONTROL
+    new_hashes = publish.compute_local_hashes(tmp_path)
+    assert head["Metadata"]["sha256"] == new_hashes["index.html"]
+
+    # manifest/published.json now reflects the full new tree.
+    published = publish.load_published_index(s3, BUCKET)
+    assert published == new_hashes
+
+
+def test_run_publish_uploads_manifest_objects_after_ordinary_and_in_order(s3, tmp_path):
+    files = {
+        "index.html": "<html></html>",
+        "assets/app.css": "body{}",
+        "manifest/full.json": '{"v":1}',
+        "manifest/gateway.json": '{"v":1}',
+    }
+    _write_site_tree(tmp_path, files)
+
+    put_order: list[str] = []
+    real_put_object = s3.put_object
+
+    def recording_put_object(**kwargs):
+        put_order.append(kwargs["Key"])
+        return real_put_object(**kwargs)
+
+    s3.put_object = recording_put_object
+
+    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+
+    assert code == 0
+    ordinary = {"index.html", "assets/app.css"}
+    manifest_order = [key for key in put_order if key not in ordinary]
+    assert manifest_order == [
+        publish.FULL_MANIFEST_KEY,
+        publish.PUBLISHED_INDEX_KEY,
+        publish.GATEWAY_MANIFEST_KEY,
+    ]
+    first_manifest_index = put_order.index(publish.FULL_MANIFEST_KEY)
+    assert set(put_order[:first_manifest_index]) == ordinary
+
+
+def test_run_publish_delete_guard_refuses_when_over_ten_percent(s3, tmp_path):
+    files = {"keep.json": "{}"}
+    _write_site_tree(tmp_path, files)
+    local_hashes = publish.compute_local_hashes(tmp_path)
+    previous_objects = dict(local_hashes)
+    for i in range(10):
+        previous_objects[f"stale-{i}.json"] = "deadbeef"
+        s3.put_object(Bucket=BUCKET, Key=f"stale-{i}.json", Body=b"{}")
+    _put_published_index(s3, previous_objects)
+    s3.put_object(Bucket=BUCKET, Key="keep.json", Body=b"{}")
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=True, force=False, now=NOW
+    )
+
+    assert code == 3
+    assert result.delete_guard_refused is True
+    remaining = publish.list_all_keys(s3, BUCKET)
+    assert all(f"stale-{i}.json" in remaining for i in range(10))
+
+
+def test_run_publish_delete_removes_stale_objects_within_guard(s3, tmp_path):
+    # 20 previously-known objects, only 1 gone -> 5%, within the 10% guard.
+    files = {"keep.json": "{}"}
+    for i in range(18):
+        files[f"other-{i}.json"] = "{}"
+    _write_site_tree(tmp_path, files)
+    local_hashes = publish.compute_local_hashes(tmp_path)
+    previous_objects = {**local_hashes, "stale.json": "deadbeef"}
+    _put_published_index(s3, previous_objects)
+    for key in files:
+        s3.put_object(Bucket=BUCKET, Key=key, Body=b"{}")
+    s3.put_object(Bucket=BUCKET, Key="stale.json", Body=b"{}")
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=True, force=False, now=NOW
+    )
+
+    assert code == 0
+    assert result.deleted == ["stale.json"]
+    remaining = publish.list_all_keys(s3, BUCKET)
+    assert "stale.json" not in remaining
+
+
+def test_run_publish_fallback_uploads_everything_when_index_missing(s3, tmp_path):
+    files = {"index.html": "<html></html>", "assets/app.css": "body{}"}
+    _write_site_tree(tmp_path, files)
+    # Bucket already has a matching object, but there is no published index,
+    # so every local file is treated as changed (decisions doc).
+    local_hashes = publish.compute_local_hashes(tmp_path)
+    publish.upload_object(s3, BUCKET, "index.html", b"<html></html>", local_hashes["index.html"])
+
+    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+
+    assert code == 0
+    assert set(result.uploaded) >= {"index.html", "assets/app.css"}
+
+
+def test_run_publish_fallback_deletions_use_list_objects_v2(s3, tmp_path):
+    files = {"keep.json": "{}"}
+    _write_site_tree(tmp_path, files)
+    s3.put_object(Bucket=BUCKET, Key="keep.json", Body=b"{}")
+    s3.put_object(Bucket=BUCKET, Key="stale.json", Body=b"{}")
+    # No published.json: fallback must list the bucket to find "stale.json".
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=True, force=True, now=NOW
+    )
+
+    assert code == 0
+    assert result.deleted == ["stale.json"]
+
+
+def test_run_publish_dry_run_makes_no_writes(s3, tmp_path):
+    files = {"index.html": "<html>new</html>"}
+    _write_site_tree(tmp_path, files)
+    old_hashes = {"index.html": "deadbeef"}
+    _put_published_index(s3, old_hashes)
+    s3.put_object(Bucket=BUCKET, Key="index.html", Body=b"<html>old</html>")
+    before = publish.list_all_keys(s3, BUCKET)
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, dry_run=True, now=NOW
+    )
+
+    assert code == 0
+    assert result.dry_run is True
+    assert result.uploaded == sorted(["index.html", publish.PUBLISHED_INDEX_KEY])
+    after = publish.list_all_keys(s3, BUCKET)
+    assert before == after
+    body = s3.get_object(Bucket=BUCKET, Key="index.html")["Body"].read()
+    assert body == b"<html>old</html>"
+
+
+def test_run_publish_upload_failure_stops_before_manifest_objects(s3, tmp_path):
+    files = {
+        "index.html": "<html></html>",
+        "manifest/full.json": "{}",
+        "manifest/gateway.json": "{}",
+    }
+    _write_site_tree(tmp_path, files)
+
+    def failing_put_object(**kwargs):
+        if kwargs["Key"] == "index.html":
+            raise RuntimeError("simulated upload failure")
+        return s3.__class__.put_object(s3, **kwargs)
+
+    s3.put_object = failing_put_object
+
+    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+
+    assert code == 1
+    assert result.errors
+    remaining = publish.list_all_keys(s3, BUCKET)
+    assert publish.FULL_MANIFEST_KEY not in remaining
+    assert publish.PUBLISHED_INDEX_KEY not in remaining
+    assert publish.GATEWAY_MANIFEST_KEY not in remaining
+
+
+def test_run_publish_creates_invalidation_and_records_counter(s3, cloudfront, tmp_path):
+    files = {"index.html": "<html>new</html>"}
+    _write_site_tree(tmp_path, files)
+    _put_published_index(s3, {"index.html": "deadbeef"})
+    s3.put_object(Bucket=BUCKET, Key="index.html", Body=b"<html>old</html>")
+    dist_id = _make_distribution(cloudfront)
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        distribution_id=dist_id,
+        cloudfront_client=cloudfront,
+        now=NOW,
+    )
+
+    assert code == 0
+    assert result.invalidation_created is True
+    assert result.invalidation_paths == ["/", "/index.html"]
+    invalidations = cloudfront.list_invalidations(DistributionId=dist_id)["InvalidationList"][
+        "Items"
+    ]
+    assert len(invalidations) == 1
+    counter = publish.read_invalidation_counter(s3, BUCKET)
+    assert counter == {"schema": 1, "month": "2026-11", "count": 2}
+
+
+def test_run_publish_skips_invalidation_over_monthly_cap(s3, cloudfront, tmp_path):
+    files = {"index.html": "<html>new</html>"}
+    _write_site_tree(tmp_path, files)
+    _put_published_index(s3, {"index.html": "deadbeef"})
+    s3.put_object(Bucket=BUCKET, Key="index.html", Body=b"<html>old</html>")
+    s3.put_object(
+        Bucket=BUCKET,
+        Key=publish.INVALIDATIONS_KEY,
+        Body=json.dumps({"schema": 1, "month": "2026-11", "count": 799}).encode(),
+    )
+    dist_id = _make_distribution(cloudfront)
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        distribution_id=dist_id,
+        cloudfront_client=cloudfront,
+        now=NOW,
+    )
+
+    assert code == 0
+    assert result.invalidation_created is False
+    assert result.invalidation_skipped_cap is True
+    invalidations = cloudfront.list_invalidations(DistributionId=dist_id)["InvalidationList"].get(
+        "Items", []
+    )
+    assert len(invalidations) == 0
+    counter = publish.read_invalidation_counter(s3, BUCKET)
+    assert counter == {"schema": 1, "month": "2026-11", "count": 799}

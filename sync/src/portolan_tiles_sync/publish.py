@@ -1,0 +1,566 @@
+"""Upload the built site tree to the site bucket and invalidate CloudFront
+(contracts.md §2, §9; task-9 brief).
+
+Change detection uses a published-hash index stored at ``manifest/published.json``
+(``{"schema":1,"objects":{"<key>":"<sha256 hex>"}}``) rather than a
+``ListObjectsV2`` + ``HeadObject`` sweep: one ``GetObject`` tells us every
+key's hash in a single request, instead of one ``ListObjectsV2`` page plus a
+``HeadObject`` per candidate object (thousands, at this service's scale).
+When the index is missing or unreadable we fall back to treating every local
+file as changed (so nothing is silently skipped), and -- because an unreadable
+index tells us nothing about *extra* objects in the bucket -- build the
+deletion candidate set from a paginated ``ListObjectsV2`` instead of ever
+guessing deletions from a missing index.
+
+Upload order: every ordinary object first (bounded concurrency), then
+deletions (if ``--delete``), then ``manifest/full.json``, then
+``manifest/published.json`` (this run's new index), then
+``manifest/gateway.json`` last -- so the gateway manifest is never visible
+before the documents it references, and a failure at any point stops before
+the manifest objects are written.
+
+Invalidation paths are derived only from the keys this run uploaded or
+deleted, collapsed per contracts.md's routes (catalog-level wildcards for
+``vector/``, ``styles/`` and ``catalogs/``; shared wildcards for the two
+``basemaps/`` document families; exact paths otherwise), capped at 15 paths
+per run (falling back to ``/*`` beyond that), and counted against a
+monthly cap stored in ``manifest/invalidations.json``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from botocore.exceptions import ClientError
+
+#: Site-bucket keys the sync job writes at runtime, not part of the local tree.
+PUBLISHED_INDEX_KEY = "manifest/published.json"
+INVALIDATIONS_KEY = "manifest/invalidations.json"
+
+#: Local-tree keys that must be uploaded last, in this order (module docstring).
+FULL_MANIFEST_KEY = "manifest/full.json"
+GATEWAY_MANIFEST_KEY = "manifest/gateway.json"
+
+#: Never deletion candidates, even with ``--delete --force`` (decisions doc).
+NEVER_DELETE_KEYS = frozenset({PUBLISHED_INDEX_KEY, INVALIDATIONS_KEY})
+NEVER_DELETE_PREFIXES = ("basemaps/fonts/", "basemaps/sprites/")
+
+#: ``--delete`` refuses when it would remove more than this fraction of the
+#: objects known from the published index (or, when that index is missing,
+#: from a fresh ``ListObjectsV2`` listing).
+DELETE_GUARD_FRACTION = 0.10
+
+#: Invalidation collapsing/backoff (task-9 brief).
+MAX_INVALIDATION_PATHS = 15
+INVALIDATION_MONTHLY_CAP = 800
+
+#: Concurrency for ordinary object uploads (task-9 decisions).
+UPLOAD_CONCURRENCY = 16
+
+# ---------------------------------------------------------------------------
+# contracts.md §9 content types / cache control
+# ---------------------------------------------------------------------------
+
+JSON_CACHE_CONTROL = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400"
+DAY_CACHE_CONTROL = "public, max-age=86400"
+IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+NO_STORE_CACHE_CONTROL = "no-store"
+
+#: suffix -> (Content-Type, default Cache-Control). ``manifest/*`` overrides
+#: the cache-control (never the content type) to ``no-store`` (decisions doc).
+_CONTENT_TYPES: dict[str, tuple[str, str]] = {
+    ".json": ("application/json", JSON_CACHE_CONTROL),
+    ".html": ("text/html; charset=utf-8", JSON_CACHE_CONTROL),
+    ".pbf": ("application/protobuf", IMMUTABLE_CACHE_CONTROL),
+    ".png": ("image/png", DAY_CACHE_CONTROL),
+    ".css": ("text/css", DAY_CACHE_CONTROL),
+    ".js": ("text/javascript", DAY_CACHE_CONTROL),
+    ".xml": ("application/xml", JSON_CACHE_CONTROL),
+    ".txt": ("text/plain; charset=utf-8", JSON_CACHE_CONTROL),
+    ".ico": ("image/x-icon", JSON_CACHE_CONTROL),
+    ".svg": ("image/svg+xml", JSON_CACHE_CONTROL),
+    ".webp": ("image/webp", JSON_CACHE_CONTROL),
+}
+
+
+def headers_for_key(key: str) -> tuple[str, str]:
+    """``(Content-Type, Cache-Control)`` for a site-bucket key (contracts.md §9).
+
+    Raises ``ValueError`` for an unrecognized (or absent) suffix: refuse to
+    publish rather than guess at a content type (decisions doc).
+    """
+    suffix = Path(key).suffix
+    try:
+        content_type, cache_control = _CONTENT_TYPES[suffix]
+    except KeyError:
+        raise ValueError(f"unknown suffix for key {key!r}; refusing to publish") from None
+    if key.startswith("manifest/"):
+        cache_control = NO_STORE_CACHE_CONTROL
+    return content_type, cache_control
+
+
+# ---------------------------------------------------------------------------
+# local tree hashing
+# ---------------------------------------------------------------------------
+
+
+def sha256_of_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_of_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def compute_local_hashes(site_dir: Path) -> dict[str, str]:
+    """``{key: sha256 hex}`` for every file under ``site_dir``, keys as
+    POSIX-style relative paths (contracts.md §2: these equal site-bucket keys)."""
+    return {
+        path.relative_to(site_dir).as_posix(): sha256_of_file(path)
+        for path in sorted(site_dir.rglob("*"))
+        if path.is_file()
+    }
+
+
+# ---------------------------------------------------------------------------
+# upload planning
+# ---------------------------------------------------------------------------
+
+
+def plan_uploads(local_hashes: Mapping[str, str], published: Mapping[str, str] | None) -> list[str]:
+    """Keys that need uploading: every key when ``published`` is ``None``
+    (missing/unreadable index -- decisions doc), else only new/changed keys."""
+    if published is None:
+        return sorted(local_hashes)
+    return sorted(key for key, digest in local_hashes.items() if published.get(key) != digest)
+
+
+# ---------------------------------------------------------------------------
+# deletion planning + guard
+# ---------------------------------------------------------------------------
+
+
+def plan_deletions(local_keys: Iterable[str], previous_keys: Iterable[str]) -> list[str]:
+    """Keys present previously but absent from the local tree now, excluding
+    ``basemaps/fonts/``, ``basemaps/sprites/`` (task-9 brief) and the runtime
+    manifests that are never part of the tree (decisions doc)."""
+    candidates = set(previous_keys) - set(local_keys)
+    return sorted(
+        key
+        for key in candidates
+        if key not in NEVER_DELETE_KEYS and not key.startswith(NEVER_DELETE_PREFIXES)
+    )
+
+
+def check_delete_guard(deletions: Sequence[str], index_size: int, *, force: bool) -> bool:
+    """``True`` when it's safe to proceed. Refuses once deletions would
+    exceed 10% of the known object count, unless ``--force`` (decisions doc)."""
+    return force or len(deletions) <= index_size * DELETE_GUARD_FRACTION
+
+
+# ---------------------------------------------------------------------------
+# invalidation path collapsing (task-9 brief + decisions)
+# ---------------------------------------------------------------------------
+
+
+def _catalog_segment(key: str, prefix: str) -> str | None:
+    """The catalog segment of ``key`` under ``prefix`` (``vector/``, ``styles/``
+    or ``catalogs/``), or ``None`` when ``key`` isn't under a catalog there."""
+    if not key.startswith(prefix):
+        return None
+    rest = key[len(prefix) :]
+    if "/" not in rest:
+        return None
+    return rest.split("/", 1)[0]
+
+
+def _raw_paths_for_key(key: str) -> list[str]:
+    """The URL path for ``key``, plus its directory URL when it's an
+    ``index.html`` (the route that rewrites ``…/`` to ``…/index.html``):
+    e.g. ``index.html`` -> ``/`` too. A catalog's own ``index.html`` is
+    already covered by its catalog wildcard before this is ever called."""
+    path = "/" + key
+    if key.endswith("index.html"):
+        directory = path[: -len("index.html")]
+        return sorted({path, directory})
+    return [path]
+
+
+def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
+    """Collapse the keys that were uploaded or deleted this run into at most
+    15 CloudFront invalidation paths (task-9 brief), falling back to a
+    single ``/*`` when more would be needed."""
+    vector_catalogs: set[str] = set()
+    style_catalogs: set[str] = set()
+    catalog_catalogs: set[str] = set()
+    basemap_docs = False
+    basemap_styles = False
+    exact_paths: set[str] = set()
+
+    for key in changed_keys:
+        catalog = _catalog_segment(key, "vector/")
+        if catalog is not None:
+            vector_catalogs.add(catalog)
+            continue
+        catalog = _catalog_segment(key, "styles/")
+        if catalog is not None:
+            style_catalogs.add(catalog)
+            continue
+        catalog = _catalog_segment(key, "catalogs/")
+        if catalog is not None:
+            catalog_catalogs.add(catalog)
+            continue
+        if key.startswith("basemaps/styles/") and key.endswith(".json"):
+            basemap_styles = True
+            continue
+        if key.startswith("basemaps/") and key.endswith(".json"):
+            basemap_docs = True
+            continue
+        exact_paths.update(_raw_paths_for_key(key))
+
+    paths = set(exact_paths)
+    paths.update(f"/vector/{catalog}/*" for catalog in vector_catalogs)
+    paths.update(f"/styles/{catalog}/*" for catalog in style_catalogs)
+    paths.update(f"/catalogs/{catalog}/*" for catalog in catalog_catalogs)
+    if basemap_docs:
+        paths.add("/basemaps/*.json")
+    if basemap_styles:
+        paths.add("/basemaps/styles/*")
+
+    if len(paths) > MAX_INVALIDATION_PATHS:
+        return ["/*"]
+    return sorted(paths)
+
+
+# ---------------------------------------------------------------------------
+# monthly invalidation counter (UTC calendar month, injectable clock)
+# ---------------------------------------------------------------------------
+
+
+def current_month(now: datetime) -> str:
+    return now.strftime("%Y-%m")
+
+
+def plan_invalidation(
+    paths: Sequence[str], counter: Mapping[str, Any] | None, *, now: datetime
+) -> tuple[bool, int, str]:
+    """Whether this run's invalidation may proceed under the monthly cap of
+    800 paths (task-9 brief), the new count for the month if it does, and the
+    current UTC month. ``counter`` from a different month starts back at 0."""
+    month = current_month(now)
+    current_count = counter["count"] if counter and counter.get("month") == month else 0
+    new_total = current_count + len(paths)
+    return new_total <= INVALIDATION_MONTHLY_CAP, new_total, month
+
+
+class PublishError(Exception):
+    """Raised when an S3 write (upload or delete) fails during ``run_publish``."""
+
+
+# ---------------------------------------------------------------------------
+# S3 I/O
+# ---------------------------------------------------------------------------
+
+
+def load_published_index(s3_client: Any, bucket: str) -> dict[str, str] | None:
+    """The ``objects`` map of ``manifest/published.json``, or ``None`` when
+    it's missing or unreadable (decisions doc: either falls back to treating
+    every local file as changed)."""
+    try:
+        response = s3_client.get_object(Bucket=bucket, Key=PUBLISHED_INDEX_KEY)
+        body = response["Body"].read()
+        document = json.loads(body)
+    except (ClientError, json.JSONDecodeError, KeyError, UnicodeDecodeError):
+        return None
+    if document.get("schema") != 1:
+        return None
+    objects = document.get("objects")
+    return objects if isinstance(objects, dict) else None
+
+
+def list_all_keys(s3_client: Any, bucket: str) -> set[str]:
+    """Every key currently in ``bucket`` via a paginated ``ListObjectsV2``."""
+    keys: set[str] = set()
+    paginator = s3_client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket):
+        keys.update(obj["Key"] for obj in page.get("Contents", []))
+    return keys
+
+
+def upload_object(s3_client: Any, bucket: str, key: str, data: bytes, sha256_hex: str) -> None:
+    """``PutObject`` with the headers from ``headers_for_key`` and the hash
+    recorded as ``x-amz-meta-sha256`` (decisions doc)."""
+    content_type, cache_control = headers_for_key(key)
+    s3_client.put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=data,
+        ContentType=content_type,
+        CacheControl=cache_control,
+        Metadata={"sha256": sha256_hex},
+    )
+
+
+def upload_many(
+    s3_client: Any,
+    bucket: str,
+    keys: Sequence[str],
+    site_dir: Path,
+    local_hashes: Mapping[str, str],
+    *,
+    max_workers: int = UPLOAD_CONCURRENCY,
+) -> None:
+    """Upload ``keys`` concurrently (bounded by ``max_workers``). Raises
+    ``PublishError`` naming every failure if any upload fails -- the caller
+    must stop before the manifest objects when this raises (module docstring)."""
+    if not keys:
+        return
+
+    def _upload_one(key: str) -> None:
+        data = (site_dir / key).read_bytes()
+        upload_object(s3_client, bucket, key, data, local_hashes[key])
+
+    errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(_upload_one, key): key for key in keys}
+        for future in as_completed(futures):
+            key = futures[future]
+            try:
+                future.result()
+            except Exception as exc:  # noqa: BLE001 - collected and reported below
+                errors.append(f"{key}: {exc}")
+    if errors:
+        raise PublishError(f"{len(errors)} upload(s) failed: " + "; ".join(sorted(errors)))
+
+
+def delete_many(s3_client: Any, bucket: str, keys: Sequence[str]) -> None:
+    """``DeleteObjects`` in batches of 1,000 (task-9 decisions)."""
+    for start in range(0, len(keys), 1000):
+        batch = keys[start : start + 1000]
+        response = s3_client.delete_objects(
+            Bucket=bucket, Delete={"Objects": [{"Key": key} for key in batch], "Quiet": True}
+        )
+        errors = response.get("Errors") or []
+        if errors:
+            raise PublishError(f"delete_objects reported errors: {errors}")
+
+
+def read_invalidation_counter(s3_client: Any, bucket: str) -> dict[str, Any] | None:
+    """The current contents of ``manifest/invalidations.json``, or ``None``
+    when it's missing or unreadable (treated as an empty counter)."""
+    try:
+        response = s3_client.get_object(Bucket=bucket, Key=INVALIDATIONS_KEY)
+        return json.loads(response["Body"].read())
+    except (ClientError, json.JSONDecodeError, KeyError, UnicodeDecodeError):
+        return None
+
+
+def create_invalidation(cloudfront_client: Any, distribution_id: str, paths: Sequence[str]) -> str:
+    """Create the invalidation and return its ID. Waits for nothing -- no
+    polling for completion (decisions doc)."""
+    response = cloudfront_client.create_invalidation(
+        DistributionId=distribution_id,
+        InvalidationBatch={
+            "Paths": {"Quantity": len(paths), "Items": list(paths)},
+            "CallerReference": str(uuid.uuid4()),
+        },
+    )
+    return response["Invalidation"]["Id"]
+
+
+# ---------------------------------------------------------------------------
+# orchestration
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PublishResult:
+    """Everything the CLI needs to print a summary and pick an exit code."""
+
+    dry_run: bool
+    fallback_index: bool
+    uploaded: list[str] = field(default_factory=list)
+    deleted: list[str] = field(default_factory=list)
+    delete_guard_refused: bool = False
+    invalidation_paths: list[str] = field(default_factory=list)
+    invalidation_created: bool = False
+    invalidation_skipped_cap: bool = False
+    errors: list[str] = field(default_factory=list)
+
+
+def run_publish(
+    *,
+    site_dir: Path,
+    bucket: str,
+    s3_client: Any,
+    distribution_id: str | None = None,
+    cloudfront_client: Any | None = None,
+    dry_run: bool = False,
+    delete: bool = False,
+    force: bool = False,
+    now: datetime,
+) -> tuple[PublishResult, int]:
+    """Upload the built tree, optionally delete what's gone, and invalidate
+    CloudFront for what changed. Returns ``(result, exit_code)``: 0 success,
+    1 failure, 3 when the delete guard refused (task-9 brief exit codes).
+
+    ``dry_run`` performs every read (the index ``GetObject``, and the
+    ``ListObjectsV2`` when ``delete`` needs it) but no write of any kind.
+    """
+    local_hashes = compute_local_hashes(site_dir)
+    published = load_published_index(s3_client, bucket)
+    fallback = published is None
+
+    special_keys = (FULL_MANIFEST_KEY, GATEWAY_MANIFEST_KEY)
+    ordinary_hashes = {k: v for k, v in local_hashes.items() if k not in special_keys}
+    to_upload_ordinary = plan_uploads(ordinary_hashes, None if fallback else published)
+
+    def _changed(key: str) -> bool:
+        return key in local_hashes and (fallback or published.get(key) != local_hashes[key])
+
+    full_changed = _changed(FULL_MANIFEST_KEY)
+    gateway_changed = _changed(GATEWAY_MANIFEST_KEY)
+    published_changed = fallback or published != local_hashes
+
+    deletions: list[str] = []
+    guard_refused = False
+    if delete:
+        previous_keys = list_all_keys(s3_client, bucket) if fallback else set(published)
+        index_size = len(previous_keys)
+        deletions = plan_deletions(local_hashes, previous_keys)
+        guard_refused = not check_delete_guard(deletions, index_size, force=force)
+
+    manifest_uploads = (
+        ([FULL_MANIFEST_KEY] if full_changed else [])
+        + ([PUBLISHED_INDEX_KEY] if published_changed else [])
+        + ([GATEWAY_MANIFEST_KEY] if gateway_changed else [])
+    )
+    uploaded = sorted(to_upload_ordinary) + [
+        key
+        for key in (FULL_MANIFEST_KEY, PUBLISHED_INDEX_KEY, GATEWAY_MANIFEST_KEY)
+        if key in manifest_uploads
+    ]
+    changed_keys = (
+        set(to_upload_ordinary)
+        | ({FULL_MANIFEST_KEY} if full_changed else set())
+        | ({GATEWAY_MANIFEST_KEY} if gateway_changed else set())
+    )
+    deleted_for_invalidation = set(deletions) if delete and not guard_refused else set()
+    changed_for_invalidation = changed_keys | deleted_for_invalidation
+    invalidation_paths = (
+        compute_invalidation_paths(changed_for_invalidation) if changed_for_invalidation else []
+    )
+
+    if dry_run:
+        return (
+            PublishResult(
+                dry_run=True,
+                fallback_index=fallback,
+                uploaded=uploaded,
+                deleted=deletions,
+                delete_guard_refused=guard_refused,
+                invalidation_paths=invalidation_paths,
+            ),
+            0,
+        )
+
+    try:
+        upload_many(s3_client, bucket, to_upload_ordinary, site_dir, local_hashes)
+    except PublishError as exc:
+        return (
+            PublishResult(dry_run=False, fallback_index=fallback, errors=[str(exc)]),
+            1,
+        )
+
+    if delete and guard_refused:
+        return (
+            PublishResult(
+                dry_run=False,
+                fallback_index=fallback,
+                uploaded=sorted(to_upload_ordinary),
+                delete_guard_refused=True,
+            ),
+            3,
+        )
+
+    if deletions:
+        try:
+            delete_many(s3_client, bucket, deletions)
+        except PublishError as exc:
+            return (
+                PublishResult(
+                    dry_run=False,
+                    fallback_index=fallback,
+                    uploaded=sorted(to_upload_ordinary),
+                    errors=[str(exc)],
+                ),
+                1,
+            )
+
+    try:
+        if full_changed:
+            data = (site_dir / FULL_MANIFEST_KEY).read_bytes()
+            upload_object(
+                s3_client, bucket, FULL_MANIFEST_KEY, data, local_hashes[FULL_MANIFEST_KEY]
+            )
+        if published_changed:
+            index_body = json.dumps({"schema": 1, "objects": local_hashes}, sort_keys=True).encode()
+            upload_object(
+                s3_client, bucket, PUBLISHED_INDEX_KEY, index_body, sha256_of_bytes(index_body)
+            )
+        if gateway_changed:
+            data = (site_dir / GATEWAY_MANIFEST_KEY).read_bytes()
+            upload_object(
+                s3_client, bucket, GATEWAY_MANIFEST_KEY, data, local_hashes[GATEWAY_MANIFEST_KEY]
+            )
+    except ClientError as exc:
+        return (
+            PublishResult(
+                dry_run=False,
+                fallback_index=fallback,
+                uploaded=sorted(to_upload_ordinary),
+                deleted=deletions,
+                errors=[str(exc)],
+            ),
+            1,
+        )
+
+    invalidation_created = False
+    invalidation_skipped_cap = False
+    if distribution_id and invalidation_paths:
+        counter = read_invalidation_counter(s3_client, bucket)
+        allowed, new_total, month = plan_invalidation(invalidation_paths, counter, now=now)
+        if allowed:
+            create_invalidation(cloudfront_client, distribution_id, invalidation_paths)
+            counter_body = json.dumps({"schema": 1, "month": month, "count": new_total}).encode()
+            upload_object(
+                s3_client, bucket, INVALIDATIONS_KEY, counter_body, sha256_of_bytes(counter_body)
+            )
+            invalidation_created = True
+        else:
+            invalidation_skipped_cap = True
+
+    return (
+        PublishResult(
+            dry_run=False,
+            fallback_index=fallback,
+            uploaded=uploaded,
+            deleted=deletions,
+            invalidation_paths=invalidation_paths,
+            invalidation_created=invalidation_created,
+            invalidation_skipped_cap=invalidation_skipped_cap,
+        ),
+        0,
+    )

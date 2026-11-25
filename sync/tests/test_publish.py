@@ -1,0 +1,263 @@
+"""Unit tests for the pure, I/O-free parts of ``publish.py``: content-type /
+cache-control headers (contracts.md §9), hashing, upload/deletion planning,
+the delete guard, invalidation-path collapsing, and the monthly counter.
+
+Tests that need S3/CloudFront are in ``test_publish_run.py`` (moto) and
+``test_cli_publish.py`` (CLI wiring).
+"""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from portolan_tiles_sync import publish
+
+# ---------------------------------------------------------------------------
+# content type / cache control (contracts.md §9)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "content_type", "cache_control"),
+    [
+        ("index.json", "application/json", publish.JSON_CACHE_CONTROL),
+        ("catalogs/acme/index.html", "text/html; charset=utf-8", publish.JSON_CACHE_CONTROL),
+        (
+            "basemaps/fonts/Noto Sans Regular/0-255.pbf",
+            "application/protobuf",
+            publish.IMMUTABLE_CACHE_CONTROL,
+        ),
+        ("basemaps/sprites/v4/light@2x.png", "image/png", publish.DAY_CACHE_CONTROL),
+        ("assets/app.css", "text/css", publish.DAY_CACHE_CONTROL),
+        ("assets/app.js", "text/javascript", publish.DAY_CACHE_CONTROL),
+        ("sitemap.xml", "application/xml", publish.JSON_CACHE_CONTROL),
+        ("robots.txt", "text/plain; charset=utf-8", publish.JSON_CACHE_CONTROL),
+        ("favicon.ico", "image/x-icon", publish.JSON_CACHE_CONTROL),
+        ("assets/logo.svg", "image/svg+xml", publish.JSON_CACHE_CONTROL),
+        ("basemaps/sprites/v4/light@2x.webp", "image/webp", publish.JSON_CACHE_CONTROL),
+    ],
+)
+def test_headers_for_key_matches_contract(key, content_type, cache_control):
+    assert publish.headers_for_key(key) == (content_type, cache_control)
+
+
+def test_headers_for_key_manifest_prefix_is_always_no_store():
+    content_type, cache_control = publish.headers_for_key("manifest/full.json")
+    assert content_type == "application/json"
+    assert cache_control == "no-store"
+
+
+def test_headers_for_key_unknown_suffix_raises():
+    with pytest.raises(ValueError, match="unknown suffix"):
+        publish.headers_for_key("basemaps/tiles/readme")
+
+
+def test_headers_for_key_no_suffix_raises():
+    with pytest.raises(ValueError, match="unknown suffix"):
+        publish.headers_for_key("LICENSE")
+
+
+# ---------------------------------------------------------------------------
+# hashing / walking the local tree
+# ---------------------------------------------------------------------------
+
+
+def test_compute_local_hashes_walks_tree_and_hashes_bytes(tmp_path: Path):
+    (tmp_path / "index.html").write_text("<html></html>")
+    (tmp_path / "manifest").mkdir()
+    (tmp_path / "manifest" / "full.json").write_text("{}")
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets" / "app.css").write_text("body{}")
+
+    hashes = publish.compute_local_hashes(tmp_path)
+
+    assert set(hashes) == {"index.html", "manifest/full.json", "assets/app.css"}
+    expected = hashlib.sha256(b"<html></html>").hexdigest()
+    assert hashes["index.html"] == expected
+
+
+def test_compute_local_hashes_empty_tree(tmp_path: Path):
+    assert publish.compute_local_hashes(tmp_path) == {}
+
+
+# ---------------------------------------------------------------------------
+# upload planning
+# ---------------------------------------------------------------------------
+
+
+def test_plan_uploads_no_index_uploads_everything():
+    local = {"a.json": "h1", "b.json": "h2"}
+    assert publish.plan_uploads(local, None) == ["a.json", "b.json"]
+
+
+def test_plan_uploads_unchanged_tree_uploads_nothing():
+    local = {"a.json": "h1", "b.json": "h2"}
+    published = {"a.json": "h1", "b.json": "h2"}
+    assert publish.plan_uploads(local, published) == []
+
+
+def test_plan_uploads_changed_file_uploads_once():
+    local = {"a.json": "h1-new", "b.json": "h2"}
+    published = {"a.json": "h1-old", "b.json": "h2"}
+    assert publish.plan_uploads(local, published) == ["a.json"]
+
+
+def test_plan_uploads_new_file_not_in_index():
+    local = {"a.json": "h1", "c.json": "h3"}
+    published = {"a.json": "h1"}
+    assert publish.plan_uploads(local, published) == ["c.json"]
+
+
+# ---------------------------------------------------------------------------
+# deletion planning + guard
+# ---------------------------------------------------------------------------
+
+
+def test_plan_deletions_removes_only_keys_absent_locally():
+    local = {"a.json", "b.json"}
+    previous = {"a.json", "b.json", "stale.json"}
+    assert publish.plan_deletions(local, previous) == ["stale.json"]
+
+
+def test_plan_deletions_excludes_fonts_and_sprites():
+    local: set[str] = set()
+    previous = {
+        "basemaps/fonts/Noto Sans Regular/0-255.pbf",
+        "basemaps/sprites/v4/light.png",
+        "other.json",
+    }
+    assert publish.plan_deletions(local, previous) == ["other.json"]
+
+
+def test_plan_deletions_never_includes_runtime_manifests():
+    local: set[str] = set()
+    previous = {publish.PUBLISHED_INDEX_KEY, publish.INVALIDATIONS_KEY, "other.json"}
+    assert publish.plan_deletions(local, previous) == ["other.json"]
+
+
+def test_check_delete_guard_allows_under_ten_percent():
+    assert publish.check_delete_guard(["a", "b"], index_size=100, force=False) is True
+
+
+def test_check_delete_guard_refuses_over_ten_percent():
+    assert publish.check_delete_guard(["a", "b", "c"], index_size=20, force=False) is False
+
+
+def test_check_delete_guard_force_overrides():
+    assert publish.check_delete_guard(["a"] * 50, index_size=20, force=True) is True
+
+
+def test_check_delete_guard_boundary_exactly_ten_percent_allowed():
+    assert publish.check_delete_guard(["a", "b"], index_size=20, force=False) is True
+
+
+# ---------------------------------------------------------------------------
+# invalidation path collapsing (task-9 brief + decisions)
+# ---------------------------------------------------------------------------
+
+
+def test_invalidation_root_index_html_also_invalidates_root():
+    paths = publish.compute_invalidation_paths({"index.html"})
+    assert paths == ["/", "/index.html"]
+
+
+def test_invalidation_catalog_index_html_collapses_to_catalog_wildcard():
+    paths = publish.compute_invalidation_paths({"catalogs/acme/index.html"})
+    assert paths == ["/catalogs/acme/*"]
+
+
+def test_invalidation_vector_tilejson_collapses_to_catalog_wildcard():
+    paths = publish.compute_invalidation_paths({"vector/acme/some/collection/tilejson.json"})
+    assert paths == ["/vector/acme/*"]
+
+
+def test_invalidation_style_collapses_to_catalog_wildcard():
+    paths = publish.compute_invalidation_paths({"styles/acme/coll/style-id.json"})
+    assert paths == ["/styles/acme/*"]
+
+
+def test_invalidation_basemap_tilejson_uses_shared_wildcard():
+    paths = publish.compute_invalidation_paths({"basemaps/world.json", "basemaps/ocean.json"})
+    assert paths == ["/basemaps/*.json"]
+
+
+def test_invalidation_basemap_style_uses_shared_wildcard():
+    paths = publish.compute_invalidation_paths(
+        {"basemaps/styles/light.json", "basemaps/styles/dark.json"}
+    )
+    assert paths == ["/basemaps/styles/*"]
+
+
+def test_invalidation_exact_path_for_plain_document():
+    paths = publish.compute_invalidation_paths({"lookup.json"})
+    assert paths == ["/lookup.json"]
+
+
+def test_invalidation_multiple_catalogs_each_get_a_wildcard():
+    paths = publish.compute_invalidation_paths(
+        {"catalogs/acme/index.json", "catalogs/other/index.json"}
+    )
+    assert paths == ["/catalogs/acme/*", "/catalogs/other/*"]
+
+
+def test_invalidation_over_fifteen_paths_collapses_to_wildcard_all():
+    keys = {f"catalogs/catalog-{i}/index.json" for i in range(20)}
+    assert publish.compute_invalidation_paths(keys) == ["/*"]
+
+
+def test_invalidation_exactly_fifteen_paths_not_collapsed():
+    keys = {f"catalogs/catalog-{i}/index.json" for i in range(15)}
+    paths = publish.compute_invalidation_paths(keys)
+    assert len(paths) == 15
+    assert "/*" not in paths
+
+
+def test_invalidation_empty_changes_gives_empty_paths():
+    assert publish.compute_invalidation_paths(set()) == []
+
+
+# ---------------------------------------------------------------------------
+# monthly invalidation counter (keyed by UTC calendar month, injectable clock)
+# ---------------------------------------------------------------------------
+
+
+def test_plan_invalidation_allows_when_under_cap_fresh_month():
+    allowed, new_total, month = publish.plan_invalidation(
+        ["/a", "/b"], None, now=datetime(2026, 11, 25, tzinfo=UTC)
+    )
+    assert allowed is True
+    assert new_total == 2
+    assert month == "2026-11"
+
+
+def test_plan_invalidation_accumulates_within_same_month():
+    counter = {"schema": 1, "month": "2026-11", "count": 790}
+    allowed, new_total, month = publish.plan_invalidation(
+        ["/a"] * 15, counter, now=datetime(2026, 11, 25, tzinfo=UTC)
+    )
+    assert allowed is False
+    assert new_total == 805
+    assert month == "2026-11"
+
+
+def test_plan_invalidation_resets_on_new_month():
+    counter = {"schema": 1, "month": "2026-10", "count": 799}
+    allowed, new_total, month = publish.plan_invalidation(
+        ["/a"] * 5, counter, now=datetime(2026, 11, 1, tzinfo=UTC)
+    )
+    assert allowed is True
+    assert new_total == 5
+    assert month == "2026-11"
+
+
+def test_plan_invalidation_exactly_at_cap_is_allowed():
+    counter = {"schema": 1, "month": "2026-11", "count": 798}
+    allowed, new_total, month = publish.plan_invalidation(
+        ["/a", "/b"], counter, now=datetime(2026, 11, 25, tzinfo=UTC)
+    )
+    assert allowed is True
+    assert new_total == 800

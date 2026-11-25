@@ -13,8 +13,11 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+import boto3
+
 from . import manifest
 from . import probe as probe_mod
+from . import publish as publish_mod
 
 DEFAULT_REGISTRY_PARQUET = "https://registry.portolan-sdi.org/v0.1/collections.parquet"
 DEFAULT_REGISTRY_CATALOGS = "https://registry.portolan-sdi.org/v0.1/catalogs.json"
@@ -50,6 +53,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=probe_mod.DEFAULT_PROBE_DEADLINE_SECONDS,
     )
+
+    publish = subparsers.add_parser(
+        "publish",
+        help="Upload the built site tree to the site bucket and invalidate CloudFront",
+    )
+    publish.add_argument("--site", required=True, type=Path, help="Built site directory to publish")
+    publish.add_argument("--bucket", required=True, help="Site bucket name")
+    publish.add_argument("--distribution", default=None, help="CloudFront distribution ID")
+    publish.add_argument("--dry-run", dest="dry_run", action="store_true")
+    publish.add_argument("--delete", action="store_true")
+    publish.add_argument("--force", action="store_true")
+
     return parser
 
 
@@ -95,11 +110,53 @@ async def _run_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _summarize_publish(result: publish_mod.PublishResult) -> str:
+    lines = [f"{'Dry run' if result.dry_run else 'Publish'} summary:"]
+    if result.fallback_index:
+        lines.append("  published index missing/unreadable; treated every local file as changed")
+    lines.append(f"  uploads: {len(result.uploaded)}")
+    lines.extend(f"    - {key}" for key in result.uploaded[:20])
+    lines.append(f"  deletes: {len(result.deleted)}")
+    lines.extend(f"    - {key}" for key in result.deleted[:20])
+    if result.delete_guard_refused:
+        lines.append("  delete guard refused: deletions would exceed 10% of the index; use --force")
+    if result.invalidation_paths:
+        lines.append(f"  invalidation paths: {result.invalidation_paths}")
+        if result.invalidation_created:
+            lines.append("  invalidation created")
+        elif result.invalidation_skipped_cap:
+            lines.append("  invalidation skipped: monthly cap (800 paths) would be exceeded")
+    if result.errors:
+        lines.append(f"Errors ({len(result.errors)}):")
+        lines.extend(f"  - {error}" for error in result.errors)
+    return "\n".join(lines)
+
+
+def _run_publish(args: argparse.Namespace) -> int:
+    s3_client = boto3.client("s3")
+    cloudfront_client = boto3.client("cloudfront") if args.distribution else None
+    result, exit_code = publish_mod.run_publish(
+        site_dir=args.site,
+        bucket=args.bucket,
+        s3_client=s3_client,
+        distribution_id=args.distribution,
+        cloudfront_client=cloudfront_client,
+        dry_run=args.dry_run,
+        delete=args.delete,
+        force=args.force,
+        now=datetime.now(UTC),
+    )
+    print(_summarize_publish(result))
+    return exit_code
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
     if args.command == "build":
         return asyncio.run(_run_build(args))
+    if args.command == "publish":
+        return _run_publish(args)
     parser.error(f"unknown command {args.command!r}")
     return 2  # pragma: no cover - argparse.error() raises SystemExit
 

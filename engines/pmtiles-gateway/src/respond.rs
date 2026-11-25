@@ -136,6 +136,17 @@ mod tests {
         assert_ne!(a, tile_etag(b"other bytes"));
     }
 
+    /// Pinned against an independently precomputed SHA-256, not just
+    /// against another call to `tile_etag` itself — proves the function
+    /// actually implements "leading 128 bits of SHA-256, hex, quoted"
+    /// rather than some other stable-but-wrong hash.
+    #[test]
+    fn etag_matches_a_precomputed_sha256_prefix() {
+        // `python3 -c "import hashlib; print(hashlib.sha256(b'tile bytes').digest()[:16].hex())"`
+        let expected = "\"64317aee63519f55efc882b8fa765735\"";
+        assert_eq!(tile_etag(b"tile bytes"), expected);
+    }
+
     #[test]
     fn if_none_match_uses_weak_comparison() {
         let etag = "\"abc\"";

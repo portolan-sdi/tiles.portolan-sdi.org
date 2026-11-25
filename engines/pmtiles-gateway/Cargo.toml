@@ -62,6 +62,16 @@ http-body-util = "0.1"
 # already pulled in for talking to archives.
 tiny_http = "0.12"
 
+# Bounded decompression for the three archive tile compressions (contracts
+# §4): a tile's compressed bytes are already capped by the backend's upstream
+# read limit, but decompressing them still needs its own cap, which
+# `pmtiles`'s own (unbounded) `Compression::decompress` does not expose.
+# Versions match what `pmtiles` itself depends on, so only one copy of each
+# is built.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+brotli = ">=8.0.2, <10.0.0"
+zstd = ">=0.13, <0.15"
+
 [dev-dependencies]
 # Builds the small PMTiles fixtures tests serve from a localhost range server.
 pmtiles = { version = "0.28", default-features = false, features = ["write"] }

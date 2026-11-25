@@ -31,6 +31,16 @@ impl DirectoryCache for SharedDirCache {
     }
 }
 
+impl SharedDirCache {
+    /// The underlying handle, so a test can prove two [`SharedDirCache`]s
+    /// are (or are not) backed by the same cache via `Arc::ptr_eq` — e.g.
+    /// to prove `drop_entry` actually dropped it, not just that the
+    /// response happened to be the right status.
+    pub fn inner(&self) -> &Arc<MokaCache> {
+        &self.0
+    }
+}
+
 /// Per-process directory cache, bounded by bytes and keyed by `(u, v)`.
 pub struct DirCaches {
     shared: SharedMokaCache,

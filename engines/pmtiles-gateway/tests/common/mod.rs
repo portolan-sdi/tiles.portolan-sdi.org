@@ -195,6 +195,12 @@ pub fn write_manifest(json: &serde_json::Value) -> std::path::PathBuf {
     path
 }
 
+/// The manifest `v` a real archive's bytes hash to (contracts §3), for
+/// building a manifest entry that will pass the gateway's header-hash check.
+pub fn archive_version(bytes: &[u8]) -> String {
+    pmtiles_gateway::archive::header_hash(bytes).expect("archive header should be present")
+}
+
 /// A `State` backed by a manifest file, with its manifest already loaded.
 pub async fn state_from_manifest(
     json: &serde_json::Value,
@@ -204,7 +210,23 @@ pub async fn state_from_manifest(
         pmtiles_gateway::manifest::ManifestSource::File(path.clone()),
         1,
         pmtiles_gateway::build_http_client(),
-    );
+    )
+    // Every fixture server in these tests is a plain-http localhost server;
+    // production always requires `https://` (see `State`'s own docs on this
+    // method for why this is safe).
+    .allow_insecure_archive_urls_for_tests();
     state.manifest.refresh().await;
     (state, path)
+}
+
+/// A `State` whose manifest has never loaded (points at a file that does
+/// not exist, and is never refreshed).
+pub fn state_without_a_manifest() -> pmtiles_gateway::State {
+    let mut path = std::env::temp_dir();
+    path.push("pmtiles-gateway-it-no-such-manifest.json");
+    pmtiles_gateway::State::new(
+        pmtiles_gateway::manifest::ManifestSource::File(path),
+        1,
+        pmtiles_gateway::build_http_client(),
+    )
 }

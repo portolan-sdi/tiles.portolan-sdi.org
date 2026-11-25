@@ -1,0 +1,147 @@
+# Runbook: Operations
+
+Day-to-day operation of `tiles.portolan-sdi.org` once phase 0 and phase 1
+are deployed. See `docs/runbook/phase-0-account.md` for the one-time account
+setup, `infra/README.md` for stacks and deploy order, and
+`docs/contracts.md` for the manifest and gateway behaviour referenced below.
+
+## Add or deny a source
+
+- **Add an admin source** not in the registry: add
+  `sources/extra/{stem}.yaml` (catalog ID becomes `x-{stem}`). **Deny** a
+  catalog, collection, tileset or host: add an entry with a reason to
+  `sources/deny.yaml`. Both are git-backed and schema-checked.
+- Open a pull request touching `sources/**`. `.github/workflows/validate-sources.yml`
+  runs `validate-sources --probe` and posts the report to the job summary
+  (reachability, range support, CORS — no AWS access, no secrets). `.github/CODEOWNERS`
+  requires `@cholmes` to review and merge.
+- Merging to `main` triggers `.github/workflows/sync.yml` (it watches
+  `sources/**` and `sync/**`), which rebuilds the manifest and publishes.
+
+## Force a sync
+
+Outside the nightly `23 5 * * *` cron and the `registry-export-updated`
+dispatch:
+
+```sh
+gh workflow run sync.yml --ref main
+```
+
+To also override the circuit breaker (see below) on that run:
+
+```sh
+gh workflow run sync.yml --ref main -f force=true
+```
+
+Runs are serialized (`concurrency: { group: sync }`): a forced run queues
+behind anything already in flight rather than racing or cancelling it.
+
+## Read the circuit-breaker failure
+
+`portolan-tiles-sync build` exits with code **2**, and writes nothing, when
+compared with the previous manifest more than 5% of tilesets (minimum 20)
+would change status or be removed, or more than 200 would be removed
+(`docs/contracts.md` §7). The sync job's "Build site" step fails with that
+exit code, the run is marked failed, and the job summary gets a note
+pointing back here; `basemaps/fetch-assets.sh` and `publish` never run, so
+the site bucket and manifest are untouched.
+
+To investigate: open the failed run's logs for the `build` step — it
+reports which tilesets would flip status or disappear and why. Common
+causes are a source host outage wide enough to look like mass removal, or a
+genuinely large upstream change (a registry re-export that drops many
+collections). Either fix the underlying cause and re-run normally, or, once
+you have confirmed the change is real and intended, re-run with
+`workflow_dispatch`'s `force` input set (`-f force=true` above), which
+passes `--force` to `build` and publishes despite the threshold.
+
+## Roll back a bad publish
+
+The site bucket is versioned. A bad publish (wrong manifest, corrupted
+document) is undone by restoring the previous object versions rather than
+re-running the sync job backwards.
+
+```sh
+# Find the version just before the bad one.
+aws s3api list-object-versions --profile portolan-tiles \
+  --bucket <SITE_BUCKET_NAME> --prefix manifest/gateway.json
+
+# Restore it by copying that version back onto the current one.
+aws s3api copy-object --profile portolan-tiles \
+  --bucket <SITE_BUCKET_NAME> --key manifest/gateway.json \
+  --copy-source "<SITE_BUCKET_NAME>/manifest/gateway.json?versionId=<GOOD_VERSION_ID>"
+```
+
+Repeat for every affected generated document (any `tilejson.json`,
+`styles/*.json`, catalog/index pages, etc. that the bad run rewrote — the
+run's own log lists what it changed). Then invalidate the paths you
+restored so CloudFront stops serving the bad cached copies:
+
+```sh
+aws cloudfront create-invalidation --profile portolan-tiles \
+  --distribution-id <DISTRIBUTION_ID> \
+  --paths "/manifest/gateway.json" "/vector/*/tilejson.json" "/catalogs/*"
+```
+
+The gateway Lambda refreshes `manifest/gateway.json` from S3 at most every
+60 seconds in the background, never on the request path, so tiles resolve
+against the restored manifest shortly after the restore, independent of the
+CloudFront invalidation above (which only affects the site-bucket-served
+documents).
+
+## Kill switch
+
+To stop the gateway from serving tiles immediately (for example, a bad
+archive is causing 502s, or an upstream is being hammered):
+
+```sh
+aws lambda put-function-concurrency --profile portolan-tiles --region us-west-2 \
+  --function-name pmtiles-gateway --reserved-concurrent-executions 0
+```
+
+This throttles every invocation of the gateway to nothing. CloudFront keeps
+serving whatever it already has cached under `stale-if-error` (up to 7 days
+for `/vector/*`, per the mutable cache policy in `docs/contracts.md` §4;
+indefinitely for the immutable `/basemaps/tiles/*` policy) — viewers mostly
+see cached tiles continue to work, with new/uncached tiles failing instead
+of new requests reaching a broken origin.
+
+To restore service, remove the override (this is a plain Lambda API call,
+not a CloudFormation-managed property — `ComputeStack` only sets reserved
+concurrency when `gatewayReservedConcurrency` CDK context is passed, which
+it isn't by default, so there is nothing for `cdk deploy` to "put back"; you
+must remove the override yourself):
+
+```sh
+aws lambda delete-function-concurrency --profile portolan-tiles --region us-west-2 \
+  --function-name pmtiles-gateway
+```
+
+## Where costs show up
+
+- **AWS Budget** (`OpsStack`, $300/month design ceiling): alerts at 50%,
+  80%, 100% of actual spend and on forecast, emailed to the `alertEmail`
+  CDK context value. The budget is account-wide, not filtered by the
+  `project=portolan-tiles` cost allocation tag (tags are opt-in and not
+  retroactive, so a tag-filtered budget could silently miss untagged
+  spend — see `infra/README.md`).
+- **Cost Explorer**, grouped by the `project=portolan-tiles` tag (applied
+  to every resource at the CDK `App` level), for a breakdown once that tag
+  is activated for cost allocation and has accrued data.
+- **CloudWatch alarms** (`OpsStack`): distribution-level request/byte count
+  alarms as hourly tripwires, separate from the monthly budget.
+- **CloudFront flat-rate billing** (Pro, $15/month once subscribed — a
+  manual Billing Console step, not managed by CDK; see `infra/README.md`)
+  replaces most pay-as-you-go CloudFront line items once active.
+
+## Pending manual step: registry dispatch (not done by this task)
+
+The Portolan registry repository is meant to send a `repository_dispatch`
+event of type `registry-export-updated` to this repository (consumed by
+`.github/workflows/sync.yml`), the same way it already dispatches to other
+consumers. Wiring that up means changing the registry repository's own
+workflow, which is a different repository and needs its owner's approval —
+it has **not** been attempted here. Until it exists, `sync.yml` still runs
+on its nightly cron, on `push` to `main` touching `sources/**`/`sync/**`,
+and via `workflow_dispatch`, so a registry update is picked up by the next
+nightly run at the latest.

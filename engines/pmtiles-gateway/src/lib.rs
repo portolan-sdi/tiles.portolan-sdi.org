@@ -13,6 +13,7 @@
 
 pub mod dircache;
 pub mod manifest;
+pub mod refresh;
 pub mod respond;
 pub mod route;
 

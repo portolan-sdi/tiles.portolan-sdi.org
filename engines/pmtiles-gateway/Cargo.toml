@@ -65,3 +65,4 @@ tiny_http = "0.12"
 [dev-dependencies]
 # Builds the small PMTiles fixtures tests serve from a localhost range server.
 pmtiles = { version = "0.28", default-features = false, features = ["write"] }
+tokio = { version = "1", features = ["test-util"] }

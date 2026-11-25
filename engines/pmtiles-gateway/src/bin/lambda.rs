@@ -50,7 +50,7 @@ async fn main() -> Result<(), Error> {
     {
         let state = state.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut interval = pmtiles_gateway::refresh::refresh_interval(Duration::from_secs(60));
             interval.tick().await; // the first tick fires immediately; already loaded above.
             loop {
                 interval.tick().await;

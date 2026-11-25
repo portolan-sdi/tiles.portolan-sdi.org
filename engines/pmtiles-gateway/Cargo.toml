@@ -12,6 +12,13 @@ path = "src/bin/lambda.rs"
 [[bin]]
 name = "local"
 path = "src/bin/local.rs"
+# `tiny_http` (the local dev server's HTTP stack) is behind this feature so
+# the `lambda` binary's default build never links it.
+required-features = ["local-server"]
+
+[features]
+default = []
+local-server = ["dep:tiny_http"]
 
 [dependencies]
 http = "1"
@@ -59,8 +66,9 @@ http-body-util = "0.1"
 
 # `src/bin/local.rs`'s development server. Synchronous and tiny, so the local
 # binary does not need its own async HTTP server stack on top of the one
-# already pulled in for talking to archives.
-tiny_http = "0.12"
+# already pulled in for talking to archives. Optional (see `local-server`
+# above) so the `lambda` binary's default build never links it.
+tiny_http = { version = "0.12", optional = true }
 
 # Bounded decompression for the three archive tile compressions (contracts
 # §4): a tile's compressed bytes are already capped by the backend's upstream
@@ -73,6 +81,8 @@ brotli = ">=8.0.2, <10.0.0"
 zstd = ">=0.13, <0.15"
 
 [dev-dependencies]
-# Builds the small PMTiles fixtures tests serve from a localhost range server.
+# Builds the small PMTiles fixtures tests serve from a localhost range server,
+# and the fake S3 server the manifest's S3 path is tested against.
 pmtiles = { version = "0.28", default-features = false, features = ["write"] }
+tiny_http = "0.12"
 tokio = { version = "1", features = ["test-util"] }

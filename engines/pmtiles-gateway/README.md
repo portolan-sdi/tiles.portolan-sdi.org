@@ -13,10 +13,12 @@ All behaviour lives in the library's `handle(req, state) -> Response` (plain
 ## Running locally
 
 Point `MANIFEST_PATH` at a `gateway.json` manifest file (contracts §3) on
-disk:
+disk. The `local` binary is behind the `local-server` feature (its
+`tiny_http` dependency is otherwise never linked into the `lambda` binary),
+so pass `--features`:
 
 ```sh
-MANIFEST_PATH=./gateway.json PORT=8080 cargo run --bin local
+MANIFEST_PATH=./gateway.json PORT=8080 cargo run --features local-server --bin local
 ```
 
 Then request a tile, e.g.:
@@ -60,13 +62,24 @@ configured.
 
 ```sh
 cargo test
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
+(`--all-features` is needed for clippy to also check `src/bin/local.rs`,
+which is behind the non-default `local-server` feature.)
+
 Tests build small PMTiles fixtures in-process and serve them from a
-localhost range-capable HTTP server (`tests/common/`); nothing in the default
-test run touches the network beyond `127.0.0.1`.
+localhost range-capable HTTP server, and the manifest's S3 path from a fake
+local S3 server (`tests/common/`); nothing in the default test run touches
+the network beyond `127.0.0.1`.
+
+## A manifest entry's `u` must be `https://`
+
+Enforced before any upstream read is attempted (502 otherwise). Tests use a
+test-only, request-unreachable allowance (`State::
+allow_insecure_archive_urls_for_tests`) to point at their localhost fixture
+servers; production code never calls it.
 
 ## Origin of the ported code
 

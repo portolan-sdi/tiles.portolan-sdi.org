@@ -87,12 +87,54 @@ export class OidcStack extends Stack {
       }),
     );
 
-    // gha-plan: read-only `cdk diff`, pull-request subjects only.
-    new iam.Role(this, 'GhaPlanRole', {
+    // gha-plan: read-only `cdk diff`, pull-request subjects only. No managed
+    // policy (the account-wide AWS-managed ReadOnlyAccess is far broader than
+    // `cdk diff` needs for a role reachable from a PR); inline policy limited
+    // to exactly what `cdk diff` does: read the stacks/changeset, read the
+    // CDK bootstrap SSM parameter, confirm its own identity, and assume the
+    // CDK lookup role (never the deploy/file-publishing roles). Review
+    // finding (round 1).
+    const planRole = new iam.Role(this, 'GhaPlanRole', {
       roleName: 'gha-plan',
       description: 'GitHub Actions: read-only `cdk diff` on pull requests.',
       assumedBy: githubPrincipal([`repo:${config.githubRepo}:pull_request`]),
-      managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('ReadOnlyAccess')],
     });
+    planRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadCloudFormationStacks',
+        actions: [
+          'cloudformation:DescribeStacks',
+          'cloudformation:GetTemplate',
+          'cloudformation:DescribeStackResources',
+          'cloudformation:ListStacks',
+          'cloudformation:DescribeChangeSet',
+          'cloudformation:ListStackResources',
+        ],
+        // CloudFormation's list/describe actions do not support resource-level
+        // permissions; AWS's own read-only guidance for these uses "*".
+        resources: ['*'],
+      }),
+    );
+    planRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadCdkBootstrapParameter',
+        actions: ['ssm:GetParameter'],
+        resources: [`arn:aws:ssm:*:${config.account}:parameter/cdk-bootstrap/*`],
+      }),
+    );
+    planRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'GetCallerIdentity',
+        actions: ['sts:GetCallerIdentity'],
+        resources: ['*'],
+      }),
+    );
+    planRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'AssumeCdkLookupRoleOnly',
+        actions: ['sts:AssumeRole'],
+        resources: [`arn:aws:iam::${config.account}:role/cdk-*-lookup-role-*`],
+      }),
+    );
   }
 }

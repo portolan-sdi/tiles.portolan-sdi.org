@@ -43,21 +43,49 @@ describe('OidcStack', () => {
     expect(policy.Properties.PolicyDocument.Statement[0].Resource).toMatch(/role\/cdk-\*$/);
   });
 
-  it('gha-sync is trusted only from main and scoped to the site bucket and the one distribution', () => {
-    template.hasResourceProperties('AWS::IAM::Role', { RoleName: 'gha-sync' });
-    template.hasResourceProperties(
-      'AWS::IAM::Policy',
-      Match.objectLike({
-        PolicyDocument: Match.objectLike({
-          Statement: Match.arrayWith([
-            Match.objectLike({ Action: Match.arrayWith(['cloudfront:CreateInvalidation', 'cloudfront:GetInvalidation']) }),
-          ]),
-        }),
+  it('gha-sync is trusted only from main and has exactly the three statements it needs', () => {
+    template.hasResourceProperties('AWS::IAM::Role', {
+      RoleName: 'gha-sync',
+      AssumeRolePolicyDocument: Match.objectLike({
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Condition: Match.objectLike({
+              StringLike: Match.objectLike({
+                'token.actions.githubusercontent.com:sub': ['repo:portolan-sdi/tiles.portolan-sdi.org:ref:refs/heads/main'],
+              }),
+            }),
+          }),
+        ]),
       }),
-    );
+    });
+
+    const [policy] = Object.values(
+      template.findResources('AWS::IAM::Policy', {
+        Properties: Match.objectLike({ PolicyName: Match.stringLikeRegexp('GhaSyncRole') }),
+      }),
+    ) as Array<{ Properties: { PolicyDocument: { Statement: Array<Record<string, unknown>> } } }>;
+    const statements = policy.Properties.PolicyDocument.Statement;
+    expect(statements).toHaveLength(3);
+
+    const objectRw = statements.find((s) => Array.isArray(s.Action) && (s.Action as string[]).includes('s3:PutObject'));
+    expect(objectRw).toMatchObject({
+      Action: ['s3:PutObject', 's3:DeleteObject', 's3:GetObject'],
+      Effect: 'Allow',
+    });
+    expect(JSON.stringify(objectRw?.Resource)).toContain('/*');
+
+    const listBucket = statements.find((s) => s.Action === 's3:ListBucket');
+    expect(listBucket).toMatchObject({ Action: 's3:ListBucket', Effect: 'Allow' });
+    expect(JSON.stringify(listBucket?.Resource)).not.toContain('/*');
+
+    const invalidate = statements.find((s) => Array.isArray(s.Action) && (s.Action as string[]).includes('cloudfront:CreateInvalidation'));
+    expect(invalidate).toMatchObject({
+      Action: ['cloudfront:CreateInvalidation', 'cloudfront:GetInvalidation'],
+      Effect: 'Allow',
+    });
   });
 
-  it('gha-plan trusts only pull_request subjects and is read-only', () => {
+  it('gha-plan trusts only pull_request subjects, has no managed policy, and no s3 action', () => {
     template.hasResourceProperties('AWS::IAM::Role', {
       RoleName: 'gha-plan',
       AssumeRolePolicyDocument: Match.objectLike({
@@ -71,7 +99,36 @@ describe('OidcStack', () => {
           }),
         ]),
       }),
-      ManagedPolicyArns: Match.arrayWith([Match.objectLike({})]),
     });
+    template.hasResourceProperties('AWS::IAM::Role', { RoleName: 'gha-plan', ManagedPolicyArns: Match.absent() });
+
+    const [policy] = Object.values(
+      template.findResources('AWS::IAM::Policy', {
+        Properties: Match.objectLike({ PolicyName: Match.stringLikeRegexp('GhaPlanRole') }),
+      }),
+    ) as Array<{ Properties: { PolicyDocument: { Statement: Array<Record<string, unknown>> } } }>;
+    const statements = policy.Properties.PolicyDocument.Statement;
+
+    const allActions = statements.flatMap((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]));
+    expect(allActions).toEqual(
+      expect.arrayContaining([
+        'cloudformation:DescribeStacks',
+        'cloudformation:GetTemplate',
+        'cloudformation:DescribeStackResources',
+        'cloudformation:ListStacks',
+        'cloudformation:DescribeChangeSet',
+        'cloudformation:ListStackResources',
+        'ssm:GetParameter',
+        'sts:GetCallerIdentity',
+        'sts:AssumeRole',
+      ]),
+    );
+    expect(allActions.some((a) => typeof a === 'string' && a.startsWith('s3:'))).toBe(false);
+
+    const assumeRoleStatement = statements.find((s) => s.Action === 'sts:AssumeRole');
+    expect(JSON.stringify(assumeRoleStatement?.Resource)).toContain('lookup-role');
+
+    const ssmStatement = statements.find((s) => s.Action === 'ssm:GetParameter');
+    expect(JSON.stringify(ssmStatement?.Resource)).toContain('parameter/cdk-bootstrap/');
   });
 });

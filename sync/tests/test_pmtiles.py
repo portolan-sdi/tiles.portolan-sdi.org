@@ -92,6 +92,15 @@ def test_version_token_is_first_12_hex_of_sha256_of_header_bytes():
     assert len(version_token(data)) == 12
 
 
+def test_version_token_matches_a_precomputed_value_and_is_lowercase():
+    # Pinned independently of the implementation (not re-derived via
+    # hashlib here): the Rust gateway compares `v` byte-for-byte against its
+    # own lowercase computation, so an uppercase token would 503 every tile.
+    data = b"\x00" * HEADER_LENGTH
+    assert version_token(data) == "15dae5979058"
+    assert version_token(data) == version_token(data).lower()
+
+
 def test_version_token_depends_only_on_first_127_bytes():
     data = build_archive(tiles={(0, 0, 0): b"abc"})
     # Changing bytes well past the header must not change the token.

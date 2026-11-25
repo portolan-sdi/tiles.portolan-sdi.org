@@ -34,6 +34,11 @@ MAX_RETRY_AFTER = 30.0
 MAX_ATTEMPTS = 4
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 
+#: A host that ignores Range and returns the whole archive is unusable (the
+#: gateway only ever reads by range); refuse to read a metadata body bigger
+#: than this, even if the archive's own header claims one that size.
+MAX_METADATA_LENGTH = 8 * 1024 * 1024
+
 PER_HOST_LIMIT = 8
 GLOBAL_LIMIT = 64
 
@@ -69,6 +74,23 @@ class ProbeOutcome:
     version: str | None
     vector_layers: list[dict] | None
     fail_reason: str | None
+
+
+class _ResponseTooLarge(Exception):
+    """A response body exceeded the requested/allowed length.
+
+    Protects against a non-range host streaming an entire multi-GB archive
+    into memory just because we asked for a 16 KiB range.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class _RangeResponse:
+    """What a capped, streamed ranged GET needs to report back."""
+
+    status_code: int
+    headers: httpx.Headers
+    content: bytes
 
 
 def _failed(url: str, *, fail_reason: str, status_code: int | None = None) -> ProbeOutcome:
@@ -138,15 +160,37 @@ def _retry_delay(response: httpx.Response) -> float:
     return min(max(seconds, 0.0), MAX_RETRY_AFTER)
 
 
+async def _stream_one(
+    client: httpx.AsyncClient, url: str, headers: dict[str, str], *, cap: int
+) -> _RangeResponse:
+    """One GET, streamed. A non-206 status is returned without reading the
+    body at all (only 206 is ever trusted, see ``probe_archive``); a 206
+    body is read up to ``cap`` bytes and aborted past that.
+    """
+    async with client.stream(
+        "GET", url, headers=headers, timeout=PER_REQUEST_TIMEOUT
+    ) as response:
+        if response.status_code != 206:
+            return _RangeResponse(
+                status_code=response.status_code, headers=response.headers, content=b""
+            )
+        chunks = bytearray()
+        async for chunk in response.aiter_bytes():
+            chunks.extend(chunk)
+            if len(chunks) > cap:
+                raise _ResponseTooLarge(f"{url} returned more than the requested {cap} bytes")
+        return _RangeResponse(status_code=206, headers=response.headers, content=bytes(chunks))
+
+
 async def _fetch_range(
     client: httpx.AsyncClient, url: str, start: int, length: int, *, limiter: Limiter
-) -> httpx.Response:
+) -> _RangeResponse:
     """One ranged GET, retried on 429/5xx honouring ``Retry-After`` (capped)."""
     headers = {"Range": f"bytes={start}-{start + length - 1}", "User-Agent": USER_AGENT}
-    response: httpx.Response | None = None
+    response: _RangeResponse | None = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
         async with limiter.acquire(url):
-            response = await client.get(url, headers=headers, timeout=PER_REQUEST_TIMEOUT)
+            response = await _stream_one(client, url, headers, cap=length)
         if response.status_code not in _RETRYABLE_STATUSES or attempt == MAX_ATTEMPTS:
             return response
         await asyncio.sleep(_retry_delay(response))
@@ -154,7 +198,7 @@ async def _fetch_range(
     return response
 
 
-def _total_size(response: httpx.Response) -> int | None:
+def _total_size(response: _RangeResponse) -> int | None:
     content_range = response.headers.get("Content-Range", "")
     total = content_range.rsplit("/", 1)[-1] if "/" in content_range else ""
     if total.isdigit():
@@ -166,13 +210,22 @@ def _total_size(response: httpx.Response) -> int | None:
 
 
 async def probe_archive(client: httpx.AsyncClient, url: str, *, limiter: Limiter) -> ProbeOutcome:
-    """Probe one archive URL: header, then metadata if not already in hand."""
+    """Probe one archive URL: header, then metadata if not already in hand.
+
+    Only a ``206 Partial Content`` answer is trusted: the gateway only ever
+    reads an archive by range, so a ``200`` means the host ignored ``Range``
+    and that archive is unusable -- its body is never read to find that out.
+    """
     try:
         response = await _fetch_range(client, url, 0, INITIAL_RANGE_LENGTH, limiter=limiter)
+    except _ResponseTooLarge as exc:
+        return _failed(url, fail_reason=str(exc))
     except httpx.HTTPError as exc:
         return _failed(url, fail_reason=f"request error: {exc}")
 
-    if response.status_code not in (200, 206):
+    if response.status_code == 200:
+        return _failed(url, status_code=200, fail_reason="no range support")
+    if response.status_code != 206:
         reason = f"unexpected status {response.status_code}"
         return _failed(url, status_code=response.status_code, fail_reason=reason)
 
@@ -184,24 +237,35 @@ async def probe_archive(client: httpx.AsyncClient, url: str, *, limiter: Limiter
 
     try:
         header = pmtiles.parse_header(body)
-    except pmtiles.PmtilesError as exc:
-        return _failed(url, status_code=response.status_code, fail_reason=str(exc))
+    except Exception as exc:  # noqa: BLE001 - any parse failure is a probe failure, not a crash
+        return _failed(url, status_code=response.status_code, fail_reason=f"invalid header: {exc}")
 
     metadata_end = header.metadata_offset + header.metadata_length
     if header.metadata_length == 0:
         metadata_bytes = b""
     elif metadata_end <= len(body):
         metadata_bytes = body[header.metadata_offset : metadata_end]
+    elif header.metadata_length > MAX_METADATA_LENGTH:
+        return _failed(
+            url,
+            status_code=response.status_code,
+            fail_reason=(
+                f"declared metadata length {header.metadata_length} exceeds the "
+                f"{MAX_METADATA_LENGTH}-byte cap"
+            ),
+        )
     else:
         try:
             metadata_response = await _fetch_range(
                 client, url, header.metadata_offset, header.metadata_length, limiter=limiter
             )
+        except _ResponseTooLarge as exc:
+            return _failed(url, status_code=response.status_code, fail_reason=str(exc))
         except httpx.HTTPError as exc:
             return _failed(
                 url, status_code=response.status_code, fail_reason=f"metadata request error: {exc}"
             )
-        if metadata_response.status_code not in (200, 206):
+        if metadata_response.status_code != 206:
             return _failed(
                 url,
                 status_code=metadata_response.status_code,
@@ -211,8 +275,9 @@ async def probe_archive(client: httpx.AsyncClient, url: str, *, limiter: Limiter
 
     try:
         metadata = pmtiles.parse_metadata(metadata_bytes, header)
-    except pmtiles.PmtilesError as exc:
-        return _failed(url, status_code=response.status_code, fail_reason=str(exc))
+    except Exception as exc:  # noqa: BLE001 - any parse failure is a probe failure, not a crash
+        reason = f"invalid metadata: {exc}"
+        return _failed(url, status_code=response.status_code, fail_reason=reason)
 
     return ProbeOutcome(
         href=url,
@@ -252,9 +317,9 @@ async def probe_tileset(client: httpx.AsyncClient, href: str, *, limiter: Limite
 
     try:
         s3_response = await _fetch_range(client, s3_url, 0, pmtiles.HEADER_LENGTH, limiter=limiter)
-    except httpx.HTTPError:
+    except (_ResponseTooLarge, httpx.HTTPError):
         return primary
-    if s3_response.status_code not in (200, 206):
+    if s3_response.status_code != 206:
         return primary
 
     s3_bytes = s3_response.content[: pmtiles.HEADER_LENGTH]
@@ -290,8 +355,24 @@ async def probe_many(
             )
         except TimeoutError:
             return _failed(url, fail_reason="probe deadline exceeded")
+        except Exception as exc:  # noqa: BLE001 - one probe's bug must not crash the batch
+            return _failed(url, fail_reason=f"unexpected error: {type(exc).__name__}: {exc}")
 
-    results = await asyncio.gather(*(_bounded(url) for url in urls))
+    # Belt and suspenders: _bounded already turns every exception into a
+    # failed ProbeOutcome, but return_exceptions=True means even something
+    # that slips past it (e.g. a BaseException _bounded doesn't catch)
+    # still leaves the rest of the batch to finish.
+    raw_results = await asyncio.gather(
+        *(_bounded(url) for url in urls), return_exceptions=True
+    )
+    results: list[ProbeOutcome] = []
+    for url, result in zip(urls, raw_results, strict=True):
+        if isinstance(result, BaseException):
+            results.append(
+                _failed(url, fail_reason=f"unexpected error: {type(result).__name__}: {result}")
+            )
+        else:
+            results.append(result)
     return dict(zip(urls, results, strict=True))
 
 

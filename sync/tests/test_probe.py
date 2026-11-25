@@ -50,17 +50,52 @@ def make_range_server(
     return handler
 
 
-def make_no_range_server(blob: bytes):
-    """A transport handler that ignores Range and always returns the whole body."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=blob, headers={"Content-Length": str(len(blob))})
-
-    return handler
-
-
 def make_client(handler) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+class _CountingAsyncStream(httpx.AsyncByteStream):
+    """An ``AsyncByteStream`` that records how many chunks were actually
+    iterated, so a test can prove a response body was never read."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.iterations = 0
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            self.iterations += 1
+            yield chunk
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _craft_header_bytes(*, metadata_offset: int, metadata_length: int) -> bytes:
+    """A hand-built 127-byte PMTiles header.
+
+    Byte layout mirrors pmtiles.py's parser (itself ported from the reference
+    module); this is a test-only construction, not production code.
+    """
+    import struct
+
+    header = bytearray(127)
+    header[0:7] = b"PMTiles"
+    header[7] = 3
+    struct.pack_into("<Q", header, 8, 127)  # root_offset
+    struct.pack_into("<Q", header, 16, 0)  # root_length
+    struct.pack_into("<Q", header, 24, metadata_offset)
+    struct.pack_into("<Q", header, 32, metadata_length)
+    header[96] = 1  # clustered
+    header[97] = 1  # internal_compression = none
+    header[98] = 1  # tile_compression = none
+    header[99] = 1  # tile_type = mvt
+    header[100] = 0  # min_zoom
+    header[101] = 5  # max_zoom
+    struct.pack_into("<iiii", header, 102, -100000000, -200000000, 300000000, 400000000)
+    header[118] = 2
+    struct.pack_into("<ii", header, 119, 50000000, 60000000)
+    return bytes(header)
 
 
 # --- probe_archive: success --------------------------------------------------
@@ -89,18 +124,92 @@ def test_probe_archive_success_captures_header_etag_last_modified_size():
     assert len(outcome.version) == 12
 
 
-def test_probe_archive_succeeds_when_server_ignores_range_requests():
+def test_probe_archive_fails_on_200_without_reading_the_body():
+    # A 200 to a ranged request means the host ignored Range: it is unusable
+    # (the gateway only ever reads archives by range), so the probe must
+    # fail *and* must never download the body to find that out.
     archive = build_archive(tile_type=TileType.PNG)
-    client = make_client(make_no_range_server(archive))
+    stream = _CountingAsyncStream([archive])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Length": str(len(archive))}, stream=stream)
+
+    client = make_client(handler)
 
     async def run():
         async with client:
             return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
 
     outcome = asyncio.run(run())
-    assert outcome.ok is True
-    assert outcome.accept_ranges is False
-    assert outcome.header.tile_type == "png"
+    assert outcome.ok is False
+    assert "range" in outcome.fail_reason.lower()
+    assert outcome.header is None
+    assert stream.iterations == 0
+
+
+def test_probe_archive_fails_on_redirect_status():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://example.com/elsewhere"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert "302" in outcome.fail_reason
+
+
+def test_probe_archive_fails_when_response_body_exceeds_the_requested_length():
+    # 20 chunks of 2000 bytes (40000 total) against a cap of 16384: a correct
+    # implementation must abort partway through, not read every chunk.
+    chunk_count = 20
+    chunk_size = 2000
+    chunks = [b"x" * chunk_size for _ in range(chunk_count)]
+    total = chunk_size * chunk_count
+    stream = _CountingAsyncStream(chunks)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            206, headers={"Content-Range": f"bytes 0-{total - 1}/{total}"}, stream=stream
+        )
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert outcome.fail_reason is not None
+    # Must give up well before reading the whole oversized body.
+    assert stream.iterations < chunk_count
+
+
+def test_probe_archive_fails_when_declared_metadata_length_exceeds_the_cap():
+    oversized = probe.MAX_METADATA_LENGTH + 1
+    archive = _craft_header_bytes(metadata_offset=127, metadata_length=oversized)
+    calls: list[tuple[int, int]] = []
+    inner = make_range_server(archive)
+
+    def counting_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(_range_bounds(request, len(archive)))
+        return inner(request)
+
+    client = make_client(counting_handler)
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert "metadata" in outcome.fail_reason
+    # Refused up front: no second request for the oversized metadata.
+    assert len(calls) == 1
 
 
 def test_probe_archive_fetches_metadata_beyond_the_first_read():
@@ -130,31 +239,12 @@ def test_probe_archive_fetches_metadata_beyond_the_first_read():
 
 
 def _craft_archive_with_distant_metadata(metadata_offset: int, metadata_json: bytes) -> bytes:
-    """A hand-built header whose metadata sits past the first 16384-byte read.
-
-    Byte layout mirrors pmtiles.py's parser (itself ported from the reference
-    module); this is a test-only construction, not production code.
-    """
-    import struct
-
-    header = bytearray(127)
-    header[0:7] = b"PMTiles"
-    header[7] = 3
-    struct.pack_into("<Q", header, 8, 127)  # root_offset
-    struct.pack_into("<Q", header, 16, 0)  # root_length
-    struct.pack_into("<Q", header, 24, metadata_offset)
-    struct.pack_into("<Q", header, 32, len(metadata_json))
-    header[96] = 1  # clustered
-    header[97] = 1  # internal_compression = none
-    header[98] = 1  # tile_compression = none
-    header[99] = 1  # tile_type = mvt
-    header[100] = 0  # min_zoom
-    header[101] = 5  # max_zoom
-    struct.pack_into("<iiii", header, 102, -100000000, -200000000, 300000000, 400000000)
-    header[118] = 2
-    struct.pack_into("<ii", header, 119, 50000000, 60000000)
+    """A hand-built header whose metadata sits past the first 16384-byte read."""
+    header = _craft_header_bytes(
+        metadata_offset=metadata_offset, metadata_length=len(metadata_json)
+    )
     padding = b"\x00" * (metadata_offset - 127)
-    return bytes(header) + padding + metadata_json
+    return header + padding + metadata_json
 
 
 # --- probe_archive: failures -------------------------------------------------
@@ -272,6 +362,73 @@ def test_probe_many_cancels_a_probe_that_outlives_the_deadline():
     outcome = results[ARCHIVE_URL]
     assert outcome.ok is False
     assert outcome.fail_reason == "probe deadline exceeded"
+
+
+def test_probe_many_survives_an_unexpected_exception_from_one_probe(monkeypatch):
+    archive = build_archive()
+    client = make_client(make_range_server(archive))
+    bad_url = "https://example.com/bad.pmtiles"
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(probe, "probe_tileset", boom)
+
+    async def run():
+        async with client:
+            return await probe_many(client, [bad_url], deadline_seconds=5.0)
+
+    results = asyncio.run(run())
+    outcome = results[bad_url]
+    assert outcome.ok is False
+    assert "boom" in outcome.fail_reason
+
+
+def test_probe_many_continues_after_one_url_raises(monkeypatch):
+    archive = build_archive()
+    client = make_client(make_range_server(archive))
+
+    real_probe_tileset = probe.probe_tileset
+
+    async def flaky(client_arg, url, *, limiter):
+        if url == "https://example.com/bad.pmtiles":
+            raise RuntimeError("boom")
+        return await real_probe_tileset(client_arg, url, limiter=limiter)
+
+    monkeypatch.setattr(probe, "probe_tileset", flaky)
+
+    async def run():
+        async with client:
+            return await probe_many(
+                client,
+                ["https://example.com/bad.pmtiles", ARCHIVE_URL],
+                deadline_seconds=5.0,
+            )
+
+    results = asyncio.run(run())
+    assert results["https://example.com/bad.pmtiles"].ok is False
+    assert results[ARCHIVE_URL].ok is True
+
+
+# --- metadata parsing robustness: a malformed archive must not crash -----------
+
+
+def test_probe_archive_fails_cleanly_on_malformed_metadata_json():
+    bad_metadata = b"{not valid json"
+    metadata_offset = 127
+    archive = _craft_header_bytes(
+        metadata_offset=metadata_offset, metadata_length=len(bad_metadata)
+    )
+    archive += bad_metadata
+    client = make_client(make_range_server(archive))
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert outcome.fail_reason is not None
 
 
 # --- concurrency limits --------------------------------------------------------

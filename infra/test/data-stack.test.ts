@@ -54,4 +54,23 @@ describe('DataStack', () => {
       }),
     );
   });
+
+  it('does not create its own bucket policy for the site bucket (CdnStack owns the one bucket policy S3 allows)', () => {
+    // enforceSSL is deliberately off for the site bucket here: a second
+    // AWS::S3::BucketPolicy targeting the same bucket (one per stack) would
+    // make deploys overwrite each other. CdnStack creates the single policy,
+    // including the secure-transport deny. The log bucket is unaffected and
+    // keeps its own.
+    const siteBucketLogicalId = Object.keys(template.findResources('AWS::S3::Bucket')).find(
+      (id) => template.findResources('AWS::S3::Bucket')[id].Properties.BucketName === 'tiles-portolan-sdi-org-site',
+    );
+    const policies = Object.values(template.findResources('AWS::S3::BucketPolicy')) as Array<{
+      Properties: { Bucket: { Ref?: string } };
+    }>;
+    const siteBucketPolicies = policies.filter((p) => p.Properties.Bucket.Ref === siteBucketLogicalId);
+    expect(siteBucketPolicies).toHaveLength(0);
+
+    const logBucketPolicies = policies.filter((p) => p.Properties.Bucket.Ref !== siteBucketLogicalId);
+    expect(logBucketPolicies).toHaveLength(1);
+  });
 });

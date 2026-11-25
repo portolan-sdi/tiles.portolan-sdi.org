@@ -48,7 +48,14 @@ export class DataStack extends Stack {
       removalPolicy: RemovalPolicy.RETAIN,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,
-      enforceSSL: true,
+      // Deliberately false: `enforceSSL: true` would make this bucket construct
+      // create its own AWS::S3::BucketPolicy, and S3 allows only one bucket
+      // policy per bucket. CdnStack owns the single policy for this bucket
+      // (OAC allow + secure-transport deny + a manifest/* deny) because the
+      // OAC grant has to live there anyway - see cdn-stack.ts. A second policy
+      // defined here would make whichever stack deploys last silently replace
+      // the other's. Review finding (round 1, Critical).
+      enforceSSL: false,
       versioned: true,
       lifecycleRules: [
         {

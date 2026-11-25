@@ -212,23 +212,50 @@ describe('CdnStack', () => {
     template.hasResourceProperties('AWS::Route53::RecordSet', { Type: 'AAAA' });
   });
 
-  it('grants CloudFront read access to the site bucket, scoped to this distribution', () => {
-    template.hasResourceProperties(
-      'AWS::S3::BucketPolicy',
-      Match.objectLike({
-        PolicyDocument: Match.objectLike({
-          Statement: Match.arrayWith([
-            Match.objectLike({
-              Effect: 'Allow',
-              Action: 's3:GetObject',
-              Principal: { Service: 'cloudfront.amazonaws.com' },
-              Condition: Match.objectLike({
-                StringEquals: Match.objectLike({ 'AWS:SourceArn': Match.anyValue() }),
-              }),
-            }),
-          ]),
+  it('owns the single site-bucket policy: OAC allow, secure-transport deny, and a manifest deny for CloudFront', () => {
+    const policies = Object.values(template.findResources('AWS::S3::BucketPolicy')) as Array<{
+      Properties: { PolicyDocument: { Statement: Array<Record<string, unknown>> } };
+    }>;
+    expect(policies).toHaveLength(1);
+    const statements = policies[0].Properties.PolicyDocument.Statement;
+    expect(statements).toHaveLength(3);
+
+    expect(statements).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          Effect: 'Allow',
+          Action: 's3:GetObject',
+          Principal: { Service: 'cloudfront.amazonaws.com' },
+          Condition: expect.objectContaining({
+            StringEquals: expect.objectContaining({ 'AWS:SourceArn': expect.anything() }),
+          }),
         }),
-      }),
+        expect.objectContaining({
+          Effect: 'Deny',
+          Action: 's3:*',
+          Principal: { AWS: '*' },
+          Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+        }),
+        expect.objectContaining({
+          Effect: 'Deny',
+          Action: 's3:GetObject',
+          Principal: { Service: 'cloudfront.amazonaws.com' },
+        }),
+      ]),
     );
+
+    // The manifest deny must be scoped to manifest/* specifically, not the
+    // whole-bucket resource the other two statements use.
+    const manifestDeny = statements.find(
+      (s) => s.Effect === 'Deny' && s.Action === 's3:GetObject' && (s.Principal as { Service?: string })?.Service === 'cloudfront.amazonaws.com',
+    ) as { Resource: unknown };
+    expect(JSON.stringify(manifestDeny.Resource)).toContain('manifest/*');
+  });
+
+  it('is the only stack with a bucket policy for the site bucket (DataStack has none - see data-stack.test.ts)', () => {
+    // Belt-and-suspenders for the critical finding: S3 allows exactly one
+    // bucket policy per bucket, so a second one in another stack would
+    // silently replace this one (or vice versa) on whichever deploys last.
+    template.resourceCountIs('AWS::S3::BucketPolicy', 1);
   });
 });

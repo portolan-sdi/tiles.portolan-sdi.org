@@ -139,8 +139,12 @@ export class CdnStack extends Stack {
       logFilePrefix: 'cloudfront-access-logs/',
     });
 
-    // S3 OAC grant: see the module-level comment. Not auto-added because the
-    // bucket we handed to the origin is an imported reference.
+    // The one AWS::S3::BucketPolicy for the site bucket. S3 allows exactly
+    // one per bucket, so DataStack deliberately does not create one of its
+    // own (enforceSSL: false there) - this includes the equivalent
+    // secure-transport deny that `enforceSSL: true` would otherwise have
+    // added. Not auto-added by the OAC origin helper because the bucket we
+    // handed it is an imported reference - see the module-level comment.
     new s3.CfnBucketPolicy(this, 'SiteBucketOacPolicy', {
       bucket: importedSiteBucket.bucketName,
       policyDocument: new iam.PolicyDocument({
@@ -154,6 +158,28 @@ export class CdnStack extends Stack {
             conditions: {
               StringEquals: { 'AWS:SourceArn': this.distribution.distributionArn },
             },
+          }),
+          new iam.PolicyStatement({
+            sid: 'DenyInsecureTransport',
+            effect: iam.Effect.DENY,
+            principals: [new iam.AnyPrincipal()],
+            actions: ['s3:*'],
+            resources: [importedSiteBucket.bucketArn, importedSiteBucket.arnForObjects('*')],
+            conditions: {
+              Bool: { 'aws:SecureTransport': 'false' },
+            },
+          }),
+          new iam.PolicyStatement({
+            // The manifest objects are the gateway's private config, read
+            // through its own execution role (ComputeStack), never through
+            // the CDN. This explicit deny keeps them private even if the
+            // edge allowlist (edge/viewer-request.js) ever regressed to
+            // route /manifest/* somewhere that reaches this origin.
+            sid: 'DenyCloudFrontManifestAccess',
+            effect: iam.Effect.DENY,
+            principals: [new iam.ServicePrincipal('cloudfront.amazonaws.com')],
+            actions: ['s3:GetObject'],
+            resources: [importedSiteBucket.arnForObjects('manifest/*')],
           }),
         ],
       }).toJSON(),

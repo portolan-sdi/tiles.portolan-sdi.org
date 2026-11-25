@@ -220,10 +220,33 @@ Authority for generated documents; never read by a Lambda.
     }
   },
   "basemaps": { "<set>": { "build": "…", "read_url": "…", "version": "…", "header": {},
-                           "attribution": "…", "license": "…", "styles": ["…"] } },
+                           "vector_layers": [], "attribution": "…", "license": "…",
+                           "styles": ["…"],
+                           "previous_build": "…", "previous_read_url": "…",
+                           "previous_version": "…", "previous_header": {},
+                           "previous_since": "…", "previous_vector_layers": [] } },
+  "partial": false,
   "warnings": []
 }
 ```
+
+The `previous_*` members of a basemap entry are present only while the set's
+previous build is still served (it stays in `gateway.json` next to the current
+one, so a TileJSON cached for up to an hour still resolves).
+
+`partial` is `true` when the run was limited or incomplete on purpose
+(`--catalog`, `--skip-styles`, `--skip-basemaps`, `--skip-pages`). `publish`
+refuses a tree whose manifest says `partial`, and a tree that lacks any of
+`manifest/full.json`, `manifest/gateway.json`, `index.json` or `lookup.json`,
+unless `--allow-partial` is given.
+
+Record budgets, measured as the bytes written (`json.dumps(…, ensure_ascii=True)`):
+a tileset record or basemap entry ≤ 400,000 B, a style record ≤ 64,000 B, a
+catalog record ≤ 16,000 B. A record over budget is shrunk deterministically
+(layer `fields`, then layer descriptions, then layers from the end; `notes` /
+`warnings` for the other two) with one warning; if it still cannot fit, the
+warning says by how much. The manifests themselves are never truncated; a run
+warning is raised when either exceeds 64 MiB.
 
 `vector_layers` comes from the archive's metadata JSON. `default_layers` comes
 from the link's `pmtiles:layers` (it is the default-visible list, not the full list).
@@ -244,7 +267,8 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   normal probing with the same ID.
 - Circuit breaker: compared with the previous manifest, if more than 5% of
   tilesets (minimum 20) would change status or be removed, or more than 200
-  would be removed, the run fails and writes nothing. `--force` overrides.
+  would be removed, the run fails and writes nothing — no manifest, document,
+  page, style or basemap file. `--force` overrides.
 
 ## 8. Generated documents (phase 1)
 
@@ -288,9 +312,35 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   unless it is one of the service's own URLs. A service URL is recognised by
   parsing, never by string prefix: scheme `https`, host exactly the host of
   `PUBLIC_BASE`, no userinfo, no port.
-- Attribution text everywhere (style sources, TileJSON, pages) is plain text:
-  HTML tags removed, then `&`, `<`, `>`, `"` escaped, whitespace collapsed,
-  cut to 500 characters.
+- Attribution text everywhere (style sources, TileJSON, pages, manifest
+  records) is plain text: HTML tags removed, then `&`, `<`, `>`, `"` escaped,
+  whitespace collapsed, cut to 2,000 written bytes (never inside an entity).
+- Bounds. Every publisher-supplied string is cut at intake and again where it
+  is displayed, measured in written bytes: title 800, description 4,000,
+  licence 400, attribution 2,000, a note 1,200 (≤ 20 notes), a layer id, field
+  key or field value 800. Control characters and lone surrogates
+  (U+D800–U+DFFF) are stripped. `vector_layers` as a whole ≤ 262,144 B.
+  At most 20 styles are processed per collection (further ones are skipped
+  with a warning).
+- A tileset entry in `catalogs/{catalog}/index.json` lists at most 100
+  `layers`, 100 `default_layers` and 50 `styles` (each list also ≤ 16,384 B)
+  and carries the true totals as `layer_count`, `default_layer_count` and
+  `style_count`. The catalog-level `styles` list holds at most 500 entries
+  with the true `style_count`.
+- `catalogs/{catalog}/index.json` is always written. Over 8 MiB it is cut to
+  the first entries that fit (possibly none) and carries `"truncated": true`
+  with the true `tileset_count` / `style_count`; the catalog page and the
+  page script show the same notice. Other documents over 8 MiB are not
+  written and a run warning names them — except `lookup.json` and
+  `index.json`, which are always written whole: above 64 MiB each the
+  documents step fails (exit 4) before writing anything.
+- A catalog page renders tileset sections server-side until 50 sections or
+  250,000 B of section HTML, whichever comes first (possibly none); style
+  links and the rejected-styles list count toward that budget; the rest is
+  rendered in the browser from the catalog index. Any page over 2 MiB is
+  replaced by a short page that links to the catalog's `index.json`.
+- `publish` never deletes `lookup.json`, `index.json`, `errors/404.json`,
+  `robots.txt` or its own two `manifest/` bookkeeping objects.
 
 - `errors/404.json`: `{"error":"not found"}` — served by CloudFront when the
   site bucket has no object for a routed path.

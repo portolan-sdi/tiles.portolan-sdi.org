@@ -20,7 +20,7 @@
 # see docs/runbook/phase-0-account.md for those.
 set -euo pipefail
 
-SCRIPT_NAME="$(basename "$0")"
+SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 MGMT_PROFILE="radiant-earth"
 NEW_ACCOUNT_NAME="Portolan Tiles"
 OU_NAME="Portolan"
@@ -40,6 +40,7 @@ MGMT_ACCOUNT_ID="424242424242"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 INFRA_DIR="${BOOTSTRAP_INFRA_DIR:-$REPO_ROOT/infra}"
+SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_NAME"
 
 # Mutable state, given sane defaults here so this file can also be sourced
 # (by scripts/tests/test-bootstrap-account.sh) without running argument
@@ -182,7 +183,7 @@ require_tty_if_executing() {
 # uses this helper rather than hand-writing the re-run command.
 print_rerun_command() {
   local step="$1"
-  local args=("$0" "$ROOT_EMAIL")
+  local args=("$SCRIPT_PATH" "$ROOT_EMAIL")
   [[ "$EXECUTE" == true ]] && args+=(--execute)
   if (( step > 1 )); then
     args+=(--from-step "$step")
@@ -549,14 +550,26 @@ step2_ou_and_move() {
 
 step3_permission_set() {
   show_step 3 "Create an Identity Center permission set (if needed) and assign it to the account"
-  show_command aws sso-admin list-instances --profile "$MGMT_PROFILE"
+  show_command aws sso-admin list-instances --profile "$MGMT_PROFILE" \
+    --query 'Instances[].[InstanceArn,IdentityStoreId]' --output text
   show_command aws sso-admin create-permission-set --profile "$MGMT_PROFILE" \
     --instance-arn '<SSO_INSTANCE_ARN>' --name "$PERMISSION_SET_NAME" --session-duration PT4H
   show_command aws sso-admin attach-managed-policy-to-permission-set --profile "$MGMT_PROFILE" \
     --instance-arn '<SSO_INSTANCE_ARN>' --permission-set-arn '<PERMISSION_SET_ARN>' \
     --managed-policy-arn arn:aws:iam::aws:policy/AdministratorAccess
-  show_command aws identitystore list-users --profile "$MGMT_PROFILE" \
-    --identity-store-id '<IDENTITY_STORE_ID>' --filters AttributePath=UserName,AttributeValue='<your-sso-username>'
+  show_command aws sso-admin provision-permission-set --profile "$MGMT_PROFILE" \
+    --instance-arn '<SSO_INSTANCE_ARN>' --permission-set-arn '<PERMISSION_SET_ARN>' \
+    --target-type ALL_PROVISIONED_ACCOUNTS
+  show_command aws sso-admin describe-permission-set-provisioning-status --profile "$MGMT_PROFILE" \
+    --instance-arn '<SSO_INSTANCE_ARN>' --provision-permission-set-request-id '<PROVISION_REQUEST_ID>'
+  if [[ -n "$PRINCIPAL_ID_OVERRIDE" ]]; then
+    show_command aws identitystore describe-user --profile "$MGMT_PROFILE" \
+      --identity-store-id '<IDENTITY_STORE_ID>' --user-id "$PRINCIPAL_ID_OVERRIDE" \
+      --query '[UserName,DisplayName]' --output text
+  else
+    show_command aws identitystore list-users --profile "$MGMT_PROFILE" \
+      --identity-store-id '<IDENTITY_STORE_ID>' --filters AttributePath=UserName,AttributeValue='<your-sso-username>'
+  fi
   show_command aws sso-admin list-account-assignments --profile "$MGMT_PROFILE" \
     --instance-arn '<SSO_INSTANCE_ARN>' --account-id "$NEW_ACCOUNT_ID" --permission-set-arn '<PERMISSION_SET_ARN>'
   show_command aws sso-admin create-account-assignment --profile "$MGMT_PROFILE" \
@@ -568,14 +581,40 @@ step3_permission_set() {
 
   require_valid_target_account_or_exit
 
-  local instance_arn identity_store_id ps_arn need_create_ps=false need_attach=false
+  # Resolve the single IAM Identity Center instance. No instance, more
+  # than one instance, or a None/empty ARN or identity store id on the
+  # one found are all treated as fatal -- never guess by picking [0].
+  local instances_text
+  instances_text=$(aws sso-admin list-instances --profile "$MGMT_PROFILE" \
+    --query 'Instances[].[InstanceArn,IdentityStoreId]' --output text)
+  local inst_rows=() i_arn i_store
+  if [[ -n "$instances_text" ]]; then
+    while IFS=$'\t' read -r i_arn i_store; do
+      [[ -n "$i_arn" ]] || continue
+      inst_rows+=("$i_arn|$i_store")
+    done <<< "$instances_text"
+  fi
+  if [[ "${#inst_rows[@]}" -eq 0 ]]; then
+    echo "error: no IAM Identity Center instance found in us-west-2 for profile $MGMT_PROFILE; aborting." >&2
+    exit 1
+  fi
+  if [[ "${#inst_rows[@]}" -gt 1 ]]; then
+    echo "error: found ${#inst_rows[@]} IAM Identity Center instances for profile $MGMT_PROFILE; aborting rather than guessing which to use:" >&2
+    local inst_row
+    for inst_row in "${inst_rows[@]}"; do
+      IFS='|' read -r i_arn i_store <<< "$inst_row"
+      echo "  - $i_arn  ($i_store)" >&2
+    done
+    exit 1
+  fi
+  local instance_arn identity_store_id
+  IFS='|' read -r instance_arn identity_store_id <<< "${inst_rows[0]}"
+  if [[ -z "$instance_arn" ]] || [[ "$instance_arn" == "None" ]] || [[ -z "$identity_store_id" ]] || [[ "$identity_store_id" == "None" ]]; then
+    echo "error: no IAM Identity Center instance found in us-west-2 for profile $MGMT_PROFILE; aborting." >&2
+    exit 1
+  fi
 
-  instance_arn=$(aws sso-admin list-instances --profile "$MGMT_PROFILE" \
-    --query 'Instances[0].InstanceArn' --output text)
-  identity_store_id=$(aws sso-admin list-instances --profile "$MGMT_PROFILE" \
-    --query 'Instances[0].IdentityStoreId' --output text)
-
-  ps_arn=""
+  local ps_arn="" need_create_ps=false need_attach=false need_provision=false
   local arns_text arn name
   arns_text=$(aws sso-admin list-permission-sets --profile "$MGMT_PROFILE" \
     --instance-arn "$instance_arn" --query 'PermissionSets' --output text)
@@ -600,7 +639,11 @@ step3_permission_set() {
       --instance-arn "$instance_arn" --permission-set-arn "$ps_arn" \
       --query "AttachedManagedPolicies[?Arn=='arn:aws:iam::aws:policy/AdministratorAccess'] | [0]" --output text)
     if [[ "$attached" == "None" ]] || [[ -z "$attached" ]]; then
+      # Attaching to a permission set that already existed before this
+      # run means accounts it's already provisioned to (if any) have the
+      # stale policy set until re-provisioned.
       need_attach=true
+      need_provision=true
     fi
   fi
 
@@ -609,6 +652,7 @@ step3_permission_set() {
     echo "  About to:"
     [[ "$need_create_ps" == true ]] && echo "  - create permission set \"$PERMISSION_SET_NAME\""
     echo "  - attach AdministratorAccess to it"
+    [[ "$need_provision" == true ]] && echo "  - provision the permission set to its already-assigned accounts"
     if ! confirm_step "Apply the permission set change(s) above?"; then
       echo "Aborted: no permission set change made." >&2
       exit 1
@@ -623,6 +667,48 @@ step3_permission_set() {
       --instance-arn "$instance_arn" --permission-set-arn "$ps_arn" \
       --managed-policy-arn arn:aws:iam::aws:policy/AdministratorAccess
     echo "  Attached AdministratorAccess to $ps_arn"
+
+    if [[ "$need_provision" == true ]]; then
+      local provision_request_id=""
+      if ! provision_request_id=$(aws sso-admin provision-permission-set --profile "$MGMT_PROFILE" \
+          --instance-arn "$instance_arn" --permission-set-arn "$ps_arn" \
+          --target-type ALL_PROVISIONED_ACCOUNTS \
+          --query 'PermissionSetProvisioningStatus.RequestId' --output text 2>/dev/null); then
+        echo "warning: provisioning the permission set failed to start (it may have no provisioned accounts yet); continuing -- the account assignment below provisions it anyway." >&2
+      else
+        local pv_interval="${BOOTSTRAP_PROVISION_POLL_INTERVAL:-5}"
+        local pv_max="${BOOTSTRAP_PROVISION_POLL_MAX_ATTEMPTS:-60}"
+        local pv_attempts=0 pv_status pv_reason
+        while true; do
+          pv_status=$(aws sso-admin describe-permission-set-provisioning-status --profile "$MGMT_PROFILE" \
+            --instance-arn "$instance_arn" --provision-permission-set-request-id "$provision_request_id" \
+            --query 'PermissionSetProvisioningStatus.Status' --output text)
+          case "$pv_status" in
+            SUCCEEDED)
+              echo "  Permission set provisioned."
+              break
+              ;;
+            FAILED)
+              pv_reason=$(aws sso-admin describe-permission-set-provisioning-status --profile "$MGMT_PROFILE" \
+                --instance-arn "$instance_arn" --provision-permission-set-request-id "$provision_request_id" \
+                --query 'PermissionSetProvisioningStatus.FailureReason' --output text)
+              echo "error: provisioning the permission set failed: $pv_reason" >&2
+              exit 1
+              ;;
+            *)
+              pv_attempts=$((pv_attempts + 1))
+              if (( pv_attempts >= pv_max )); then
+                echo "error: timed out waiting for permission set provisioning request $provision_request_id to finish (still $pv_status)." >&2
+                echo "Re-run with:" >&2
+                print_rerun_command 3 >&2
+                exit 1
+              fi
+              sleep "$pv_interval"
+              ;;
+          esac
+        done
+      fi
+    fi
   else
     echo "  Permission set \"$PERMISSION_SET_NAME\" already exists with AdministratorAccess attached; nothing to change."
   fi
@@ -631,14 +717,25 @@ step3_permission_set() {
   # Resolve the operator's Identity Center user from their SSO session ARN
   # (arn:...:assumed-role/AWSReservedSSO_<PermissionSet>_<hash>/<session
   # name>, where the session name is the user's UserName), unless
-  # --principal-id was given. If resolution isn't possible, this prints
-  # the manual commands (as before) and exits 0 rather than guessing.
+  # --principal-id was given (in which case it's looked up with
+  # describe-user instead, so it can still be shown to the operator; a
+  # failed lookup aborts -- an override that can't be shown is not
+  # granted). If resolution isn't possible, or the resolved id doesn't
+  # even look like an Identity Center user id, this prints the manual
+  # commands and exits 0 rather than guessing.
   local principal_id="" principal_username="" principal_display=""
   local resolution_failed_reason=""
 
   if [[ -n "$PRINCIPAL_ID_OVERRIDE" ]]; then
     principal_id="$PRINCIPAL_ID_OVERRIDE"
-    principal_username="(given via --principal-id)"
+    local describe_user_out=""
+    if ! describe_user_out=$(aws identitystore describe-user --profile "$MGMT_PROFILE" \
+        --identity-store-id "$identity_store_id" --user-id "$principal_id" \
+        --query '[UserName,DisplayName]' --output text 2>/dev/null); then
+      echo "error: no Identity Center user with id $principal_id (describe-user failed); aborting -- an override that cannot be shown to the operator is not granted." >&2
+      exit 1
+    fi
+    IFS=$'\t' read -r principal_username principal_display <<< "$describe_user_out"
   elif [[ "$CALLER_ARN" =~ ^arn:aws:sts::[0-9]+:assumed-role/AWSReservedSSO_[^/]+/(.+)$ ]]; then
     local session_user_name="${BASH_REMATCH[1]}"
     local users_text=""
@@ -662,6 +759,11 @@ step3_permission_set() {
     fi
   else
     resolution_failed_reason="the current session is not an Identity Center (AWSReservedSSO) role session, so the signed-in user could not be determined automatically"
+  fi
+
+  if [[ -n "$principal_id" ]] && ! is_valid_principal_id "$principal_id"; then
+    resolution_failed_reason="the resolved principal id \"$principal_id\" does not look like an Identity Center user id"
+    principal_id=""
   fi
 
   if [[ -z "$principal_id" ]]; then
@@ -805,6 +907,7 @@ step4_lambda_quota() {
   require_workload_profile_or_exit 4
   show_command aws service-quotas get-service-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
     --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE"
+  show_command aws lambda get-account-settings --profile "$WORKLOAD_PROFILE" --region us-west-2
   show_command aws service-quotas list-requested-service-quota-change-history-by-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
     --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE"
   show_command aws service-quotas request-service-quota-increase --profile "$WORKLOAD_PROFILE" --region us-west-2 \
@@ -812,9 +915,31 @@ step4_lambda_quota() {
 
   [[ "$EXECUTE" == true ]] || return 0
 
-  local current
-  current=$(aws service-quotas get-service-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
-    --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE" --query 'Quota.Value' --output text)
+  # Nothing below may abort the whole run: a brand-new account can have no
+  # applied service-quotas value yet (NoSuchResourceException), so this
+  # falls back to the account-wide Lambda setting, and if neither call
+  # succeeds with a plain numeric value, it warns and returns normally so
+  # step 5 still runs. The only way this step stops the run is the
+  # operator answering "no" below, which itself just skips the request.
+  local manual_increase_cmd="aws service-quotas request-service-quota-increase --profile $WORKLOAD_PROFILE --region us-west-2 --service-code lambda --quota-code $LAMBDA_QUOTA_CODE --desired-value $TARGET_LAMBDA_CONCURRENCY"
+  local current="" got_value=false
+  if current=$(aws service-quotas get-service-quota --profile "$WORKLOAD_PROFILE" --region us-west-2 \
+      --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE" --query 'Quota.Value' --output text 2>/dev/null); then
+    got_value=true
+  fi
+  if [[ "$got_value" != true ]]; then
+    if current=$(aws lambda get-account-settings --profile "$WORKLOAD_PROFILE" --region us-west-2 \
+        --query 'AccountLimit.ConcurrentExecutions' --output text 2>/dev/null); then
+      got_value=true
+    fi
+  fi
+
+  if [[ "$got_value" != true ]] || [[ ! "$current" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "warning: could not read the Lambda concurrent-executions quota (checked service-quotas get-service-quota and lambda get-account-settings); request the increase manually if needed:" >&2
+    echo "  $manual_increase_cmd" >&2
+    return
+  fi
+
   echo "  Current Lambda concurrent-executions quota: $current"
   if ! awk -v c="$current" -v t="$TARGET_LAMBDA_CONCURRENCY" 'BEGIN { exit !(c < t) }'; then
     echo "  Already at or above $TARGET_LAMBDA_CONCURRENCY; no request needed."
@@ -833,8 +958,8 @@ step4_lambda_quota() {
   echo
   echo "  About to request a quota increase to $TARGET_LAMBDA_CONCURRENCY."
   if ! confirm_step "Request this quota increase?"; then
-    echo "Aborted: no quota increase requested." >&2
-    exit 1
+    echo "Skipping: no quota increase requested." >&2
+    return
   fi
   if aws service-quotas request-service-quota-increase --profile "$WORKLOAD_PROFILE" --region us-west-2 \
       --service-code lambda --quota-code "$LAMBDA_QUOTA_CODE" --desired-value "$TARGET_LAMBDA_CONCURRENCY"; then
@@ -852,7 +977,7 @@ step5_cdk_bootstrap() {
   show_command pnpm --dir "$INFRA_DIR" install --frozen-lockfile
   local region
   for region in "${REGIONS[@]}"; do
-    show_command pnpm --prefix "$INFRA_DIR" exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
+    show_command pnpm --dir "$INFRA_DIR" exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
       --profile "$WORKLOAD_PROFILE" -c "account=${NEW_ACCOUNT_ID}" -c "alertEmail=${ALERT_EMAIL}"
   done
 
@@ -874,7 +999,7 @@ step5_cdk_bootstrap() {
     exit 1
   fi
   for region in "${REGIONS[@]}"; do
-    if ! pnpm --prefix "$INFRA_DIR" exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
+    if ! pnpm --dir "$INFRA_DIR" exec cdk bootstrap "aws://${NEW_ACCOUNT_ID}/${region}" \
         --profile "$WORKLOAD_PROFILE" -c "account=${NEW_ACCOUNT_ID}" -c "alertEmail=${ALERT_EMAIL}"; then
       echo "error: cdk bootstrap failed for region $region. Re-running --from-step 5 is safe (a region already bootstrapped is a no-op)." >&2
       exit 1

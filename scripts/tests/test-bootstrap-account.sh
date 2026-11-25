@@ -161,12 +161,17 @@ if [[ "$joined" == *" configure get sso_session "* ]]; then
 fi
 
 # --- sso-admin list-instances --------------------------------------------
-# Controls: FAKE_SSO_INSTANCE_ARN, FAKE_IDENTITY_STORE_ID.
+# One call now returns both fields (Instances[].[InstanceArn,IdentityStoreId]).
+# Controls: FAKE_SSO_INSTANCES_ROWS (if set, even empty, used verbatim,
+# tab-separated InstanceArn/IdentityStoreId, one row per instance; if
+# unset, defaults to exactly one instance).
 if [[ "$joined" == *" sso-admin list-instances "* ]]; then
-  if [[ "$joined" == *"InstanceArn"* ]]; then
-    echo "${FAKE_SSO_INSTANCE_ARN:-arn:aws:sso:::instance/ssoins-faketest}"
-  elif [[ "$joined" == *"IdentityStoreId"* ]]; then
-    echo "${FAKE_IDENTITY_STORE_ID:-d-faketest01}"
+  if [[ -n "${FAKE_SSO_INSTANCES_ROWS+x}" ]]; then
+    [[ -n "$FAKE_SSO_INSTANCES_ROWS" ]] && printf '%s\n' "$FAKE_SSO_INSTANCES_ROWS"
+  else
+    printf '%s\t%s\n' \
+      "${FAKE_SSO_INSTANCE_ARN:-arn:aws:sso:::instance/ssoins-faketest}" \
+      "${FAKE_IDENTITY_STORE_ID:-d-faketest01}"
   fi
   exit 0
 fi
@@ -208,6 +213,48 @@ if [[ "$joined" == *" sso-admin attach-managed-policy-to-permission-set "* ]]; t
   exit 0
 fi
 
+# --- sso-admin provision-permission-set ------------------------------------
+# Controls: FAKE_PROVISION_EXIT_CODE (default 0), FAKE_PROVISION_REQUEST_ID
+# (default prv-fake-req-1).
+if [[ "$joined" == *" sso-admin provision-permission-set "* ]]; then
+  if [[ "${FAKE_PROVISION_EXIT_CODE:-0}" != "0" ]]; then
+    echo "fake aws: injected failure for sso-admin provision-permission-set" >&2
+    exit "${FAKE_PROVISION_EXIT_CODE}"
+  fi
+  echo "${FAKE_PROVISION_REQUEST_ID:-prv-fake-req-1}"
+  exit 0
+fi
+
+# --- sso-admin describe-permission-set-provisioning-status ------------------
+# Controls: FAKE_PROVISION_STATUS (default SUCCEEDED),
+# FAKE_PROVISION_FAILURE_REASON (default UnknownReason, only used when
+# FAKE_PROVISION_STATUS=FAILED).
+if [[ "$joined" == *" sso-admin describe-permission-set-provisioning-status "* ]]; then
+  if [[ "$joined" == *"PermissionSetProvisioningStatus.Status"* ]]; then
+    echo "${FAKE_PROVISION_STATUS:-SUCCEEDED}"
+  elif [[ "$joined" == *"PermissionSetProvisioningStatus.FailureReason"* ]]; then
+    echo "${FAKE_PROVISION_FAILURE_REASON:-UnknownReason}"
+  fi
+  exit 0
+fi
+
+# --- identitystore describe-user -------------------------------------------
+# Controls: FAKE_DESCRIBE_USER_EXIT_CODE (default 0), FAKE_DESCRIBE_USER_ROW
+# (if set, used verbatim, tab-separated UserName/DisplayName; if unset,
+# defaults to a row that verifies cleanly).
+if [[ "$joined" == *" identitystore describe-user "* ]]; then
+  if [[ "${FAKE_DESCRIBE_USER_EXIT_CODE:-0}" != "0" ]]; then
+    echo "fake aws: injected failure for identitystore describe-user" >&2
+    exit "${FAKE_DESCRIBE_USER_EXIT_CODE}"
+  fi
+  if [[ -n "${FAKE_DESCRIBE_USER_ROW+x}" ]]; then
+    printf '%s\n' "$FAKE_DESCRIBE_USER_ROW"
+  else
+    printf 'overrideuser\tOverride User\n'
+  fi
+  exit 0
+fi
+
 # --- identitystore list-users ---------------------------------------------
 # Controls: FAKE_IDENTITYSTORE_EXIT_CODE (default 0),
 # FAKE_IDENTITYSTORE_USERS_ROWS (if set, even empty, used verbatim,
@@ -221,7 +268,7 @@ if [[ "$joined" == *" identitystore list-users "* ]]; then
   if [[ -n "${FAKE_IDENTITYSTORE_USERS_ROWS+x}" ]]; then
     [[ -n "$FAKE_IDENTITYSTORE_USERS_ROWS" ]] && printf '%s\n' "$FAKE_IDENTITYSTORE_USERS_ROWS"
   else
-    printf 'u-faketest01\ttestuser\tTest User\n'
+    printf 'a1b2c3d4-5678-90ab-cdef-1234567890ab\ttestuser\tTest User\n'
   fi
   exit 0
 fi
@@ -230,7 +277,7 @@ fi
 # Controls: FAKE_ACCOUNT_ASSIGNMENT_EXISTS (default false -> "None").
 if [[ "$joined" == *" sso-admin list-account-assignments "* ]]; then
   if [[ "${FAKE_ACCOUNT_ASSIGNMENT_EXISTS:-false}" == "true" ]]; then
-    echo "u-faketest01"
+    echo "a1b2c3d4-5678-90ab-cdef-1234567890ab"
   else
     echo "None"
   fi
@@ -263,9 +310,28 @@ if [[ "$joined" == *" sso-admin describe-account-assignment-creation-status "* ]
 fi
 
 # --- service-quotas get-service-quota --------------------------------------
-# Controls: FAKE_QUOTA_CURRENT_VALUE (default 10, i.e. below target 1000).
+# Controls: FAKE_QUOTA_GET_EXIT_CODE (default 0, simulates e.g. a brand-new
+# account's NoSuchResourceException), FAKE_QUOTA_CURRENT_VALUE (default 10,
+# i.e. below target 1000; can be set to "None" to simulate a non-numeric
+# but successful response).
 if [[ "$joined" == *" service-quotas get-service-quota "* ]]; then
+  if [[ "${FAKE_QUOTA_GET_EXIT_CODE:-0}" != "0" ]]; then
+    echo "fake aws: injected failure for service-quotas get-service-quota" >&2
+    exit "${FAKE_QUOTA_GET_EXIT_CODE}"
+  fi
   echo "${FAKE_QUOTA_CURRENT_VALUE:-10}"
+  exit 0
+fi
+
+# --- lambda get-account-settings (fallback for get-service-quota) ----------
+# Controls: FAKE_LAMBDA_SETTINGS_EXIT_CODE (default 0),
+# FAKE_LAMBDA_CONCURRENT_EXECUTIONS (default 10, i.e. below target 1000).
+if [[ "$joined" == *" lambda get-account-settings "* ]]; then
+  if [[ "${FAKE_LAMBDA_SETTINGS_EXIT_CODE:-0}" != "0" ]]; then
+    echo "fake aws: injected failure for lambda get-account-settings" >&2
+    exit "${FAKE_LAMBDA_SETTINGS_EXIT_CODE}"
+  fi
+  echo "${FAKE_LAMBDA_CONCURRENT_EXECUTIONS:-10}"
   exit 0
 fi
 
@@ -1571,6 +1637,421 @@ assert_contains "re-run round-trip includes --execute" "$roundtrip_out" "--execu
 assert_contains "re-run round-trip includes --from-step 4" "$roundtrip_out" "--from-step 4"
 assert_contains "re-run round-trip includes --account-id" "$roundtrip_out" "--account-id 123456789012"
 assert_contains "re-run round-trip includes --alert-email" "$roundtrip_out" "--alert-email ops@example.org"
+
+# Minor c: the re-run command uses the absolute script path, not a bare
+# "$0" that only works from the same cwd.
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  ROOT_EMAIL="root@example.org"
+  print_rerun_command 1
+) > "$WORKDIR/out-rerun-abspath.txt" 2>&1
+assert_contains "re-run command uses the absolute script path" "$(cat "$WORKDIR/out-rerun-abspath.txt")" "$SCRIPT"
+
+# =========================================================================
+# 24. Fix round 2: step 4 quota-read fallback (Important 1, Minor a).
+# =========================================================================
+
+# 24a. service-quotas get-service-quota fails outright (simulating a
+#      brand-new account's NoSuchResourceException) -> falls back to
+#      lambda get-account-settings, uses that value, does not abort.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  export FAKE_CONFIGURE_PROFILES="portolan-tiles"
+  export FAKE_QUOTA_GET_EXIT_CODE="254"
+  export FAKE_LAMBDA_CONCURRENT_EXECUTIONS="10"
+  export FAKE_QUOTA_OPEN_REQUEST_ID="None"
+  step4_lambda_quota <<< "yes"
+  echo "STEP4_RETURNED_NORMALLY"
+) > "$WORKDIR/out-quota-fallback.txt" 2>&1
+quota_fallback_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assert_eq "get-service-quota failure: step4 exits 0 (falls back, does not abort)" "0" "$quota_fallback_exit"
+assert_contains "get-service-quota failure: step4 returns normally" "$(cat "$WORKDIR/out-quota-fallback.txt")" "STEP4_RETURNED_NORMALLY"
+assert_contains "get-service-quota failure: falls back to lambda get-account-settings" "$log_contents" "lambda get-account-settings"
+assert_contains "get-service-quota failure: still requests the increase using the fallback value" "$log_contents" "service-quotas request-service-quota-increase"
+
+# 24b. Minor a: get-service-quota SUCCEEDS but returns a non-numeric value
+#      ("None") -- ruling 1's fallback triggers only when the call itself
+#      fails, so this does NOT try the fallback; it warns and returns
+#      directly, never doing a string comparison with awk.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  export FAKE_CONFIGURE_PROFILES="portolan-tiles"
+  export FAKE_QUOTA_CURRENT_VALUE="None"
+  step4_lambda_quota < /dev/null
+  echo "STEP4_RETURNED_NORMALLY"
+) > "$WORKDIR/out-quota-nonnumeric.txt" 2>&1
+quota_nonnumeric_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assert_eq "non-numeric get-service-quota value: step4 exits 0" "0" "$quota_nonnumeric_exit"
+assert_contains "non-numeric get-service-quota value: step4 returns normally" "$(cat "$WORKDIR/out-quota-nonnumeric.txt")" "STEP4_RETURNED_NORMALLY"
+assert_contains "non-numeric get-service-quota value: warns rather than comparing it as a string" "$(cat "$WORKDIR/out-quota-nonnumeric.txt")" "warning"
+assert_not_contains "non-numeric get-service-quota value: never requests an increase" "$log_contents" "request-service-quota-increase --profile portolan-tiles --region us-west-2 --service-code lambda --quota-code L-B99A9384 --desired-value"
+
+# 24c. Both the quota read and its fallback fail (or are non-numeric):
+#      warns, prints the manual command, and returns normally -- nothing
+#      in step 4 aborts the run any more except a "no" answer.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  export FAKE_CONFIGURE_PROFILES="portolan-tiles"
+  export FAKE_QUOTA_GET_EXIT_CODE="254"
+  export FAKE_LAMBDA_SETTINGS_EXIT_CODE="1"
+  step4_lambda_quota < /dev/null
+  echo "STEP4_RETURNED_NORMALLY"
+) > "$WORKDIR/out-quota-both-fail.txt" 2>&1
+quota_both_fail_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assert_eq "both quota reads fail: step4 exits 0 (does not abort)" "0" "$quota_both_fail_exit"
+assert_contains "both quota reads fail: step4 returns normally" "$(cat "$WORKDIR/out-quota-both-fail.txt")" "STEP4_RETURNED_NORMALLY"
+assert_contains "both quota reads fail: warns" "$(cat "$WORKDIR/out-quota-both-fail.txt")" "warning"
+assert_contains "both quota reads fail: names the manual command" "$(cat "$WORKDIR/out-quota-both-fail.txt")" "aws service-quotas request-service-quota-increase"
+assert_not_contains "both quota reads fail: never requests an increase itself" "$log_contents" "request-service-quota-increase --profile portolan-tiles --region us-west-2 --service-code lambda --quota-code L-B99A9384 --desired-value"
+
+# 24d. Declining the quota-increase confirmation now just skips it (step 4
+#      still exits 0, so step 5 still runs from main()).
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  export FAKE_CONFIGURE_PROFILES="portolan-tiles"
+  step4_lambda_quota <<< "no"
+  echo "STEP4_RETURNED_NORMALLY"
+) > "$WORKDIR/out-quota-declined.txt" 2>&1
+quota_declined_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assert_eq "declining the quota request: step4 exits 0" "0" "$quota_declined_exit"
+assert_contains "declining the quota request: step4 returns normally" "$(cat "$WORKDIR/out-quota-declined.txt")" "STEP4_RETURNED_NORMALLY"
+assert_not_contains "declining the quota request: no increase requested" "$log_contents" "request-service-quota-increase --profile portolan-tiles --region us-west-2 --service-code lambda --quota-code L-B99A9384 --desired-value"
+
+# Dry run also prints the fallback command.
+new_log
+run_capture "$WORKDIR/out-quota-dryrun.txt" "$SCRIPT" "root@example.org" < /dev/null
+assert_contains "dry run prints the lambda get-account-settings fallback" "$(cat "$WORKDIR/out-quota-dryrun.txt")" "lambda get-account-settings"
+
+# =========================================================================
+# 25. Fix round 2: permission set provisioning (Ruling 2).
+# =========================================================================
+
+# 25a. Attaching to a PRE-EXISTING permission set provisions it
+#      (exactly once), polls to SUCCEEDED, and the "About to" list
+#      mentions provisioning.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="$DEFAULT_SSO_ARN"
+  export FAKE_ATTACHED_POLICY="None"
+  step3_permission_set <<< "yes
+yes"
+) > "$WORKDIR/out-provision-existing.txt" 2>&1
+provision_existing_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+provision_calls="$(grep -c 'sso-admin provision-permission-set ' <<< "$log_contents" || true)"
+assert_eq "provisioning a pre-existing permission set exits 0" "0" "$provision_existing_exit"
+assert_eq "provisioning a pre-existing permission set calls provision-permission-set exactly once" "1" "$provision_calls"
+assert_contains "provisioning is listed in the About-to list" "$(cat "$WORKDIR/out-provision-existing.txt")" "provision the permission set"
+assert_contains "provisioning reports success" "$(cat "$WORKDIR/out-provision-existing.txt")" "Permission set provisioned."
+
+# 25b. A freshly-CREATED permission set is never provisioned in this run
+#      (it has no accounts assigned yet).
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="$DEFAULT_SSO_ARN"
+  export FAKE_PERMISSION_SETS_ARNS=""
+  step3_permission_set <<< "yes
+yes"
+) > "$WORKDIR/out-provision-new.txt" 2>&1
+provision_new_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+provision_calls="$(grep -c 'sso-admin provision-permission-set ' <<< "$log_contents" || true)"
+assert_eq "a freshly-created permission set run exits 0" "0" "$provision_new_exit"
+assert_eq "a freshly-created permission set is never provisioned" "0" "$provision_calls"
+assert_not_contains "a freshly-created permission set's About-to list omits provisioning" "$(cat "$WORKDIR/out-provision-new.txt")" "provision the permission set"
+
+# 25c. A failed provision-permission-set CALL itself is a warning, not an
+#      abort -- the run continues (the account assignment provisions it
+#      anyway).
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="$DEFAULT_SSO_ARN"
+  export FAKE_ATTACHED_POLICY="None"
+  export FAKE_PROVISION_EXIT_CODE="1"
+  step3_permission_set <<< "yes
+yes"
+) > "$WORKDIR/out-provision-call-failed.txt" 2>&1
+provision_call_failed_exit=$?
+set -e
+assert_eq "a failed provision-permission-set call does not abort" "0" "$provision_call_failed_exit"
+assert_contains "a failed provision-permission-set call warns" "$(cat "$WORKDIR/out-provision-call-failed.txt")" "warning: provisioning"
+assert_contains "a failed provision-permission-set call still completes the assignment" "$(cat "$WORKDIR/out-provision-call-failed.txt")" "Assignment created."
+
+# 25d. A provisioning poll status of FAILED aborts non-zero with the reason.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="$DEFAULT_SSO_ARN"
+  export FAKE_ATTACHED_POLICY="None"
+  export FAKE_PROVISION_STATUS="FAILED"
+  export FAKE_PROVISION_FAILURE_REASON="CONFLICT"
+  step3_permission_set <<< "yes
+yes"
+) > "$WORKDIR/out-provision-failed.txt" 2>&1
+provision_failed_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assert_eq "provisioning poll FAILED aborts non-zero" "1" "$provision_failed_exit"
+assert_contains "provisioning poll FAILED names the reason" "$(cat "$WORKDIR/out-provision-failed.txt")" "CONFLICT"
+assert_not_contains "provisioning poll FAILED never reaches the account assignment" "$log_contents" "sso-admin create-account-assignment"
+
+# 25e. A provisioning poll timeout aborts non-zero (bounded, overridable).
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="$DEFAULT_SSO_ARN"
+  export FAKE_ATTACHED_POLICY="None"
+  export BOOTSTRAP_PROVISION_POLL_INTERVAL="0"
+  export BOOTSTRAP_PROVISION_POLL_MAX_ATTEMPTS="2"
+  export FAKE_PROVISION_STATUS="IN_PROGRESS"
+  step3_permission_set <<< "yes
+yes"
+) > "$WORKDIR/out-provision-timeout.txt" 2>&1
+provision_timeout_exit=$?
+set -e
+assert_eq "provisioning poll timeout aborts non-zero" "1" "$provision_timeout_exit"
+
+# =========================================================================
+# 26. Fix round 2: Identity Center instance guard (Minor b).
+# =========================================================================
+
+# 26a. Zero instances aborts before any mutating call.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="$DEFAULT_SSO_ARN"
+  export FAKE_SSO_INSTANCES_ROWS=""
+  step3_permission_set < /dev/null
+) > "$WORKDIR/out-instances-zero.txt" 2>&1
+instances_zero_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assert_eq "zero Identity Center instances aborts non-zero" "1" "$instances_zero_exit"
+assert_contains "zero Identity Center instances names the problem" "$(cat "$WORKDIR/out-instances-zero.txt")" "no IAM Identity Center instance found"
+assert_not_contains "zero Identity Center instances never calls list-permission-sets" "$log_contents" "list-permission-sets"
+
+# 26b. More than one instance aborts, listing them, rather than picking [0].
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="$DEFAULT_SSO_ARN"
+  export FAKE_SSO_INSTANCES_ROWS=$'arn:aws:sso:::instance/ssoins-aaaa\td-aaaa\narn:aws:sso:::instance/ssoins-bbbb\td-bbbb'
+  step3_permission_set < /dev/null
+) > "$WORKDIR/out-instances-multi.txt" 2>&1
+instances_multi_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assert_eq "multiple Identity Center instances aborts non-zero" "1" "$instances_multi_exit"
+assert_contains "multiple Identity Center instances lists the first" "$(cat "$WORKDIR/out-instances-multi.txt")" "ssoins-aaaa"
+assert_contains "multiple Identity Center instances lists the second" "$(cat "$WORKDIR/out-instances-multi.txt")" "ssoins-bbbb"
+assert_not_contains "multiple Identity Center instances never calls list-permission-sets" "$log_contents" "list-permission-sets"
+
+# 26c. A single instance with a None/empty field also aborts.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="$DEFAULT_SSO_ARN"
+  export FAKE_SSO_INSTANCES_ROWS=$'arn:aws:sso:::instance/ssoins-aaaa\tNone'
+  step3_permission_set < /dev/null
+) > "$WORKDIR/out-instances-none-field.txt" 2>&1
+instances_none_field_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assert_eq "Identity Center instance with a None field aborts non-zero" "1" "$instances_none_field_exit"
+assert_not_contains "Identity Center instance with a None field never calls list-permission-sets" "$log_contents" "list-permission-sets"
+
+# =========================================================================
+# 27. Fix round 2: --principal-id validated and shown via describe-user
+#     (Minor e).
+# =========================================================================
+
+# 27a. --principal-id resolves via describe-user and shows the real
+#      username/display name in the confirmation.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="arn:aws:iam::424242424242:user/irrelevant"
+  PRINCIPAL_ID_OVERRIDE="a1b2c3d4-5678-90ab-cdef-1234567890ab"
+  export FAKE_DESCRIBE_USER_ROW=$'realuser\tReal User'
+  step3_permission_set <<< "yes"
+) > "$WORKDIR/out-principalid-describeuser.txt" 2>&1
+principalid_describeuser_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assignment_calls="$(grep -c 'sso-admin create-account-assignment ' <<< "$log_contents" || true)"
+assert_eq "--principal-id with describe-user succeeding exits 0" "0" "$principalid_describeuser_exit"
+assert_eq "--principal-id with describe-user succeeding calls create-account-assignment once" "1" "$assignment_calls"
+assert_contains "--principal-id confirmation shows the real username" "$(cat "$WORKDIR/out-principalid-describeuser.txt")" "realuser"
+assert_contains "--principal-id confirmation shows the real display name" "$(cat "$WORKDIR/out-principalid-describeuser.txt")" "Real User"
+
+# 27b. --principal-id whose describe-user lookup fails aborts (an override
+#      that cannot be shown to the operator is not granted).
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="arn:aws:iam::424242424242:user/irrelevant"
+  PRINCIPAL_ID_OVERRIDE="a1b2c3d4-5678-90ab-cdef-1234567890ab"
+  export FAKE_DESCRIBE_USER_EXIT_CODE="1"
+  step3_permission_set < /dev/null
+) > "$WORKDIR/out-principalid-describeuser-fail.txt" 2>&1
+principalid_describeuser_fail_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assignment_calls="$(grep -c 'sso-admin create-account-assignment ' <<< "$log_contents" || true)"
+assert_eq "--principal-id with describe-user failing aborts non-zero" "1" "$principalid_describeuser_fail_exit"
+assert_eq "--principal-id with describe-user failing calls create-account-assignment zero times" "0" "$assignment_calls"
+assert_contains "--principal-id with describe-user failing names the id" "$(cat "$WORKDIR/out-principalid-describeuser-fail.txt")" "a1b2c3d4-5678-90ab-cdef-1234567890ab"
+
+# 27c. An auto-resolved principal id that doesn't look like an Identity
+#      Center user id is treated as unresolvable (manual commands, exit
+#      0), not used for the grant.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  EXECUTE=true
+  NEW_ACCOUNT_ID="123456789012"
+  CALLER_ARN="$DEFAULT_SSO_ARN"
+  export FAKE_IDENTITYSTORE_USERS_ROWS=$'not-a-valid-user-id!!\ttestuser\tTest User'
+  step3_permission_set < /dev/null
+) > "$WORKDIR/out-resolved-invalid-id.txt" 2>&1
+resolved_invalid_id_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assignment_calls="$(grep -c 'sso-admin create-account-assignment ' <<< "$log_contents" || true)"
+assert_eq "an invalid-looking resolved principal id exits 0" "0" "$resolved_invalid_id_exit"
+assert_eq "an invalid-looking resolved principal id calls create-account-assignment zero times" "0" "$assignment_calls"
+assert_contains "an invalid-looking resolved principal id explains why" "$(cat "$WORKDIR/out-resolved-invalid-id.txt")" "does not look like an Identity Center user id"
+
+# =========================================================================
+# 28. Fix round 2, Minor f: main() actually invokes preflight_resume_checks
+#     before step N>1 -- not just a direct call to preflight_resume_checks
+#     itself. require_tty_if_executing is shadowed with a no-op for this
+#     test only (bypassing the tty gate main() starts with), so main()
+#     itself runs. A wrong-name --account-id must abort with ZERO
+#     sso-admin calls, proving step 3 never ran.
+# =========================================================================
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034,SC2329
+(
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  # Shadows the sourced script's own require_tty_if_executing (called by
+  # main(), not here -- shellcheck can't see that cross-file call).
+  require_tty_if_executing() { :; }
+  ROOT_EMAIL="root@example.org"
+  EXECUTE=true
+  FROM_STEP=3
+  ACCOUNT_ID_OVERRIDE="777777777777"
+  FAKE_DESCRIBE_ACCOUNT_ROW=$'777777777777\tWrong Name\troot@example.org\tACTIVE' \
+    main < /dev/null
+) > "$WORKDIR/out-main-preflight.txt" 2>&1
+main_preflight_exit=$?
+set -e
+log_contents="$(cat "$FAKE_AWS_LOG")"
+assert_eq "main() with --from-step 3 and a wrong-name account aborts non-zero" "1" "$main_preflight_exit"
+assert_contains "main() preflight names the wrong name" "$(cat "$WORKDIR/out-main-preflight.txt")" "Wrong Name"
+assert_not_contains "main() preflight catches it before any sso-admin call" "$log_contents" "sso-admin"
+# (Verified by hand, not committed: temporarily replacing the
+# `preflight_resume_checks` call in main() with a no-op makes the middle
+# assertion above -- "names the wrong name" -- fail, because
+# step3_permission_set then runs with NEW_ACCOUNT_ID never resolved from
+# ACCOUNT_ID_OVERRIDE and its own require_valid_target_account_or_exit
+# guard aborts on the unresolved placeholder instead (a different error,
+# and still before any sso-admin call, so the exit-code and
+# zero-sso-admin-calls assertions don't by themselves distinguish the
+# mutation -- the wrong-name message does). See the fix-round-2 report.)
 
 # =========================================================================
 echo

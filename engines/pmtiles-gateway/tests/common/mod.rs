@@ -1,6 +1,11 @@
 //! Shared test support: PMTiles fixtures built in-process, a localhost
 //! range-capable HTTP server to serve them from, and small manifest/state
 //! helpers. Nothing here touches the network beyond localhost.
+//!
+//! Each `tests/*.rs` file compiles this module as its own copy, and no
+//! single one uses every item here — `dead_code` is expected per copy, not a
+//! sign of an actually-unused helper.
+#![allow(dead_code)]
 
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -168,6 +173,108 @@ fn parse_range(header: &str, len: usize) -> Option<(usize, usize)> {
         return None;
     }
     Some((start, end.min(len.saturating_sub(1))))
+}
+
+struct FakeS3State {
+    body: Vec<u8>,
+    etag: String,
+    fail: bool,
+}
+
+/// A localhost HTTP server standing in for S3's `GetObject`, for testing the
+/// manifest's S3 path offline: answers a plain `GET /{bucket}/{key}` with a
+/// body and `ETag`, honours `If-None-Match` with a `304`, and can be told to
+/// fail every request with a `500` instead.
+pub struct FakeS3 {
+    addr: std::net::SocketAddr,
+    state: Arc<Mutex<FakeS3State>>,
+    _thread: std::thread::JoinHandle<()>,
+}
+
+impl FakeS3 {
+    pub fn start(body: Vec<u8>, etag: &str) -> Self {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind fake S3 server");
+        let addr = server.server_addr().to_ip().expect("ip address");
+        let state = Arc::new(Mutex::new(FakeS3State {
+            body,
+            etag: etag.to_string(),
+            fail: false,
+        }));
+
+        let thread_state = state.clone();
+        let thread = std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                fake_s3_serve_one(request, &thread_state);
+            }
+        });
+
+        Self {
+            addr,
+            state,
+            _thread: thread,
+        }
+    }
+
+    pub fn endpoint_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn set_body(&self, body: Vec<u8>, etag: &str) {
+        let mut guard = self.state.lock().unwrap();
+        guard.body = body;
+        guard.etag = etag.to_string();
+    }
+
+    pub fn set_fail(&self, fail: bool) {
+        self.state.lock().unwrap().fail = fail;
+    }
+}
+
+fn fake_s3_serve_one(request: tiny_http::Request, state: &Arc<Mutex<FakeS3State>>) {
+    let inm = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("if-none-match"))
+        .map(|h| h.value.as_str().to_string());
+
+    let guard = state.lock().unwrap();
+    if guard.fail {
+        let _ = request.respond(tiny_http::Response::empty(500));
+        return;
+    }
+    if inm.as_deref() == Some(guard.etag.as_str()) {
+        let mut resp = tiny_http::Response::empty(304);
+        resp.add_header(
+            format!("ETag: {}", guard.etag)
+                .parse::<tiny_http::Header>()
+                .unwrap(),
+        );
+        let _ = request.respond(resp);
+        return;
+    }
+    let mut resp = tiny_http::Response::from_data(guard.body.clone()).with_status_code(200);
+    resp.add_header(
+        format!("ETag: {}", guard.etag)
+            .parse::<tiny_http::Header>()
+            .unwrap(),
+    );
+    let _ = request.respond(resp);
+}
+
+/// An `aws_sdk_s3::Client` pointed at a [`FakeS3`] server: path-style
+/// addressing (the server has no per-bucket subdomains) and static dummy
+/// credentials (the server never checks the signature).
+pub async fn fake_s3_client(endpoint_url: &str) -> aws_sdk_s3::Client {
+    let config = aws_sdk_s3::config::Builder::new()
+        .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+        .region(aws_sdk_s3::config::Region::new("us-east-1"))
+        .credentials_provider(aws_sdk_s3::config::Credentials::new(
+            "test", "test", None, None, "test",
+        ))
+        .endpoint_url(endpoint_url)
+        .force_path_style(true)
+        .build();
+    aws_sdk_s3::Client::from_conf(config)
 }
 
 /// An address nothing is listening on, for simulating an unreachable origin.

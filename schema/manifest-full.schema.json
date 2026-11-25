@@ -1,0 +1,126 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://tiles.portolan-sdi.org/schema/manifest-full.schema.json",
+  "title": "Full manifest (manifest/full.json, contracts.md §6)",
+  "type": "object",
+  "required": [
+    "schema",
+    "generated",
+    "registry_generated",
+    "catalogs",
+    "tilesets",
+    "styles",
+    "basemaps",
+    "warnings"
+  ],
+  "properties": {
+    "schema": { "const": 1 },
+    "generated": { "type": "string" },
+    "registry_generated": { "type": ["string", "null"] },
+    "catalogs": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/catalog" }
+    },
+    "tilesets": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/tileset" }
+    },
+    "styles": { "type": "object" },
+    "basemaps": { "type": "object" },
+    "warnings": { "type": "array", "items": { "type": "string" } }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "catalog": {
+      "type": "object",
+      "required": ["title", "source", "catalog_url", "stac_valid", "tileset_count", "warnings"],
+      "properties": {
+        "title": { "type": ["string", "null"] },
+        "source": { "enum": ["registry", "extra"] },
+        "catalog_url": { "type": ["string", "null"] },
+        "stac_valid": { "type": ["boolean", "null"] },
+        "tileset_count": { "type": "integer", "minimum": 0 },
+        "warnings": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "header": {
+      "type": "object",
+      "required": ["tile_type", "tile_compression", "minzoom", "maxzoom", "bounds", "center"],
+      "properties": {
+        "tile_type": { "enum": ["mvt", "png", "jpg", "webp", "avif"] },
+        "tile_compression": { "type": "string" },
+        "minzoom": { "type": "integer", "minimum": 0, "maximum": 30 },
+        "maxzoom": { "type": "integer", "minimum": 0, "maximum": 30 },
+        "bounds": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "center": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        }
+      }
+    },
+    "tileset": {
+      "type": "object",
+      "required": [
+        "catalog",
+        "collection_id",
+        "collection_href",
+        "title",
+        "description",
+        "kind",
+        "href",
+        "read_url",
+        "version",
+        "size",
+        "etag",
+        "last_modified",
+        "header",
+        "vector_layers",
+        "default_layers",
+        "attribution",
+        "license",
+        "status",
+        "first_seen",
+        "last_ok",
+        "last_probed",
+        "fail_count",
+        "fail_reason",
+        "retired_since",
+        "styles"
+      ],
+      "properties": {
+        "catalog": { "type": "string" },
+        "collection_id": { "type": "string" },
+        "collection_href": { "type": "string" },
+        "title": { "type": ["string", "null"] },
+        "description": { "type": ["string", "null"] },
+        "kind": { "enum": ["vector", "raster", null] },
+        "href": { "type": "string" },
+        "read_url": { "type": "string" },
+        "version": { "type": ["string", "null"] },
+        "size": { "type": ["integer", "null"] },
+        "etag": { "type": ["string", "null"] },
+        "last_modified": { "type": ["string", "null"] },
+        "header": { "oneOf": [{ "$ref": "#/$defs/header" }, { "type": "null" }] },
+        "vector_layers": { "type": "array" },
+        "default_layers": { "type": "array", "items": { "type": "string" } },
+        "attribution": { "type": ["string", "null"] },
+        "license": { "type": ["string", "null"] },
+        "status": { "enum": ["ok", "degraded", "unavailable", "retired"] },
+        "first_seen": { "type": "string" },
+        "last_ok": { "type": ["string", "null"] },
+        "last_probed": { "type": ["string", "null"] },
+        "fail_count": { "type": "integer", "minimum": 0 },
+        "fail_reason": { "type": ["string", "null"] },
+        "retired_since": { "type": ["string", "null"] },
+        "styles": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

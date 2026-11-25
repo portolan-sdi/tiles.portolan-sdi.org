@@ -1,0 +1,38 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://tiles.portolan-sdi.org/schema/manifest-gateway.schema.json",
+  "title": "Gateway manifest (manifest/gateway.json, contracts.md §3)",
+  "type": "object",
+  "required": ["schema", "generated", "vector", "basemaps"],
+  "properties": {
+    "schema": { "const": 1 },
+    "generated": { "type": "string" },
+    "vector": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/entry" }
+    },
+    "basemaps": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/entry" }
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "required": ["u", "v", "t", "z"],
+      "properties": {
+        "u": { "type": "string" },
+        "v": { "type": "string", "pattern": "^[0-9a-f]{12}$" },
+        "t": { "enum": ["mvt", "png", "jpg", "webp", "avif"] },
+        "z": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0, "maximum": 30 },
+          "minItems": 2,
+          "maxItems": 2
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

@@ -1,0 +1,495 @@
+"""Build ``manifest/full.json`` and ``manifest/gateway.json`` (contracts.md §3, §6, §7).
+
+``assemble_manifests`` is the pure core: given this run's candidates, any
+probe outcomes, and the previous full manifest, it applies every status rule
+(carry-forward on failure, the 3/7 fail-count thresholds, 30-day retirement,
+the circuit breaker) and returns both manifests, with no I/O. ``prepare_manifests``
+is the thin async orchestrator that crawls the registry, decides which
+archives need a probe (the 7-day incremental rule), probes them, and calls
+``assemble_manifests``. Callers write the files with ``write_manifest_json``,
+after optionally filling ``styles``/``basemaps`` via ``set_styles``,
+``set_basemaps`` and ``set_gateway_basemaps`` (later tasks; this task writes
+them empty).
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.request import urlopen
+
+import httpx
+
+from . import crawl, ids, pmtiles
+from . import probe as probe_mod
+from .ids import NaturalKey
+from .models import Catalog, TilesetCandidate
+from .probe import ProbeOutcome
+
+#: Retirement rule (contracts.md §7).
+RETIREMENT_PERIOD = timedelta(days=30)
+
+#: Statuses a tileset may have in the full manifest (contracts.md §6/§7).
+STATUSES = ("ok", "degraded", "unavailable", "retired")
+
+
+# ---------------------------------------------------------------------------
+# small, pure building blocks
+# ---------------------------------------------------------------------------
+
+
+def tile_type_to_kind(tile_type: str) -> str:
+    """``vector`` for ``mvt``, ``raster`` for any image tile type (task brief)."""
+    return "vector" if tile_type == "mvt" else "raster"
+
+
+def header_dict(header: pmtiles.Header) -> dict[str, Any]:
+    """The ``header`` object of a full-manifest tileset record (contracts.md §6)."""
+    return {
+        "tile_type": header.tile_type,
+        "tile_compression": header.tile_compression,
+        "minzoom": header.min_zoom,
+        "maxzoom": header.max_zoom,
+        "bounds": list(header.bounds),
+        "center": list(header.center),
+    }
+
+
+def _status_for_fail_count(fail_count: int, *, fallback: str) -> str:
+    """fail_count >= 7 -> unavailable, >= 3 -> degraded, else unchanged (contracts.md §7)."""
+    if fail_count >= 7:
+        return "unavailable"
+    if fail_count >= 3:
+        return "degraded"
+    return fallback
+
+
+def build_tileset_record(
+    *,
+    candidate: TilesetCandidate,
+    previous: Mapping[str, Any] | None,
+    probe: ProbeOutcome | None,
+    now: str,
+) -> dict[str, Any]:
+    """Build this run's tileset record for one candidate present this run.
+
+    ``probe`` is ``None`` when the archive was skipped under the 7-day
+    incremental rule: every probe-derived field is then carried forward
+    unchanged (including ``last_probed``), while the collection-level fields
+    that come straight from the registry crawl are always refreshed.
+    """
+    first_seen = previous["first_seen"] if previous else now
+    styles = list(previous["styles"]) if previous else []
+    base = {
+        "catalog": candidate.catalog,
+        "collection_id": candidate.collection_id,
+        "collection_href": candidate.collection_href,
+        "title": candidate.title,
+        "description": candidate.description,
+        "default_layers": list(candidate.default_layers),
+        "attribution": candidate.attribution,
+        "license": candidate.license,
+        "href": candidate.href,
+        "first_seen": first_seen,
+        "retired_since": None,
+        "styles": styles,
+    }
+
+    if probe is None:
+        if previous is None:
+            raise ValueError("a tileset with no previous record must always be probed")
+        return {
+            **base,
+            "kind": previous["kind"],
+            "read_url": previous["read_url"],
+            "version": previous["version"],
+            "size": previous["size"],
+            "etag": previous["etag"],
+            "last_modified": previous["last_modified"],
+            "header": previous["header"],
+            "vector_layers": previous["vector_layers"],
+            "status": previous["status"],
+            "last_ok": previous["last_ok"],
+            "last_probed": previous["last_probed"],
+            "fail_count": previous["fail_count"],
+            "fail_reason": previous["fail_reason"],
+        }
+
+    if probe.ok:
+        return {
+            **base,
+            "kind": tile_type_to_kind(probe.header.tile_type),
+            "read_url": probe.read_url,
+            "version": probe.version,
+            "size": probe.size,
+            "etag": probe.etag,
+            "last_modified": probe.last_modified,
+            "header": header_dict(probe.header),
+            "vector_layers": probe.vector_layers or [],
+            "status": "ok",
+            "last_ok": now,
+            "last_probed": now,
+            "fail_count": 0,
+            "fail_reason": None,
+        }
+
+    # Failed probe: never changes header/version/vector_layers; previous good
+    # values carry forward, fail_count increments (contracts.md §7). A
+    # tileset that has never succeeded has no "previous status" to fall back
+    # on and defaults to unavailable rather than a misleading "ok".
+    fail_count = (previous["fail_count"] if previous else 0) + 1
+    fallback_status = previous["status"] if previous else "unavailable"
+    return {
+        **base,
+        "kind": previous["kind"] if previous else None,
+        "read_url": previous["read_url"] if previous else probe.read_url,
+        "version": previous["version"] if previous else None,
+        "size": previous["size"] if previous else None,
+        "etag": previous["etag"] if previous else None,
+        "last_modified": previous["last_modified"] if previous else None,
+        "header": previous["header"] if previous else None,
+        "vector_layers": list(previous["vector_layers"]) if previous else [],
+        "status": _status_for_fail_count(fail_count, fallback=fallback_status),
+        "last_ok": previous["last_ok"] if previous else None,
+        "last_probed": now,
+        "fail_count": fail_count,
+        "fail_reason": probe.fail_reason,
+    }
+
+
+def retire_record(
+    previous: Mapping[str, Any], *, now: str, now_dt: datetime
+) -> dict[str, Any] | None:
+    """A natural key absent from this run's inputs (contracts.md §7).
+
+    Returns the updated record (status ``retired``, fields otherwise
+    unchanged), or ``None`` once 30 days have passed since it was first
+    missed -- the caller must then drop it from the manifest.
+    """
+    if previous["status"] == "retired":
+        retired_since = datetime.fromisoformat(previous["retired_since"])
+        if now_dt - retired_since >= RETIREMENT_PERIOD:
+            return None
+        return dict(previous)
+    record = dict(previous)
+    record["status"] = "retired"
+    record["retired_since"] = now
+    return record
+
+
+def tileset_belongs_in_gateway(record: Mapping[str, Any]) -> bool:
+    """contracts.md §7: served statuses, but never a tileset that never succeeded."""
+    return record["status"] in STATUSES and record["last_ok"] is not None
+
+
+def gateway_entry(record: Mapping[str, Any]) -> dict[str, Any]:
+    """One ``vector``/``basemaps`` entry of gateway.json (contracts.md §3)."""
+    header = record["header"]
+    return {
+        "u": record["read_url"],
+        "v": record["version"],
+        "t": header["tile_type"],
+        "z": [header["minzoom"], header["maxzoom"]],
+    }
+
+
+def catalog_entry(catalog: Catalog, *, tileset_count: int) -> dict[str, Any]:
+    """One entry of full.json's ``catalogs`` (contracts.md §6). Task 4 only
+    ever crawls registry catalogs; admin ``extra`` sources are Task 7."""
+    return {
+        "title": catalog.title,
+        "source": "registry",
+        "catalog_url": catalog.href,
+        "stac_valid": catalog.stac_valid,
+        "tileset_count": tileset_count,
+        "warnings": [],
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class BreakerResult:
+    """Circuit breaker evaluation (contracts.md §7)."""
+
+    tripped: bool
+    changed_or_removed: int
+    removed: int
+    threshold: float
+
+
+def evaluate_circuit_breaker(
+    previous_tilesets: Mapping[str, Mapping[str, Any]],
+    new_tilesets: Mapping[str, Mapping[str, Any]],
+) -> BreakerResult:
+    """Compare statuses/presence against the previous manifest (contracts.md §7).
+
+    Never trips when there was no previous manifest (nothing to compare).
+    """
+    previous_total = len(previous_tilesets)
+    if previous_total == 0:
+        return BreakerResult(tripped=False, changed_or_removed=0, removed=0, threshold=0)
+
+    removed = 0
+    changed_or_removed = 0
+    for tileset_id, previous_record in previous_tilesets.items():
+        new_record = new_tilesets.get(tileset_id)
+        if new_record is None:
+            removed += 1
+            changed_or_removed += 1
+        elif new_record["status"] != previous_record["status"]:
+            changed_or_removed += 1
+
+    threshold = max(previous_total * 0.05, 20)
+    tripped = changed_or_removed > threshold or removed > 200
+    return BreakerResult(
+        tripped=tripped, changed_or_removed=changed_or_removed, removed=removed, threshold=threshold
+    )
+
+
+def should_write(breaker: BreakerResult, *, force: bool) -> bool:
+    """Whether the run may write its manifests (contracts.md §7: ``--force`` overrides)."""
+    return force or not breaker.tripped
+
+
+# ---------------------------------------------------------------------------
+# styles / basemaps hooks for later tasks
+# ---------------------------------------------------------------------------
+
+
+def set_styles(full: dict[str, Any], styles: Mapping[str, dict[str, Any]]) -> None:
+    """Replace full.json's ``styles`` section (contracts.md §6). Later tasks
+    call this on the dict returned by ``assemble_manifests``/``prepare_manifests``
+    before it is written, so the JSON is never re-parsed from disk."""
+    full["styles"] = dict(styles)
+
+
+def set_basemaps(full: dict[str, Any], basemaps: Mapping[str, dict[str, Any]]) -> None:
+    """Replace full.json's ``basemaps`` section (contracts.md §6)."""
+    full["basemaps"] = dict(basemaps)
+
+
+def set_gateway_basemaps(gateway: dict[str, Any], basemaps: Mapping[str, dict[str, Any]]) -> None:
+    """Replace gateway.json's ``basemaps`` section (contracts.md §3)."""
+    gateway["basemaps"] = dict(basemaps)
+
+
+# ---------------------------------------------------------------------------
+# disk I/O
+# ---------------------------------------------------------------------------
+
+
+def write_manifest_json(path: Path, data: Mapping[str, Any]) -> None:
+    """Write ``data`` with sorted keys and a trailing newline (task brief: stable diffs)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
+
+
+def load_previous_full(path: Path | None) -> dict[str, Any] | None:
+    """The previous ``full.json``, or ``None`` when there isn't one."""
+    if path is None or not Path(path).exists():
+        return None
+    return json.loads(Path(path).read_text())
+
+
+def previous_ids_mapping(full: Mapping[str, Any] | None) -> dict[NaturalKey, str]:
+    """Natural key -> tileset ID for every tileset in the previous manifest,
+    including ``retired`` ones (their IDs stay reserved, contracts.md §1)."""
+    if full is None:
+        return {}
+    return {
+        (record["catalog"], record["collection_id"], record["href"]): tileset_id
+        for tileset_id, record in full.get("tilesets", {}).items()
+    }
+
+
+def _read_text(source: str) -> str:
+    if source.startswith("http://") or source.startswith("https://"):
+        with urlopen(source) as response:  # noqa: S310 - trusted registry URL
+            return response.read().decode("utf-8")
+    return Path(source).read_text(encoding="utf-8")
+
+
+def read_registry_generated(catalogs_source: str) -> str | None:
+    """The registry's own ``portolan_registry:generated`` timestamp (contracts.md §6)."""
+    document = json.loads(_read_text(catalogs_source))
+    return document.get("portolan_registry:generated")
+
+
+# ---------------------------------------------------------------------------
+# the pure core
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PrepareResult:
+    """The two manifests and their build summary, ready to write."""
+
+    full: dict[str, Any]
+    gateway: dict[str, Any]
+    breaker: BreakerResult
+    status_counts: dict[str, int]
+    warnings: list[str]
+
+
+def assemble_manifests(
+    *,
+    all_catalogs: Sequence[Catalog],
+    candidates: Sequence[TilesetCandidate],
+    previous_full: Mapping[str, Any] | None,
+    outcomes: Mapping[str, ProbeOutcome],
+    relevant_catalog_ids: set[str] | None,
+    now: datetime,
+    now_iso: str,
+    crawl_warnings: Sequence[str],
+    registry_generated: str | None,
+) -> PrepareResult:
+    """Build both manifests from this run's inputs and probe outcomes.
+
+    No I/O: everything needed is passed in. ``outcomes`` maps an archive href
+    to its ``ProbeOutcome`` for every href actually probed this run; a
+    candidate whose href is absent from it was skipped under the 7-day
+    incremental rule, and its record carries its probe-derived fields
+    forward unchanged.
+
+    ``relevant_catalog_ids`` is ``None`` for a full run (every previous
+    tileset is subject to retirement when its natural key disappears).  When
+    it is a set (``--catalog``, for development), a previous tileset whose
+    catalog is outside it is left completely untouched -- neither retired
+    nor recomputed -- so a partial run never starts retiring the rest of the
+    registry.
+    """
+    previous_tilesets: Mapping[str, Any] = (previous_full or {}).get("tilesets", {})
+    previous_map = previous_ids_mapping(previous_full)
+    assigned, collision_warnings = ids.assign_tileset_ids(candidates, previous_map)
+
+    new_tilesets: dict[str, dict[str, Any]] = {}
+    for candidate in candidates:
+        tileset_id = assigned[ids.natural_key(candidate)]
+        previous_record = previous_tilesets.get(tileset_id)
+        probe_outcome = outcomes.get(candidate.href)
+        new_tilesets[tileset_id] = build_tileset_record(
+            candidate=candidate, previous=previous_record, probe=probe_outcome, now=now_iso
+        )
+
+    for tileset_id, previous_record in previous_tilesets.items():
+        if tileset_id in new_tilesets:
+            continue
+        previous_catalog = previous_record["catalog"]
+        if relevant_catalog_ids is not None and previous_catalog not in relevant_catalog_ids:
+            new_tilesets[tileset_id] = dict(previous_record)
+            continue
+        retired = retire_record(previous_record, now=now_iso, now_dt=now)
+        if retired is not None:
+            new_tilesets[tileset_id] = retired
+
+    catalogs_out: dict[str, dict[str, Any]] = {}
+    for catalog in all_catalogs:
+        if relevant_catalog_ids is not None and catalog.id not in relevant_catalog_ids:
+            continue
+        tileset_count = sum(
+            1 for record in new_tilesets.values() if record["catalog"] == catalog.id
+        )
+        catalogs_out[catalog.id] = catalog_entry(catalog, tileset_count=tileset_count)
+    for catalog_id, entry in (previous_full or {}).get("catalogs", {}).items():
+        catalogs_out.setdefault(catalog_id, entry)
+
+    warnings = [*crawl_warnings, *collision_warnings]
+    full = {
+        "schema": 1,
+        "generated": now_iso,
+        "registry_generated": registry_generated,
+        "catalogs": catalogs_out,
+        "tilesets": new_tilesets,
+        "styles": {},
+        "basemaps": {},
+        "warnings": warnings,
+    }
+    gateway = {
+        "schema": 1,
+        "generated": now_iso,
+        "vector": {
+            tileset_id: gateway_entry(record)
+            for tileset_id, record in new_tilesets.items()
+            if tileset_belongs_in_gateway(record)
+        },
+        "basemaps": {},
+    }
+    breaker = evaluate_circuit_breaker(previous_tilesets, new_tilesets)
+    status_counts = dict(Counter(record["status"] for record in new_tilesets.values()))
+    return PrepareResult(
+        full=full, gateway=gateway, breaker=breaker, status_counts=status_counts, warnings=warnings
+    )
+
+
+# ---------------------------------------------------------------------------
+# async orchestration
+# ---------------------------------------------------------------------------
+
+
+async def prepare_manifests(
+    *,
+    registry_parquet: str,
+    registry_catalogs: str,
+    previous_path: Path | None,
+    catalog_filter: set[str] | None,
+    full_probe: bool,
+    probe_deadline_seconds: float = probe_mod.DEFAULT_PROBE_DEADLINE_SECONDS,
+    now: datetime,
+    client: httpx.AsyncClient | None = None,
+) -> PrepareResult:
+    """Crawl the registry, probe what needs probing, and assemble both manifests.
+
+    ``client`` lets tests and ``--catalog`` development runs inject an
+    ``httpx.AsyncClient`` (e.g. over a ``MockTransport``); when omitted, a
+    real client is created and closed around the probing step.
+    """
+    all_catalogs, collections, crawl_warnings = crawl.crawl(registry_parquet, registry_catalogs)
+    if catalog_filter is not None:
+        collections = [
+            collection for collection in collections if collection.catalog in catalog_filter
+        ]
+    candidates = [tileset for collection in collections for tileset in collection.tilesets]
+
+    previous_full = load_previous_full(previous_path)
+    previous_tilesets = (previous_full or {}).get("tilesets", {})
+    previous_map = previous_ids_mapping(previous_full)
+    assigned, _ = ids.assign_tileset_ids(candidates, previous_map)
+
+    hrefs_to_probe: set[str] = set()
+    for candidate in candidates:
+        previous_record = previous_tilesets.get(assigned[ids.natural_key(candidate)])
+        if previous_record is None or probe_mod.needs_probe(
+            previous_status=previous_record["status"],
+            previous_last_probed=previous_record["last_probed"],
+            now=now,
+            full_probe=full_probe,
+        ):
+            hrefs_to_probe.add(candidate.href)
+
+    now_iso = now.isoformat()
+    registry_generated = read_registry_generated(registry_catalogs)
+
+    async def _run(active_client: httpx.AsyncClient) -> PrepareResult:
+        outcomes = await probe_mod.probe_many(
+            active_client, sorted(hrefs_to_probe), deadline_seconds=probe_deadline_seconds
+        )
+        return assemble_manifests(
+            all_catalogs=all_catalogs,
+            candidates=candidates,
+            previous_full=previous_full,
+            outcomes=outcomes,
+            relevant_catalog_ids=catalog_filter,
+            now=now,
+            now_iso=now_iso,
+            crawl_warnings=crawl_warnings,
+            registry_generated=registry_generated,
+        )
+
+    if client is not None:
+        return await _run(client)
+    async with httpx.AsyncClient() as owned_client:
+        return await _run(owned_client)

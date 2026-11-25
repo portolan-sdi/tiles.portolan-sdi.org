@@ -185,7 +185,12 @@ the `pnpm --dir infra install --frozen-lockfile` command and a re-run hint
 if not), then runs `cdk bootstrap` in both workload regions (`us-west-2`
 for everything except the certificate and WAF, which must be in
 `us-east-1`) so CDK has the roles and S3/ECR assets it needs before any
-`cdk deploy`. It passes `-c account=<id>` and `-c alertEmail=<addr>` on
+`cdk deploy`. It does this through `scripts/cdk.sh` (`scripts/cdk.sh
+--profile portolan-tiles bootstrap aws://<id>/<region> -c account=<id> -c
+alertEmail=<addr>`), not by invoking `pnpm exec cdk --profile
+portolan-tiles` directly — see `infra/README.md`, "Why a wrapper", for why:
+cdk's own config loader couldn't reliably resolve every profile shape the
+AWS CLI accepts. It passes `-c account=<id>` and `-c alertEmail=<addr>` on
 every `cdk bootstrap` call, since `infra/lib/config.ts` requires both
 context values; `alertEmail` defaults to the root email, or pass
 `--alert-email ADDR` to the script to use a different address (validated

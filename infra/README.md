@@ -92,12 +92,29 @@ error, by design.
 
 ## Bootstrap and deploy (not run by this task)
 
-Bootstrap both regions once, in the real account:
+### Why a wrapper
+
+Running `cdk` directly from a workstation (`pnpm exec cdk ... --profile
+portolan-tiles`) was observed to fail with `NoCredentials: Need to perform
+AWS calls for account <id>, but no credentials have been configured`, even
+though `aws sts get-caller-identity --profile portolan-tiles` succeeded with
+the same profile. The cause: the operator's `~/.aws/config` has an IAM
+Identity Center `sso-session` whose name contains a space (quoted in the
+section header). The AWS CLI resolves that profile without trouble; cdk's
+own JavaScript config loader did not. `scripts/cdk.sh` works around this by
+never passing `--profile` to cdk at all -- it exports short-lived
+credentials from the AWS CLI (`aws configure export-credentials`) straight
+into the `cdk` child process's environment instead. Use it for every
+workstation `cdk` command against the real account:
 
 ```bash
-pnpm exec cdk bootstrap aws://<ACCOUNT_ID>/us-west-2 -c account=<ACCOUNT_ID>
-pnpm exec cdk bootstrap aws://<ACCOUNT_ID>/us-east-1 -c account=<ACCOUNT_ID>
+scripts/cdk.sh bootstrap aws://<ACCOUNT_ID>/us-west-2 -c alertEmail=<ADDR>
+scripts/cdk.sh bootstrap aws://<ACCOUNT_ID>/us-east-1 -c alertEmail=<ADDR>
 ```
+
+(`-c account=<ACCOUNT_ID>` is added automatically if omitted; pass
+`--profile NAME` as the first argument, or set `$PORTOLAN_TILES_PROFILE`, to
+use a profile other than the default `portolan-tiles`.)
 
 Deploy order (also the dependency order `cdk deploy --all` will use):
 
@@ -119,8 +136,14 @@ Deploy order (also the dependency order `cdk deploy --all` will use):
    own trust). Re-run after any change to `githubRepo` or the account id.
 
 ```bash
-pnpm exec cdk deploy --all -c account=<ACCOUNT_ID>
+scripts/cdk.sh deploy --all -c alertEmail=<ADDR>
 ```
+
+(`deploy.yml` itself does not use this wrapper: CI deploys stack-by-stack
+with OIDC-vended credentials already in the job's environment, via a plain
+`pnpm exec cdk deploy <Stack>` with no `--profile` at all -- there's no
+profile-resolution problem to work around there. The wrapper is only for
+running `cdk` from a workstation.)
 
 Manual steps outside CDK:
 

@@ -2,7 +2,9 @@
 
 Task 4 adds the ``build`` command; later tasks add more. ``build`` writes a
 directory tree whose relative paths equal site-bucket keys (contracts.md §2):
-right now, only ``manifest/full.json`` and ``manifest/gateway.json``.
+``manifest/full.json``, ``manifest/gateway.json``, and (task 8, unless
+``--skip-basemaps``) the basemap TileJSON documents and the committed
+``basemaps/styles/*.json``.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from pathlib import Path
 import boto3
 import httpx
 
+from . import basemaps as basemaps_mod
 from . import documents as documents_mod
 from . import manifest, siteio
 from . import pages as pages_mod
@@ -28,6 +31,7 @@ DEFAULT_SOURCES_DIR = Path("sources")
 
 DEFAULT_REGISTRY_PARQUET = "https://registry.portolan-sdi.org/v0.1/collections.parquet"
 DEFAULT_REGISTRY_CATALOGS = "https://registry.portolan-sdi.org/v0.1/catalogs.json"
+DEFAULT_BASEMAPS_CONFIG = Path("sources/basemaps.yaml")
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -71,6 +75,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="probe_deadline_seconds",
         type=float,
         default=probe_mod.DEFAULT_PROBE_DEADLINE_SECONDS,
+    )
+    build.add_argument(
+        "--basemaps-config",
+        dest="basemaps_config",
+        type=Path,
+        default=DEFAULT_BASEMAPS_CONFIG,
+        help="Admin allowlist for the service's own basemaps (sources/basemaps.yaml)",
+    )
+    build.add_argument(
+        "--skip-basemaps",
+        dest="skip_basemaps",
+        action="store_true",
+        help="Skip resolving Protomaps/Overture basemaps (for tests; no network)",
     )
     build.add_argument(
         "--sources",
@@ -121,6 +138,25 @@ def _summarize(result: manifest.PrepareResult) -> str:
     return "\n".join(lines)
 
 
+def _copy_basemap_styles(out: Path, *, styles_dir: Path = basemaps_mod.DEFAULT_STYLES_DIR) -> None:
+    """Copy the committed ``basemaps/styles/*.json`` into the build output
+    (contracts.md §2 ``/basemaps/styles/{name}.json``). Unconditional: these
+    are static, checked-in documents, never derived from a probe, so they are
+    copied whether or not ``--skip-basemaps``/the basemap resolution ran.
+
+    Every byte goes through ``siteio.write_site_file`` (fix round 5, ruling
+    B): it is the one writer allowed to put bytes into the output tree, so a
+    committed style whose filename would traverse out of ``basemaps/styles/``
+    is refused there rather than copied by ``shutil``.
+    """
+    if not styles_dir.is_dir():
+        return
+    for style_path in sorted(styles_dir.glob("*.json")):
+        siteio.write_site_file(
+            out, f"basemaps/styles/{style_path.name}", style_path.read_bytes()
+        )
+
+
 def _summarize_styles(styles: dict) -> str | None:
     """A ``Style status counts:`` block, or ``None`` when there is nothing
     to report (fix round 1: never print an empty header)."""
@@ -139,25 +175,66 @@ def _summarize_styles(styles: dict) -> str | None:
 
 async def _run_build(args: argparse.Namespace) -> int:
     now = datetime.now(UTC)
+    now_iso = now.isoformat()
     catalog_filter = set(args.catalogs) if args.catalogs else None
-    result = await manifest.prepare_manifests(
-        registry_parquet=args.registry_parquet,
-        registry_catalogs=args.registry_catalogs,
-        previous_path=args.previous,
-        catalog_filter=catalog_filter,
-        full_probe=args.full_probe,
-        probe_deadline_seconds=args.probe_deadline_seconds,
-        now=now,
-        sources_dir=args.sources,
-    )
+    basemaps_result: basemaps_mod.BasemapsResult
 
-    can_write = manifest.should_write(result.breaker, force=args.force)
+    # Build order (fix round 5, ruling D): prepare manifests (registry +
+    # sources) -> basemaps -> styles -> write manifests -> documents ->
+    # pages. basemaps runs before styles and before anything is written,
+    # because full.json's ``basemaps`` section is what documents.py and
+    # pages.py read for the landing page's basemap links.
+    async with httpx.AsyncClient(follow_redirects=False) as client:
+        result = await manifest.prepare_manifests(
+            registry_parquet=args.registry_parquet,
+            registry_catalogs=args.registry_catalogs,
+            previous_path=args.previous,
+            catalog_filter=catalog_filter,
+            full_probe=args.full_probe,
+            probe_deadline_seconds=args.probe_deadline_seconds,
+            now=now,
+            client=client,
+            sources_dir=args.sources,
+        )
+        # The previous manifest this run already loaded (fix round 1, item
+        # 11 of task 6): never read from disk a second time.
+        previous_full = result.previous_full
+        if not args.skip_basemaps:
+            config, config_errors = basemaps_mod.load_basemaps_config_guarded(
+                args.basemaps_config
+            )
+            if config_errors:
+                # A malformed admin allowlist must not change what is
+                # published: the previous basemaps are carried forward
+                # untouched and every error is a run warning, never a
+                # traceback and never an aborted build.
+                basemaps_result = basemaps_mod.carry_forward_basemaps(
+                    previous_full, warnings=config_errors
+                )
+            else:
+                basemaps_result = await basemaps_mod.resolve_basemaps(
+                    config, previous_full=previous_full, client=client, now_iso=now_iso
+                )
+        else:
+            # --skip-basemaps only skips the network-touching resolution
+            # step (loading sources/basemaps.yaml and probing): whatever
+            # basemaps a previous manifest already published must still be
+            # carried forward, not erased, so a skip run never regresses
+            # the live site (review finding).
+            basemaps_result = basemaps_mod.carry_forward_basemaps(previous_full)
 
-    documents: documents_mod.DocumentsWritten | None = None
-    rendered_pages: pages_mod.PagesWritten | None = None
-    style_files: dict[str, bytes] = {}
-    if can_write and not args.skip_styles:
-        async with httpx.AsyncClient(follow_redirects=False) as client:
+        manifest.set_basemaps(result.full, basemaps_result.full_basemaps)
+        manifest.set_gateway_basemaps(result.gateway, basemaps_result.gateway_basemaps)
+        # result.warnings is the very list already aliased into
+        # result.full["warnings"] (manifest.assemble_manifests builds it
+        # that way); extending it here surfaces basemap warnings in both
+        # the printed summary below and the written full.json.
+        result.warnings.extend(basemaps_result.warnings)
+
+        can_write = manifest.should_write(result.breaker, force=args.force)
+
+        style_files: dict[str, bytes] = {}
+        if can_write and not args.skip_styles:
             style_files = await styles_mod.build_styles(
                 collections=result.collections,
                 full=result.full,
@@ -165,8 +242,13 @@ async def _run_build(args: argparse.Namespace) -> int:
                 client=client,
             )
 
+    documents: documents_mod.DocumentsWritten | None = None
+    rendered_pages: pages_mod.PagesWritten | None = None
+
     manifest_warnings: list[str] = []
     if can_write:
+        for set_name, document in basemaps_result.tilejson.items():
+            siteio.write_json(args.out, f"basemaps/{set_name}.json", document)
         for key, document in (
             ("manifest/full.json", result.full),
             ("manifest/gateway.json", result.gateway),
@@ -196,6 +278,7 @@ async def _run_build(args: argparse.Namespace) -> int:
             return 4
         if not args.skip_pages:
             rendered_pages = pages_mod.write_pages(out_dir=args.out, full=result.full)
+    _copy_basemap_styles(args.out)
 
     print(_summarize(result))
     styles_summary = _summarize_styles(result.full.get("styles", {}))
@@ -223,7 +306,16 @@ async def _run_build(args: argparse.Namespace) -> int:
 
 async def _run_validate_sources(args: argparse.Namespace) -> int:
     loaded = sources_mod.load_sources_dir(args.sources)
-    errors = [*loaded.schema_errors, *loaded.id_errors]
+    # sources/basemaps.yaml belongs to the basemaps step, which owns its
+    # schema; load_sources_dir deliberately ignores the file, so its errors
+    # are collected here and printed alongside the other sources files'
+    # (fix round 5, ruling C). A missing file is not an error: a deployment
+    # without the service's own basemaps is legal.
+    basemaps_path = args.sources / "basemaps.yaml"
+    basemaps_errors: list[str] = []
+    if basemaps_path.is_file():
+        _config, basemaps_errors = basemaps_mod.load_basemaps_config_guarded(basemaps_path)
+    errors = [*loaded.schema_errors, *loaded.id_errors, *basemaps_errors]
     if errors:
         print(f"Errors ({len(errors)}):")
         for error in errors:

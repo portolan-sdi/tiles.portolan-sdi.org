@@ -135,8 +135,18 @@ ever being probed.
 
 ## Other files in here
 
-`sources/basemaps.yaml` is a different admin file (the basemap style
-build) and isn't validated by anything on this page. `sources/extra/`
+`sources/basemaps.yaml` is a different admin file: it allowlists the
+service's own basemaps (Protomaps and Overture). It has its own schema,
+`schema/sources-basemaps.schema.json`, and its own loader in
+`sync/src/portolan_tiles_sync/basemaps.py`, but `validate-sources` checks
+it too and prints its errors in the same list as the files above. A set
+name must match `^[a-z0-9][a-z0-9-]{0,31}$` (it becomes a URL path segment
+and a `gateway.json` key) and a style name `^[A-Za-z0-9._~-]{1,64}$`;
+duplicates, unknown keys, wrong types and non-`https` URLs are errors. If
+the file has any error at all, `build` leaves the basemaps exactly as the
+previous run published them and reports the errors as run warnings — it
+never publishes from a half-read allowlist and never aborts.
+`sources/extra/`
 holds nothing but `*.yaml` source files (plus the `.gitkeep` that keeps
 the empty directory in git); any other file anywhere in `sources/` is
 reported as an error by `validate-sources`.

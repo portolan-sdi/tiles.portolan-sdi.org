@@ -1,0 +1,22 @@
+# Admin allowlist for the service's own vector basemaps (task 8, docs/contracts.md
+# §2 /basemaps/... routes). Validated against schema/sources-basemaps.schema.json.
+#
+# This is config, not code: values here are read verbatim by
+# sync/src/portolan_tiles_sync/basemaps.py. Nothing here is copied; both sets
+# are read in place from public buckets in AWS us-west-2.
+schema: 1
+sets:
+  protomaps:
+    kind: single
+    href: https://data.source.coop/protomaps/openstreetmap/v4.pmtiles
+    read_url: https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/protomaps/openstreetmap/v4.pmtiles
+    license: ODbL
+    attribution: "© OpenStreetMap contributors, Protomaps"
+    flavors: [light, dark, white, grayscale, black]
+  overture:
+    kind: releases
+    listing_url: "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/?list-type=2&prefix=tiles/&delimiter=/"
+    url_template: "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/{release}/{theme}.pmtiles"
+    themes: [base, buildings, divisions, transportation, places, addresses]
+    license: null
+    attribution: "© OpenStreetMap contributors, Overture Maps Foundation"

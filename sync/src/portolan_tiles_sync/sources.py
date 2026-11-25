@@ -221,7 +221,7 @@ def _schema(name: str) -> dict[str, Any]:
     return json.loads((SCHEMA_DIR / name).read_text())
 
 
-def _schema_errors(data: Any, schema_name: str, *, filename: str) -> list[str]:
+def schema_errors_for(data: Any, schema_name: str, *, filename: str) -> list[str]:
     validator = jsonschema.Draft7Validator(_schema(schema_name))
     errors = sorted(validator.iter_errors(data), key=lambda e: list(map(str, e.path)))
     return [
@@ -350,7 +350,7 @@ def load_extra_file(path: Path) -> ExtraFileResult:
     except SourceFileError as exc:
         return ExtraFileResult(source=None, schema_errors=(str(exc),), id_errors=())
 
-    schema_errors = _schema_errors(data, "sources-extra.schema.json", filename=path.name)
+    schema_errors = schema_errors_for(data, "sources-extra.schema.json", filename=path.name)
     if schema_errors:
         return ExtraFileResult(source=None, schema_errors=tuple(schema_errors), id_errors=())
 
@@ -445,7 +445,7 @@ def load_deny_file(path: Path) -> DenyFileResult:
     except SourceFileError as exc:
         return DenyFileResult(rules=None, schema_errors=(str(exc),), id_errors=())
 
-    schema_errors = _schema_errors(data, "sources-deny.schema.json", filename=path.name)
+    schema_errors = schema_errors_for(data, "sources-deny.schema.json", filename=path.name)
     if schema_errors:
         return DenyFileResult(rules=None, schema_errors=tuple(schema_errors), id_errors=())
 
@@ -502,7 +502,7 @@ def load_overrides_file(path: Path) -> OverridesFileResult:
     except SourceFileError as exc:
         return OverridesFileResult(overrides=None, schema_errors=(str(exc),), id_errors=())
 
-    schema_errors = _schema_errors(data, "sources-overrides.schema.json", filename=path.name)
+    schema_errors = schema_errors_for(data, "sources-overrides.schema.json", filename=path.name)
     if schema_errors:
         return OverridesFileResult(overrides=None, schema_errors=tuple(schema_errors), id_errors=())
 
@@ -548,7 +548,7 @@ class SourcesDir:
     id_errors: tuple[str, ...]
 
 
-def _guarded_load(
+def guarded_load(
     filename: str, loader: Callable[[Path], Any], path: Path
 ) -> tuple[Any | None, str | None]:
     """Call ``loader(path)``, never letting an exception escape (fix round
@@ -573,7 +573,7 @@ def load_sources_dir(sources_dir: Path) -> SourcesDir:
     file in ``sources/`` or ``sources/extra/`` is an ID error.
 
     Never raises, regardless of file content (fix round 1, finding 2):
-    every per-file loader call below is wrapped by ``_guarded_load``.
+    every per-file loader call below is wrapped by ``guarded_load``.
     """
     if not sources_dir.is_dir():
         return SourcesDir(
@@ -591,7 +591,7 @@ def load_sources_dir(sources_dir: Path) -> SourcesDir:
     deny_path = sources_dir / "deny.yaml"
     deny = EMPTY_DENY_RULES
     if deny_path.is_file():
-        deny_result, guard_error = _guarded_load("deny.yaml", load_deny_file, deny_path)
+        deny_result, guard_error = guarded_load("deny.yaml", load_deny_file, deny_path)
         if guard_error:
             id_errors.append(guard_error)
         elif deny_result is not None:
@@ -602,7 +602,7 @@ def load_sources_dir(sources_dir: Path) -> SourcesDir:
     overrides_path = sources_dir / "overrides.yaml"
     overrides = EMPTY_OVERRIDES
     if overrides_path.is_file():
-        overrides_result, guard_error = _guarded_load(
+        overrides_result, guard_error = guarded_load(
             "overrides.yaml", load_overrides_file, overrides_path
         )
         if guard_error:
@@ -638,7 +638,7 @@ def load_sources_dir(sources_dir: Path) -> SourcesDir:
             if path.suffix != ".yaml":
                 id_errors.append(f"extra/{path.name}: unexpected file in sources/extra/")
                 continue
-            file_result, guard_error = _guarded_load("extra/" + path.name, load_extra_file, path)
+            file_result, guard_error = guarded_load("extra/" + path.name, load_extra_file, path)
             if guard_error:
                 id_errors.append(guard_error)
                 continue

@@ -2,7 +2,10 @@
 
 Exercises argument parsing and the CLI's wiring (writes files, exit codes)
 by substituting ``manifest.prepare_manifests`` with a canned result --
-network-free, per global-constraints.md.
+network-free, per global-constraints.md. Every test below that is not itself
+about basemap wiring passes ``--skip-basemaps``: without it, ``_run_build``
+also calls ``basemaps.load_basemaps_config``/``resolve_basemaps``, which is
+covered separately in ``test_cli_basemaps.py``.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from portolan_tiles_sync import documents as documents_mod
 from portolan_tiles_sync import pages as pages_mod
 from portolan_tiles_sync import sources as sources_mod
 from portolan_tiles_sync import styles as styles_mod
+from portolan_tiles_sync.cli import DEFAULT_BASEMAPS_CONFIG
 from portolan_tiles_sync.manifest import BreakerResult, PrepareResult
 from portolan_tiles_sync.sources import SourcesDir
 
@@ -64,6 +68,8 @@ def test_build_parser_defaults():
     assert args.skip_styles is False
     assert args.skip_pages is False
     assert args.probe_deadline_seconds == probe.DEFAULT_PROBE_DEADLINE_SECONDS
+    assert args.basemaps_config == DEFAULT_BASEMAPS_CONFIG
+    assert args.skip_basemaps is False
     assert args.sources == Path("sources")
 
 
@@ -108,6 +114,9 @@ def test_build_parser_accepts_overrides():
             "--force",
             "--probe-deadline",
             "30",
+            "--basemaps-config",
+            "other/basemaps.yaml",
+            "--skip-basemaps",
         ]
     )
     assert args.registry_parquet == "local.parquet"
@@ -116,6 +125,8 @@ def test_build_parser_accepts_overrides():
     assert args.full_probe is True
     assert args.force is True
     assert args.probe_deadline_seconds == 30.0
+    assert args.basemaps_config == Path("other/basemaps.yaml")
+    assert args.skip_basemaps is True
 
 
 # --- main(): wiring, writes, exit codes --------------------------------------
@@ -130,7 +141,7 @@ def test_main_build_writes_manifests_and_exits_0(tmp_path, monkeypatch, capsys):
     _fake_prepare.result = result
     monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
 
-    exit_code = cli.main(["build", "--out", str(tmp_path)])
+    exit_code = cli.main(["build", "--out", str(tmp_path), "--skip-basemaps"])
 
     assert exit_code == 0
     full_path = tmp_path / "manifest" / "full.json"
@@ -148,7 +159,7 @@ def test_main_build_breaker_tripped_writes_nothing_and_exits_2(tmp_path, monkeyp
     _fake_prepare.result = result
     monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
 
-    exit_code = cli.main(["build", "--out", str(tmp_path)])
+    exit_code = cli.main(["build", "--out", str(tmp_path), "--skip-basemaps"])
 
     assert exit_code == 2
     assert not (tmp_path / "manifest" / "full.json").exists()
@@ -161,7 +172,7 @@ def test_main_build_force_writes_despite_tripped_breaker_and_exits_0(tmp_path, m
     _fake_prepare.result = result
     monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
 
-    exit_code = cli.main(["build", "--out", str(tmp_path), "--force"])
+    exit_code = cli.main(["build", "--out", str(tmp_path), "--force", "--skip-basemaps"])
 
     assert exit_code == 0
     assert (tmp_path / "manifest" / "full.json").exists()
@@ -172,7 +183,7 @@ def test_main_build_prints_warnings(tmp_path, monkeypatch, capsys):
     _fake_prepare.result = result
     monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
 
-    cli.main(["build", "--out", str(tmp_path)])
+    cli.main(["build", "--out", str(tmp_path), "--skip-basemaps"])
 
     out = capsys.readouterr().out
     assert "tileset ID collision" in out
@@ -195,6 +206,7 @@ def test_main_build_passes_parsed_args_through_to_prepare_manifests(tmp_path, mo
             "--catalog",
             "trimet",
             "--full-probe",
+            "--skip-basemaps",
         ]
     )
 
@@ -220,7 +232,7 @@ def test_main_build_writes_style_files_returned_by_build_styles(tmp_path, monkey
     _fake_build_styles.files = {"styles/cat/col/default.json": b'{"version": 8}\n'}
     monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
 
-    exit_code = cli.main(["build", "--out", str(tmp_path)])
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
 
     assert exit_code == 0
     assert len(_fake_build_styles.calls) == 1
@@ -246,7 +258,7 @@ def test_main_build_threads_previous_full_without_rereading(tmp_path, monkeypatc
     _fake_build_styles.files = {}
     monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
 
-    exit_code = cli.main(["build", "--out", str(tmp_path)])
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
 
     assert exit_code == 0
     assert _fake_build_styles.calls[0]["previous_full"] is sentinel_previous
@@ -261,7 +273,7 @@ def test_main_build_prints_no_style_summary_when_there_are_no_styles(tmp_path, m
     _fake_build_styles.files = {}
     monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
 
-    cli.main(["build", "--out", str(tmp_path)])
+    cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
 
     out = capsys.readouterr().out
     assert "Style status counts" not in out
@@ -302,7 +314,7 @@ def test_main_build_calls_write_documents_and_write_pages(tmp_path, monkeypatch)
     _fake_write_pages.calls = []
     monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
 
-    exit_code = cli.main(["build", "--out", str(tmp_path)])
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
 
     assert exit_code == 0
     assert len(_fake_write_documents.calls) == 1
@@ -330,7 +342,7 @@ def test_main_build_skip_pages_skips_only_pages(tmp_path, monkeypatch):
     _fake_write_pages.calls = []
     monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
 
-    exit_code = cli.main(["build", "--out", str(tmp_path), "--skip-pages"])
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path), "--skip-pages"])
 
     assert exit_code == 0
     assert len(_fake_write_documents.calls) == 1
@@ -347,7 +359,7 @@ def test_main_build_breaker_tripped_never_calls_write_documents_or_pages(tmp_pat
     _fake_write_pages.calls = []
     monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
 
-    exit_code = cli.main(["build", "--out", str(tmp_path)])
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
 
     assert exit_code == 2
     assert _fake_write_documents.calls == []
@@ -363,7 +375,7 @@ def test_main_build_skip_styles_never_calls_build_styles(tmp_path, monkeypatch):
     _fake_build_styles.files = {}
     monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
 
-    exit_code = cli.main(["build", "--out", str(tmp_path), "--skip-styles"])
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path), "--skip-styles"])
 
     assert exit_code == 0
     assert _fake_build_styles.calls == []
@@ -379,7 +391,7 @@ def test_main_build_breaker_tripped_never_calls_build_styles(tmp_path, monkeypat
     _fake_build_styles.files = {}
     monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
 
-    exit_code = cli.main(["build", "--out", str(tmp_path)])
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
 
     assert exit_code == 2
     assert _fake_build_styles.calls == []
@@ -394,7 +406,7 @@ def test_main_build_passes_sources_dir_through_to_prepare_manifests(tmp_path, mo
 
     monkeypatch.setattr(manifest, "prepare_manifests", capturing_prepare)
 
-    cli.main(["build", "--out", str(tmp_path), "--sources", "my-sources"])
+    cli.main(["build", "--skip-basemaps", "--out", str(tmp_path), "--sources", "my-sources"])
 
     assert captured["sources_dir"] == Path("my-sources")
 
@@ -522,7 +534,7 @@ def test_main_build_prints_document_warnings(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
 
     try:
-        exit_code = cli.main(["build", "--out", str(tmp_path)])
+        exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
     finally:
         _fake_write_documents.warnings = []
 
@@ -563,7 +575,7 @@ def test_main_build_warns_when_a_manifest_is_over_the_advisory_limit(
         manifest, "manifest_json_bytes", lambda data: manifest.MANIFEST_ADVISORY_BYTES + 7
     )
 
-    exit_code = cli.main(["build", "--out", str(tmp_path)])
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
 
     out = capsys.readouterr().out
     assert exit_code == 0
@@ -595,7 +607,7 @@ def test_main_build_exits_non_zero_when_a_critical_document_is_too_large(
     _fake_write_pages.calls = []
     monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
 
-    exit_code = cli.main(["build", "--out", str(tmp_path)])
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
 
     out = capsys.readouterr().out
     assert exit_code != 0
@@ -620,7 +632,7 @@ def test_main_build_prints_page_warnings(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
 
     try:
-        exit_code = cli.main(["build", "--out", str(tmp_path)])
+        exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
     finally:
         _fake_write_pages.warnings = []
 

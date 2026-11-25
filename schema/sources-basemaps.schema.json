@@ -1,0 +1,95 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://tiles.portolan-sdi.org/schema/sources-basemaps.schema.json",
+  "title": "Admin allowlist for the service's own basemaps (sources/basemaps.yaml, task 8)",
+  "type": "object",
+  "required": ["schema", "sets"],
+  "properties": {
+    "schema": { "const": 1 },
+    "sets": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "A set name becomes a URL path segment (/basemaps/{set}.json) and a gateway.json key ({set}/{build}), so it is restricted to lower-case letters, digits and hyphens.",
+      "propertyNames": { "$ref": "#/$defs/setName" },
+      "additionalProperties": { "$ref": "#/$defs/set" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "set": {
+      "comment": "if/then on `kind` rather than oneOf, so an error is reported against the key that is actually wrong (sets/x/flavors) instead of against the whole set object.",
+      "type": "object",
+      "required": ["kind"],
+      "properties": { "kind": { "enum": ["single", "releases"] } },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "single" } }, "required": ["kind"] },
+          "then": { "$ref": "#/$defs/single" }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "releases" } }, "required": ["kind"] },
+          "then": { "$ref": "#/$defs/releases" }
+        }
+      ]
+    },
+    "setName": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+    },
+    "styleName": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._~-]{1,64}$"
+    },
+    "httpsUrl": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[^/@:]+(/|\\?|$)"
+    },
+    "single": {
+      "type": "object",
+      "required": ["kind", "href", "read_url", "license", "attribution", "flavors"],
+      "properties": {
+        "kind": { "const": "single" },
+        "href": { "$ref": "#/$defs/httpsUrl" },
+        "read_url": { "$ref": "#/$defs/httpsUrl" },
+        "license": { "type": ["string", "null"], "maxLength": 100 },
+        "attribution": { "type": "string", "maxLength": 500 },
+        "flavors": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "description": "Each flavor becomes a basemaps/styles/{set}-{flavor}.json document name.",
+          "items": { "$ref": "#/$defs/styleName" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "releases": {
+      "type": "object",
+      "required": ["kind", "listing_url", "url_template", "themes", "license", "attribution"],
+      "properties": {
+        "kind": { "const": "releases" },
+        "listing_url": { "$ref": "#/$defs/httpsUrl" },
+        "url_template": {
+          "allOf": [
+            { "$ref": "#/$defs/httpsUrl" },
+            { "pattern": "\\{release\\}" },
+            { "pattern": "\\{theme\\}" }
+          ]
+        },
+        "themes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "description": "Each theme becomes the set name {set}-{theme}, so it follows the set-name rule too.",
+          "items": { "$ref": "#/$defs/setName" }
+        },
+        "license": { "type": ["string", "null"], "maxLength": 100 },
+        "attribution": { "type": "string", "maxLength": 500 }
+      },
+      "additionalProperties": false
+    }
+  }
+}

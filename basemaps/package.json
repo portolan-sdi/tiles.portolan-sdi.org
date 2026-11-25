@@ -1,0 +1,14 @@
+{
+  "name": "@portolan/basemap-styles",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Builds the Protomaps and Overture basemap style documents served under /basemaps/styles/.",
+  "type": "module",
+  "scripts": {
+    "build": "node build-styles.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@protomaps/basemaps": "5.7.2"
+  }
+}

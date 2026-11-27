@@ -129,17 +129,63 @@ jobs:
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           exit $code
 
-      - name: Note circuit breaker trip
-        if: always() && steps.build.outputs.exit_code == '2'
+      - name: Note build failure
+        # contracts.md §6 / fix round 2, M4: every build exit code gets its
+        # own summary -- code 2 used to be the only one that did, and was
+        # also (wrongly) described as the sole meaning of exit 2, before
+        # "--out not empty" moved to its own code (6).
+        if: always() && steps.build.outputs.exit_code != '0'
         run: |
+          code="${{ steps.build.outputs.exit_code }}"
           {
-            echo "## Sync circuit breaker tripped"
-            echo
-            echo "\`build\` exited 2 and wrote nothing: compared with the"
-            echo "previous manifest, more than 5% of tilesets (minimum 20)"
-            echo "would change status or be removed, or more than 200 would"
-            echo "be removed. See docs/runbook/operations.md, \"Read the"
-            echo "circuit-breaker failure\"."
+            case "$code" in
+              2)
+                echo "## Sync circuit breaker tripped"
+                echo
+                echo "\`build\` exited 2 and wrote nothing: compared with the"
+                echo "previous manifest, more than 5% of tilesets (minimum 20)"
+                echo "would change status or be removed, or more than 200 would"
+                echo "be removed. See docs/runbook/operations.md, \"Read the"
+                echo "circuit-breaker failure\"."
+                ;;
+              3)
+                echo "## Previous manifest unusable"
+                echo
+                echo "\`build\` exited 3 and wrote nothing: the downloaded"
+                echo "\`previous/full.json\` could not be parsed, or its root is"
+                echo "not an object. See docs/runbook/operations.md."
+                ;;
+              4)
+                echo "## A required document is too large"
+                echo
+                echo "\`build\` exited 4: \`lookup.json\` or \`index.json\` is"
+                echo "over its hard size limit. Nothing was written this step."
+                echo "See docs/runbook/operations.md."
+                ;;
+              5)
+                echo "## Too many keys skipped"
+                echo
+                echo "\`build\` exited 5 and wrote no manifest: more than 50"
+                echo "site-bucket keys, or more than 1% of the keys this run"
+                echo "set out to write, could not be written. See the build"
+                echo "job's own log for which keys and why, and"
+                echo "docs/runbook/operations.md."
+                ;;
+              6)
+                echo "## Output directory not empty"
+                echo
+                echo "\`build\` exited 6: \`build/site\` was not empty and did"
+                echo "not look like a previous build of this job. This should"
+                echo "not happen on a fresh runner checkout; see"
+                echo "docs/runbook/operations.md."
+                ;;
+              *)
+                echo "## Build failed (exit $code)"
+                echo
+                echo "See the build job's own log. docs/runbook/operations.md"
+                echo "lists what each \`build\` exit code means."
+                ;;
+            esac
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fetch basemap assets

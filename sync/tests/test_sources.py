@@ -474,6 +474,172 @@ def test_load_extra_file_rejects_empty_tilesets_list(tmp_path: Path):
     assert result.schema_errors != ()
 
 
+# --- fix round 2, M5: admin sources/ URLs are length-bounded ----------------------
+#
+# ``unsafe_url_reasons`` never checked length at all, and the sources/
+# schemas had no ``maxLength`` on any URL field -- the reviewer measured a
+# 20,030-character tileset ``href`` admitted whole. Two independent layers
+# now bound every admin URL (``catalog_url``, ``tilesets[].href``,
+# ``styles[].href``): the JSON Schema's ``maxLength: 2048`` (character
+# count), and ``sanitize.bounded_url`` in the Python loader (which also
+# bounds the *written JSON bytes* -- a URL short in characters but built
+# from non-BMP characters can still blow the escaped-JSON-byte cap, which
+# no character-counting ``maxLength`` can see).
+
+_ASTRAL = "\U0001d54f"  # MATHEMATICAL DOUBLE-STRUCK CAPITAL X: 12 JSON bytes each
+
+
+def test_schema_rejects_an_over_long_catalog_url(tmp_path: Path):
+    long_url = "https://example.com/" + "a" * 2100 + "/catalog.json"
+    path = _write(
+        tmp_path,
+        "coolmaps.yaml",
+        f"""
+        kind: catalog
+        title: Cool Maps
+        catalog_url: {long_url}
+        added_by: alice
+        added: "2026-11-20"
+        reason: "{REASON}"
+        """,
+    )
+    result = load_extra_file(path)
+    assert result.source is None
+    assert result.schema_errors != ()
+
+
+def test_load_extra_file_rejects_a_catalog_url_whose_written_bytes_exceed_the_cap(
+    tmp_path: Path,
+):
+    """Short in characters (well under the schema's 2,048-character
+    ``maxLength``), but each non-BMP character costs 12 escaped JSON
+    bytes -- 400 of them is 4,800 bytes, over ``sanitize.MAX_URL_JSON_BYTES``."""
+    url = "https://example.com/" + _ASTRAL * 400 + "/catalog.json"
+    assert len(url) < 2048
+    path = _write(
+        tmp_path,
+        "coolmaps.yaml",
+        f"""
+        kind: catalog
+        title: Cool Maps
+        catalog_url: "{url}"
+        added_by: alice
+        added: "2026-11-20"
+        reason: "{REASON}"
+        """,
+    )
+    result = load_extra_file(path)
+    assert result.source is None
+    assert result.schema_errors == ()
+    assert any("catalog_url" in e for e in result.id_errors)
+
+
+def test_schema_rejects_an_over_long_tileset_href(tmp_path: Path):
+    long_href = "https://example.com/" + "a" * 2100 + ".pmtiles"
+    path = _write(
+        tmp_path,
+        "coolmaps.yaml",
+        f"""
+        kind: tilesets
+        title: Cool Maps
+        catalog_url: https://example.com/coolmaps/catalog.json
+        added_by: alice
+        added: "2026-11-20"
+        reason: "{REASON}"
+        tilesets:
+          - id: roads
+            kind: vector
+            href: {long_href}
+        """,
+    )
+    result = load_extra_file(path)
+    assert result.source is None
+    assert result.schema_errors != ()
+
+
+def test_load_extra_file_rejects_a_tileset_href_whose_written_bytes_exceed_the_cap(
+    tmp_path: Path,
+):
+    href = "https://example.com/" + _ASTRAL * 400 + ".pmtiles"
+    assert len(href) < 2048
+    path = _write(
+        tmp_path,
+        "coolmaps.yaml",
+        f"""
+        kind: tilesets
+        title: Cool Maps
+        catalog_url: https://example.com/coolmaps/catalog.json
+        added_by: alice
+        added: "2026-11-20"
+        reason: "{REASON}"
+        tilesets:
+          - id: roads
+            kind: vector
+            href: "{href}"
+        """,
+    )
+    result = load_extra_file(path)
+    assert result.source is None
+    assert result.schema_errors == ()
+    assert any("tilesets[0].href" in e for e in result.id_errors)
+
+
+def test_schema_rejects_an_over_long_style_href(tmp_path: Path):
+    long_href = "https://example.com/" + "a" * 2100 + "-style.json"
+    path = _write(
+        tmp_path,
+        "coolmaps.yaml",
+        f"""
+        kind: tilesets
+        title: Cool Maps
+        catalog_url: https://example.com/coolmaps/catalog.json
+        added_by: alice
+        added: "2026-11-20"
+        reason: "{REASON}"
+        tilesets:
+          - id: roads
+            kind: vector
+            href: https://example.com/coolmaps/roads.pmtiles
+            styles:
+              - id: default
+                href: {long_href}
+        """,
+    )
+    result = load_extra_file(path)
+    assert result.source is None
+    assert result.schema_errors != ()
+
+
+def test_load_extra_file_rejects_a_style_href_whose_written_bytes_exceed_the_cap(
+    tmp_path: Path,
+):
+    href = "https://example.com/" + _ASTRAL * 400 + "-style.json"
+    assert len(href) < 2048
+    path = _write(
+        tmp_path,
+        "coolmaps.yaml",
+        f"""
+        kind: tilesets
+        title: Cool Maps
+        catalog_url: https://example.com/coolmaps/catalog.json
+        added_by: alice
+        added: "2026-11-20"
+        reason: "{REASON}"
+        tilesets:
+          - id: roads
+            kind: vector
+            href: https://example.com/coolmaps/roads.pmtiles
+            styles:
+              - id: default
+                href: "{href}"
+        """,
+    )
+    result = load_extra_file(path)
+    assert result.source is None
+    assert result.schema_errors == ()
+    assert any("tilesets[0].styles[0].href" in e for e in result.id_errors)
+
+
 # --- fix round 1, finding 4: tileset/style id path-traversal hardening -----------
 
 

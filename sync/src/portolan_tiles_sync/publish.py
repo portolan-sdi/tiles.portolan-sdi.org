@@ -140,6 +140,59 @@ def headers_for_key(key: str) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 
+#: Every document a published tree must contain (contracts.md §6, task-13
+#: brief B3). Without ``lookup.json``/``index.json`` a client cannot find
+#: anything; without the two manifests the gateway and the next run have no
+#: authority to read.
+REQUIRED_TREE_KEYS = (
+    FULL_MANIFEST_KEY,
+    GATEWAY_MANIFEST_KEY,
+    "index.json",
+    "lookup.json",
+)
+
+
+def incomplete_tree_reasons(site_dir: Path) -> list[str]:
+    """Why ``site_dir`` must not be published, or ``[]`` when it may be
+    (contracts.md §6; task-13 brief B3).
+
+    A tree is refused when it lacks any of ``REQUIRED_TREE_KEYS``, or when
+    its ``manifest/full.json`` says the run was ``partial`` -- a limited
+    (``--catalog``) or incomplete (``--skip-*``) build describes only part
+    of the service, and publishing it would replace a complete site with
+    it. ``--allow-partial`` is the operator's explicit override, and it
+    never combines with ``--delete``: a partial tree must not delete what
+    it does not contain.
+    """
+    reasons: list[str] = []
+    for key in REQUIRED_TREE_KEYS:
+        if not (site_dir / key).is_file():
+            reasons.append(f"{key} is missing from the built tree")
+
+    full_path = site_dir / FULL_MANIFEST_KEY
+    if not full_path.is_file():
+        return reasons
+    try:
+        document = json.loads(full_path.read_bytes())
+    except (OSError, ValueError) as exc:
+        reasons.append(f"{FULL_MANIFEST_KEY} could not be read as JSON ({exc})")
+        return reasons
+    if not isinstance(document, dict):
+        reasons.append(f"{FULL_MANIFEST_KEY} is not a JSON object")
+    elif document.get("partial") is not False:
+        # contracts.md §6 (amended): the manifest must STATE ``partial`` as
+        # the boolean ``false``. ``document.get("partial")`` alone was
+        # fail-open -- absent, ``null``, ``0``, ``[]`` and ``""`` were all
+        # accepted as "not partial", so a manifest written by an older
+        # build, or truncated, or from another tool, published silently
+        # (fix round 1, I7).
+        reasons.append(
+            f"{FULL_MANIFEST_KEY} does not state \"partial\": false "
+            f"(it says {document.get('partial')!r}); a complete build always does"
+        )
+    return reasons
+
+
 def sha256_of_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -188,16 +241,45 @@ def plan_uploads(local_hashes: Mapping[str, str], published: Mapping[str, str] |
 # ---------------------------------------------------------------------------
 
 
-def plan_deletions(local_keys: Iterable[str], previous_keys: Iterable[str]) -> list[str]:
+def plan_deletions(
+    local_keys: Iterable[str],
+    previous_keys: Iterable[str],
+    *,
+    skipped_keys: Iterable[str] = (),
+) -> list[str]:
     """Keys present previously but absent from the local tree now, excluding
-    ``basemaps/fonts/``, ``basemaps/sprites/`` (task-9 brief) and the runtime
-    manifests that are never part of the tree (decisions doc)."""
-    candidates = set(previous_keys) - set(local_keys)
+    ``basemaps/fonts/``, ``basemaps/sprites/`` (task-9 brief), the runtime
+    manifests that are never part of the tree (decisions doc), and every
+    key ``skipped_keys`` names (contracts.md §6, fix round 2 M2): one this
+    build INTENDED to write and could not. Without that exclusion, a
+    transient per-item write failure -- the key is simply absent from the
+    local tree, exactly like a real removal -- would delete the previously
+    published copy from the bucket."""
+    candidates = set(previous_keys) - set(local_keys) - set(skipped_keys)
     return sorted(
         key
         for key in candidates
         if key not in NEVER_DELETE_KEYS and not key.startswith(NEVER_DELETE_PREFIXES)
     )
+
+
+def skipped_keys_of(site_dir: Path) -> list[str]:
+    """The site-bucket keys ``manifest/full.json`` says this build could
+    not write (contracts.md §6 ``"skipped"``). ``--delete`` must never
+    remove one of these (see ``plan_deletions``). Empty on any read/parse
+    problem -- ``incomplete_tree_reasons`` is what refuses an unusable
+    tree; this is purely protective and never raises."""
+    full_path = site_dir / FULL_MANIFEST_KEY
+    try:
+        document = json.loads(full_path.read_bytes())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(document, dict):
+        return []
+    skipped = document.get("skipped")
+    if not isinstance(skipped, list):
+        return []
+    return [key for key in skipped if isinstance(key, str)]
 
 
 def check_delete_guard(deletions: Sequence[str], index_size: int, *, force: bool) -> bool:
@@ -455,6 +537,10 @@ class PublishResult:
     invalidation_created: bool = False
     invalidation_skipped_cap: bool = False
     errors: list[str] = field(default_factory=list)
+    #: Reasons the tree would have been refused, published anyway under
+    #: ``--allow-partial`` (contracts.md §6: "the reasons are then printed
+    #: as warnings"). Never a reason to fail.
+    warnings: list[str] = field(default_factory=list)
 
 
 def run_publish(
@@ -467,6 +553,7 @@ def run_publish(
     dry_run: bool = False,
     delete: bool = False,
     force: bool = False,
+    allow_partial: bool = False,
     now: datetime,
 ) -> tuple[PublishResult, int]:
     """Upload the built tree, optionally delete what's gone, and invalidate
@@ -476,6 +563,31 @@ def run_publish(
     ``dry_run`` performs every read (the index ``GetObject``, and the
     ``ListObjectsV2`` when ``delete`` needs it) but no write of any kind.
     """
+    # task-13 brief B3: checked first, before any S3 read or write of any
+    # kind, and in ``--dry-run`` too -- a refusal must be the same decision
+    # whether or not it would have uploaded.
+    reasons = incomplete_tree_reasons(site_dir)
+    if reasons and not allow_partial:
+        return (
+            PublishResult(
+                dry_run=dry_run,
+                fallback_index=False,
+                errors=[
+                    "refusing to publish an incomplete tree: "
+                    + "; ".join(reasons)
+                    + ". Rebuild without --catalog/--skip-* flags, or pass "
+                    "--allow-partial to publish it anyway (it cannot be "
+                    "combined with --delete)."
+                ],
+            ),
+            1,
+        )
+    tree_warnings = (
+        [f"published anyway under --allow-partial: {reason}" for reason in reasons]
+        if reasons
+        else []
+    )
+
     try:
         local_hashes = compute_local_hashes(site_dir)
     except ValueError as exc:
@@ -513,7 +625,9 @@ def run_publish(
     guard_refused = False
     if delete:
         index_size = len(previous_keys)
-        deletions = plan_deletions(local_hashes, previous_keys)
+        deletions = plan_deletions(
+            local_hashes, previous_keys, skipped_keys=skipped_keys_of(site_dir)
+        )
         guard_refused = not check_delete_guard(deletions, index_size, force=force)
     deletions_to_apply = deletions if (delete and not guard_refused) else []
 
@@ -562,6 +676,7 @@ def run_publish(
                 deleted=deletions,
                 delete_guard_refused=guard_refused,
                 invalidation_paths=invalidation_paths,
+                warnings=tree_warnings,
             ),
             0,
         )
@@ -651,6 +766,7 @@ def run_publish(
             invalidation_paths=invalidation_paths,
             invalidation_created=invalidation_created,
             invalidation_skipped_cap=invalidation_skipped_cap,
+            warnings=tree_warnings,
         ),
         0,
     )

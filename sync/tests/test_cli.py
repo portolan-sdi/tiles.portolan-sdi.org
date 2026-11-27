@@ -328,6 +328,78 @@ def test_main_build_calls_write_documents_and_write_pages(tmp_path, monkeypatch)
     assert "gateway" not in _fake_write_pages.calls[0]
 
 
+# --- M2 (fix round 2): too many skipped keys -> exit 5, no manifest ---------
+
+
+def test_main_build_too_many_skipped_keys_exits_5_and_writes_no_manifest(
+    tmp_path, monkeypatch, capsys
+):
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    def fake_write_documents(**kwargs):
+        return documents_mod.DocumentsWritten(
+            keys=["index.json", "lookup.json"],
+            warnings=[
+                "tileset TileJSON 'cat/x' skipped: unexpected KeyError while processing it"
+            ]
+            * 60,
+            skipped=[f"vector/cat/{i}/tilejson.json" for i in range(60)],
+        )
+
+    monkeypatch.setattr(documents_mod, "write_documents", fake_write_documents)
+    _fake_write_pages.calls = []
+    _fake_write_pages.warnings = []
+    monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
+
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
+
+    assert exit_code == 5
+    assert not (tmp_path / "manifest" / "full.json").exists()
+    assert not (tmp_path / "manifest" / "gateway.json").exists()
+    out = capsys.readouterr().out
+    assert "Too many keys skipped" in out
+    assert "manifests were not written" in out
+
+
+def test_main_build_a_few_skipped_keys_still_succeeds_and_records_them(
+    tmp_path, monkeypatch, capsys
+):
+    """Under both thresholds: the run succeeds and the written manifest
+    carries ``skipped``/``skipped_count`` (contracts.md §6)."""
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    def fake_write_documents(**kwargs):
+        return documents_mod.DocumentsWritten(
+            keys=[f"index-{i}.json" for i in range(500)],
+            warnings=["x"],
+            skipped=["vector/cat/one/tilejson.json"],
+        )
+
+    monkeypatch.setattr(documents_mod, "write_documents", fake_write_documents)
+    _fake_write_pages.calls = []
+    _fake_write_pages.warnings = []
+    monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
+
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
+
+    assert exit_code == 0
+    written = json.loads((tmp_path / "manifest" / "full.json").read_text())
+    assert written["skipped"] == ["vector/cat/one/tilejson.json"]
+    assert written["skipped_count"] == 1
+
+
 def test_main_build_skip_pages_skips_only_pages(tmp_path, monkeypatch):
     result = make_result()
     _fake_prepare.result = result
@@ -540,7 +612,11 @@ def test_main_build_prints_document_warnings(tmp_path, monkeypatch, capsys):
 
     out = capsys.readouterr().out
     assert exit_code == 0
-    assert "Document warnings (1):" in out
+    # Fix round 2, M2: document/write/page warnings are merged into
+    # full.json["warnings"] before the manifest is written, and
+    # ``_summarize`` prints that same merged list as one "Warnings (N):"
+    # block instead of a separate "Document warnings" section.
+    assert "Warnings (1):" in out
     assert "vector/a/b/tilejson.json not written: 9000000 bytes" in out
 
 
@@ -638,5 +714,7 @@ def test_main_build_prints_page_warnings(tmp_path, monkeypatch, capsys):
 
     out = capsys.readouterr().out
     assert exit_code == 0
-    assert "Page warnings (1):" in out
+    # Fix round 2, M2: see the equivalent comment in
+    # test_main_build_prints_document_warnings above.
+    assert "Warnings (1):" in out
     assert "catalogs/x/index.html rendered to 9999999 bytes" in out

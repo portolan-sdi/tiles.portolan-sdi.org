@@ -237,3 +237,40 @@ def test_truncation_notice_matches_pages_py(index):
 
     script = f"console.log(JSON.stringify(m.truncationNotice({json.dumps(index)})))"
     assert _run_node(script) == pages.truncation_notice(index)
+
+
+# --- stylesNotice / styleCount: server/client agreement (task-13 brief C2/C3)
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        {"style_count": 9800, "styles": [1, 2, 3]},
+        {"style_count": 500, "styles": []},
+        {"style_count": 2, "styles": [1, 2]},
+        {"style_count": 1, "styles": [1, 2]},
+        {"styles": [1]},
+        {},
+    ],
+)
+def test_styles_notice_matches_pages_py(index):
+    from portolan_tiles_sync import pages
+
+    script = f"console.log(JSON.stringify(m.stylesNotice({json.dumps(index)})))"
+    assert _run_node(script) == pages.styles_notice(index)
+
+
+@pytest.mark.parametrize(
+    ("tileset", "shown", "expected"),
+    [
+        ({"style_count": 500}, 50, 500),
+        ({"style_count": 3}, 3, 3),
+        ({"style_count": 1}, 4, 4),  # a count below what is shown is ignored
+        ({}, 7, 7),
+        ({"style_count": "x"}, 2, 2),
+        ({"style_count": 2.5}, 2, 2),
+    ],
+)
+def test_style_count_uses_the_true_total(tileset, shown, expected):
+    script = f"console.log(JSON.stringify(m.styleCount({json.dumps(tileset)}, {shown})))"
+    assert _run_node(script) == expected

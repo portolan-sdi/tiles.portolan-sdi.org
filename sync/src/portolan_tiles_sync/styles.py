@@ -44,6 +44,7 @@ from . import ids, manifest, sanitize
 from .models import Collection, StyleCandidate
 from .pmtiles import TILE_EXTENSIONS as _TILE_EXTENSIONS
 from .probe import Limiter
+from .urlsafety import ensure_safe_to_fetch
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,12 @@ PUBLIC_BASE = "https://tiles.portolan-sdi.org"
 #: same streaming-cap approach as probe.py's archive reads).
 STYLE_FETCH_TIMEOUT = 10.0
 STYLE_MAX_BYTES = 2 * 1024 * 1024
+
+#: contracts.md §8 "Bounds": at most this many styles are processed per
+#: collection, and the rest are skipped with one warning per collection
+#: naming the count. Applied BEFORE any fetch (task-13 brief C1): a
+#: collection advertising 600 style assets must cost 20 requests, not 600.
+MAX_STYLES_PER_COLLECTION = 20
 
 #: Statuses a style's target tileset must have in this run's manifest
 #: (task brief: "the style-level allowlist").
@@ -103,6 +110,14 @@ _NON_STRING_KEY_SENTINEL = "<non-string object key>"
 #: contracts.md §8 (fix round 2, item 2): the serialized result may not
 #: exceed this size.
 STYLE_MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+
+#: Every surrogate code point. In a *decoded* Python string one of these can
+#: only be unpaired: a legitimately encoded astral character (an emoji) is
+#: one code point outside this range, never two surrogates. Matching the
+#: serialized ``\udXXX`` escape instead -- which is what fix round 0 did --
+#: flags each half of a legitimate pair, so every style containing an emoji
+#: was rejected while a lone LOW surrogate sailed through (fix round 1, C2).
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
 class TooDeepError(Exception):
@@ -313,6 +328,32 @@ def find_disallowed_urls(document: Any, *, public_base: str = PUBLIC_BASE) -> li
 # ---------------------------------------------------------------------------
 
 
+def has_lone_surrogate(document: Any, *, depth: int = 0) -> bool:
+    """Whether any string anywhere in ``document`` -- object keys as well as
+    values, at any nesting -- holds a lone surrogate (contracts.md §8: "A
+    style document containing a lone surrogate in any string is rejected").
+
+    Walks the DECODED Python values, so an astral character is one code
+    point and a legitimate surrogate pair cannot be mistaken for two lone
+    surrogates. Depth-limited like every other walk here (contracts.md §8);
+    a document nested deeper than ``MAX_WALK_DEPTH`` is reported as unsafe
+    rather than raising, since it cannot be checked.
+    """
+    if depth > MAX_WALK_DEPTH:
+        return True
+    if isinstance(document, str):
+        return bool(_LONE_SURROGATE_RE.search(document))
+    if isinstance(document, dict):
+        return any(
+            (isinstance(key, str) and bool(_LONE_SURROGATE_RE.search(key)))
+            or has_lone_surrogate(value, depth=depth + 1)
+            for key, value in document.items()
+        )
+    if isinstance(document, list):
+        return any(has_lone_surrogate(item, depth=depth + 1) for item in document)
+    return False
+
+
 def _reject_non_finite(token: str) -> None:
     """``parse_constant`` callback: fix round 1, item 6 -- NaN/Infinity are
     not valid JSON and must never reach a published document."""
@@ -405,7 +446,11 @@ def _copy_top_level(style: Mapping[str, Any], notes: list[str]) -> dict[str, Any
 
     name = style.get("name")
     if isinstance(name, str):
-        document["name"] = name[:_MAX_NAME_LENGTH]
+        # contracts.md §8 "Bounds" / task-13 brief A1: control characters
+        # and lone surrogates are stripped from publisher text wherever it
+        # enters a published document -- a lone surrogate here has no UTF-8
+        # encoding and used to reach ``_serialize_style``'s encode.
+        document["name"] = sanitize.strip_control_chars(name)[:_MAX_NAME_LENGTH]
 
     center = style.get("center")
     if (
@@ -602,12 +647,21 @@ def _serialize_style(document: Mapping[str, Any]) -> tuple[bytes | None, str | N
     is treated as a rejection of this one style rather than left to crash
     the whole run. Also enforces the 2 MB serialized-size cap.
     """
+    # contracts.md §8: a lone surrogate anywhere in the rebuilt document (a
+    # paint value, a layout expression, an object key) has no UTF-8 encoding
+    # at all, and ``paint``/``layout``/``filter`` are copied wholesale from
+    # the publisher (§8 names them in the layer allowlist), so there is no
+    # single field to clean: the whole style is rejected, which is what §8
+    # asks for. Checked on the DECODED values, before serializing, so an
+    # astral character -- whose JSON form is a surrogate PAIR -- is kept
+    # and written intact (fix round 1, C2).
+    if has_lone_surrogate(document):
+        return None, "lone surrogate in style text"
     try:
-        body = (json.dumps(document, sort_keys=True, indent=2, allow_nan=False) + "\n").encode(
-            "utf-8"
-        )
+        text = json.dumps(document, sort_keys=True, indent=2, allow_nan=False) + "\n"
     except ValueError:
         return None, "non-finite number"
+    body = text.encode("utf-8")
     if len(body) > STYLE_MAX_OUTPUT_BYTES:
         return None, "serialized style exceeds 2MB"
     return body, None
@@ -668,12 +722,14 @@ class FetchResult:
 
 
 async def fetch_capped(client: httpx.AsyncClient, url: str, *, limiter: Limiter) -> FetchResult:
-    """One GET, 10s timeout, 2MB cap, no redirects (task brief).
+    """One GET, 10s timeout, 2MB cap, no redirects (task brief), behind
+    ``urlsafety.ensure_safe_to_fetch`` (task-13 brief E1).
 
     Any non-200 status is a failure (unlike ``probe.py``, which requires 206:
-    a style is fetched whole, not by range). The caller's ``client`` must be
-    constructed with ``follow_redirects=False``; redirects are then reported
-    by httpx as an ordinary 3xx status, which this treats as a failure too.
+    a style is fetched whole, not by range). ``follow_redirects=False`` is
+    pinned on the request itself (task-13 brief E1), so a redirect is
+    reported by httpx as an ordinary 3xx status -- which this treats as a
+    failure too -- whatever client the caller passes.
 
     Catches *any* exception, not just ``httpx.HTTPError`` (fix round 2, item
     3(b)): a publisher-controlled URL can fail in ways that never touch the
@@ -684,8 +740,21 @@ async def fetch_capped(client: httpx.AsyncClient, url: str, *, limiter: Limiter)
     not ``Exception``), which must still propagate.
     """
     try:
+        # task-13 brief E1: the same guard ``probe.py`` and ``basemaps.py``
+        # already put in front of their own requests. Every URL reaching
+        # here is publisher-supplied (a style asset's href) or built from
+        # ``PUBLIC_BASE`` (the previously published copy), and the sync job
+        # runs in CI with cloud credentials in its environment.
+        unsafe = await ensure_safe_to_fetch(url)
+        if unsafe:
+            return FetchResult(None, f"unsafe URL: {'; '.join(unsafe)}")
         async with limiter.acquire(url):
-            async with client.stream("GET", url, timeout=STYLE_FETCH_TIMEOUT) as response:
+            # follow_redirects is pinned on the request, not left to the
+            # client's own setting: a 3xx is then an ordinary failure
+            # status below, whatever client a caller passes.
+            async with client.stream(
+                "GET", url, timeout=STYLE_FETCH_TIMEOUT, follow_redirects=False
+            ) as response:
                 if response.status_code != 200:
                     return FetchResult(None, f"unexpected status {response.status_code}")
                 chunks = bytearray()
@@ -795,6 +864,7 @@ async def resolve_one_style(
     previous_styles: Mapping[str, Mapping[str, Any]],
     client: httpx.AsyncClient,
     limiter: Limiter,
+    collection_path: str | None = None,
 ) -> StyleOutcome:
     """Resolve one style candidate end to end (see ``_resolve_one_style``
     for the actual logic): fetch, rebuild, and (on a fetch failure) fall
@@ -807,8 +877,14 @@ async def resolve_one_style(
     exception for operators. ``asyncio.CancelledError`` and
     ``KeyboardInterrupt`` are not ``Exception`` subclasses and still
     propagate normally.
+
+    ``collection_path`` is the slot ``assign_collection_paths`` gave this
+    candidate's collection (task-13 brief D2); omitted, it falls back to
+    ``ids.collection_path``, which is correct whenever the collection has
+    no path collision to resolve.
     """
-    collection_path = ids.collection_path(candidate.collection_id)
+    if collection_path is None:
+        collection_path = ids.collection_path(candidate.collection_id)
     style_key = f"{candidate.catalog}/{collection_path}/{style_id}"
     try:
         return await _resolve_one_style(
@@ -960,6 +1036,145 @@ async def _resolve_one_style(
 # ---------------------------------------------------------------------------
 
 
+def previous_collection_paths(
+    previous_full: Mapping[str, Any] | None,
+) -> dict[tuple[str, str], str]:
+    """``(catalog, original collection id) -> collection-path slot`` for
+    every style the previous run recorded (contracts.md §1 "Suffixes and
+    reserved IDs": "A style's collection path ... is sticky through the
+    style record's ``collection_id``").
+
+    Read straight off each style record's own ``collection_id`` (§6). The
+    first version went through ``tileset_ids`` to a tileset record instead,
+    which forgot the slot for every REJECTED style -- those have no tileset
+    id -- so a collection that published no usable style that run lost its
+    slot and could move to a different ``/styles/`` URL next run.
+    """
+    result: dict[tuple[str, str], str] = {}
+    previous = previous_full or {}
+    styles_section = previous.get("styles")
+    if not isinstance(styles_section, Mapping):
+        return {}
+    for style_key, record in styles_section.items():
+        if not isinstance(style_key, str) or not isinstance(record, Mapping):
+            continue
+        parts = style_key.split("/")
+        if len(parts) < 3:
+            continue
+        collection_id = record.get("collection_id")
+        if not isinstance(collection_id, str) or not collection_id:
+            continue
+        result[(parts[0], collection_id)] = "/".join(parts[1:-1])
+    return {key: value for key, value in result.items() if value}
+
+
+def assign_collection_paths(
+    collections: Sequence[Collection],
+    previous_paths: Mapping[tuple[str, str], str] | None = None,
+) -> tuple[dict[tuple[str, str], str], list[str]]:
+    """The collection-path slot each collection's styles are published
+    under, resolving collisions the way contracts.md §1 resolves tileset
+    IDs (task-13 brief D2).
+
+    Two collections of one catalog can sanitize to the same collection
+    path (``a b`` and ``a-b``; ``a/..`` and ``a/__``), which silently gave
+    them one shared style key -- so one collection's style document
+    overwrote the other's at the same ``/styles/...`` URL. Here the first
+    contender keeps the plain path and later ones get ``-2``, ``-3``, …
+    appended to the last segment, ordered deterministically by the
+    ORIGINAL collection id, with a warning naming both. ``previous_paths``
+    (from ``previous_collection_paths``) makes the assignment sticky: a
+    collection keeps the slot its styles were published under last run,
+    and that slot is reserved even if the collection that used to hold the
+    plain path is absent this run.
+
+    Returns ``({(catalog, collection id): path}, warnings)``.
+    """
+    previous_paths = previous_paths or {}
+    assigned: dict[tuple[str, str], str] = {}
+    used: dict[str, set[str]] = defaultdict(set)
+    warnings: list[str] = []
+
+    # Every slot the previous run handed out stays reserved for its own
+    # collection, exactly as a previous tileset ID does (contracts.md §1).
+    for (catalog, _collection_id), path in previous_paths.items():
+        used[catalog].add(path)
+
+    #: (desired path, "has an archive" rank, the collection's first archive
+    #: URL, catalog, collection id) -- the same ordering
+    #: ``ids.assign_tileset_ids`` resolves tileset collisions by
+    #: (contracts.md §1 "Suffixes and reserved IDs"), plus one extra key:
+    #: "a collection with no archive sorts after every collection that has
+    #: one" (contracts.md §1, task-13 fix round 2 N2). Without that rank, an
+    #: archive-less collection's empty ``first_archive`` ("") sorted BEFORE
+    #: any real URL and claimed the plain slot from the collection that
+    #: actually publishes tiles there. With a different order from the
+    #: tileset-ID one, the tileset ID and the style path of ONE collection
+    #: could take opposite sides of the same collision, so its tiles and its
+    #: styles landed under different paths.
+    fresh: list[tuple[str, int, str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for collection in collections:
+        key = (collection.catalog, collection.id)
+        # The registry really does carry the same collection id twice in one
+        # catalog (found by task-13's full-registry run: two
+        # ``planet-disasterdata/post-event-planetscope-2026-10-11`` rows).
+        # That is one collection path by definition, not a collision: both
+        # rows must share the slot, with no warning and no ``-2``.
+        if key in assigned or key in seen:
+            continue
+        seen.add(key)
+        desired = ids.collection_path(collection.id)
+        sticky = previous_paths.get(key)
+        if sticky is not None:
+            assigned[key] = sticky
+            if sticky != desired:
+                warnings.append(
+                    f"style collection path collision: collection "
+                    f"{collection.catalog!r}/{sanitize.display_text(collection.id, 100)!r} "
+                    f"keeps its previous path {sticky!r} rather than {desired!r}"
+                )
+            continue
+        archives = sorted(tileset.href for tileset in collection.tilesets)
+        has_archive_rank = 0 if archives else 1
+        first_archive = archives[0] if archives else ""
+        fresh.append(
+            (desired, has_archive_rank, first_archive, collection.catalog, collection.id)
+        )
+
+    fresh.sort()
+    for desired, _has_archive_rank, _first_archive, catalog, collection_id in fresh:
+        path = desired
+        n = 1
+        while path in used[catalog]:
+            n += 1
+            path = _bump_last_segment(desired, n)
+        used[catalog].add(path)
+        assigned[(catalog, collection_id)] = path
+        if path != desired:
+            warnings.append(
+                f"style collection path collision: collection {catalog!r}/"
+                f"{sanitize.display_text(collection_id, 100)!r} wanted {desired!r}, "
+                f"assigned {path!r}"
+            )
+    return assigned, warnings
+
+
+def _bump_last_segment(path: str, n: int) -> str:
+    """``a/b`` -> ``a/b-2`` (contracts.md §1's own collision suffix rule,
+    applied to a collection path).
+
+    The suffixed segment goes through ``ids.sanitize_segment`` again, so it
+    never exceeds 200 characters (contracts.md §1 "Suffixes and reserved
+    IDs"); the caller re-checks the result against the used set, so the
+    re-cut cannot produce a silent duplicate.
+    """
+    if "/" in path:
+        prefix, last = path.rsplit("/", 1)
+        return f"{prefix}/{ids.sanitize_segment(f'{last}-{n}')}"
+    return ids.sanitize_segment(f"{path}-{n}")
+
+
 def assign_style_ids(
     candidates: Sequence[StyleCandidate],
 ) -> tuple[dict[str, str], dict[str, str]]:
@@ -995,9 +1210,13 @@ def assign_style_ids(
 # ---------------------------------------------------------------------------
 
 
-def _style_output_path(candidate: StyleCandidate, style_id: str) -> str:
-    """``styles/{catalog}/{collection path}/{style ID}.json`` (contracts.md §2)."""
-    collection_path = ids.collection_path(candidate.collection_id)
+def _style_output_path(candidate: StyleCandidate, style_id: str, collection_path: str) -> str:
+    """``styles/{catalog}/{collection path}/{style ID}.json`` (contracts.md §2).
+
+    ``collection_path`` is the slot ``assign_collection_paths`` gave this
+    collection, not ``ids.collection_path`` applied again: two collections
+    of one catalog can sanitize to the same path, and the resolved slot is
+    what makes their published URLs distinct (task-13 brief D2)."""
     return f"styles/{candidate.catalog}/{collection_path}/{style_id}.json"
 
 
@@ -1008,6 +1227,7 @@ async def build_styles(
     previous_full: Mapping[str, Any] | None,
     client: httpx.AsyncClient,
     limiter: Limiter | None = None,
+    carry_styles: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, bytes]:
     """Resolve every style candidate of ``collections`` concurrently and fill
     ``full`` in place.
@@ -1047,18 +1267,52 @@ async def build_styles(
             catalog_archives[record["catalog"]][record["href"]] = tileset_id
 
     tasks: list[Any] = []
-    #: (candidate, collision note or None, style_id, style_key) per task, in
-    #: the same fixed order as `tasks` -- needed both to recover a sensible
-    #: StyleOutcome for a task that raised, and to assemble styles_out.
-    task_order: list[tuple[StyleCandidate, str | None, str, str]] = []
+    #: (candidate, collision note or None, style_id, style_key,
+    #: collection path) per task, in the same fixed order as `tasks` --
+    #: needed both to recover a sensible StyleOutcome for a task that
+    #: raised, and to assemble styles_out and the output paths.
+    task_order: list[tuple[StyleCandidate, str | None, str, str, str]] = []
+
+    run_warnings = full.get("warnings")
+    if not isinstance(run_warnings, list):
+        run_warnings = []
+
+    # task-13 brief D2: two collections of one catalog can sanitize to the
+    # same collection path, which silently gave their styles one shared key
+    # and one shared published URL. Resolved once, up front, for the whole
+    # run, so every candidate below knows its collection's slot.
+    collection_paths, path_warnings = assign_collection_paths(
+        collections, previous_collection_paths(previous_full)
+    )
+    run_warnings.extend(path_warnings)
 
     for collection in collections:
         collection_archives = [tileset.href for tileset in collection.tilesets]
         fallback_archive = collection_archives[0] if len(collection_archives) == 1 else None
-        id_map, collision_notes = assign_style_ids(collection.styles)
-        for candidate in collection.styles:
+        # contracts.md §8 (amended): at most 20 styles per collection --
+        # "the default style first, then by asset key" -- chosen
+        # deterministically and applied before any candidate is fetched.
+        # The default style is the one a client asks for first, so a
+        # collection whose default happens to sort last by asset key must
+        # not lose it to the cut.
+        ordered = sorted(
+            collection.styles,
+            key=lambda candidate: (not candidate.is_default, candidate.asset_key),
+        )
+        processed = ordered[:MAX_STYLES_PER_COLLECTION]
+        if len(ordered) > len(processed):
+            run_warnings.append(
+                f"collection {collection.catalog!r}/"
+                f"{sanitize.display_text(collection.id, 100)!r}: "
+                f"{len(ordered) - len(processed)} of {len(ordered)} styles skipped; "
+                f"at most {MAX_STYLES_PER_COLLECTION} styles are processed per collection"
+            )
+        id_map, collision_notes = assign_style_ids(processed)
+        collection_path = collection_paths.get(
+            (collection.catalog, collection.id)
+        ) or ids.collection_path(collection.id)
+        for candidate in processed:
             style_id = id_map[candidate.asset_key]
-            collection_path = ids.collection_path(candidate.collection_id)
             style_key = f"{candidate.catalog}/{collection_path}/{style_id}"
             tasks.append(
                 resolve_one_style(
@@ -1070,14 +1324,17 @@ async def build_styles(
                     previous_styles=previous_styles,
                     client=client,
                     limiter=limiter,
+                    collection_path=collection_path,
                 )
             )
             collision_note = collision_notes.get(candidate.asset_key)
-            task_order.append((candidate, collision_note, style_id, style_key))
+            task_order.append(
+                (candidate, collision_note, style_id, style_key, collection_path)
+            )
 
     raw_outcomes = await asyncio.gather(*tasks, return_exceptions=True)
     outcomes: list[StyleOutcome] = []
-    for (_candidate, _collision_note, style_id, style_key), raw in zip(
+    for (_candidate, _collision_note, style_id, style_key, _path), raw in zip(
         task_order, raw_outcomes, strict=True
     ):
         if isinstance(raw, BaseException):
@@ -1089,12 +1346,18 @@ async def build_styles(
         else:
             outcomes.append(raw)
 
-    styles_out: dict[str, dict[str, Any]] = {}
+    # contracts.md §6: a limited run carries forward the style records it
+    # did not process (``--catalog`` leaves other catalogs' alone,
+    # ``--skip-styles`` leaves every one). The caller decides which; a
+    # record processed below overrides a carried one of the same key.
+    styles_out: dict[str, dict[str, Any]] = {
+        key: dict(record) for key, record in (carry_styles or {}).items()
+    }
     tileset_styles: dict[str, list[str]] = defaultdict(list)
     files: dict[str, bytes] = {}
     crawled_pairs = {(collection.catalog, collection.id) for collection in collections}
 
-    for (candidate, collision_note, _style_id, _style_key), outcome in zip(
+    for (candidate, collision_note, _style_id, _style_key, collection_path), outcome in zip(
         task_order, outcomes, strict=True
     ):
         notes = _dedupe_notes([*outcome.notes, collision_note] if collision_note else outcome.notes)
@@ -1111,6 +1374,9 @@ async def build_styles(
                 document_bytes = None
 
         styles_out[outcome.style_key] = {
+            # contracts.md §6: every style record names its collection, so
+            # its path slot is sticky even when the style is rejected.
+            "collection_id": candidate.collection_id,
             "tileset_ids": tileset_ids,
             "source_href": candidate.href,
             "title": candidate.title,
@@ -1119,7 +1385,7 @@ async def build_styles(
             "notes": notes,
         }
         if document_bytes is not None:
-            path = _style_output_path(candidate, outcome.style_id)
+            path = _style_output_path(candidate, outcome.style_id, collection_path)
             files[path] = document_bytes
             for tileset_id in tileset_ids:
                 tileset_styles[tileset_id].append(outcome.style_id)

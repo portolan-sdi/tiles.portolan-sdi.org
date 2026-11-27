@@ -321,8 +321,10 @@ def test_the_basemaps_step_never_writes_outside_siteio():
     for forbidden in (".write_text(", "shutil.", "os.replace(", "tempfile.", "siteio."):
         assert forbidden not in basemaps_source, f"basemaps.py uses {forbidden}"
     # Every basemap document cli.py writes goes through siteio by key.
-    assert 'siteio.write_json(args.out, f"basemaps/{set_name}.json"' in cli_source
-    assert 'siteio.write_site_file(\n            out, f"basemaps/styles/' in cli_source
+    assert 'key = f"basemaps/{set_name}.json"' in cli_source
+    assert "siteio.write_json(args.out, key, document)" in cli_source
+    assert 'key = f"basemaps/styles/{style_path.name}"' in cli_source
+    assert "siteio.write_site_file(out, key, style_path.read_bytes())" in cli_source
 
 
 def test_the_writer_refuses_a_traversing_basemap_key(tmp_path):
@@ -639,15 +641,18 @@ def staged_build(monkeypatch, tmp_path):
 def test_build_runs_its_steps_in_the_contracted_order(staged_build):
     run, calls, _state = staged_build
     assert run() == 0
+    # contracts.md §6 (amended, fix round 1 I6): the two manifest files are
+    # written LAST, after every style, document and page -- a run that stops
+    # early then leaves no manifest and cannot be published.
     assert calls == [
         "prepare",
         "config",
         "basemaps",
         "styles",
-        "write:manifest/full.json",
-        "write:manifest/gateway.json",
         "documents",
         "pages",
+        "write:manifest/full.json",
+        "write:manifest/gateway.json",
     ]
 
 
@@ -670,7 +675,8 @@ def test_skip_pages_leaves_the_rest_of_the_order_intact(staged_build):
     run, calls, _state = staged_build
     assert run("--skip-pages") == 0
     assert "pages" not in calls
-    assert calls[-1] == "documents"
+    assert calls[-2:] == ["write:manifest/full.json", "write:manifest/gateway.json"]
+    assert calls.index("documents") < calls.index("write:manifest/full.json")
 
 
 def test_a_tripped_circuit_breaker_still_exits_2_and_writes_nothing(staged_build, capsys):

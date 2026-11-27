@@ -258,8 +258,10 @@ def test_build_breaker_tripped_writes_no_basemaps_tilejson(tmp_path, monkeypatch
     assert exit_code == 2
     assert not (tmp_path / "manifest" / "full.json").exists()
     assert not (tmp_path / "basemaps" / "protomaps.json").exists()
-    # the static style documents are still copied: they never depend on probing
-    assert (tmp_path / "basemaps" / "styles").is_dir()
+    # contracts.md §7 / task-13 brief B4: a tripped breaker writes NOTHING
+    # -- not even the committed basemap style documents, which used to be
+    # copied unconditionally and left the tree part-written.
+    assert list(tmp_path.rglob("*")) == []
 
 
 def test_build_passes_basemaps_config_path_through(tmp_path, monkeypatch):

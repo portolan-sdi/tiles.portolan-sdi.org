@@ -14,17 +14,20 @@ them empty).
 
 from __future__ import annotations
 
+import functools
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
+import jsonschema
 
-from . import crawl, ids, pmtiles, sanitize, siteio
+from . import crawl, guard, ids, pmtiles, sanitize, siteio
 from . import probe as probe_mod
 from . import sources as sources_mod
 from .ids import NaturalKey
@@ -42,6 +45,26 @@ STATUSES = ("ok", "degraded", "unavailable", "retired")
 # ---------------------------------------------------------------------------
 # small, pure building blocks
 # ---------------------------------------------------------------------------
+
+
+def iso_z(moment: datetime) -> str:
+    """``2026-11-25T04:31:07Z`` -- the timestamp form every ``generated``
+    field in contracts.md uses (§3, §6, §8), with whole seconds and the
+    ``Z`` suffix.
+
+    ``datetime.isoformat()`` writes ``2026-11-25T04:31:07.123456+00:00``
+    instead, which is a different string for the same instant: it churns
+    ``lookup.json``/``index.json`` on every run and does not match what
+    the contracts show the gateway reading (task-13 brief D5). The gateway
+    keeps ``generated`` as an opaque string
+    (``engines/pmtiles-gateway/src/manifest.rs``), so both forms stay
+    readable by it; this is the one this job writes.
+
+    A naive datetime is treated as UTC; an aware one is converted.
+    """
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(UTC)
+    return moment.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def tile_type_to_kind(tile_type: str) -> str:
@@ -253,6 +276,23 @@ def _member_bytes(key: str, value: Any) -> int:
     return len(json.dumps(key)) + 2 + len(json.dumps(value, sort_keys=True)) + 2
 
 
+def _shrink_warning(
+    subject: str, record: Mapping[str, Any], limit: int, detail: str
+) -> str:
+    """The one warning shape all three ``bound_*_record`` functions use
+    (task-13 brief C6): a record that now fits says it was shrunk to fit; a
+    record that is *still* over says so, and by how many bytes -- it used
+    to claim "shrunk to fit" either way, which is exactly the case an
+    operator most needs to see."""
+    size = record_json_bytes(record)
+    if size <= limit:
+        return f"{subject}: record shrunk to fit {limit} bytes ({detail})"
+    return (
+        f"{subject}: record shrunk ({detail}) but is STILL {size} bytes, "
+        f"over the {limit}-byte budget by {size - limit} bytes"
+    )
+
+
 def bound_tileset_record(
     tileset_id: str, record: dict[str, Any], *, limit: int = MAX_TILESET_RECORD_BYTES
 ) -> tuple[dict[str, Any], str | None]:
@@ -289,7 +329,12 @@ def bound_tileset_record(
             size -= _member_bytes("description", layer.pop("description"))
             dropped_descriptions += 1
 
-    shrunk = {**record, "vector_layers": layers}
+    # task-13 brief C6: a record that never had ``vector_layers`` must not
+    # gain an empty one here -- it would be a field the archive's metadata
+    # never offered, invented by the bounding step.
+    shrunk = dict(record)
+    if "vector_layers" in record:
+        shrunk["vector_layers"] = layers
     while size > limit and layers:
         layer = layers.pop()
         size -= len(json.dumps(layer, sort_keys=True)) + 2
@@ -301,10 +346,12 @@ def bound_tileset_record(
         layers.pop()
         dropped_layers += 1
 
-    warning = (
-        f"tileset {tileset_id!r}: record shrunk to fit {limit} bytes "
-        f"({dropped_fields} field maps, {dropped_descriptions} layer descriptions "
-        f"and {dropped_layers} layers dropped)"
+    warning = _shrink_warning(
+        f"tileset {tileset_id!r}",
+        shrunk,
+        limit,
+        f"{dropped_fields} field maps, {dropped_descriptions} layer descriptions "
+        f"and {dropped_layers} layers dropped",
     )
     return shrunk, warning
 
@@ -323,9 +370,8 @@ def bound_style_record(
     while record_json_bytes(shrunk) > limit and notes:
         notes.pop()
         dropped += 1
-    warning = (
-        f"style {style_key!r}: record shrunk to fit {limit} bytes "
-        f"({dropped} notes dropped)"
+    warning = _shrink_warning(
+        f"style {style_key!r}", shrunk, limit, f"{dropped} notes dropped"
     )
     return shrunk, warning
 
@@ -348,9 +394,8 @@ def bound_catalog_record(
         over = record_json_bytes(shrunk) - limit
         title_room = max(sanitize.json_len(shrunk["title"]) - over, 0)
         shrunk["title"] = sanitize.cut_to_json_bytes(shrunk["title"], title_room)
-    warning = (
-        f"catalog {catalog_id!r}: record shrunk to fit {limit} bytes "
-        f"({dropped} warnings dropped)"
+    warning = _shrink_warning(
+        f"catalog {catalog_id!r}", shrunk, limit, f"{dropped} warnings dropped"
     )
     return shrunk, warning
 
@@ -441,6 +486,90 @@ def set_styles(full: dict[str, Any], styles: Mapping[str, dict[str, Any]]) -> No
             run_warnings.extend(notes)
 
 
+def mark_partial(full: dict[str, Any], *, partial: bool) -> None:
+    """Set full.json's ``partial`` flag (contracts.md §6): ``true`` when the
+    run was limited or incomplete on purpose (``--catalog``,
+    ``--skip-styles``, ``--skip-basemaps``, ``--skip-pages``). ``publish``
+    refuses such a tree unless ``--allow-partial`` is given."""
+    full["partial"] = bool(partial)
+
+
+#: contracts.md §6, fix round 2 M2: how many ``skipped`` keys the written
+#: manifest shows in full, with the true total in ``skipped_count``.
+MAX_SKIPPED_KEYS_SHOWN = 1_000
+
+#: Threshold past which the run fails rather than publishing a tree
+#: missing too much of itself (contracts.md §6): more than 50 skipped
+#: keys, or more than 1% of the keys the run set out to write.
+SKIPPED_KEYS_ABSOLUTE_THRESHOLD = 50
+SKIPPED_KEYS_FRACTION_THRESHOLD = 0.01
+
+
+def set_skipped(full: dict[str, Any], skipped: Sequence[str]) -> None:
+    """Fill in full.json's ``skipped`` (capped at
+    ``MAX_SKIPPED_KEYS_SHOWN``) and ``skipped_count`` (the true total)
+    from every site-bucket key the write phase could not write
+    (contracts.md §6)."""
+    full["skipped"] = list(skipped[:MAX_SKIPPED_KEYS_SHOWN])
+    full["skipped_count"] = len(skipped)
+
+
+def too_many_skipped(skipped_count: int, intended_total: int) -> bool:
+    """Whether the run must fail without writing its manifests
+    (contracts.md §6): more than ``SKIPPED_KEYS_ABSOLUTE_THRESHOLD`` keys
+    skipped, or more than ``SKIPPED_KEYS_FRACTION_THRESHOLD`` of the keys
+    the run set out to write (successfully written + skipped)."""
+    if skipped_count > SKIPPED_KEYS_ABSOLUTE_THRESHOLD:
+        return True
+    if intended_total <= 0:
+        return False
+    return (skipped_count / intended_total) > SKIPPED_KEYS_FRACTION_THRESHOLD
+
+
+def catalog_subset(
+    full: Mapping[str, Any], gateway: Mapping[str, Any], catalog_ids: set[str]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(full, gateway)`` narrowed to ``catalog_ids`` -- what a
+    ``--catalog`` run's documents and pages are built from (task-13 brief
+    B1), while the *written* manifests keep every catalog (including the
+    ones carried forward untouched from the previous run, so a limited run
+    never retires the rest of the registry).
+
+    Pure: the inputs are not modified. Catalog entries, tileset records
+    (by their ``catalog`` field), style records (by the first segment of
+    their key, which is the catalog -- contracts.md §6) and gateway
+    ``vector`` entries (by the tilesets that survived) are all filtered
+    together, so ``lookup.json``, ``index.json``, every TileJSON, every
+    catalog index and every page describe exactly the named catalogs and
+    nothing else.
+    """
+    tilesets = {
+        tileset_id: record
+        for tileset_id, record in (full.get("tilesets") or {}).items()
+        if record.get("catalog") in catalog_ids
+    }
+    catalogs = {
+        catalog_id: entry
+        for catalog_id, entry in (full.get("catalogs") or {}).items()
+        if catalog_id in catalog_ids
+    }
+    styles = {
+        style_key: record
+        for style_key, record in (full.get("styles") or {}).items()
+        if style_key.split("/", 1)[0] in catalog_ids
+    }
+    subset_full = {**full, "catalogs": catalogs, "tilesets": tilesets, "styles": styles}
+    subset_gateway = {
+        **gateway,
+        "vector": {
+            tileset_id: entry
+            for tileset_id, entry in (gateway.get("vector") or {}).items()
+            if tileset_id in tilesets
+        },
+    }
+    return subset_full, subset_gateway
+
+
 def set_basemaps(full: dict[str, Any], basemaps: Mapping[str, dict[str, Any]]) -> None:
     """Replace full.json's ``basemaps`` section (contracts.md §6)."""
     full["basemaps"] = dict(basemaps)
@@ -470,11 +599,294 @@ def write_manifest_json(out_dir: Path, key: str, data: Mapping[str, Any]) -> Pat
     return siteio.write_json(out_dir, key, data)
 
 
+class UnusablePreviousManifestError(RuntimeError):
+    """The previous manifest cannot be parsed, or its root is not an object
+    (contracts.md §6: "A previous manifest that cannot be parsed, or is
+    not an object, is an error: the run stops before writing anything").
+
+    Never treated as "no previous manifest" -- that would silently discard
+    every sticky tileset ID and every ``retired_ids`` reservation. ``cli.py``
+    catches this and exits 3 with a clean message naming the path and the
+    reason, before anything is written."""
+
+
 def load_previous_full(path: Path | None) -> dict[str, Any] | None:
-    """The previous ``full.json``, or ``None`` when there isn't one."""
+    """The previous ``full.json``, or ``None`` when there isn't one.
+
+    ``None`` means "the path was not given, or nothing exists there" --
+    the ordinary "first run" case. A path that DOES exist but cannot be
+    read or parsed raises ``UnusablePreviousManifestError`` instead (fix
+    round 2, M3): that is not the same thing as "no previous manifest".
+    """
     if path is None or not Path(path).exists():
         return None
-    return json.loads(Path(path).read_text())
+    try:
+        text = Path(path).read_text()
+    except OSError as exc:
+        raise UnusablePreviousManifestError(
+            f"previous manifest {path} could not be read: {exc}"
+        ) from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise UnusablePreviousManifestError(
+            f"previous manifest {path} is not valid JSON: {exc}"
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
+# F1 (fix round 2): per-record shape checks for a previous manifest.
+#
+# "Idempotent, already checked" is not the same as "already dropped" --
+# fix round 1's ``checked_previous_full`` re-checked every KEY (a tileset
+# ID, a style key, a catalog ID) against contracts.md §1, but admitted
+# every VALUE unchanged. A previous tileset record whose ``header`` is
+# ``{}``, whose ``href`` is a dict (unhashable, so ``previous_ids_mapping``
+# and ``documents.build_lookup``'s ``by_href`` both raise), a catalog entry
+# that is a string or ``None``, a record missing ``status``/``last_probed``
+# -- every one of these had a legal KEY and an illegal VALUE, and aborted
+# the whole run the moment some *other* per-item loop touched it (most of
+# those loops are themselves guarded, but a malformed record could still
+# reach one that assumes its previous input is well-shaped, e.g. the
+# gateway map or ``build_lookup``, since they trust records this step
+# already certified).
+#
+# The fix is the SAME shape reused in three places already (the written
+# manifest's own schema, this read-back check, and the test suite's own
+# validation of what ``assemble_manifests`` writes): ``schema/manifest-full
+# .schema.json``'s ``$defs`` -- one small table per record kind, not
+# scattered ``isinstance`` calls. A basemap entry is NOT re-validated here:
+# ``basemaps.normalize_previous_entry`` already is the single boundary for
+# a previous basemap entry (every field re-derived from validated
+# primitives into a brand-new dict), called before any basemap entry is
+# used for anything, so it already fully covers this finding for that
+# record kind.
+# ---------------------------------------------------------------------------
+
+_SCHEMA_DIR = Path(__file__).resolve().parents[3] / "schema"
+
+
+@functools.cache
+def _full_manifest_schema() -> dict[str, Any]:
+    return json.loads((_SCHEMA_DIR / "manifest-full.schema.json").read_text())
+
+
+@functools.cache
+def _record_validator(def_name: str) -> jsonschema.Draft7Validator:
+    """A validator for exactly one ``$defs`` entry of
+    ``manifest-full.schema.json``, with that schema's own ``$defs``
+    embedded alongside it so an internal ``$ref`` (the ``tileset`` def's
+    ``header``) still resolves without a separate resolver."""
+    full = _full_manifest_schema()
+    sub_schema = {**full["$defs"][def_name], "$defs": full["$defs"]}
+    return jsonschema.Draft7Validator(sub_schema)
+
+
+#: Fields of each record kind that must additionally be a parseable
+#: timestamp when present and non-``None`` -- the JSON Schema above only
+#: checks "is this a string or null", not "does it parse"
+#: (contracts.md §6 shape check: "timestamps parseable").
+_TIMESTAMP_FIELDS: dict[str, tuple[str, ...]] = {
+    "tileset": ("first_seen", "last_ok", "last_probed", "retired_since"),
+    "retired_id": ("removed",),
+}
+
+
+def _parseable_timestamp(value: Any) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def record_shape_errors(def_name: str, record: Any) -> list[str]:
+    """Every way ``record`` fails the contracts.md §6 shape for record kind
+    ``def_name`` ("tileset", "style", "catalog" or "retired_id"): the
+    schema's required members, primitive types and ranges, plus every
+    listed field being a parseable timestamp. ``[]`` means every
+    downstream per-item loop may read this record by key without a crash.
+
+    Never include ``record`` itself, or any value from it, in the return
+    -- a caller that turns this into a warning must only ever name the
+    SECTION and a sanitized KEY, never raw publisher-controlled content.
+    """
+    if not isinstance(record, Mapping):
+        return [f"not an object (a {type(record).__name__})"]
+    validator = _record_validator(def_name)
+    errors = [
+        f"{'/'.join(map(str, error.path)) or '<root>'}: schema"
+        for error in validator.iter_errors(record)
+    ]
+    for field in _TIMESTAMP_FIELDS.get(def_name, ()):
+        if field in record and not _parseable_timestamp(record[field]):
+            errors.append(f"{field}: not a parseable timestamp")
+    return errors
+
+
+def checked_previous_full(
+    previous_full: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """A previous manifest with every identifier re-checked against §1
+    (contracts.md §6: "Catalog IDs, tileset IDs and style keys read from a
+    previous manifest are re-checked against §1 before they are carried
+    forward; an entry that fails is dropped with a warning").
+
+    A previous manifest is an input like any other. One bad entry -- from a
+    build before a rule was tightened, from a hand-edited file, from
+    another tool -- used to be re-admitted unchecked, and a catalog ID that
+    is not a legal path segment then reached ``siteio`` and aborted the
+    run, every run, until someone deleted the object by hand.
+
+    Idempotent: the second call over its own output drops nothing and warns
+    about nothing, so cleaning twice is harmless. A section that is not an
+    object at all is treated as empty, with a warning -- but the manifest's
+    own ROOT not being an object (a JSON array, a string, ...) is not a
+    warning: it raises ``UnusablePreviousManifestError`` (contracts.md §6,
+    fix round 2 M3), since that previous manifest is unusable, not merely
+    missing a section.
+    """
+    if previous_full is None:
+        return None, []
+    if not isinstance(previous_full, Mapping):
+        raise UnusablePreviousManifestError(
+            f"previous manifest root is a {type(previous_full).__name__}, not an object"
+        )
+    warnings: list[str] = []
+    checked = dict(previous_full)
+
+    def _section(name: str) -> dict[str, Any]:
+        section = previous_full.get(name)
+        if section is None:
+            return {}
+        if not isinstance(section, Mapping):
+            warnings.append(
+                f"previous manifest: its {name!r} section is not an object "
+                f"(a {type(section).__name__}); treated as empty"
+            )
+            return {}
+        return dict(section)
+
+    def _keep(
+        name: str,
+        keys: Mapping[str, Any],
+        predicate: Any,
+        *,
+        shape: str | None = None,
+    ) -> dict[str, Any]:
+        """Keep an entry only when its KEY matches the §1 identifier rules
+        AND (fix round 2, F1) its VALUE matches the §6 shape for record
+        kind ``shape`` -- a legal key with an illegal value (``header: {}``,
+        ``href`` a dict, a catalog entry that is a string, a record missing
+        ``status``) used to be re-admitted unchecked and crashed whichever
+        per-item loop touched it next. The warning never echoes the value,
+        only the section name and a sanitized key."""
+        kept: dict[str, Any] = {}
+        for key, value in keys.items():
+            if not predicate(key):
+                warnings.append(
+                    f"previous manifest: {name} {guard.item_hint(key)!r} does not "
+                    "match the identifier rules (contracts.md §1); dropped"
+                )
+                continue
+            if shape is not None and record_shape_errors(shape, value):
+                warnings.append(
+                    f"previous manifest: {name} {guard.item_hint(key)!r} has an "
+                    "invalid record shape (contracts.md §6); dropped"
+                )
+                continue
+            kept[key] = value
+        return kept
+
+    checked["catalogs"] = _keep(
+        "catalog id",
+        _section("catalogs"),
+        ids.is_valid_published_catalog_id,
+        shape="catalog",
+    )
+    checked["tilesets"] = _keep(
+        "tileset id", _section("tilesets"), ids.is_valid_id_path, shape="tileset"
+    )
+    checked["styles"] = _keep(
+        "style key",
+        _section("styles"),
+        lambda key: ids.is_valid_id_path(key, min_segments=3),
+        shape="style",
+    )
+    if "retired_ids" in previous_full:
+        checked["retired_ids"] = _keep(
+            "retired tileset id",
+            _section("retired_ids"),
+            ids.is_valid_id_path,
+            shape="retired_id",
+        )
+    return checked, warnings
+
+
+def retired_ids_mapping(full: Mapping[str, Any] | None) -> dict[NaturalKey, str]:
+    """Natural key -> tileset ID for every ID in ``retired_ids``
+    (contracts.md §1 "Suffixes and reserved IDs", §6).
+
+    These are IDs that have been published and whose record has since been
+    removed. They stay reserved for ever -- a client may still hold one in
+    a cache, and handing it to a different archive would serve the wrong
+    data under a URL someone already trusts -- and the same natural key
+    reappearing gets its ID back.
+    """
+    if full is None:
+        return {}
+    retired = full.get("retired_ids")
+    if not isinstance(retired, Mapping):
+        return {}
+    mapping: dict[NaturalKey, str] = {}
+    for tileset_id, entry in retired.items():
+        if not isinstance(entry, Mapping):
+            continue
+        catalog = entry.get("catalog")
+        collection_id = entry.get("collection_id")
+        href = entry.get("href")
+        if all(isinstance(value, str) for value in (catalog, collection_id, href)):
+            mapping[(catalog, collection_id, href)] = tileset_id
+    return mapping
+
+
+def previous_styles_outside(
+    previous_full: Mapping[str, Any] | None, catalog_filter: set[str] | None
+) -> dict[str, dict[str, Any]]:
+    """The previous manifest's style records for catalogs OUTSIDE
+    ``catalog_filter`` (contracts.md §6: "A limited run carries forward,
+    from the previous manifest, the style records and basemap entries it
+    did not process, exactly as tileset records are carried").
+
+    ``None`` (a full run) carries nothing: every catalog was processed, and
+    a style whose collection has vanished from the registry should vanish
+    with it.
+    """
+    if previous_full is None or catalog_filter is None:
+        return {}
+    previous = previous_full.get("styles")
+    if not isinstance(previous, Mapping):
+        return {}
+    return {
+        key: dict(record)
+        for key, record in previous.items()
+        if isinstance(key, str) and key.split("/", 1)[0] not in catalog_filter
+    }
+
+
+def all_previous_styles(previous_full: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Every previous style record -- what a ``--skip-styles`` run carries
+    forward, since it processed none of them (contracts.md §6)."""
+    if previous_full is None:
+        return {}
+    previous = previous_full.get("styles")
+    if not isinstance(previous, Mapping):
+        return {}
+    return {key: dict(record) for key, record in previous.items()}
 
 
 def previous_ids_mapping(full: Mapping[str, Any] | None) -> dict[NaturalKey, str]:
@@ -492,6 +904,152 @@ def read_registry_generated(catalogs_source: str) -> str | None:
     """The registry's own ``portolan_registry:generated`` timestamp (contracts.md §6)."""
     document = json.loads(read_text(catalogs_source))
     return document.get("portolan_registry:generated")
+
+
+# ---------------------------------------------------------------------------
+# N1 (fix round 2, contracts.md §1): "An ID follows its collection's
+# archive when the file moves or is renamed."
+# ---------------------------------------------------------------------------
+
+
+def _archive_filename(href: str) -> str:
+    """The last URL path segment of an archive URL -- contracts.md §1's
+    "archive file name" for the takeover "moved" rule. Raw, never
+    sanitized: this comparison must be exact, not identifier-shaped."""
+    return urlsplit(href).path.rsplit("/", 1)[-1]
+
+
+@dataclass(frozen=True, slots=True)
+class TakeoverResolution:
+    """What ``resolve_takeovers`` decided (contracts.md §1 "An ID follows
+    its collection's archive when the file moves or is renamed").
+
+    ``confirmed``: a fresh natural key -> ``(old tileset id, old natural
+    key)``, meant to replace the OLD key's entry in ``previous_map`` with
+    the new one before ``ids.assign_tileset_ids`` runs (the old key must
+    be REMOVED, not merely left alongside the new one, or ``previous_map``
+    would map two distinct natural keys to the same ID, which
+    ``assign_tileset_ids`` correctly treats as corrupt input) -- only once
+    the candidate's OWN probe this run has already succeeded (fix round 2
+    ruling: "the previous header belongs to a different file", so a
+    failed probe must never borrow it).
+
+    ``pending``: ``{old tileset id: (new natural key, new href)}`` for a
+    takeover that was structurally identified (moved/replaced) but whose
+    new URL has not yet probed successfully. The caller must carry that
+    old LIVE record forward completely UNCHANGED (never retired, never
+    reprobed -- it is no longer a current candidate) until the takeover
+    is confirmed on some later run. A structurally-identified takeover
+    from ``retired_ids`` that is not yet confirmed needs no such entry:
+    there is no live record to preserve, and the ID simply stays retired.
+    """
+
+    confirmed: dict[NaturalKey, tuple[str, NaturalKey]]
+    pending: dict[str, tuple[NaturalKey, str]]
+    warnings: list[str]
+
+
+def resolve_takeovers(
+    candidates: Sequence[TilesetCandidate],
+    *,
+    live_map: Mapping[NaturalKey, str],
+    retired_map: Mapping[NaturalKey, str],
+    outcomes: Mapping[str, ProbeOutcome],
+) -> TakeoverResolution:
+    """contracts.md §1: after exact natural-key matches (handled by
+    ordinary stickiness before this function is ever consulted), a fresh
+    key -- no previous ID of its own -- takes over an UNMATCHED previous
+    record's ID, in this order, within one ``(catalog, collection id)``
+    group:
+
+    (a) *moved* -- the previous record's archive file name (the last URL
+        path segment) equals the fresh key's, and exactly one such
+        unmatched previous record and one such unmatched fresh key exist
+        in the group;
+    (b) *replaced* -- the collection has exactly one archive THIS run,
+        and exactly one unmatched previous record (live or retired) in
+        the group.
+
+    "Unmatched" means no CURRENT candidate's natural key equals it
+    exactly. Deterministic and order-independent: every decision is a
+    pure function of per-group COUNTS (never of iteration order), and
+    each group is decided independently of every other.
+
+    The same two rules apply to ``retired_map`` entries -- giving an ID
+    back from ``retired_ids`` exactly as a live takeover would.
+    """
+    previous_map = {**live_map, **retired_map}
+    candidate_keys = {ids.natural_key(c) for c in candidates}
+    archives_per_group: dict[tuple[str, str], int] = Counter(
+        (c.catalog, c.collection_id) for c in candidates
+    )
+
+    #: (catalog, collection_id) -> [(natural_key, tileset_id, source), ...]
+    #: for every previous record no current candidate matched exactly.
+    unmatched_previous: dict[tuple[str, str], list[tuple[NaturalKey, str, str]]] = defaultdict(
+        list
+    )
+    for key, tileset_id in live_map.items():
+        if key not in candidate_keys:
+            unmatched_previous[(key[0], key[1])].append((key, tileset_id, "live"))
+    for key, tileset_id in retired_map.items():
+        if key not in candidate_keys:
+            unmatched_previous[(key[0], key[1])].append((key, tileset_id, "retired"))
+
+    #: (catalog, collection_id) -> [natural_key, ...] for a candidate with
+    #: no sticky previous ID of its own.
+    fresh_by_group: dict[tuple[str, str], list[NaturalKey]] = defaultdict(list)
+    for candidate in candidates:
+        key = ids.natural_key(candidate)
+        if key not in previous_map:
+            fresh_by_group[(candidate.catalog, candidate.collection_id)].append(key)
+
+    #: new natural key -> (old natural key, old tileset id, source)
+    structural: dict[NaturalKey, tuple[NaturalKey, str, str]] = {}
+    for group in set(unmatched_previous) | set(fresh_by_group):
+        unmatched = unmatched_previous.get(group, [])
+        fresh = fresh_by_group.get(group, [])
+        if not unmatched or not fresh:
+            continue
+        chosen: tuple[NaturalKey, str, str, NaturalKey] | None = None
+        if len(unmatched) == 1 and len(fresh) == 1:
+            old_key, old_id, source = unmatched[0]
+            new_key = fresh[0]
+            if _archive_filename(old_key[2]) == _archive_filename(new_key[2]):
+                chosen = (old_key, old_id, source, new_key)
+        if chosen is None and archives_per_group[group] == 1 and len(unmatched) == 1:
+            old_key, old_id, source = unmatched[0]
+            new_key = fresh[0]
+            chosen = (old_key, old_id, source, new_key)
+        if chosen is not None:
+            old_key, old_id, source, new_key = chosen
+            structural[new_key] = (old_key, old_id, source)
+
+    confirmed: dict[NaturalKey, tuple[str, NaturalKey]] = {}
+    pending: dict[str, tuple[NaturalKey, str]] = {}
+    warnings: list[str] = []
+    for new_key, (old_key, old_id, source) in structural.items():
+        probe_outcome = outcomes.get(new_key[2])
+        if probe_outcome is not None and probe_outcome.ok:
+            confirmed[new_key] = (old_id, old_key)
+            warnings.append(
+                f"tileset takeover: {old_key!r} (archive {old_key[2]!r}) -> "
+                f"{new_key!r} (archive {new_key[2]!r}) keeps id {old_id!r}"
+            )
+        elif source == "live":
+            pending[old_id] = (new_key, new_key[2])
+            warnings.append(
+                f"tileset takeover not performed: id {old_id!r} (archive "
+                f"{old_key[2]!r}) would move to archive {new_key[2]!r}, but its "
+                "probe has not yet succeeded; kept unchanged at its old archive"
+            )
+        else:
+            warnings.append(
+                f"tileset takeover not performed: retired id {old_id!r} "
+                f"(archive {old_key[2]!r}) would move to archive {new_key[2]!r}, "
+                "but its probe has not yet succeeded; stays retired"
+            )
+    return TakeoverResolution(confirmed=confirmed, pending=pending, warnings=warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +1080,106 @@ class PrepareResult:
     previous_full: Mapping[str, Any] | None = None
 
 
+def _add_tileset_record(
+    *,
+    tileset_id: str,
+    candidate: TilesetCandidate,
+    previous_record: Mapping[str, Any] | None,
+    probe_outcome: ProbeOutcome | None,
+    now_iso: str,
+    new_tilesets: dict[str, dict[str, Any]],
+    never_succeeded_warnings: list[str],
+    bounded_input_warnings: list[str],
+) -> None:
+    """One candidate's record, added to ``new_tilesets``.
+
+    Extracted so ``guard.item_guard`` can wrap exactly one item's work
+    (contracts.md §8): a failure here costs this tileset, not the run.
+    """
+    record = build_tileset_record(
+        candidate=candidate, previous=previous_record, probe=probe_outcome, now=now_iso
+    )
+    if record is None:
+        # Defensive: ``assignable`` already excluded every candidate
+        # ``build_tileset_record`` refuses, so this is only reachable for a
+        # candidate whose previous record exists but was itself never
+        # successful. Still a warning, never a silent drop.
+        reason = probe_outcome.fail_reason if probe_outcome else "not probed"
+        never_succeeded_warnings.append(
+            f"tileset {tileset_id!r} has never been probed successfully "
+            f"(latest failure: {reason}); not written"
+        )
+        return
+    record, record_warning = bound_tileset_record(tileset_id, record)
+    if record_warning is not None:
+        bounded_input_warnings.append(record_warning)
+    new_tilesets[tileset_id] = record
+    # Review fix round 3, item 1b: a nonzero vector_layers_dropped is a
+    # note on an otherwise-successful probe (sanitize.bounded_vector_layers
+    # rejected some entries at the input boundary), never a failure.
+    if probe_outcome is not None and probe_outcome.vector_layers_dropped:
+        bounded_input_warnings.append(
+            f"tileset {tileset_id!r}: {probe_outcome.vector_layers_dropped} "
+            "vector_layers items (layers or field entries) dropped or cut "
+            "by bounded_vector_layers"
+        )
+
+
+def _carry_or_retire(
+    *,
+    tileset_id: str,
+    previous_record: Mapping[str, Any],
+    relevant_catalog_ids: set[str] | None,
+    now: datetime,
+    now_iso: str,
+    new_tilesets: dict[str, dict[str, Any]],
+    bounded_input_warnings: list[str],
+    removed_ids: dict[str, dict[str, Any]],
+    pending_takeover: tuple[NaturalKey, str] | None = None,
+) -> None:
+    """One previous tileset carried forward or retired (contracts.md §7),
+    extracted for the same reason as ``_add_tileset_record``.
+
+    When the 30 days are up and the record goes, its ID is recorded in
+    ``removed_ids`` so it can move to ``retired_ids`` and stay reserved
+    for ever (contracts.md §1 "Suffixes and reserved IDs").
+
+    ``pending_takeover`` (fix round 2, N1): a structurally-identified
+    takeover whose new URL has not yet probed successfully. The record
+    must stay EXACTLY as it was -- not retired, not reprobed -- until the
+    takeover is confirmed; checked first, ahead of the ``--catalog``
+    carry-forward branch, since it applies regardless of that filter.
+    """
+    if pending_takeover is not None:
+        # The warning (naming both archives) was already recorded by
+        # ``resolve_takeovers``; here the record is simply left alone.
+        carried, carried_warning = bound_tileset_record(tileset_id, dict(previous_record))
+        if carried_warning is not None:
+            bounded_input_warnings.append(carried_warning)
+        new_tilesets[tileset_id] = carried
+        return
+    previous_catalog = previous_record["catalog"]
+    if relevant_catalog_ids is not None and previous_catalog not in relevant_catalog_ids:
+        carried, carried_warning = bound_tileset_record(tileset_id, dict(previous_record))
+        if carried_warning is not None:
+            bounded_input_warnings.append(carried_warning)
+        new_tilesets[tileset_id] = carried
+        return
+    retired = retire_record(previous_record, now=now_iso, now_dt=now)
+    if retired is not None:
+        retired, retired_warning = bound_tileset_record(tileset_id, retired)
+        if retired_warning is not None:
+            bounded_input_warnings.append(retired_warning)
+        new_tilesets[tileset_id] = retired
+        return
+    removed_ids[tileset_id] = {
+        "catalog": previous_record["catalog"],
+        "collection_id": previous_record["collection_id"],
+        "href": previous_record["href"],
+        "removed": now_iso,
+    }
+
+
 def assemble_manifests(
     *,
     all_catalogs: Sequence[Catalog],
@@ -550,60 +1208,116 @@ def assemble_manifests(
     nor recomputed -- so a partial run never starts retiring the rest of the
     registry.
     """
+    # contracts.md §6: a previous manifest's own identifiers are re-checked
+    # before anything is carried forward (fix round 1, I11). Idempotent, so
+    # a caller that already cleaned it pays nothing and warns nothing.
+    previous_full, previous_warnings = checked_previous_full(previous_full)
     previous_tilesets: Mapping[str, Any] = (previous_full or {}).get("tilesets", {})
-    previous_map = previous_ids_mapping(previous_full)
-    assigned, collision_warnings = ids.assign_tileset_ids(candidates, previous_map)
-
-    new_tilesets: dict[str, dict[str, Any]] = {}
+    live_map = previous_ids_mapping(previous_full)
+    # contracts.md §1: a retired ID is reserved for ever, and returns to the
+    # same natural key. Seeding ``previous_map`` with it does both at once:
+    # ``assign_tileset_ids`` reserves every value and reuses the ID for a
+    # candidate whose natural key matches. A retired entry whose ID a live
+    # record now holds is corrupt input and is ignored (the live record wins).
+    retired_map = {
+        key: tileset_id
+        for key, tileset_id in retired_ids_mapping(previous_full).items()
+        if tileset_id not in set(live_map.values()) and key not in live_map
+    }
+    previous_map = {**live_map, **retired_map}
+    # contracts.md §1, fix round 2 N1: a fresh key with no sticky ID of its
+    # own may take over an UNMATCHED previous record's ID when the file
+    # moved or was replaced -- but only once ITS OWN probe this run has
+    # succeeded (the previous header belongs to a different file). A
+    # structurally-identified-but-not-yet-confirmed takeover's old LIVE
+    # record must be carried forward completely unchanged (``takeover.
+    # pending``, consumed by ``_carry_or_retire`` below) rather than
+    # retired, since it is not really "gone" -- it is waiting.
+    takeover = resolve_takeovers(
+        candidates, live_map=live_map, retired_map=retired_map, outcomes=outcomes
+    )
+    for new_key, (old_id, old_key) in takeover.confirmed.items():
+        # The OLD key's entry must be REMOVED, not left alongside the new
+        # one -- two distinct natural keys mapping to the same ID is
+        # exactly what ``assign_tileset_ids`` treats as corrupt input.
+        previous_map.pop(old_key, None)
+        previous_map[new_key] = old_id
+    # task-13 brief D1 / contracts.md §7: IDs are assigned among the sticky
+    # previous IDs and the candidates that either probed successfully this
+    # run or already have a previous record. A brand-new candidate whose
+    # first probe failed is not written anywhere, so it must not take part
+    # in collision resolution either -- it used to be able to take the ID a
+    # succeeding candidate wanted and leave that one on a permanent ``-2``,
+    # since every assigned ID is sticky for ever.
     never_succeeded_warnings: list[str] = []
-    bounded_input_warnings: list[str] = []
+    assignable: set[NaturalKey] = set()
+    archives_per_collection = Counter(
+        (candidate.catalog, candidate.collection_id) for candidate in candidates
+    )
     for candidate in candidates:
         key = ids.natural_key(candidate)
-        tileset_id = assigned[key]
-        previous_record = previous_tilesets.get(tileset_id)
         probe_outcome = outcomes.get(candidate.href)
-        record = build_tileset_record(
-            candidate=candidate, previous=previous_record, probe=probe_outcome, now=now_iso
-        )
-        if record is None:
-            # Never probed successfully (contracts.md §7): not written
-            # anywhere, and its ID is not reserved -- just a warning.
+        if key in previous_map or (probe_outcome is not None and probe_outcome.ok):
+            assignable.add(key)
+        else:
             reason = probe_outcome.fail_reason if probe_outcome else "not probed"
-            never_succeeded_warnings.append(
-                f"tileset for natural key {key!r} would be {tileset_id!r} but has "
-                f"never been probed successfully (latest failure: {reason}); not written"
+            desired = ids.desired_tileset_id(
+                candidate,
+                multi_archive=archives_per_collection[
+                    (candidate.catalog, candidate.collection_id)
+                ]
+                > 1,
             )
+            never_succeeded_warnings.append(
+                f"tileset for natural key {key!r} would be {desired!r} but has never "
+                f"been probed successfully (latest failure: {reason}); not written, and "
+                "it takes no part in ID collision resolution"
+            )
+
+    assigned, collision_warnings = ids.assign_tileset_ids(
+        candidates, previous_map, assignable=assignable
+    )
+
+    new_tilesets: dict[str, dict[str, Any]] = {}
+    bounded_input_warnings: list[str] = []
+    #: IDs whose record is removed this run (contracts.md §1): they move to
+    #: ``retired_ids``.
+    removed_ids: dict[str, dict[str, Any]] = {}
+    for candidate in candidates:
+        key = ids.natural_key(candidate)
+        if key not in assigned:
             continue
-        record, record_warning = bound_tileset_record(tileset_id, record)
-        if record_warning is not None:
-            bounded_input_warnings.append(record_warning)
-        new_tilesets[tileset_id] = record
-        # Review fix round 3, item 1b: a nonzero vector_layers_dropped is a
-        # note on an otherwise-successful probe (sanitize.bounded_vector_layers
-        # rejected some entries at the input boundary), never a failure.
-        if probe_outcome is not None and probe_outcome.vector_layers_dropped:
-            bounded_input_warnings.append(
-                f"tileset {tileset_id!r}: {probe_outcome.vector_layers_dropped} "
-                "vector_layers items (layers or field entries) dropped or cut "
-                "by bounded_vector_layers"
+        tileset_id = assigned[key]
+        # contracts.md §8: one archive's probe result never aborts the run.
+        with guard.item_guard("tileset", tileset_id, bounded_input_warnings):
+            _add_tileset_record(
+                tileset_id=tileset_id,
+                candidate=candidate,
+                previous_record=previous_tilesets.get(tileset_id),
+                probe_outcome=outcomes.get(candidate.href),
+                now_iso=now_iso,
+                new_tilesets=new_tilesets,
+                never_succeeded_warnings=never_succeeded_warnings,
+                bounded_input_warnings=bounded_input_warnings,
             )
 
     for tileset_id, previous_record in previous_tilesets.items():
         if tileset_id in new_tilesets:
             continue
-        previous_catalog = previous_record["catalog"]
-        if relevant_catalog_ids is not None and previous_catalog not in relevant_catalog_ids:
-            carried, carried_warning = bound_tileset_record(tileset_id, dict(previous_record))
-            if carried_warning is not None:
-                bounded_input_warnings.append(carried_warning)
-            new_tilesets[tileset_id] = carried
-            continue
-        retired = retire_record(previous_record, now=now_iso, now_dt=now)
-        if retired is not None:
-            retired, retired_warning = bound_tileset_record(tileset_id, retired)
-            if retired_warning is not None:
-                bounded_input_warnings.append(retired_warning)
-            new_tilesets[tileset_id] = retired
+        with guard.item_guard(
+            "carried-forward tileset", tileset_id, bounded_input_warnings
+        ):
+            _carry_or_retire(
+                tileset_id=tileset_id,
+                previous_record=previous_record,
+                relevant_catalog_ids=relevant_catalog_ids,
+                now=now,
+                now_iso=now_iso,
+                new_tilesets=new_tilesets,
+                bounded_input_warnings=bounded_input_warnings,
+                removed_ids=removed_ids,
+                pending_takeover=takeover.pending.get(tileset_id),
+            )
 
     catalogs_out: dict[str, dict[str, Any]] = {}
     for catalog in all_catalogs:
@@ -628,10 +1342,36 @@ def assemble_manifests(
 
     warnings = [
         *crawl_warnings,
+        *previous_warnings,
+        *takeover.warnings,
         *collision_warnings,
         *never_succeeded_warnings,
         *bounded_input_warnings,
     ]
+    # contracts.md §6: ``retired_ids`` carries forward every reservation,
+    # gains the IDs whose records were removed this run, and loses any whose
+    # natural key came back (it has a live record again).
+    # M6 (fix round 2): built with the SAME filter ``retired_map`` seeded
+    # itself with above (``tileset_id not in set(live_map.values())``) --
+    # not a deletion keyed on one exact natural-key match. A previous
+    # ``retired_ids`` entry whose ID already collides with a LIVE tileset
+    # (contradictory input: hand-edited, or from an older, buggier build)
+    # is excluded here on the same basis it was excluded from ever
+    # reserving anything; the old exact-match-only deletion left such an
+    # entry with no natural key that could ever trigger its removal, so it
+    # was carried forward forever. ``new_tilesets`` is this run's own
+    # authoritative live set, which also covers the ordinary case (a
+    # retired natural key reappearing removes its own entry) without a
+    # separate check.
+    retired_ids: dict[str, dict[str, Any]] = {
+        tileset_id: dict(entry)
+        for tileset_id, entry in (
+            (previous_full or {}).get("retired_ids") or {}
+        ).items()
+        if isinstance(entry, Mapping) and tileset_id not in new_tilesets
+    }
+    retired_ids.update(removed_ids)
+
     full = {
         "schema": 1,
         "generated": now_iso,
@@ -639,8 +1379,21 @@ def assemble_manifests(
         "catalogs": catalogs_out,
         "tilesets": new_tilesets,
         "styles": {},
+        "retired_ids": retired_ids,
         "basemaps": {},
+        # contracts.md §6: ``true`` when the run was limited or incomplete
+        # on purpose. ``assemble_manifests`` itself never knows which CLI
+        # flags were used, so it writes the honest default and ``cli.py``
+        # raises it (``mark_partial``) for ``--catalog``/``--skip-*``.
+        "partial": False,
         "warnings": warnings,
+        # contracts.md §6, fix round 2 M2: site-bucket keys this run
+        # INTENDED to write and could not. ``assemble_manifests`` itself
+        # never writes anything, so it starts empty; ``cli.py``'s write
+        # phase (documents/pages/style files/basemap files) fills these in
+        # -- through ``set_skipped`` -- before the manifests are written.
+        "skipped": [],
+        "skipped_count": 0,
     }
     gateway = {
         "schema": 1,
@@ -695,11 +1448,13 @@ async def prepare_manifests(
     """
     all_catalogs, collections, crawl_warnings = crawl.crawl(registry_parquet, registry_catalogs)
 
-    previous_full = load_previous_full(previous_path)
+    previous_full, previous_check_warnings = checked_previous_full(
+        load_previous_full(previous_path)
+    )
     previous_tilesets = (previous_full or {}).get("tilesets", {})
     previous_map = previous_ids_mapping(previous_full)
 
-    now_iso = now.isoformat()
+    now_iso = iso_z(now)
     registry_generated = read_registry_generated(registry_catalogs)
 
     async def _run(active_client: httpx.AsyncClient) -> PrepareResult:
@@ -757,9 +1512,14 @@ async def prepare_manifests(
             relevant_catalog_ids=catalog_filter,
             now=now,
             now_iso=now_iso,
-            crawl_warnings=[*crawl_warnings, *sources_warnings],
+            crawl_warnings=[*crawl_warnings, *previous_check_warnings, *sources_warnings],
             registry_generated=registry_generated,
-            collections=collections,
+            # task-13 brief B1: ``run_collections``, not the whole crawl.
+            # ``PrepareResult.collections`` is what ``styles.build_styles``
+            # iterates, so passing the unfiltered list made
+            # ``build --catalog x`` fetch and reject every other catalog's
+            # ~9,800 styles and write their records into full.json.
+            collections=run_collections,
         )
 
         if sources_overrides.tilesets:

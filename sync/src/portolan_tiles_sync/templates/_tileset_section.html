@@ -25,6 +25,9 @@
 </li>
 {% endfor %}
 </ul>
+{% if s.styles_remaining %}
+<p>&hellip;and {{ s.styles_remaining }} more; see the catalog's index.json for the full list.</p>
+{% endif %}
 </dd>
 {% endif %}
 {% if s.attribution %}

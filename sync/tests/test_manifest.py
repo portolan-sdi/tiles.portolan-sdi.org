@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -21,8 +22,10 @@ from portolan_tiles_sync import manifest
 from portolan_tiles_sync import pmtiles as pmtiles_mod
 from portolan_tiles_sync.manifest import (
     BreakerResult,
+    UnusablePreviousManifestError,
     build_tileset_record,
     catalog_entry,
+    checked_previous_full,
     evaluate_circuit_breaker,
     gateway_entry,
     header_dict,
@@ -534,6 +537,74 @@ def test_load_previous_full_loads_existing_json(tmp_path):
     path = tmp_path / "full.json"
     path.write_text(json.dumps({"tilesets": {}}))
     assert load_previous_full(path) == {"tilesets": {}}
+
+
+# --- M2 (fix round 2): skipped keys, and the too-many-skipped threshold -------
+
+
+def test_set_skipped_fills_in_skipped_and_the_true_count():
+    full: dict = {}
+    manifest.set_skipped(full, ["a", "b", "c"])
+    assert full["skipped"] == ["a", "b", "c"]
+    assert full["skipped_count"] == 3
+
+
+def test_set_skipped_caps_the_shown_list_at_one_thousand_but_keeps_the_true_count():
+    keys = [f"vector/cat/{i}/tilejson.json" for i in range(1_200)]
+    full: dict = {}
+    manifest.set_skipped(full, keys)
+    assert len(full["skipped"]) == manifest.MAX_SKIPPED_KEYS_SHOWN
+    assert full["skipped_count"] == 1_200
+
+
+@pytest.mark.parametrize(
+    ("skipped_count", "intended_total", "expected"),
+    [
+        pytest.param(0, 1000, False, id="none-skipped"),
+        pytest.param(50, 100_000, False, id="fifty-is-not-more-than-fifty"),
+        pytest.param(51, 100_000, True, id="fifty-one-trips-the-absolute-threshold"),
+        pytest.param(2, 100, True, id="two-percent-trips-the-fraction-threshold"),
+        pytest.param(1, 100, False, id="one-percent-is-not-more-than-one-percent"),
+        pytest.param(0, 0, False, id="nothing-intended-never-trips"),
+    ],
+)
+def test_too_many_skipped_thresholds(skipped_count, intended_total, expected):
+    assert manifest.too_many_skipped(skipped_count, intended_total) is expected
+
+
+# --- M3 (fix round 2): an unusable previous manifest is a clean exit-3 error --
+
+
+def test_load_previous_full_raises_cleanly_for_unparseable_json(tmp_path):
+    path = tmp_path / "full.json"
+    path.write_text("{not json")
+    with pytest.raises(UnusablePreviousManifestError, match=re.escape(str(path))):
+        load_previous_full(path)
+
+
+def test_checked_previous_full_raises_cleanly_for_a_json_array():
+    with pytest.raises(UnusablePreviousManifestError, match="list"):
+        checked_previous_full([{"tilesets": {}}])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("a string", id="string"),
+        pytest.param(42, id="int"),
+        pytest.param(True, id="bool"),
+        pytest.param(["a", "b"], id="list"),
+    ],
+)
+def test_checked_previous_full_raises_cleanly_for_any_non_object_root(value):
+    with pytest.raises(UnusablePreviousManifestError):
+        checked_previous_full(value)
+
+
+def test_checked_previous_full_still_accepts_none_as_no_previous_manifest():
+    """``None`` means "there is no previous manifest" and must stay that
+    way -- it is not the same thing as "the file exists but is unusable"."""
+    assert checked_previous_full(None) == (None, [])
 
 
 def test_previous_ids_mapping_includes_retired_tilesets():

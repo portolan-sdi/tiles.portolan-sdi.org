@@ -779,3 +779,36 @@ def test_compressed_metadata_cap_is_one_mebibyte():
     # this job can use never approaches even this, and a host that claims
     # more is refused before the second ranged GET is made at all.
     assert probe.MAX_METADATA_LENGTH == 1024 * 1024
+
+
+# --- probe failure messages always name the exception type (task-13 F2) -------
+
+
+def test_probe_failure_names_the_exception_type_when_it_has_no_message():
+    """httpx raises several transport errors with an empty ``str()``, which
+    made a probe failure read ``request error: `` and tell an operator
+    nothing (three of 5,013 archives failed that way in task-13's
+    full-registry run, all transiently)."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadError("")
+
+    async def run():
+        async with make_client(handler) as client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert outcome.fail_reason == "request error: ReadError"
+
+
+def test_probe_failure_keeps_the_message_when_there_is_one():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("name or service not known")
+
+    async def run():
+        async with make_client(handler) as client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.fail_reason == "request error: ConnectError: name or service not known"

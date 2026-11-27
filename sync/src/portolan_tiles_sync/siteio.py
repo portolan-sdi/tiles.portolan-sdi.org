@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -49,6 +50,75 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 #: OS fail the write with an OSError (e.g. ENAMETOOLONG) partway through.
 _MAX_KEY_LENGTH = 1024
 _MAX_SEGMENT_BYTES = 240
+
+#: Lone surrogates (U+D800-U+DFFF). ``str.encode("utf-8")`` has no encoding
+#: for one and raises ``UnicodeEncodeError``; before task-13's group A, one
+#: in one publisher's title aborted the whole nightly build here, in the
+#: pages step, after a partial tree had already been written. Every intake
+#: function now strips them (``sanitize``), and this is the last line of
+#: defence: whatever reaches the writer is written, with any surviving lone
+#: surrogate replaced by U+FFFD rather than raising.
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def encode_text(text: str) -> bytes:
+    """``text`` as UTF-8 bytes, with every lone surrogate replaced by
+    U+FFFD (task-13 brief A1). Never raises ``UnicodeEncodeError``."""
+    return _LONE_SURROGATE_RE.sub("�", text).encode("utf-8")
+
+
+#: A surrogate escape in ``json.dumps(..., ensure_ascii=True)`` output: an
+#: escaped backslash FIRST (``\\\\`` in the JSON text -- a literal
+#: backslash character, doubled by the encoder; fix round 2, M1), then a
+#: valid PAIR (a high escape immediately followed by a low one, which is
+#: how every astral character -- an emoji -- is spelled), then a single
+#: surrogate escape. Checking the escaped backslash first matters: without
+#: it, a value that merely *contains* the literal characters ``\ud800`` --
+#: a Windows path fragment, a regex, anything -- is encoded with its
+#: backslash doubled, and the second half of that doubled escape was
+#: mistaken for the start of a fresh ``\u`` escape, corrupting a harmless
+#: string. Consuming ``\\\\`` as its own token first means the character
+#: after it is never re-examined as if it followed a single backslash.
+_JSON_SURROGATE_ESCAPE_RE = re.compile(
+    r"\\\\"
+    r"|\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+    r"|\\u[dD][89abcdefABCDEF][0-9a-fA-F]{2}"
+)
+
+#: The JSON escape for U+FFFD, which is what a lone surrogate becomes.
+_REPLACEMENT_ESCAPE = "\\ufffd"
+
+#: The cheap pre-check: ``ensure_ascii=True`` spells every surrogate half as
+#: ``\ud…`` or ``\uD…``, so a document with neither substring cannot contain
+#: one and skips the scan entirely. That keeps the common case (a 20 MB
+#: manifest of ASCII text) at one substring search rather than a full regex
+#: pass -- see ``tests/test_surrogates.py``'s measurement.
+_SURROGATE_ESCAPE_HINTS = ("\\ud", "\\uD")
+
+
+def _replace_lone_surrogate_escapes(text: str) -> str:
+    """``text`` (already ``ensure_ascii=True`` JSON) with every UNPAIRED
+    surrogate escape replaced by the escape for U+FFFD, and every valid
+    pair left exactly as it was.
+
+    contracts.md §8: "JSON written to the tree never decodes to a lone
+    surrogate." Escaping one is not enough -- ``json.loads`` of ``\\ud800``
+    yields the lone surrogate straight back, which is how fix round 0's
+    "last line of defence" missed every JSON document it wrote.
+    """
+    if not any(hint in text for hint in _SURROGATE_ESCAPE_HINTS):
+        return text
+
+    def _sub(match: re.Match[str]) -> str:
+        token = match.group()
+        # An escaped backslash (2 chars) or a valid surrogate pair (12
+        # chars) is left exactly as it was; only a lone 6-char surrogate
+        # escape is replaced.
+        if token == "\\\\" or len(token) == 12:
+            return token
+        return _REPLACEMENT_ESCAPE
+
+    return _JSON_SURROGATE_ESCAPE_RE.sub(_sub, text)
 
 
 def _validate_key(key: str) -> None:
@@ -113,7 +183,7 @@ def write_site_file(out_dir: Path, key: str, data: str | bytes) -> Path:
     """
     path = site_path(out_dir, key)
     path.parent.mkdir(parents=True, exist_ok=True)
-    body = data.encode("utf-8") if isinstance(data, str) else data
+    body = encode_text(data) if isinstance(data, str) else data
 
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -129,6 +199,55 @@ def write_site_file(out_dir: Path, key: str, data: str | bytes) -> Path:
     return path
 
 
+#: The file whose presence makes a directory a previous build of this job.
+PREVIOUS_BUILD_MARKER = "manifest/full.json"
+
+
+def is_empty(out_dir: Path) -> bool:
+    """Whether ``out_dir`` does not exist or holds nothing at all."""
+    out_dir = Path(out_dir)
+    if not out_dir.exists():
+        return True
+    if not out_dir.is_dir():
+        return False
+    return not any(out_dir.iterdir())
+
+
+def looks_like_a_previous_build(out_dir: Path) -> bool:
+    """Whether ``out_dir`` holds a previous build of this job, which is the
+    only thing ``build --overwrite`` may empty (contracts.md §6)."""
+    return (Path(out_dir) / PREVIOUS_BUILD_MARKER).is_file()
+
+
+def empty_site_dir(out_dir: Path) -> None:
+    """Remove everything inside ``out_dir``, leaving the directory itself.
+
+    Lives here because ``siteio`` is the one module allowed to touch the
+    output tree -- the same reason nothing else may write into it. A
+    missing directory is a no-op.
+
+    Refuses a target that is not somewhere a build output could plausibly
+    be: a filesystem root, a path with no parent, or a symlink. Deleting is
+    the one operation in this package with no undo, so it does not rely on
+    its caller having checked.
+    """
+    out_dir = Path(out_dir)
+    if not out_dir.exists():
+        return
+    if out_dir.is_symlink():
+        raise ValueError(f"refusing to empty a symlink: {out_dir}")
+    if not out_dir.is_dir():
+        raise ValueError(f"refusing to empty a non-directory: {out_dir}")
+    resolved = out_dir.resolve()
+    if resolved.parent == resolved:
+        raise ValueError(f"refusing to empty a filesystem root: {out_dir}")
+    for entry in resolved.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
 def json_body(data: Any) -> str:
     """The exact text ``write_json`` writes for ``data``: deterministic JSON
     with sorted keys, a two-space indent, a trailing newline and
@@ -139,8 +258,15 @@ def json_body(data: Any) -> str:
     Separate from ``write_json`` so a caller that must know a document's
     size *before* deciding to write it (``documents.py``'s
     ``MAX_DOCUMENT_BYTES`` net) measures the very bytes that would be
-    written, rather than its own second guess at the encoding."""
-    return json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    written, rather than its own second guess at the encoding.
+
+    Every unpaired surrogate escape is replaced by the escape for U+FFFD,
+    so the written document never DECODES to a lone surrogate
+    (contracts.md §8); an astral character's surrogate pair is left
+    untouched and decodes back to the same character."""
+    return _replace_lone_surrogate_escapes(
+        json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    )
 
 
 def write_json(out_dir: Path, key: str, data: Any) -> Path:

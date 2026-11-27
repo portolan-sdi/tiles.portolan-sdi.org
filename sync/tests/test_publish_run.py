@@ -1,6 +1,13 @@
 """Tests for the S3/CloudFront-touching parts of ``publish.py``: the small
 I/O helpers and the ``run_publish`` orchestrator. Uses ``moto`` to mock AWS
 (no network, per global-constraints.md).
+
+Every ``run_publish`` call here passes ``allow_partial=True``: these tests
+build deliberately tiny trees to assert exact upload/delete/invalidation
+sets, which is the opposite of the complete tree the completeness gate
+(task-13 brief B3) requires. That gate has its own tests in
+``test_partial_builds.py``, including one that publishes a complete tree
+with no override at all.
 """
 
 from __future__ import annotations
@@ -178,7 +185,9 @@ def test_run_publish_unchanged_tree_uploads_nothing(s3, tmp_path):
     for key, content in files.items():
         publish.upload_object(s3, BUCKET, key, content.encode(), local_hashes[key])
 
-    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW, allow_partial=True
+    )
 
     assert code == 0
     assert result.uploaded == []
@@ -199,7 +208,9 @@ def test_run_publish_changed_file_uploads_once_with_right_headers(s3, tmp_path):
 
     (tmp_path / "index.html").write_text("<html>new</html>")
 
-    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW, allow_partial=True
+    )
 
     assert code == 0
     # index.html changed, so the published-hash index changes too.
@@ -233,7 +244,9 @@ def test_run_publish_uploads_manifest_objects_after_ordinary_and_in_order(s3, tm
 
     s3.put_object = recording_put_object
 
-    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW, allow_partial=True
+    )
 
     assert code == 0
     ordinary = {"index.html", "assets/app.css"}
@@ -259,7 +272,13 @@ def test_run_publish_delete_guard_refuses_when_over_ten_percent(s3, tmp_path):
     s3.put_object(Bucket=BUCKET, Key="keep.json", Body=b"{}")
 
     result, code = publish.run_publish(
-        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=True, force=False, now=NOW
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        delete=True,
+        force=False,
+        now=NOW,
+        allow_partial=True,
     )
 
     assert code == 3
@@ -282,7 +301,13 @@ def test_run_publish_delete_removes_stale_objects_within_guard(s3, tmp_path):
     s3.put_object(Bucket=BUCKET, Key="stale.json", Body=b"{}")
 
     result, code = publish.run_publish(
-        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=True, force=False, now=NOW
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        delete=True,
+        force=False,
+        now=NOW,
+        allow_partial=True,
     )
 
     assert code == 0
@@ -319,7 +344,13 @@ def test_run_publish_delete_failure_stops_before_manifest_objects(s3, tmp_path):
     s3.delete_objects = failing_delete_objects
 
     result, code = publish.run_publish(
-        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=True, force=False, now=NOW
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        delete=True,
+        force=False,
+        now=NOW,
+        allow_partial=True,
     )
 
     assert code == 1
@@ -341,7 +372,9 @@ def test_run_publish_fallback_uploads_everything_when_index_missing(s3, tmp_path
     local_hashes = publish.compute_local_hashes(tmp_path)
     publish.upload_object(s3, BUCKET, "index.html", b"<html></html>", local_hashes["index.html"])
 
-    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW, allow_partial=True
+    )
 
     assert code == 0
     assert set(result.uploaded) >= {"index.html", "assets/app.css"}
@@ -355,7 +388,13 @@ def test_run_publish_fallback_deletions_use_list_objects_v2(s3, tmp_path):
     # No published.json: fallback must list the bucket to find "stale.json".
 
     result, code = publish.run_publish(
-        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=True, force=True, now=NOW
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        delete=True,
+        force=True,
+        now=NOW,
+        allow_partial=True,
     )
 
     assert code == 0
@@ -367,7 +406,9 @@ def test_run_publish_rejects_symlink_in_site_tree(s3, tmp_path):
     real.write_text("{}")
     (tmp_path / "link.json").symlink_to(real)
 
-    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW, allow_partial=True
+    )
 
     assert code == 1
     assert any("symlink" in error for error in result.errors)
@@ -382,7 +423,9 @@ def test_run_publish_rejects_stray_filesystem_artifact(s3, tmp_path):
     _write_site_tree(tmp_path, {"index.html": "<html></html>"})
     (tmp_path / ".DS_Store").write_bytes(b"\x00\x01")
 
-    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW, allow_partial=True
+    )
 
     assert code == 1
     assert result.errors
@@ -401,7 +444,7 @@ def test_run_publish_dry_run_makes_no_writes(s3, tmp_path):
     before = publish.list_all_keys(s3, BUCKET)
 
     result, code = publish.run_publish(
-        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, dry_run=True, now=NOW
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, dry_run=True, now=NOW, allow_partial=True
     )
 
     assert code == 0
@@ -428,7 +471,9 @@ def test_run_publish_upload_failure_stops_before_manifest_objects(s3, tmp_path):
 
     s3.put_object = failing_put_object
 
-    result, code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW, allow_partial=True
+    )
 
     assert code == 1
     assert result.errors
@@ -452,6 +497,7 @@ def test_run_publish_creates_invalidation_and_records_counter(s3, cloudfront, tm
         distribution_id=dist_id,
         cloudfront_client=cloudfront,
         now=NOW,
+        allow_partial=True,
     )
 
     assert code == 0
@@ -478,7 +524,7 @@ def test_run_publish_index_retains_untouched_remote_keys_without_delete(s3, tmp_
     s3.put_object(Bucket=BUCKET, Key="retired/old.json", Body=b"{}")
 
     result, code = publish.run_publish(
-        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=False, now=NOW
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=False, now=NOW, allow_partial=True
     )
 
     assert code == 0
@@ -499,10 +545,18 @@ def test_run_publish_index_then_lets_a_later_delete_run_remove_the_key(s3, tmp_p
     s3.put_object(Bucket=BUCKET, Key="kept.json", Body=b"{}")
     s3.put_object(Bucket=BUCKET, Key="retired/old.json", Body=b"{}")
 
-    publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=False, now=NOW)
+    publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=False, now=NOW, allow_partial=True
+    )
 
     result, code = publish.run_publish(
-        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=True, force=True, now=NOW
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        delete=True,
+        force=True,
+        now=NOW,
+        allow_partial=True,
     )
 
     assert code == 0
@@ -522,7 +576,7 @@ def test_run_publish_fallback_seeds_sentinel_for_untouched_remote_keys(s3, tmp_p
     # No manifest/published.json at all -> fallback.
 
     result, code = publish.run_publish(
-        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=False, now=NOW
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, delete=False, now=NOW, allow_partial=True
     )
 
     assert code == 0
@@ -534,7 +588,9 @@ def test_run_publish_fallback_seeds_sentinel_for_untouched_remote_keys(s3, tmp_p
 def test_run_publish_second_identical_run_is_a_no_op(s3, tmp_path):
     _write_site_tree(tmp_path, {"index.html": "<html></html>"})
 
-    _, first_code = publish.run_publish(site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW)
+    _, first_code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW, allow_partial=True
+    )
     assert first_code == 0
 
     put_calls: list[str] = []
@@ -547,7 +603,7 @@ def test_run_publish_second_identical_run_is_a_no_op(s3, tmp_path):
     s3.put_object = recording_put_object
 
     second_result, second_code = publish.run_publish(
-        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW, allow_partial=True
     )
 
     assert second_code == 0
@@ -573,6 +629,7 @@ def test_run_publish_delete_feeds_invalidation_paths(s3, cloudfront, tmp_path):
         delete=True,
         force=True,
         now=NOW,
+        allow_partial=True,
     )
 
     assert code == 0
@@ -604,6 +661,7 @@ def test_run_publish_skips_invalidation_over_monthly_cap(s3, cloudfront, tmp_pat
         distribution_id=dist_id,
         cloudfront_client=cloudfront,
         now=NOW,
+        allow_partial=True,
     )
 
     assert code == 0

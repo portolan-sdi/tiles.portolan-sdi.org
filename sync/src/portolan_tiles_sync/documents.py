@@ -16,11 +16,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import sanitize, siteio
+from . import guard, sanitize, siteio
 from .ids import collection_path
 from .pmtiles import tile_extension
 from .styles import PUBLIC_BASE
@@ -47,6 +47,29 @@ MAX_LAYERS_IN_INDEX_ENTRY = 100
 #: 100 non-BMP ids of 200 characters each measured 204,850 bytes in one
 #: entry. Whichever bound comes first stops the list; the counts stay true.
 MAX_LAYERS_BYTES_IN_INDEX_ENTRY = 16_384
+
+#: contracts.md §8 / task-13 brief C2: a tileset entry lists at most 50
+#: style keys (and at most 16,384 written bytes of them) with the true
+#: total as ``style_count``. A style key is a lookup handle, so the list is
+#: bounded by dropping whole keys, never by cutting one.
+MAX_STYLES_IN_INDEX_ENTRY = 50
+MAX_STYLES_BYTES_IN_INDEX_ENTRY = 16_384
+
+#: And a style entry names at most this many tileset ids, with the true
+#: total as ``tileset_id_count`` -- the mirror of the bound above, and what
+#: keeps "500 styles each referencing 500 tilesets" from multiplying out
+#: inside one catalog index (task-13 brief C7).
+MAX_TILESET_IDS_IN_STYLE_ENTRY = 50
+MAX_TILESET_IDS_BYTES_IN_STYLE_ENTRY = 16_384
+
+#: contracts.md §8: "The catalog-level ``styles`` list holds at most 500
+#: entries with the true ``style_count``" (task-13 brief C3).
+MAX_STYLES_IN_CATALOG_INDEX = 500
+
+#: A displayed ``collection_id`` is cut like any other display text
+#: (task-13 brief C2); the manifest record keeps the original, which is a
+#: lookup key.
+MAX_COLLECTION_ID_BYTES_IN_INDEX_ENTRY = sanitize.MAX_TITLE_JSON_BYTES
 
 #: URL templates a client can fill in itself (contracts.md §8 ``index.json``).
 ENDPOINTS = {
@@ -244,9 +267,12 @@ def _catalog_tileset_entry(
         for layer_id in (record.get("default_layers") or [])
         if isinstance(layer_id, str)
     ]
+    style_keys = list(tileset_style_index.get(tileset_id, []))
     return {
         "id": tileset_id,
-        "collection_id": record["collection_id"],
+        "collection_id": sanitize.cut_to_json_bytes(
+            record["collection_id"], MAX_COLLECTION_ID_BYTES_IN_INDEX_ENTRY
+        ),
         "title": sanitize.display_text(
             record.get("title") or tileset_id,
             sanitize.MAX_TITLE_LENGTH,
@@ -288,7 +314,12 @@ def _catalog_tileset_entry(
             sanitize.MAX_LICENSE_LENGTH,
             byte_limit=sanitize.MAX_LICENSE_JSON_BYTES,
         ),
-        "styles": list(tileset_style_index.get(tileset_id, [])),
+        "styles": sanitize.bounded_id_list(
+            style_keys,
+            count_limit=MAX_STYLES_IN_INDEX_ENTRY,
+            total_byte_limit=MAX_STYLES_BYTES_IN_INDEX_ENTRY,
+        ),
+        "style_count": len(style_keys),
     }
 
 
@@ -300,6 +331,7 @@ def _catalog_style_entry(
         return None
     style_id = parts[-1]
     collection_path_part = "/".join(parts[1:-1])
+    tileset_ids = sorted(style_record.get("tileset_ids") or [])
     entry: dict[str, Any] = {
         "key": style_key,
         "id": style_id,
@@ -313,7 +345,12 @@ def _catalog_style_entry(
         "result": style_record.get("result"),
         "notes": sanitize.display_notes(style_record.get("notes")),
         "source_url": style_record.get("source_href"),
-        "tileset_ids": sorted(style_record.get("tileset_ids") or []),
+        "tileset_ids": sanitize.bounded_id_list(
+            tileset_ids,
+            count_limit=MAX_TILESET_IDS_IN_STYLE_ENTRY,
+            total_byte_limit=MAX_TILESET_IDS_BYTES_IN_STYLE_ENTRY,
+        ),
+        "tileset_id_count": len(tileset_ids),
     }
     if entry["result"] in _PUBLISHED_STYLE_RESULTS:
         if not collection_path_part:
@@ -365,7 +402,11 @@ def build_catalog_index(catalog_id: str, full: Mapping[str, Any]) -> dict[str, A
         "catalog_url": catalog_entry.get("catalog_url"),
         "stac_valid": catalog_entry.get("stac_valid"),
         "tilesets": tilesets_out,
-        "styles": styles_out,
+        # contracts.md §8 / task-13 brief C3: at most 500 style entries,
+        # with the true total beside them so the page and ``site.js`` can
+        # both say "and N more" from the same number.
+        "styles": styles_out[:MAX_STYLES_IN_CATALOG_INDEX],
+        "style_count": len(styles_out),
     }
 
 
@@ -412,11 +453,16 @@ class DocumentTooLargeError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class DocumentsWritten:
-    """What ``write_documents`` did: the site-bucket keys it wrote, and any
-    run-level warnings (a document refused for its size, or truncated)."""
+    """What ``write_documents`` did: the site-bucket keys it wrote, any
+    run-level warnings (a document refused for its size, or truncated),
+    and the keys it INTENDED to write but could not (contracts.md §6
+    ``"skipped"``, fix round 2 M2) -- a guarded per-item failure, not a
+    document refused for its size (that is bounded and reported
+    separately, never a crash)."""
 
     keys: list[str]
     warnings: list[str]
+    skipped: list[str] = field(default_factory=list)
 
 
 #: How much indentation one entry of the ``tilesets``/``styles`` array
@@ -457,8 +503,11 @@ def truncated_catalog_index(doc: Mapping[str, Any], *, limit: int = MAX_DOCUMENT
     tilesets = list(doc.get("tilesets") or [])
     styles = list(doc.get("styles") or [])
     base["truncated"] = True
-    base["tileset_count"] = len(tilesets)
-    base["style_count"] = len(styles)
+    # The counts the full document already carries are the TRUE totals (the
+    # ``styles`` list it holds is itself capped at 500, task-13 brief C3),
+    # so they are preserved rather than recomputed from the capped lists.
+    base["tileset_count"] = doc.get("tileset_count", len(tilesets))
+    base["style_count"] = doc.get("style_count", len(styles))
     base["tilesets"] = []
     base["styles"] = []
     remaining = limit - len(siteio.json_body(base).encode("utf-8"))
@@ -559,6 +608,14 @@ def write_documents(
     tilesets = full.get("tilesets", {})
     written: list[str] = []
     warnings: list[str] = []
+    #: contracts.md §6, fix round 2 M2: keys this step INTENDED to write
+    #: and could not -- never a document dropped at intake, which has no
+    #: key in the first place.
+    skipped: list[str] = []
+    #: One per-item loop is homogeneous in warning ``kind``, so each gets
+    #: its own counts dict for the 200-per-kind cap (``guard.finish_counts``).
+    tileset_counts: dict[str, int] = {}
+    catalog_counts: dict[str, int] = {}
 
     # Built and measured first: if either is impossibly large this step
     # writes nothing, rather than part of a site.
@@ -574,24 +631,86 @@ def write_documents(
             )
 
     for tileset_id in sorted(gateway.get("vector", {})):
-        _write_bounded(
-            out_dir,
-            f"vector/{tileset_id}/tilejson.json",
-            build_tilejson(tileset_id, tilesets[tileset_id]),
-            keys=written,
-            warnings=warnings,
-        )
+        # contracts.md §8: one tileset's TileJSON never aborts the step --
+        # not a malformed carried-forward record, not a key the writer
+        # refuses. ``DocumentTooLargeError`` is re-raised: it means the
+        # tree would be unpublishable, which is a run-level decision.
+        tilejson_key = f"vector/{tileset_id}/tilejson.json"
+        with guard.item_guard(
+            "tileset TileJSON",
+            tileset_id,
+            warnings,
+            reraise=(DocumentTooLargeError,),
+            skipped=skipped,
+            key=tilejson_key,
+            counts=tileset_counts,
+        ):
+            _write_bounded(
+                out_dir,
+                tilejson_key,
+                build_tilejson(tileset_id, tilesets[tileset_id]),
+                keys=written,
+                warnings=warnings,
+            )
+    guard.finish_counts(tileset_counts, warnings)
 
     _write_critical(out_dir, "lookup.json", lookup_doc, keys=written)
     _write_critical(out_dir, "index.json", index_doc, keys=written)
 
     for catalog_id in sorted(full.get("catalogs", {})):
-        key = f"catalogs/{catalog_id}/index.json"
-        doc, warning = catalog_index_document(catalog_id, full)
-        if warning is not None:
-            warnings.append(warning)
-        _write_bounded(out_dir, key, doc, keys=written, warnings=warnings)
+        catalog_key = f"catalogs/{catalog_id}/index.json"
+        with guard.item_guard(
+            "catalog index",
+            catalog_key,
+            warnings,
+            reraise=(DocumentTooLargeError,),
+            skipped=skipped,
+            key=catalog_key,
+            counts=catalog_counts,
+        ):
+            _write_catalog_index(out_dir, catalog_id, full, keys=written, warnings=warnings)
+    guard.finish_counts(catalog_counts, warnings)
 
-    _write_bounded(out_dir, "errors/404.json", errors_404(), keys=written, warnings=warnings)
+    with guard.item_guard(
+        "errors/404.json", "errors/404.json", warnings, skipped=skipped, key="errors/404.json"
+    ):
+        _write_bounded(out_dir, "errors/404.json", errors_404(), keys=written, warnings=warnings)
 
-    return DocumentsWritten(keys=written, warnings=warnings)
+    return DocumentsWritten(keys=written, warnings=warnings, skipped=skipped)
+
+
+def _write_catalog_index(
+    out_dir: Path,
+    catalog_id: str,
+    full: Mapping[str, Any],
+    *,
+    keys: list[str],
+    warnings: list[str],
+) -> None:
+    """One catalog index, built and written.
+
+    Extracted so ``guard.item_guard`` wraps exactly one catalog's work
+    (contracts.md §8): a malformed record in one catalog costs that
+    catalog's index, never ``lookup.json``, ``index.json`` or the other
+    catalogs.
+    """
+    key = f"catalogs/{catalog_id}/index.json"
+    doc, warning = catalog_index_document(catalog_id, full)
+    if warning is not None:
+        warnings.append(warning)
+    # contracts.md §8 / task-13 brief C5: "``catalogs/{catalog}/index.json``
+    # is always written" -- over the limit it is cut to the first entries
+    # that fit, possibly none, and written anyway. Refusing it for its size
+    # would leave the catalog page's "see index.json" links (and
+    # ``site.js``'s pagination fetch) pointing at nothing, and with
+    # ``publish --delete`` would remove the previous copy.
+    body = siteio.json_body(doc)
+    size = len(body.encode("utf-8"))
+    if size > MAX_DOCUMENT_BYTES:
+        warnings.append(
+            f"{key} is {size} bytes, over the {MAX_DOCUMENT_BYTES}-byte "
+            "per-document limit even with no entries at all; written anyway "
+            "(a catalog index is never missing)"
+        )
+    siteio.write_site_file(out_dir, key, body)
+    keys.append(key)

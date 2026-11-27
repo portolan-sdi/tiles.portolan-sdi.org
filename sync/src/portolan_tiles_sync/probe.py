@@ -108,6 +108,20 @@ class _RangeResponse:
     content: bytes
 
 
+def _describe(exc: BaseException) -> str:
+    """``TypeName: message``, or just ``TypeName`` when the exception has no
+    message at all.
+
+    ``httpx`` raises several transport errors with an empty ``str()``, which
+    made a probe failure read ``request error: `` and tell an operator
+    nothing (found by task-13's full-registry run: three of 5,013 archives
+    failed that way, all transiently). The type name is always available and
+    is the one part of an exception that never quotes publisher content."""
+    message = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {message}" if message else name
+
+
 def _failed(url: str, *, fail_reason: str, status_code: int | None = None) -> ProbeOutcome:
     return ProbeOutcome(
         href=url,
@@ -264,7 +278,7 @@ async def probe_archive(
     except _UnsafeUrl as exc:
         return _failed(url, fail_reason=f"unsafe URL: {exc}")
     except httpx.HTTPError as exc:
-        return _failed(url, fail_reason=f"request error: {exc}")
+        return _failed(url, fail_reason=f"request error: {_describe(exc)}")
 
     if response.status_code == 200:
         return _failed(url, status_code=200, fail_reason="no range support")
@@ -313,7 +327,9 @@ async def probe_archive(
             return _failed(url, status_code=response.status_code, fail_reason=f"unsafe URL: {exc}")
         except httpx.HTTPError as exc:
             return _failed(
-                url, status_code=response.status_code, fail_reason=f"metadata request error: {exc}"
+                url,
+                status_code=response.status_code,
+                fail_reason=f"metadata request error: {_describe(exc)}",
             )
         if metadata_response.status_code != 206:
             return _failed(

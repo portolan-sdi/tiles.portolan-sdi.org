@@ -90,6 +90,11 @@ def test_admitted_catalogs_excludes_deprecated():
 
 
 def test_catalog_id_starting_with_x_is_rejected_and_warned():
+    """``x-`` is reserved for admin sources (contracts.md §1). Note that
+    ``x-smuggled`` matches the registry's entry-schema pattern perfectly
+    well, so this is its own rule rather than a consequence of the
+    pattern. The amended §1's other refusals, and the requirement that the
+    warning never echo a raw ID, are covered in ``test_catalog_ids.py``."""
     links = [
         {
             "rel": "child",
@@ -100,7 +105,8 @@ def test_catalog_id_starting_with_x_is_rejected_and_warned():
     catalogs, warnings = catalogs_from_links(links)
     assert catalogs == []
     assert len(warnings) == 1
-    assert "x-smuggled" in warnings[0]
+    assert "x-" in warnings[0]
+    assert "excluded entirely" in warnings[0]
 
 
 # --- collections.parquet loading --------------------------------------------

@@ -340,6 +340,17 @@
     return count < layers.length ? layers.length : count;
   }
 
+  // The same rule pages.py's _tileset_section applies (task-13 brief C2):
+  // the catalog index entry carries at most 50 style keys plus the true
+  // total as style_count, so "and N more" comes from that total.
+  function styleCount(tileset, shown) {
+    var count = tileset.style_count;
+    if (typeof count !== "number" || !isFinite(count) || Math.floor(count) !== count) {
+      return shown;
+    }
+    return count < shown ? shown : count;
+  }
+
   function appendRow(dl, label, buildValue) {
     var dt = document.createElement("dt");
     dt.textContent = label;
@@ -466,6 +477,15 @@
           ul.appendChild(li);
         });
         dd.appendChild(ul);
+        var remaining = styleCount(tileset, styleLinks.length) - styleLinks.length;
+        if (remaining > 0) {
+          var note = document.createElement("p");
+          note.textContent =
+            "…and " +
+            remaining +
+            " more; see the catalog's index.json for the full list.";
+          dd.appendChild(note);
+        }
       });
     }
     if (tileset.attribution) {
@@ -514,6 +534,48 @@
       shown +
       " appear here and in index.json."
     );
+  }
+
+  // The same sentence pages.py's styles_notice builds, from the same
+  // document (task-13 brief C3): the catalog-level styles list is capped at
+  // 500 entries, and the count that matters is the document's own
+  // style_count, never the length of the capped list.
+  function stylesNotice(index) {
+    if (!index) {
+      return "";
+    }
+    var total = index.style_count;
+    var shown = (index.styles || []).length;
+    if (typeof total !== "number" || !isFinite(total) || total <= shown) {
+      return "";
+    }
+    return (
+      "This catalog has " +
+      total +
+      " styles, more than this listing can hold: only the first " +
+      shown +
+      " appear here and in index.json."
+    );
+  }
+
+  function showStylesNotice(index) {
+    var text = stylesNotice(index);
+    if (!text) {
+      return;
+    }
+    var existing = document.getElementById("styles-notice");
+    if (existing) {
+      existing.textContent = text;
+      return;
+    }
+    var notice = document.createElement("p");
+    notice.className = "notice";
+    notice.id = "styles-notice";
+    notice.textContent = text;
+    var container = document.getElementById("tileset-sections");
+    if (container && container.parentNode) {
+      container.parentNode.insertBefore(notice, container);
+    }
   }
 
   function showTruncationNotice(index) {
@@ -575,6 +637,7 @@
           // limit): say so, rather than let the page look complete once
           // the button is gone.
           showTruncationNotice(doc);
+          showStylesNotice(doc);
           var note = document.getElementById("pagination-note");
           if (note) {
             note.remove();
@@ -617,6 +680,8 @@
       displayText: displayText,
       layerCount: layerCount,
       truncationNotice: truncationNotice,
+      stylesNotice: stylesNotice,
+      styleCount: styleCount,
     };
   }
 })();

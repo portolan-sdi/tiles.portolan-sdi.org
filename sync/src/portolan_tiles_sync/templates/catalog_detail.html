@@ -15,6 +15,9 @@ Catalog ID: <code>{{ catalog.catalog }}</code>
 {% if truncation_notice %}
 <p class="notice" id="truncated-notice">{{ truncation_notice }}</p>
 {% endif %}
+{% if styles_notice %}
+<p class="notice" id="styles-notice">{{ styles_notice }}</p>
+{% endif %}
 {% if catalog.stac_valid == false %}
 <p class="notice">This catalog's STAC metadata did not validate against the
 STAC specification; some titles, descriptions or links above may be missing
@@ -35,6 +38,10 @@ or approximate.</p>
 <div id="preview-map" class="preview-map"></div>
 <p id="preview-message" class="notice" hidden></p>
 <noscript><p>Enable JavaScript to see a live map preview.</p></noscript>
+{% elif total %}
+<p>This catalog has {{ total }} tilesets. None of them is small enough to
+show here directly, so they are loaded in the browser from
+<a href="/catalogs/{{ catalog.catalog }}/index.json">index.json</a>.</p>
 {% else %}
 <p>No published tilesets to preview in this catalog yet.</p>
 {% endif %}
@@ -66,15 +73,7 @@ in that tileset's own section above. These are styles the sync job
 rejected instead, with the reason noted.</p>
 <ul class="styles">
 {% for style in rejected_styles %}
-<li>
-<strong>{{ style.title }}</strong> (<code>{{ style.id }}</code>) &mdash; {{ style.result }}
-{% if style.source_url %}&middot; publisher source: <code>{{ style.source_url_display }}</code>{% endif %}
-{% if style.notes %}
-<ul class="notes">
-{% for note in style.notes %}<li>{{ note }}</li>{% endfor %}
-</ul>
-{% endif %}
-</li>
+{% include "_rejected_style.html" %}
 {% endfor %}
 </ul>
 {% if rejected_styles_remaining %}

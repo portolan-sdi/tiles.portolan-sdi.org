@@ -121,6 +121,37 @@
         "retired_since": { "type": ["string", "null"] },
         "styles": { "type": "array", "items": { "type": "string" } }
       }
+    },
+    "style": {
+      "type": "object",
+      "required": [
+        "collection_id",
+        "tileset_ids",
+        "source_href",
+        "title",
+        "is_default",
+        "result",
+        "notes"
+      ],
+      "properties": {
+        "collection_id": { "type": "string" },
+        "tileset_ids": { "type": "array", "items": { "type": "string" } },
+        "source_href": { "type": ["string", "null"] },
+        "title": { "type": ["string", "null"] },
+        "is_default": { "type": "boolean" },
+        "result": { "enum": ["ok", "ok_with_notes", "rejected"] },
+        "notes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "retired_id": {
+      "type": "object",
+      "required": ["catalog", "collection_id", "href", "removed"],
+      "properties": {
+        "catalog": { "type": "string" },
+        "collection_id": { "type": "string" },
+        "href": { "type": "string" },
+        "removed": { "type": "string" }
+      }
     }
   }
 }

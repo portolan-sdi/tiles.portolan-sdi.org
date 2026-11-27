@@ -20,7 +20,7 @@ import httpx
 
 from . import basemaps as basemaps_mod
 from . import documents as documents_mod
-from . import manifest, siteio
+from . import guard, manifest, siteio
 from . import pages as pages_mod
 from . import probe as probe_mod
 from . import publish as publish_mod
@@ -55,6 +55,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=None,
         help="Limit the run to this catalog (repeatable; for development)",
+    )
+    build.add_argument(
+        "--overwrite",
+        action="store_true",
+        help=(
+            "Empty --out before building. Only allowed when it is empty or holds a "
+            "previous build (a manifest/full.json); refuses anything else."
+        ),
     )
     build.add_argument("--full-probe", dest="full_probe", action="store_true")
     build.add_argument("--force", action="store_true")
@@ -117,6 +125,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     publish.add_argument("--dry-run", dest="dry_run", action="store_true")
     publish.add_argument("--delete", action="store_true")
     publish.add_argument("--force", action="store_true")
+    publish.add_argument(
+        "--allow-partial",
+        dest="allow_partial",
+        action="store_true",
+        help=(
+            "Publish a tree whose manifest/full.json says 'partial', or that is "
+            "missing one of the documents a client needs. Never combines with "
+            "--delete: a partial tree must not delete what it does not contain."
+        ),
+    )
 
     return parser
 
@@ -138,7 +156,13 @@ def _summarize(result: manifest.PrepareResult) -> str:
     return "\n".join(lines)
 
 
-def _copy_basemap_styles(out: Path, *, styles_dir: Path = basemaps_mod.DEFAULT_STYLES_DIR) -> None:
+def _copy_basemap_styles(
+    out: Path,
+    *,
+    styles_dir: Path = basemaps_mod.DEFAULT_STYLES_DIR,
+    warnings: list[str] | None = None,
+    skipped: list[str] | None = None,
+) -> None:
     """Copy the committed ``basemaps/styles/*.json`` into the build output
     (contracts.md §2 ``/basemaps/styles/{name}.json``). Unconditional: these
     are static, checked-in documents, never derived from a probe, so they are
@@ -151,10 +175,23 @@ def _copy_basemap_styles(out: Path, *, styles_dir: Path = basemaps_mod.DEFAULT_S
     """
     if not styles_dir.is_dir():
         return
+    collected = warnings if warnings is not None else []
+    collected_skipped = skipped if skipped is not None else []
+    counts: dict[str, int] = {}
     for style_path in sorted(styles_dir.glob("*.json")):
-        siteio.write_site_file(
-            out, f"basemaps/styles/{style_path.name}", style_path.read_bytes()
-        )
+        # contracts.md §8: a committed style whose filename the writer
+        # refuses costs that one file, not the run.
+        key = f"basemaps/styles/{style_path.name}"
+        with guard.item_guard(
+            "basemap style file",
+            style_path.name,
+            collected,
+            skipped=collected_skipped,
+            key=key,
+            counts=counts,
+        ):
+            siteio.write_site_file(out, key, style_path.read_bytes())
+    guard.finish_counts(counts, collected)
 
 
 def _summarize_styles(styles: dict) -> str | None:
@@ -173,9 +210,53 @@ def _summarize_styles(styles: dict) -> str | None:
     return "\n".join(lines)
 
 
+def _prepare_out_dir(out: Path, *, overwrite: bool) -> str | None:
+    """Make ``out`` fit to build into, or say why it is not (contracts.md §6).
+
+    An empty or missing directory is fine. A non-empty one is refused: its
+    stale files would mix with this run's, and the tree ``publish`` then
+    sees would describe a site that was never built in one piece.
+    ``--overwrite`` empties it, but only when it holds a previous build of
+    this job -- so pointing ``--out`` at a home directory by mistake
+    deletes nothing.
+
+    Returns ``None`` when the directory is ready, else the message to print.
+    """
+    if siteio.is_empty(out):
+        return None
+    if not overwrite:
+        return (
+            f"refusing to build into {out}: it is not empty. A build must produce a "
+            "complete tree, and stale files from a previous run would be published "
+            "alongside this one's. Remove it, point --out somewhere else, or pass "
+            "--overwrite to empty it (which only works on a previous build)."
+        )
+    if not siteio.looks_like_a_previous_build(out):
+        return (
+            f"refusing to empty {out}: it is not empty and does not look like a "
+            f"previous build (no {siteio.PREVIOUS_BUILD_MARKER}). --overwrite only "
+            "empties a directory this job wrote."
+        )
+    try:
+        siteio.empty_site_dir(out)
+    except (OSError, ValueError) as exc:
+        return f"could not empty {out}: {exc}"
+    return None
+
+
 async def _run_build(args: argparse.Namespace) -> int:
+    message = _prepare_out_dir(args.out, overwrite=args.overwrite)
+    if message is not None:
+        print(message)
+        # contracts.md §6 / fix round 2, M4: exit 6 is "output directory not
+        # empty", distinct from exit 2 (circuit breaker tripped) -- the two
+        # used to share code 2, so sync.yml's step summary could not tell
+        # them apart.
+        return 6
+
     now = datetime.now(UTC)
-    now_iso = now.isoformat()
+    # contracts.md §3/§6/§8: the '…Z' whole-second form (task-13 D5).
+    now_iso = manifest.iso_z(now)
     catalog_filter = set(args.catalogs) if args.catalogs else None
     basemaps_result: basemaps_mod.BasemapsResult
 
@@ -185,17 +266,30 @@ async def _run_build(args: argparse.Namespace) -> int:
     # because full.json's ``basemaps`` section is what documents.py and
     # pages.py read for the landing page's basemap links.
     async with httpx.AsyncClient(follow_redirects=False) as client:
-        result = await manifest.prepare_manifests(
-            registry_parquet=args.registry_parquet,
-            registry_catalogs=args.registry_catalogs,
-            previous_path=args.previous,
-            catalog_filter=catalog_filter,
-            full_probe=args.full_probe,
-            probe_deadline_seconds=args.probe_deadline_seconds,
-            now=now,
-            client=client,
-            sources_dir=args.sources,
-        )
+        try:
+            result = await manifest.prepare_manifests(
+                registry_parquet=args.registry_parquet,
+                registry_catalogs=args.registry_catalogs,
+                previous_path=args.previous,
+                catalog_filter=catalog_filter,
+                full_probe=args.full_probe,
+                probe_deadline_seconds=args.probe_deadline_seconds,
+                now=now,
+                client=client,
+                sources_dir=args.sources,
+            )
+        except manifest.UnusablePreviousManifestError as exc:
+            # contracts.md §6 / fix round 2, M3: a previous manifest that
+            # cannot be parsed, or whose root is not an object, is a clean
+            # error -- never treated as "no previous manifest" (which would
+            # silently discard every sticky ID and retired_ids reservation).
+            # Nothing has been written to --out at this point.
+            print(f"Previous manifest unusable: {exc}")
+            print(
+                "Nothing was written. Fix or remove the --previous manifest and "
+                "try again; it is never treated as absent."
+            )
+            return 3
         # The previous manifest this run already loaded (fix round 1, item
         # 11 of task 6): never read from disk a second time.
         previous_full = result.previous_full
@@ -231,6 +325,16 @@ async def _run_build(args: argparse.Namespace) -> int:
         # the printed summary below and the written full.json.
         result.warnings.extend(basemaps_result.warnings)
 
+        # contracts.md §6 / task-13 brief B2: the manifest says so itself
+        # when the run was limited or incomplete on purpose, and ``publish``
+        # refuses such a tree unless ``--allow-partial`` is given.
+        manifest.mark_partial(
+            result.full,
+            partial=bool(
+                catalog_filter or args.skip_styles or args.skip_basemaps or args.skip_pages
+            ),
+        )
+
         can_write = manifest.should_write(result.breaker, force=args.force)
 
         style_files: dict[str, bytes] = {}
@@ -240,15 +344,136 @@ async def _run_build(args: argparse.Namespace) -> int:
                 full=result.full,
                 previous_full=result.previous_full,
                 client=client,
+                # contracts.md §6: with ``--catalog``, the style records of
+                # the catalogs this run did not process are carried forward
+                # from the previous manifest, exactly as their tileset
+                # records are.
+                carry_styles=manifest.previous_styles_outside(
+                    result.previous_full, catalog_filter
+                ),
+            )
+        elif can_write:
+            # ``--skip-styles`` processed none of them, so every previous
+            # style record is carried forward (contracts.md §6) rather than
+            # erased from the manifest.
+            manifest.set_styles(
+                result.full, manifest.all_previous_styles(result.previous_full)
             )
 
     documents: documents_mod.DocumentsWritten | None = None
     rendered_pages: pages_mod.PagesWritten | None = None
 
     manifest_warnings: list[str] = []
+    write_warnings: list[str] = []
+    #: contracts.md §6, fix round 2 M2: keys this run INTENDED to write
+    #: (across every guarded write step) and could not, and how many it
+    #: successfully wrote in those same steps -- the two numbers behind
+    #: ``full["skipped"]``/``skipped_count`` and the too-many-skipped
+    #: threshold below.
+    write_skipped: list[str] = []
+    write_written: list[str] = []
     if can_write:
+        basemap_tilejson_counts: dict[str, int] = {}
         for set_name, document in basemaps_result.tilejson.items():
-            siteio.write_json(args.out, f"basemaps/{set_name}.json", document)
+            # contracts.md §8: one basemap document never aborts the run.
+            key = f"basemaps/{set_name}.json"
+            with guard.item_guard(
+                "basemap TileJSON",
+                set_name,
+                write_warnings,
+                skipped=write_skipped,
+                key=key,
+                counts=basemap_tilejson_counts,
+            ):
+                siteio.write_json(args.out, key, document)
+                write_written.append(key)
+        guard.finish_counts(basemap_tilejson_counts, write_warnings)
+
+        style_file_counts: dict[str, int] = {}
+        for relative_path, body in style_files.items():
+            # contracts.md §8: "any site-bucket key the writer refuses is
+            # skipped with a warning and the run continues".
+            with guard.item_guard(
+                "style file",
+                relative_path,
+                write_warnings,
+                skipped=write_skipped,
+                key=relative_path,
+                counts=style_file_counts,
+            ):
+                siteio.write_site_file(args.out, relative_path, body)
+                write_written.append(relative_path)
+        guard.finish_counts(style_file_counts, write_warnings)
+
+        # task-13 brief B1: with ``--catalog`` the documents and pages
+        # describe only the named catalogs -- the manifests still carry
+        # every catalog, including the ones this run left untouched.
+        if catalog_filter is not None:
+            document_full, document_gateway = manifest.catalog_subset(
+                result.full, result.gateway, catalog_filter
+            )
+        else:
+            document_full, document_gateway = result.full, result.gateway
+        try:
+            documents = documents_mod.write_documents(
+                out_dir=args.out, full=document_full, gateway=document_gateway
+            )
+        except documents_mod.DocumentTooLargeError as exc:
+            # Review fix round 5, ruling 6: a site without its lookup.json or
+            # index.json is worse than no new site at all, so the run stops
+            # here -- before any page is rendered -- and says why.
+            print(_summarize(result))
+            print(f"Documents step failed: {exc}")
+            print("Nothing was written for this step; the published site is unchanged.")
+            print(
+                "The output tree is incomplete (it has no lookup.json or index.json) "
+                "and must not be published; publish refuses it mechanically."
+            )
+            return 4
+        if not args.skip_pages:
+            rendered_pages = pages_mod.write_pages(out_dir=args.out, full=document_full)
+        # contracts.md §7 / task-13 brief B4: the breaker's "writes nothing"
+        # covers the committed basemap styles too -- they used to be copied
+        # unconditionally, leaving a tripped run with a part-written tree.
+        _copy_basemap_styles(args.out, warnings=write_warnings, skipped=write_skipped)
+
+        # contracts.md §6, fix round 2 M2: every guard warning from the
+        # write steps reaches full.json["warnings"] (it used to be only
+        # printed), and "skipped"/"skipped_count" name the keys this run
+        # could not write. ``result.warnings`` is the very list object
+        # aliased into ``result.full["warnings"]``.
+        result.warnings.extend(write_warnings)
+        if documents is not None:
+            result.warnings.extend(documents.warnings)
+            write_written.extend(documents.keys)
+        if rendered_pages is not None:
+            result.warnings.extend(rendered_pages.warnings)
+            write_written.extend(rendered_pages.keys)
+        all_skipped = [
+            *write_skipped,
+            *(documents.skipped if documents is not None else []),
+            *(rendered_pages.skipped if rendered_pages is not None else []),
+        ]
+        manifest.set_skipped(result.full, all_skipped)
+        intended_total = len(write_written) + len(all_skipped)
+        if manifest.too_many_skipped(len(all_skipped), intended_total):
+            # ``_summarize`` already shows every merged warning (above); the
+            # manifests are not written -- this run's skipped keys and
+            # warnings describe a tree that must not be published.
+            print(_summarize(result))
+            print(
+                f"Too many keys skipped ({len(all_skipped)} of {intended_total} "
+                "this run set out to write); the manifests were not written. "
+                "Fix the underlying failures above and rebuild."
+            )
+            return 5
+
+        # contracts.md §6: "writes the two ``manifest/`` files last, after
+        # every style, document and page has been written. A run that stops
+        # early therefore leaves no manifest and cannot be published."
+        # Before this, ``manifest/full.json`` promised documents that had
+        # not been written yet, and a crash in between left a tree
+        # ``publish`` would accept.
         for key, document in (
             ("manifest/full.json", result.full),
             ("manifest/gateway.json", result.gateway),
@@ -262,41 +487,24 @@ async def _run_build(args: argparse.Namespace) -> int:
             )
             if warning is not None:
                 manifest_warnings.append(warning)
-        for relative_path, body in style_files.items():
-            siteio.write_site_file(args.out, relative_path, body)
-        try:
-            documents = documents_mod.write_documents(
-                out_dir=args.out, full=result.full, gateway=result.gateway
-            )
-        except documents_mod.DocumentTooLargeError as exc:
-            # Review fix round 5, ruling 6: a site without its lookup.json or
-            # index.json is worse than no new site at all, so the run stops
-            # here -- before any page is rendered -- and says why.
-            print(_summarize(result))
-            print(f"Documents step failed: {exc}")
-            print("Nothing was written for this step; the published site is unchanged.")
-            return 4
-        if not args.skip_pages:
-            rendered_pages = pages_mod.write_pages(out_dir=args.out, full=result.full)
-    _copy_basemap_styles(args.out)
 
     print(_summarize(result))
     styles_summary = _summarize_styles(result.full.get("styles", {}))
     if styles_summary is not None:
         print(styles_summary)
-    # Review fix round 4: a document refused for its size (or truncated) is
-    # a run-level warning, printed with the rest -- never a failed run.
+    # contracts.md §6, fix round 2 M2: write/document/page warnings are now
+    # merged into ``result.warnings`` above (before the manifests are
+    # written, so they also land in full.json["warnings"]), and
+    # ``_summarize`` already printed them as part of "Warnings (N):" --
+    # printing them again here would duplicate every line.
+    if result.full.get("skipped_count"):
+        print(
+            f"Skipped keys: {result.full['skipped_count']} "
+            f"({len(result.full.get('skipped', []))} shown in the manifest)"
+        )
     if manifest_warnings:
         print(f"Manifest warnings ({len(manifest_warnings)}):")
         for warning in manifest_warnings:
-            print(f"  - {warning}")
-    if documents is not None and documents.warnings:
-        print(f"Document warnings ({len(documents.warnings)}):")
-        for warning in documents.warnings:
-            print(f"  - {warning}")
-    if rendered_pages is not None and rendered_pages.warnings:
-        print(f"Page warnings ({len(rendered_pages.warnings)}):")
-        for warning in rendered_pages.warnings:
             print(f"  - {warning}")
     if not can_write:
         print("Circuit breaker tripped; nothing written. Pass --force to override.")
@@ -351,13 +559,39 @@ def _summarize_publish(result: publish_mod.PublishResult) -> str:
             lines.append("  invalidation created")
         elif result.invalidation_skipped_cap:
             lines.append("  invalidation skipped: monthly cap (800 paths) would be exceeded")
+    if result.warnings:
+        lines.append(f"Warnings ({len(result.warnings)}):")
+        lines.extend(f"  - {warning}" for warning in result.warnings)
     if result.errors:
         lines.append(f"Errors ({len(result.errors)}):")
         lines.extend(f"  - {error}" for error in result.errors)
     return "\n".join(lines)
 
 
-def _run_publish(args: argparse.Namespace) -> int:
+def _run_publish(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.allow_partial and args.delete:
+        # task-13 brief B3: a usage error, not a runtime refusal -- the two
+        # flags are contradictory, and a tree that describes part of the
+        # service must never be the authority for what to remove from the
+        # bucket.
+        parser.error("--allow-partial cannot be combined with --delete")
+
+    # fix round 1: the completeness check runs BEFORE any AWS client is
+    # constructed. Building one reads the environment, the config files and
+    # the credential chain -- work (and failure modes) a refused tree has
+    # no business triggering.
+    if not args.allow_partial:
+        reasons = publish_mod.incomplete_tree_reasons(args.site)
+        if reasons:
+            print(
+                "refusing to publish an incomplete tree: "
+                + "; ".join(reasons)
+                + ". Rebuild without --catalog/--skip-* flags, or pass "
+                "--allow-partial to publish it anyway (it cannot be combined "
+                "with --delete)."
+            )
+            return 1
+
     s3_client = boto3.client("s3")
     cloudfront_client = boto3.client("cloudfront") if args.distribution else None
     result, exit_code = publish_mod.run_publish(
@@ -369,6 +603,7 @@ def _run_publish(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         delete=args.delete,
         force=args.force,
+        allow_partial=args.allow_partial,
         now=datetime.now(UTC),
     )
     print(_summarize_publish(result))
@@ -383,7 +618,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "validate-sources":
         return asyncio.run(_run_validate_sources(args))
     if args.command == "publish":
-        return _run_publish(args)
+        return _run_publish(args, parser)
     parser.error(f"unknown command {args.command!r}")
     return 2  # pragma: no cover - argparse.error() raises SystemExit
 

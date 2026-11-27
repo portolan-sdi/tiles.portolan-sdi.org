@@ -16,14 +16,34 @@ from urllib.parse import urljoin
 
 import duckdb
 
-from . import sanitize
-from .ids import is_valid_catalog_id
+from . import guard, sanitize
+from .ids import (
+    MAX_CATALOG_ID_LENGTH,
+    collection_path,
+    is_valid_catalog_id,
+    sanitize_segment,
+)
 from .models import AssetRef, Catalog, Collection, StyleCandidate, TilesetCandidate
 from .textio import is_http_url, read_text
 
 #: review fix round 3, item 1b: a collection id longer than this is skipped
 #: entirely at the crawl boundary (no raw echo of it in the warning).
 MAX_COLLECTION_ID_LENGTH = 1000
+
+#: contracts.md §1 (amended; fix round 1, I8): a collection whose SANITIZED
+#: path is longer than this is left out. The character cap above bounds the
+#: raw id, not the path a key is built from -- five 200-character segments
+#: made a legal id whose ``vector/{catalog}/{path}/tilejson.json`` key was
+#: 1,029 characters, past ``siteio``'s 1,024 limit, and the write raised.
+#: With 600 here, the longest catalog id (100), archive stem (200) and style
+#: id (200) all still fit inside 1,024.
+MAX_COLLECTION_PATH_LENGTH = 600
+
+#: And the same bound in written bytes (task-13 brief C2): a 1,000-character
+#: non-BMP id is 12,000 bytes of escaped JSON, repeated in every tileset
+#: record, every ``lookup.json`` key and every catalog-index entry. An id
+#: past this is refused outright rather than cut -- it is a lookup key.
+MAX_COLLECTION_ID_JSON_BYTES = 4000
 
 #: Intake-time caps for collection text fields (review fix round 3, item
 #: 1b) -- a first, generous bound at the point the registry's own data
@@ -100,11 +120,51 @@ def load_catalog_links(source: str) -> list[dict[str, Any]]:
     return [link for link in document.get("links", []) if link.get("rel") == "child"]
 
 
+#: The registry field that names a catalog, in ``catalogs.json``'s child links.
+_REGISTRY_ID_KEY = "portolan_registry:id"
+
+#: contracts.md §1: how much of a rejected catalog ID a warning may show --
+#: a sanitized hint, never the raw value, which may be unbounded in length
+#: or carry control characters, lone surrogates or path separators.
+_CATALOG_HINT_LENGTH = 40
+
+
+def _rejected_catalog_warning(catalog_id: object) -> str:
+    """The one run-level warning for a catalog ID contracts.md §1 refuses.
+
+    Never echoes the raw ID: it gives the ID's length (or its type, when it
+    is not a string at all) and a hint that has been through
+    ``sanitize.display_text`` -- control characters, lone surrogates and
+    bidi overrides stripped, cut to 40 characters -- and then
+    ``ids.sanitize_segment``, so every remaining character is one a path
+    segment could legally hold.
+    """
+    if isinstance(catalog_id, str):
+        measured = f"{len(catalog_id)} characters"
+        hint = sanitize_segment(sanitize.display_text(catalog_id, _CATALOG_HINT_LENGTH))
+    else:
+        measured = f"not a string (a {type(catalog_id).__name__})"
+        hint = ""
+    return (
+        "catalog id rejected: it must match the registry's own entry schema "
+        f"'^[a-z0-9]+(-[a-z0-9]+)*$', be at most {MAX_CATALOG_ID_LENGTH} characters "
+        f"and not start with 'x-'; this one is {measured} (sanitized hint: {hint!r}); "
+        "the catalog is excluded entirely"
+    )
+
+
 def catalogs_from_links(links: Iterable[Mapping[str, Any]]) -> tuple[list[Catalog], list[str]]:
     """Build ``Catalog`` objects from child links, recording but not filtering ``stac_valid``.
 
-    A link whose ``portolan_registry:id`` starts with ``x-`` is rejected (that
-    prefix is reserved for admin-added sources) and reported as a warning.
+    A link whose ``portolan_registry:id`` is not a registry catalog ID
+    contracts.md §1 admits -- the registry's own entry-schema shape
+    ``^[a-z0-9]+(-[a-z0-9]+)*$``, at most 100 characters, never starting
+    with the reserved ``x-`` prefix -- is left out entirely, with one
+    run-level warning that does not echo the raw ID. Because the catalog
+    never becomes a ``Catalog`` at all, ``crawl`` below also drops every
+    collection row naming it, so no tileset, style, document, page,
+    ``lookup.json`` or ``index.json`` entry is produced for it.
+
     A link whose ``href`` fails ``sanitize.bounded_url`` is dropped the
     same way (review fix round 3, item 1b: every publisher URL taken from
     the registry is bounded at the point it enters the manifest).
@@ -112,13 +172,13 @@ def catalogs_from_links(links: Iterable[Mapping[str, Any]]) -> tuple[list[Catalo
     catalogs: list[Catalog] = []
     warnings: list[str] = []
     for link in links:
-        catalog_id = link.get("portolan_registry:id")
-        if not catalog_id:
+        if _REGISTRY_ID_KEY not in link:
+            # Not a registry catalog entry at all (``catalogs.json`` carries
+            # other child links too); skipped silently, as it always was.
             continue
+        catalog_id = link[_REGISTRY_ID_KEY]
         if not is_valid_catalog_id(catalog_id):
-            warnings.append(
-                f"catalog id {catalog_id!r} starts with the reserved 'x-' prefix; excluded"
-            )
+            warnings.append(_rejected_catalog_warning(catalog_id))
             continue
         href = link.get("href")
         if href is not None and sanitize.bounded_url(href) is None:
@@ -301,12 +361,25 @@ def attribution_from_providers(original: Mapping[str, Any]) -> str | None:
     the dominant term in the reviewer's 996,373-byte worst case. Where it is
     published, ``sanitize.plain_attribution`` caps it again."""
     seen: list[str] = []
-    for provider in original.get("providers") or []:
+    providers = original.get("providers")
+    for provider in providers if isinstance(providers, list) else []:
         if not isinstance(provider, dict):
             continue
         name = provider.get("name")
-        if name and name not in seen:
-            seen.append(name)
+        # task-13 brief A2: a provider whose ``name`` is a number (or any
+        # other non-string) used to reach ``"; ".join`` and raise
+        # ``TypeError``, aborting the whole crawl over one publisher's
+        # malformed STAC document.
+        #
+        # fix round 1, I4: and the name itself is cleaned here, not only
+        # where it is displayed. This value is STORED verbatim in every
+        # tileset record of the collection, so a control character or a
+        # lone surrogate in it went straight into ``manifest/full.json``
+        # -- the one file the A1 end-to-end test did not inspect. Astral
+        # characters are kept (contracts.md §8).
+        cleaned = sanitize.display_text(name, sanitize.MAX_ATTRIBUTION_LENGTH)
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
     if not seen:
         return None
     return sanitize.cut_to_json_bytes("; ".join(seen), MAX_INTAKE_ATTRIBUTION_JSON_BYTES)
@@ -322,15 +395,66 @@ def build_collection(catalog: str, row: Mapping[str, Any]) -> tuple[Collection |
     raw), or its own ``href`` fails ``sanitize.bounded_url``.
     """
     warnings: list[str] = []
-    original = row["original"]
-    if isinstance(original, str):
-        original = json.loads(original)
-    collection_id = row["id"]
-    href = row["href"]
+    collection_id = row.get("id")
+    href = row.get("href")
 
-    if isinstance(collection_id, str) and len(collection_id) > MAX_COLLECTION_ID_LENGTH:
+    # fix round 1, C3: a malformed ``original`` is one publisher's problem,
+    # not the run's. ``None``/a list/a number raised ``AttributeError`` from
+    # ``original.get``, an unparseable string raised ``JSONDecodeError`` and
+    # a deeply nested one raised ``RecursionError`` -- and ``crawl`` wrapped
+    # none of it. Each is now this row's own warning (contracts.md §8 "No
+    # single item may abort the run").
+    original = row.get("original")
+    if isinstance(original, (str, bytes)):
+        try:
+            original = json.loads(original)
+        except (ValueError, RecursionError, TypeError) as exc:
+            warnings.append(
+                f"collection {catalog!r}/{_warning_id(collection_id)!r}: its STAC "
+                f"document could not be parsed ({type(exc).__name__}); skipped"
+            )
+            return None, warnings
+    if not isinstance(original, Mapping):
+        warnings.append(
+            f"collection {catalog!r}/{_warning_id(collection_id)!r}: its STAC document "
+            f"is not an object (a {type(original).__name__}); skipped"
+        )
+        return None, warnings
+
+    if not isinstance(collection_id, str) or not collection_id:
+        # task-13 brief A2: the id is a manifest lookup key and a path
+        # segment; a number, a list or ``None`` there is not a collection
+        # this job can name, and must not reach ``ids.collection_path``.
+        warnings.append(f"collection in catalog {catalog!r} has no usable string id; skipped")
+        return None, warnings
+    if len(collection_id) > MAX_COLLECTION_ID_LENGTH:
         warnings.append(
             f"collection id longer than {MAX_COLLECTION_ID_LENGTH} characters "
+            f"in catalog {catalog!r}; skipped"
+        )
+        return None, warnings
+    # contracts.md §8 "Bounds": control characters and lone surrogates are
+    # stripped from every publisher-supplied string, this one included --
+    # the id is kept otherwise verbatim (it is a lookup key), but a lone
+    # surrogate in it has no UTF-8 encoding and would abort the run in
+    # ``lookup.json``'s ``by_collection`` key (task-13 brief A1).
+    stripped_id = sanitize.strip_control_chars(collection_id)
+    if stripped_id != collection_id:
+        warnings.append(
+            f"collection {catalog!r}/{_warning_id(stripped_id)!r}: control characters "
+            "or lone surrogates stripped from its id"
+        )
+        collection_id = stripped_id
+    if not collection_id:
+        warnings.append(f"collection in catalog {catalog!r} has no usable string id; skipped")
+        return None, warnings
+
+    # contracts.md §8: the *written* bytes of an id are what bounds it, and
+    # the brief's C2 ruling makes that explicit -- an id over 4,000 written
+    # bytes is refused here rather than cut, since it is a lookup key.
+    if sanitize.json_len(collection_id) > MAX_COLLECTION_ID_JSON_BYTES:
+        warnings.append(
+            f"collection id over {MAX_COLLECTION_ID_JSON_BYTES} written bytes "
             f"in catalog {catalog!r}; skipped"
         )
         return None, warnings
@@ -343,6 +467,17 @@ def build_collection(catalog: str, row: Mapping[str, Any]) -> tuple[Collection |
         )
         return None, warnings
     href = bounded_href
+
+    # contracts.md §1 (amended): the SANITIZED path is what every key is
+    # built from, so it is what has to be bounded.
+    sanitized_path = collection_path(collection_id)
+    if len(sanitized_path) > MAX_COLLECTION_PATH_LENGTH:
+        warnings.append(
+            f"collection {catalog!r}/{_warning_id(collection_id)!r}: its sanitized "
+            f"path is {len(sanitized_path)} characters, over the "
+            f"{MAX_COLLECTION_PATH_LENGTH}-character limit; skipped"
+        )
+        return None, warnings
 
     title = _intake_text(
         original.get("title"), MAX_INTAKE_TITLE_LENGTH, byte_limit=MAX_INTAKE_TITLE_JSON_BYTES
@@ -424,10 +559,17 @@ def crawl(
 
     collections: list[Collection] = []
     for row in load_collection_rows(collections_source):
-        if row.get("catalog") not in admitted_ids:
+        catalog_id = row.get("catalog") if isinstance(row, Mapping) else None
+        if catalog_id not in admitted_ids:
             continue
-        collection, collection_warnings = build_collection(row["catalog"], row)
-        warnings.extend(collection_warnings)
-        if collection is not None:
-            collections.append(collection)
+        # contracts.md §8: one row never aborts the crawl. ``build_collection``
+        # reports what it can refuse itself; this guard is the net for
+        # anything it cannot anticipate.
+        with guard.item_guard(
+            "registry row", f"{catalog_id}/{row.get('id')!r}", warnings
+        ):
+            collection, collection_warnings = build_collection(catalog_id, row)
+            warnings.extend(collection_warnings)
+            if collection is not None:
+                collections.append(collection)
     return all_catalogs, collections, warnings

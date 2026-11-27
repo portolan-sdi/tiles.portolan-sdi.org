@@ -101,9 +101,10 @@ MAX_LISTING_PAGES = 10
 #: version token -- must be a safe URL path segment before it is ever used
 #: to build a probe URL, a gateway key or a tile route (review finding).
 #: Broader than ``SET_NAME_RE`` on purpose: a release string carries dots.
-#: ``.`` and ``..`` match the character class and are refused separately
-#: (``_is_safe_build``).
-_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._~-]{1,64}$")
+#: A dot-only value matches the character class and is refused by the
+#: negative lookahead (``.``, ``..``, ``....``, …): no identifier this job
+#: builds a path from may ever be one (contracts.md §1; task-13 brief E3).
+_SAFE_SEGMENT_RE = re.compile(r"(?!\.+\Z)(?!.*\.\.)[A-Za-z0-9._~-]{1,64}")
 
 #: Default location of the committed, generated basemap style documents
 #: (basemaps/build-styles.mjs writes these; task 8 commits the output).
@@ -159,11 +160,13 @@ EMPTY_BASEMAPS_CONFIG = BasemapsConfig(single=(), releases=())
 #: and a ``gateway.json`` key (``{set}/{build}``), so it is restricted to
 #: lower-case letters, digits and hyphens, first character alphanumeric, at
 #: most 32 characters. ``schema/sources-basemaps.schema.json`` says the same.
-SET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+SET_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 #: A style name becomes a ``basemaps/styles/{name}.json`` document name and
-#: the landing page's link text/href (``pages.BASEMAP_STYLE_NAME_RE``).
-STYLE_NAME_RE = re.compile(r"^[A-Za-z0-9._~-]{1,64}$")
+#: the landing page's link text/href (``pages.BASEMAP_STYLE_NAME_RE``). A
+#: dot-only name is refused (task-13 brief E3), like every other identifier
+#: this job turns into a path segment.
+STYLE_NAME_RE = re.compile(r"(?!\.+\Z)(?!.*\.\.)[A-Za-z0-9._~-]{1,64}")
 
 #: The file name every error line names (never the full path, which would
 #: leak the build environment's directory layout -- the same rule
@@ -199,7 +202,7 @@ def _set_errors(name: str, entry: Mapping[str, Any]) -> list[str]:
         if not isinstance(theme, str):
             continue
         combined = f"{name}-{theme}"
-        if not SET_NAME_RE.match(combined):
+        if not SET_NAME_RE.fullmatch(combined):
             errors.append(
                 _error(
                     f"sets/{name}/themes",
@@ -249,7 +252,7 @@ def load_basemaps_config_file(path: str | Path) -> BasemapsConfigResult:
     single: list[SingleSetConfig] = []
     releases: list[ReleasesSetConfig] = []
     for name, entry in sets.items():
-        if not isinstance(name, str) or not SET_NAME_RE.match(name):
+        if not isinstance(name, str) or not SET_NAME_RE.fullmatch(name):
             # The schema already reported this; the set is simply not built.
             continue
         if not isinstance(entry, dict):
@@ -447,7 +450,9 @@ def valid_releases(releases: Sequence[str]) -> tuple[list[str], list[str]]:
     valid: list[str] = []
     warnings: list[str] = []
     for release in releases:
-        if _SAFE_SEGMENT_RE.match(release):
+        # task-13 brief E3: the same predicate every other build id goes
+        # through, so a dot-only entry cannot slip in here alone.
+        if _is_safe_build(release):
             valid.append(release)
         else:
             warnings.append(
@@ -505,8 +510,16 @@ async def fetch_listing(
         raise _UnsafeUrl(f"unsafe URL: {'; '.join(unsafe)}")
     headers = {"User-Agent": probe_mod.USER_AGENT}
     async with limiter.acquire(url):
+        # task-13 brief E2: pinned on the request, not left to the client's
+        # own setting -- a redirect then surfaces as an ordinary 3xx that
+        # ``raise_for_status`` refuses, instead of being followed to a host
+        # ``ensure_safe_to_fetch`` never saw.
         async with client.stream(
-            "GET", url, headers=headers, timeout=probe_mod.PER_REQUEST_TIMEOUT
+            "GET",
+            url,
+            headers=headers,
+            timeout=probe_mod.PER_REQUEST_TIMEOUT,
+            follow_redirects=False,
         ) as response:
             response.raise_for_status()
             chunks = bytearray()
@@ -549,6 +562,24 @@ def _build_record(outcome: ProbeOutcome, *, build: str) -> dict[str, Any]:
     }
 
 
+def dropped_layers_warning(set_name: str, outcome: ProbeOutcome) -> str | None:
+    """A warning when a basemap probe's ``vector_layers`` lost items at the
+    input boundary, or ``None`` (task-13 brief E4).
+
+    Parity with ``manifest.py``'s use of ``ProbeOutcome.vector_layers_dropped``
+    for ordinary tilesets: a nonzero count is a note on an otherwise
+    successful probe (``sanitize.bounded_vector_layers`` refused some
+    entries or ran out of budget), never a probe failure -- and a basemap's
+    layer list is what every published basemap style is written against, so
+    silently losing part of it is exactly what an operator needs told."""
+    if not outcome.vector_layers_dropped:
+        return None
+    return (
+        f"basemap {set_name!r}: {outcome.vector_layers_dropped} vector_layers items "
+        "(layers or field entries) dropped or cut by bounded_vector_layers"
+    )
+
+
 def gateway_entry(record: Mapping[str, Any]) -> dict[str, Any]:
     """One ``<set>/<build>`` entry of gateway.json's ``basemaps`` map
     (contracts.md §3; same shape as a vector entry)."""
@@ -584,16 +615,17 @@ def _flatten_previous(record: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
-_VERSION_RE = re.compile(r"^[0-9a-f]{12}$")
+_VERSION_RE = re.compile(r"[0-9a-f]{12}")
 _VALID_TILE_TYPES = frozenset({"mvt", "png", "jpg", "webp", "avif"})
 #: review ruling (round 4): `tile_compression` is a closed vocabulary, not
 #: "any string" -- the very vocabulary pmtiles.py decodes headers into.
 _VALID_TILE_COMPRESSIONS = frozenset(COMPRESSIONS.values())
 
-#: Control characters (C0, DEL and C1): never legitimate in any of the text
-#: this module carries forward, and the reason a hostile value can hide from
-#: a length- or character-class check.
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+#: Control characters (C0, DEL and C1) and lone surrogates (U+D800-U+DFFF,
+#: task-13 brief A1 -- a string holding one has no UTF-8 encoding): never
+#: legitimate in any of the text this module carries forward, and the reason
+#: a hostile value can hide from a length- or character-class check.
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 
 #: Review ruling (round 4) limits for the values a previous manifest's
 #: basemap entry may carry forward. Everything that has a shared cap in
@@ -619,9 +651,11 @@ def _is_finite_number(value: Any) -> bool:
 
 
 def _is_safe_build(value: Any) -> bool:
-    if not isinstance(value, str) or value in (".", ".."):
-        return False
-    return bool(_SAFE_SEGMENT_RE.match(value))
+    """A build identifier safe to put in a URL path, a gateway key and a
+    tile route. ``_SAFE_SEGMENT_RE`` itself now refuses every dot-only
+    value (task-13 brief E3: ``.``, ``..`` and ``....`` were all accepted
+    before), so this is the type check plus that pattern."""
+    return isinstance(value, str) and bool(_SAFE_SEGMENT_RE.fullmatch(value))
 
 
 def _is_https_url(value: Any) -> bool:
@@ -642,7 +676,7 @@ def _is_https_url(value: Any) -> bool:
 
 
 def _is_safe_version(value: Any) -> bool:
-    return isinstance(value, str) and bool(_VERSION_RE.match(value))
+    return isinstance(value, str) and bool(_VERSION_RE.fullmatch(value))
 
 
 def _is_valid_iso_or_none(value: Any) -> bool:
@@ -756,7 +790,7 @@ def _normalize_styles(value: Any) -> tuple[list[str], int]:
     for item in value:
         if len(styles) >= MAX_STYLES:
             dropped += 1
-        elif isinstance(item, str) and STYLE_NAME_RE.match(item):
+        elif isinstance(item, str) and STYLE_NAME_RE.fullmatch(item):
             styles.append(item)
         else:
             dropped += 1
@@ -852,7 +886,7 @@ def normalize_previous_entry(set_name: str, raw: Any) -> tuple[dict[str, Any] | 
         f"basemap set {set_name!r}: previous entry is malformed; "
         "treated as having no previous state"
     ]
-    if not isinstance(set_name, str) or not SET_NAME_RE.match(set_name):
+    if not isinstance(set_name, str) or not SET_NAME_RE.fullmatch(set_name):
         # The map key itself becomes a gateway key and a TileJSON filename;
         # an unsafe one is never named back in the warning. The rule is the
         # very one sources/basemaps.yaml is validated against at config
@@ -993,6 +1027,9 @@ async def _reevaluate_previous_build(
     outcome = await probe_archive(client, url, limiter=limiter)
     if outcome.ok:
         record = _build_record(outcome, build=candidate_build)
+        dropped = dropped_layers_warning(f"{label} previous build", outcome)
+        if dropped is not None:
+            warnings.append(dropped)
         return {**record, "last_probed": now_iso, "last_ok": now_iso}, warnings
     if (
         stored is not None
@@ -1112,6 +1149,9 @@ async def resolve_single(
 
     build = outcome.version
     record = _build_record(outcome, build=build)
+    dropped = dropped_layers_warning(cfg.name, outcome)
+    if dropped is not None:
+        warnings.append(dropped)
 
     # A `single` set has exactly one URL, which this very probe just showed
     # serves `build`. A previous build can therefore never be re-verified as
@@ -1289,6 +1329,9 @@ async def resolve_releases(
         theme_set = f"{cfg.name}-{theme}"
         outcome = selected_outcomes[theme]
         record = _build_record(outcome, build=selected_release)
+        dropped = dropped_layers_warning(theme_set, outcome)
+        if dropped is not None:
+            warnings.append(dropped)
         previous = previous_by_theme.get(theme)
 
         new_previous: dict[str, Any] | None

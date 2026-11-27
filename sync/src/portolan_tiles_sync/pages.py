@@ -31,14 +31,14 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader, Template
 
-from . import documents, sanitize, siteio
+from . import documents, guard, sanitize, siteio
 from .styles import PUBLIC_BASE
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -114,7 +114,9 @@ MAX_LAYERS_SHOWN_ON_PAGE = 100
 #: build a link for -- the characters a ``basemaps/styles/{name}.json``
 #: route can actually carry, unescaped and unambiguous (RFC 3986 unreserved
 #: characters, at most 64 of them). A name outside this gets no link at all.
-BASEMAP_STYLE_NAME_RE = re.compile(r"[A-Za-z0-9._~-]{1,64}")
+#: A dot-only name is refused here too (task-13 brief E3): it is the same
+#: pattern ``basemaps.STYLE_NAME_RE`` enforces on the way in.
+BASEMAP_STYLE_NAME_RE = re.compile(r"(?!\.+\Z)(?!.*\.\.)[A-Za-z0-9._~-]{1,64}")
 
 #: Review fix round 3, item 1d: a publisher URL shown as its own link
 #: text (or as plain display text) is truncated to this length; the
@@ -124,11 +126,14 @@ MAX_URL_DISPLAY_LENGTH = 200
 
 @dataclass(frozen=True, slots=True)
 class PagesWritten:
-    """What ``write_pages`` did: the site-bucket keys it wrote, and any
-    run-level warnings (a page replaced for its size)."""
+    """What ``write_pages`` did: the site-bucket keys it wrote, any
+    run-level warnings (a page replaced for its size), and the keys it
+    INTENDED to write but could not (contracts.md §6 ``"skipped"``, fix
+    round 2 M2)."""
 
     keys: list[str]
     warnings: list[str]
+    skipped: list[str] = field(default_factory=list)
 
 
 def truncation_notice(index: Mapping[str, Any]) -> str:
@@ -145,6 +150,24 @@ def truncation_notice(index: Mapping[str, Any]) -> str:
     total = index.get("tileset_count")
     return (
         f"This catalog has {total} tilesets, more than this listing can hold: "
+        f"only the first {shown} appear here and in index.json."
+    )
+
+
+def styles_notice(index: Mapping[str, Any]) -> str:
+    """The one sentence a page shows when the catalog index's own
+    ``styles`` list was capped (task-13 brief C3), or ``""``.
+
+    The count comes from the document's ``style_count`` -- the true total --
+    not from the length of the capped list, which would always say "and 0
+    more". ``assets/site.js``'s ``stylesNotice`` builds the identical
+    string from the same document."""
+    total = index.get("style_count")
+    shown = len(index.get("styles") or [])
+    if not isinstance(total, int) or total <= shown:
+        return ""
+    return (
+        f"This catalog has {total} styles, more than this listing can hold: "
         f"only the first {shown} appear here and in index.json."
     )
 
@@ -243,6 +266,13 @@ def _tileset_section(
         if style_key in styles_by_key and "url" in styles_by_key[style_key]
     ]
 
+    # task-13 brief C2: the entry's ``styles`` list is capped at 50 keys and
+    # 16,384 written bytes with the true total beside it, so the "+N more"
+    # count comes from that total.
+    style_count = tileset.get("style_count")
+    if not isinstance(style_count, int) or style_count < len(style_links):
+        style_count = len(style_links)
+
     layers = tileset.get("layers") or []
     layers_shown = layers[:MAX_LAYERS_SHOWN_ON_PAGE]
     # Review fix round 4, item 1c: the catalog-index entry carries at most
@@ -257,6 +287,7 @@ def _tileset_section(
     return {
         **tileset,
         "style_links": style_links,
+        "styles_remaining": style_count - len(style_links),
         "layers_shown": layers_shown,
         "layers_remaining": layers_remaining,
         "qgis_snippet": _qgis_snippet(tileset, style_links),
@@ -294,14 +325,22 @@ def _inline_sections(
     the preview picker -- so what is measured here is exactly what the page
     will carry -- and rendering it twice (once to
     measure, once inside the page) is what lets the budget be real bytes
-    without any pre-rendered HTML ever being marked safe."""
+    without any pre-rendered HTML ever being marked safe.
+
+    task-13 brief C4: the first section is **not** kept unconditionally.
+    One worst-case tileset's section (up to 50 style links, 100 layer ids,
+    and the picker option that repeats the layer ids) can exceed the whole
+    budget on its own; when it does, zero sections are rendered
+    server-side and the browser renders every one of them from the catalog
+    index, which is strictly better than a page that blows its own
+    ceiling and gets replaced by the short stand-in."""
     kept: list[Mapping[str, Any]] = []
     total_bytes = 0
     for section in sections[:MAX_INLINE_TILESETS]:
         rendered = sum(
             len(template.render(s=section).encode("utf-8")) for template in templates
         )
-        if kept and total_bytes + rendered > MAX_INLINE_SECTION_BYTES:
+        if total_bytes + rendered > MAX_INLINE_SECTION_BYTES:
             break
         total_bytes += rendered
         kept.append(section)
@@ -334,7 +373,7 @@ def _catalog_detail_context(
     # Both of the per-tileset templates the page includes: its section, and
     # its entry in the preview picker (whose data-layers attribute carries
     # the same layer ids again, so it is as big as the section itself).
-    sections, _section_bytes = _inline_sections(
+    sections, section_bytes = _inline_sections(
         all_sections,
         [
             env.get_template("_tileset_section.html"),
@@ -363,7 +402,20 @@ def _catalog_detail_context(
         for s in catalog_doc["styles"]
         if s.get("result") == "rejected"
     ]
-    rejected_shown = rejected_styles[:MAX_INLINE_REJECTED_STYLES]
+    # task-13 brief C4: the rejected-styles list is rendered through the
+    # SAME 250,000-byte budget the tileset sections used, and gets whatever
+    # they left -- 50 rejected styles with 20 notes each could otherwise
+    # add megabytes on their own, after the sections had been carefully
+    # bounded. Then "and N more", from the true count.
+    rejected_template = env.get_template("_rejected_style.html")
+    remaining_budget = MAX_INLINE_SECTION_BYTES - section_bytes
+    rejected_shown: list[Mapping[str, Any]] = []
+    for style in rejected_styles[:MAX_INLINE_REJECTED_STYLES]:
+        cost = len(rejected_template.render(style=style).encode("utf-8"))
+        if remaining_budget - cost < 0:
+            break
+        remaining_budget -= cost
+        rejected_shown.append(style)
     rejected_remaining = len(rejected_styles) - len(rejected_shown)
 
     return {
@@ -374,6 +426,7 @@ def _catalog_detail_context(
         "maplibre_css_integrity": MAPLIBRE_CSS_INTEGRITY,
         "catalog": catalog_doc,
         "truncation_notice": truncation_notice(catalog_doc),
+        "styles_notice": styles_notice(catalog_doc),
         "sections": sections,
         "paginate": paginate,
         "shown": len(sections),
@@ -459,6 +512,8 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
     index_doc = documents.build_index(full, now_iso)
     written: list[str] = []
     warnings: list[str] = []
+    skipped: list[str] = []
+    page_counts: dict[str, int] = {}
 
     index_html = env.get_template("index.html").render(
         csp=CSP_CONTENT,
@@ -493,18 +548,26 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
 
     detail_template = env.get_template("catalog_detail.html")
     for catalog_id in sorted(full.get("catalogs", {})):
-        context = _catalog_detail_context(catalog_id, full, env=env)
-        html = detail_template.render(**context)
-        _write_page(
-            out_dir,
-            f"catalogs/{catalog_id}/index.html",
-            html,
-            env=env,
-            heading=context["catalog"]["title"],
-            json_url=f"/catalogs/{catalog_id}/index.json",
-            keys=written,
-            warnings=warnings,
-        )
+        # contracts.md §8: one catalog's page never aborts the step. A
+        # malformed record in one catalog used to take every later
+        # catalog's page -- and the static assets and robots.txt -- with it.
+        page_key = f"catalogs/{catalog_id}/index.html"
+        with guard.item_guard(
+            "catalog page", page_key, warnings, skipped=skipped, key=page_key, counts=page_counts
+        ):
+            context = _catalog_detail_context(catalog_id, full, env=env)
+            html = detail_template.render(**context)
+            _write_page(
+                out_dir,
+                page_key,
+                html,
+                env=env,
+                heading=context["catalog"]["title"],
+                json_url=f"/catalogs/{catalog_id}/index.json",
+                keys=written,
+                warnings=warnings,
+            )
+    guard.finish_counts(page_counts, warnings)
 
     for asset_name in ("site.css", "site.js"):
         content = (STATIC_DIR / asset_name).read_text(encoding="utf-8")
@@ -515,7 +578,7 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
     siteio.write_site_file(out_dir, "robots.txt", ROBOTS_TXT)
     written.append("robots.txt")
 
-    return PagesWritten(keys=written, warnings=warnings)
+    return PagesWritten(keys=written, warnings=warnings, skipped=skipped)
 
 
 __all__ = [

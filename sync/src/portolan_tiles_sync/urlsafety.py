@@ -46,7 +46,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from urllib.parse import urlsplit
 
 _HOSTNAME_PATTERN = re.compile(
-    r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+    r"(?=.{1,253}\Z)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
 )
 
 #: Top-level labels that mark a name as non-public (fix round 2, finding
@@ -74,6 +74,14 @@ _NON_PUBLIC_TOP_LEVEL_LABELS = frozenset(
 
 _UNSAFE_AUTHORITY_CHARS = re.compile(r"[%\\\s\x00-\x1f\x7f]")
 
+#: Whitespace or a control character ANYWHERE in the URL, not only in its
+#: authority (fix round 1, C1: the authority check left a ``\n`` in the
+#: path alone, and a control character in a URL has no legitimate use --
+#: it is the shape header-injection takes). ``\s`` already covers NEL and
+#: the Unicode line separators in a ``str`` pattern; the explicit ranges
+#: are there so the intent does not depend on that.
+_UNSAFE_URL_CHARS = re.compile(r"[\s\x00-\x1f\x7f-\x9f  ]")
+
 Resolver = Callable[[str], Awaitable[Sequence[str]]]
 
 
@@ -88,6 +96,9 @@ def unsafe_url_reasons(url: str) -> list[str]:
         parts = urlsplit(url)
     except ValueError:
         return ["not a valid URL"]
+
+    if _UNSAFE_URL_CHARS.search(url):
+        reasons.append("must not contain whitespace or a control character")
 
     if parts.scheme.lower() != "https":
         reasons.append("must use https")
@@ -119,7 +130,7 @@ def unsafe_url_reasons(url: str) -> list[str]:
         reasons.append("hostname must be ASCII (use punycode for an internationalized name)")
         return reasons
 
-    if not _HOSTNAME_PATTERN.match(hostname):
+    if not _HOSTNAME_PATTERN.fullmatch(hostname):
         reasons.append("hostname is not a valid public domain name")
         return reasons
 

@@ -47,12 +47,27 @@ assigned and kept stable across runs.
 |---|---|---|
 | `edge/` | `cd edge && npm test` | — (loaded by CloudFront, see `edge/viewer-request.js`) |
 | `engines/pmtiles-gateway/` | `cd engines/pmtiles-gateway && cargo test && cargo clippy --all-targets --all-features -- -D warnings && cargo fmt --check` | `MANIFEST_PATH=./gateway.json PORT=8080 cargo run --features local-server --bin local`, then `curl -i http://localhost:8080/vector/<tileset-id>/5/9/12.mvt` |
-| `sync/` | `cd sync && uv run pytest && uv run ruff check .` | `uv run --project sync portolan-tiles-sync build --out build/site` (from the repo root; see `sync/` for `validate-sources` and `publish`) |
+| `sync/` | `cd sync && uv run pytest && uv run ruff check .` | `uv run --project sync portolan-tiles-sync build --out build/site` (from the repo root; `--out` must be empty or hold a previous build of this job -- pass `--overwrite` to empty it first; see `sync/` for `validate-sources` and `publish`) |
 | `infra/` | `cd infra && pnpm install && pnpm test` | `pnpm exec cdk synth -c account=111111111111 -c alertEmail=alerts@example.org` (dry run; nothing here is deployed by this repository's own tooling) |
 
 See each component's own README (`engines/pmtiles-gateway/README.md`,
 `infra/README.md`) for details, including environment variables and the
 reasoning behind stack boundaries.
+
+### `build` exit codes (docs/contracts.md §6)
+
+| Code | Meaning |
+|---|---|
+| 0 | Complete: every manifest, document and page was written. |
+| 2 | Circuit breaker tripped (too many tilesets would change status or be removed compared with the previous manifest); nothing written. Pass `--force` to override. |
+| 3 | The `--previous` manifest could not be parsed, or its root is not an object; nothing written. Never treated as "no previous manifest". |
+| 4 | `lookup.json` or `index.json` is over its hard size limit; nothing written this step. |
+| 5 | Too many site-bucket keys were skipped (more than 50, or more than 1% of the keys the run set out to write); the manifests were not written. |
+| 6 | `--out` is not empty (and, with `--overwrite`, does not look like a previous build of this job); nothing written. |
+
+Command-line usage errors (a bad flag, a missing required argument) are
+`argparse`'s own exit code, also 2 -- distinct in cause from the circuit
+breaker, but sharing the same number by `argparse` convention.
 
 ## CI/CD
 
@@ -94,6 +109,33 @@ stored:
 
 All actions in these workflows are pinned to full commit SHAs (see the
 trailing comment on each `uses:` line for the tag that SHA corresponds to).
+
+## Known limitations
+
+Things this service does not do for a published archive. All three are
+properties of the archive or of the service's size limits, not of your
+catalog metadata, so re-publishing the metadata will not change them.
+
+- **Brotli- and zstd-compressed archive metadata is not served.** A PMTiles
+  archive may compress its internal metadata with any of several codecs;
+  this service reads uncompressed and gzip metadata only. An archive whose
+  metadata uses brotli or zstd fails its probe and is left out, so none of
+  its tiles are served. Re-writing the archive with gzip (the PMTiles
+  default) or uncompressed metadata fixes it.
+- **Very large tiles and very large internal directories answer 502.** Two
+  separate limits, with different reach:
+  - A tile larger than 4 MiB once decompressed cannot be served, and only
+    that tile returns HTTP 502. It is usually a global dataset's z0–z2
+    tiles, which carry every feature; re-tiling with less detail at the
+    lowest zooms fixes it.
+  - An archive that needs a single read larger than 8 MiB — most often a
+    very large leaf directory — cannot have *any* tile under that
+    directory served, and a large enough root directory makes the whole
+    archive unreadable. Re-tiling with smaller leaf directories fixes it.
+- **Raw `.pmtiles` downloads are not offered here.** This service serves
+  tiles, TileJSON and styles; it never re-hosts the archive itself. Each
+  catalog page links to the publisher's own file instead, which is where
+  the data has always been.
 
 ## Runbooks
 

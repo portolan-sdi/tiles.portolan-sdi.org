@@ -18,6 +18,20 @@ from portolan_tiles_sync.publish import PublishResult
 
 
 @pytest.fixture(autouse=True)
+def _complete_tree(tmp_path):
+    """``publish`` checks the tree for completeness before it builds an AWS
+    client (contracts.md §6 / fix round 1, I7), so every test here needs a
+    tree that passes -- the flag pass-through they assert is only reached
+    afterwards. The refusals themselves are covered in
+    ``test_build_output_discipline.py``."""
+    (tmp_path / "manifest").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "manifest/full.json").write_text('{"schema": 1, "partial": false}')
+    (tmp_path / "manifest/gateway.json").write_text('{"schema": 1}')
+    (tmp_path / "index.json").write_text('{"schema": 1}')
+    (tmp_path / "lookup.json").write_text('{"schema": 1}')
+
+
+@pytest.fixture(autouse=True)
 def _aws_region(monkeypatch):
     # boto3.client() needs a region to resolve an endpoint even though no
     # call is ever made (run_publish is monkeypatched in every test here).

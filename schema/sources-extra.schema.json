@@ -7,7 +7,7 @@
   "properties": {
     "kind": { "enum": ["catalog", "tilesets"] },
     "title": { "type": "string", "minLength": 1 },
-    "catalog_url": { "type": "string", "pattern": "catalog\\.json$" },
+    "catalog_url": { "type": "string", "pattern": "catalog\\.json$", "maxLength": 2048 },
     "added_by": { "type": "string", "minLength": 1 },
     "added": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
     "reason": { "type": "string", "minLength": 20 },
@@ -43,7 +43,7 @@
           "pattern": "^[A-Za-z0-9_~:-][A-Za-z0-9._~:-]*(/[A-Za-z0-9_~:-][A-Za-z0-9._~:-]*)*$"
         },
         "kind": { "enum": ["vector"] },
-        "href": { "type": "string", "minLength": 1 },
+        "href": { "type": "string", "minLength": 1, "maxLength": 2048 },
         "styles": {
           "type": "array",
           "items": { "$ref": "#/$defs/style" }
@@ -60,7 +60,7 @@
           "maxLength": 200,
           "pattern": "^[A-Za-z0-9_~:-][A-Za-z0-9._~:-]*$"
         },
-        "href": { "type": "string", "minLength": 1 },
+        "href": { "type": "string", "minLength": 1, "maxLength": 2048 },
         "default": { "type": "boolean" }
       },
       "additionalProperties": false

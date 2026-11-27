@@ -598,6 +598,9 @@ def test_write_documents_catalog_index_keeps_no_truncated_flag_when_it_fits(tmp_
     doc = json.loads((tmp_path / "catalogs" / "trimet" / "index.json").read_text())
     assert "truncated" not in doc
     assert "tileset_count" not in doc
+    # task-13 brief C3: style_count is always present (the styles list is
+    # capped at 500 entries whether or not the document was truncated).
+    assert doc["style_count"] == len(doc["styles"]) == 3
 
 
 def _full_with_oversized_catalog_index():

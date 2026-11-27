@@ -68,13 +68,26 @@ MAX_LAYER_ID_JSON_BYTES = 800
 MAX_FIELD_KEY_JSON_BYTES = 800
 MAX_FIELD_VALUE_JSON_BYTES = 800
 
-#: ASCII control characters (C0 and DEL).
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+#: Lone surrogates, U+D800-U+DFFF (contracts.md §8 "Bounds": stripped
+#: everywhere a control character is). ``json.loads('{"t":"a\\ud800b"}')``
+#: yields one happily, and the containing string then has no UTF-8
+#: encoding at all -- ``str.encode`` raises ``UnicodeEncodeError``. Left in
+#: place, one such character in one publisher's title aborted the whole
+#: nightly build in the pages step, after a partial tree had been written
+#: (task-13 brief A1). Python's ``re`` matches these code points in a
+#: ``str`` pattern like any other, so they simply join the character
+#: classes below.
+_LONE_SURROGATES = "\ud800-\udfff"
+
+#: ASCII control characters (C0 and DEL) and lone surrogates.
+_CONTROL_CHAR_RE = re.compile(f"[\x00-\x1f\x7f{_LONE_SURROGATES}]")
 #: The same, but excluding tab/newline/CR -- plain_attribution's own
 #: whitespace-collapsing step (below) already turns those into a single
 #: space; stripping them first instead would delete them outright and
 #: wrongly glue adjacent words together (review fix round 3, item 1c).
-_CONTROL_CHAR_EXCEPT_WHITESPACE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CONTROL_CHAR_EXCEPT_WHITESPACE_RE = re.compile(
+    f"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f{_LONE_SURROGATES}]"
+)
 #: Unicode bidirectional override/isolate characters (task-6 review fix
 #: round 2, item 1): embedding/override U+202A-U+202E and isolate
 #: U+2066-U+2069. Left in display text, these can make a string render in
@@ -266,6 +279,35 @@ def display_layers(
     return kept
 
 
+def bounded_id_list(
+    values: object, *, count_limit: int, total_byte_limit: int
+) -> list[str]:
+    """Whole strings -- never cut -- bounded by count and total written size.
+
+    For a list of *lookup handles* rather than display text (a style key in
+    a catalog-index tileset entry, a tileset id in a style entry; task-13
+    brief C2): cutting one would leave a key that resolves to nothing,
+    which is worse than leaving it out, so an item that does not fit whole
+    is dropped whole and the caller carries the true count beside the list.
+    Deterministic and order-preserving; anything that is not a string is
+    skipped. Not a list -> ``[]``."""
+    if not isinstance(values, list):
+        return []
+    kept: list[str] = []
+    total = 2  # the enclosing "[]"
+    for value in values:
+        if len(kept) >= count_limit:
+            break
+        if not isinstance(value, str):
+            continue
+        cost = (0 if not kept else 1) + json_len(value)
+        if total + cost > total_byte_limit:
+            break
+        total += cost
+        kept.append(value)
+    return kept
+
+
 #: The exact four entities ``plain_attribution`` introduces, and nothing
 #: else (review fix round 3, item 2).
 _ATTRIBUTION_ENTITY_RE = re.compile(r"&amp;|&lt;|&gt;|&quot;")
@@ -350,7 +392,27 @@ _JSON_INDENT_ALLOWANCE = 24
 #: bounded_url (review fix round 3, item 1a).
 MAX_URL_LENGTH = 2048
 
+#: And the same bound in WRITTEN bytes (contracts.md §8, amended; fix round
+#: 1, I9): the character cap admitted a 2,048-character non-BMP URL worth
+#: 24,576 written bytes, which pushed a catalog-index entry to 70,198 B
+#: against its 64,000 B ceiling. Measured without the two JSON quotes, so a
+#: 2,048-character ASCII URL -- the real-world maximum -- still passes.
+MAX_URL_JSON_BYTES = 2048
+
 _WHITESPACE_CHAR_RE = re.compile(r"\s")
+
+
+def strip_control_chars(value: object) -> str:
+    """``value`` with every ASCII control character and lone surrogate
+    removed, and nothing else changed (contracts.md §8 "Bounds").
+
+    For an identifier that must be kept verbatim apart from characters that
+    can never legitimately appear in one -- a STAC collection id, which is
+    a manifest lookup key, not display text, so it is neither cut nor
+    ellipsized here. Anything that is not a string becomes ``""``."""
+    if not isinstance(value, str):
+        return ""
+    return _CONTROL_CHAR_RE.sub("", value)
 
 
 def _clean_id(value: str, limit: int) -> str:
@@ -598,6 +660,8 @@ def bounded_url(value: object) -> str | None:
     if not isinstance(value, str) or not value:
         return None
     if len(value) > MAX_URL_LENGTH:
+        return None
+    if json_len(value) - 2 > MAX_URL_JSON_BYTES:
         return None
     if _CONTROL_CHAR_RE.search(value) or _WHITESPACE_CHAR_RE.search(value):
         return None

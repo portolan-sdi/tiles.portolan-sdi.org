@@ -82,6 +82,25 @@ you have confirmed the change is real and intended, re-run with
 `workflow_dispatch`'s `force` input set (`-f force=true` above), which
 passes `--force` to `build` and publishes despite the threshold.
 
+## What each build exit code means and what to do
+
+`portolan-tiles-sync build` (contracts.md §6) exits one of these codes.
+Every non-zero code means nothing was written for that run -- the
+previously published site is unchanged -- and the sync job's "Note build
+failure" step puts a short note in the run's job summary naming the code.
+
+| Code | Meaning | What to do |
+|---|---|---|
+| 0 | Complete: every manifest, document and page was written, and `publish` ran. | Nothing. |
+| 2 | Circuit breaker tripped: too many tilesets would change status or be removed compared with the previous manifest. | See "Read the circuit-breaker failure" above. |
+| 3 | The previous manifest (`previous/full.json`, downloaded from the site bucket) could not be parsed, or its root is not a JSON object. | This should not happen from a healthy bucket; check `manifest/full.json` directly (`aws s3 cp s3://.../manifest/full.json -`) for corruption, and consider restoring a previous object version (see "Roll back a bad publish" below) before re-running. |
+| 4 | `lookup.json` or `index.json` would exceed its hard size limit. | Check the build log for which document and its size; this means the registry (or an admin source) has grown far beyond what this service's bounds anticipate -- consider `sources/deny.yaml` for the catalog driving the growth. |
+| 5 | More than 50 site-bucket keys, or more than 1% of the keys the run set out to write, were skipped (contracts.md §6 "skipped"). | Check the build log's warnings for which keys and why (each names the exception type). A single flaky probe or two is normal and stays under the threshold; this code means something systemic broke (a template error, a widespread malformed record) and needs a real fix before rebuilding. |
+| 6 | `--out` (`build/site` in the sync job) was not empty and does not look like a previous build of this job. | Should not happen on a fresh `actions/checkout` runner; if it does, something upstream left files in the workspace -- re-run on a clean runner. |
+
+Command-line usage errors (a bad flag) are `argparse`'s own exit code 2,
+which the sync job never triggers (its own invocation is fixed).
+
 ## Roll back a bad publish
 
 The site bucket is versioned. A bad publish (wrong manifest, corrupted

@@ -26,7 +26,7 @@ import httpx
 import jsonschema
 import yaml
 
-from . import crawl, ids, pmtiles
+from . import crawl, ids, pmtiles, sanitize
 from . import probe as probe_mod
 from .ids import NaturalKey
 from .models import Catalog, Collection, StyleCandidate, TilesetCandidate
@@ -358,6 +358,11 @@ def load_extra_file(path: Path) -> ExtraFileResult:
     catalog_url = data["catalog_url"]
     for reason in unsafe_url_reasons(catalog_url):
         id_errors.append(f"{path.name}: catalog_url {catalog_url!r} {reason}")
+    if sanitize.bounded_url(catalog_url) is None:
+        id_errors.append(
+            f"{path.name}: catalog_url is over {sanitize.MAX_URL_LENGTH} characters "
+            f"or {sanitize.MAX_URL_JSON_BYTES} written bytes"
+        )
 
     catalog_id = f"x-{stem}"
     header = {
@@ -387,12 +392,23 @@ def load_extra_file(path: Path) -> ExtraFileResult:
         href = item["href"]
         for reason in unsafe_url_reasons(href):
             id_errors.append(f"{path.name}: tilesets[{i}].href {href!r} {reason}")
+        if sanitize.bounded_url(href) is None:
+            id_errors.append(
+                f"{path.name}: tilesets[{i}].href is over {sanitize.MAX_URL_LENGTH} "
+                f"characters or {sanitize.MAX_URL_JSON_BYTES} written bytes"
+            )
         styles: list[ExtraStyleEntry] = []
         for j, style in enumerate(item.get("styles") or []):
             style_href = style["href"]
             for reason in unsafe_url_reasons(style_href):
                 id_errors.append(
                     f"{path.name}: tilesets[{i}].styles[{j}].href {style_href!r} {reason}"
+                )
+            if sanitize.bounded_url(style_href) is None:
+                id_errors.append(
+                    f"{path.name}: tilesets[{i}].styles[{j}].href is over "
+                    f"{sanitize.MAX_URL_LENGTH} characters or "
+                    f"{sanitize.MAX_URL_JSON_BYTES} written bytes"
                 )
             styles.append(
                 ExtraStyleEntry(

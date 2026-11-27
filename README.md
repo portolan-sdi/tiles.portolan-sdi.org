@@ -122,16 +122,25 @@ catalog metadata, so re-publishing the metadata will not change them.
   metadata uses brotli or zstd fails its probe and is left out, so none of
   its tiles are served. Re-writing the archive with gzip (the PMTiles
   default) or uncompressed metadata fixes it.
-- **Very large tiles and very large internal directories answer 502.** Two
-  separate limits, with different reach:
+- **Very large tiles answer 502; archives with an oversize leaf directory or
+  an oversize tile named by the root directory are not published at all.**
+  Two separate limits, with different reach:
   - A tile larger than 4 MiB once decompressed cannot be served, and only
     that tile returns HTTP 502. It is usually a global dataset's z0–z2
     tiles, which carry every feature; re-tiling with less detail at the
-    lowest zooms fixes it.
-  - An archive that needs a single read larger than 8 MiB — most often a
-    very large leaf directory — cannot have *any* tile under that
-    directory served, and a large enough root directory makes the whole
-    archive unreadable. Re-tiling with smaller leaf directories fixes it.
+    lowest zooms fixes it. This case cannot be detected ahead of time, so
+    such a tileset is still published.
+  - The gateway reads a leaf directory, or a tile, in one read, and any
+    single read above 8 MiB is refused. The probe catches this from the
+    archive's root directory — either a leaf directory, or an ordinary
+    tile entry the root addresses directly (`hydroatlas-mirror`'s
+    `riveratlas` is this second case: it has no leaf directories at all,
+    just root-level tile entries up to 67.5 MB) — and fails with a stated
+    reason, so the tileset is left out the same as any other probe
+    failure. Re-tiling with smaller leaf directories or tiles fixes it.
+    (The same case one level down — a leaf directory that itself points at
+    an oversize leaf or tile — is not detected this way and is still
+    published.)
 - **Raw `.pmtiles` downloads are not offered here.** This service serves
   tiles, TileJSON and styles; it never re-hosts the archive itself. Each
   catalog page links to the publisher's own file instead, which is where

@@ -323,6 +323,13 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 - A failed probe never changes a tileset's `header`, `version`, or
   `vector_layers`; the previous good values are carried forward, `fail_count`
   is incremented and `fail_reason` set.
+- A probe also fails, with a `fail_reason` saying so, when the archive's root
+  directory does not lie within its first 16,384 bytes or cannot be decoded,
+  or when the root directory names a single read — a leaf directory or a
+  tile — longer than §4's 8 MiB single-read limit: the gateway could not
+  serve it. Leaf directories are not themselves read, so an oversize
+  directory or tile below the first level is not detected, and neither is a
+  tile over §4's 4 MiB decompressed limit.
 - `fail_count ≥ 3` → `degraded`. `fail_count ≥ 7` → `unavailable`. A successful
   probe resets `fail_count` to 0 and status to `ok`.
 - `gateway.json` contains tilesets with status `ok`, `degraded`, `unavailable`

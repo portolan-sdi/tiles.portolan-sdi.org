@@ -42,7 +42,7 @@ from portolan_tiles_sync.manifest import (
     write_manifest_json,
 )
 from portolan_tiles_sync.models import Catalog, TilesetCandidate
-from portolan_tiles_sync.probe import ProbeOutcome
+from portolan_tiles_sync.probe import Limiter, ProbeOutcome, probe_archive
 
 FIXTURES = Path(__file__).parent / "fixtures"
 COLLECTIONS_PARQUET = str(FIXTURES / "collections-sample.parquet")
@@ -219,6 +219,38 @@ def test_build_tileset_record_failure_carries_forward_header_version_vector_laye
     assert record["size"] == previous["size"]
     assert record["last_modified"] == previous["last_modified"]
     assert record["fail_reason"] == "unexpected status 503"
+
+
+def test_build_tileset_record_oversize_leaf_probe_failure_carries_forward_and_fail_counts():
+    # task-15 brief / contracts.md §7: an archive whose root directory
+    # names a leaf directory longer than the gateway's single-read limit
+    # fails its probe exactly like any other probe failure -- the
+    # previous good header/version/vector_layers carry forward and
+    # fail_count/fail_reason behave the same way.
+    oversize = pmtiles_mod.MAX_GATEWAY_READ_BYTES + 1
+    archive = build_archive(leaf_pointers=[oversize])
+    client = make_client(make_range_server(archive))
+
+    async def run():
+        async with client:
+            return await probe_archive(client, "https://example.com/a.pmtiles", limiter=Limiter())
+
+    probe = asyncio.run(run())
+    assert probe.ok is False
+    assert probe.fail_reason == (
+        f"leaf directory of {oversize} bytes exceeds the gateway's "
+        f"{pmtiles_mod.MAX_GATEWAY_READ_BYTES}-byte single-read limit"
+    )
+
+    candidate = make_candidate()
+    previous = make_previous_record(fail_count=0, status="ok")
+    record = build_tileset_record(candidate=candidate, previous=previous, probe=probe, now=NOW_ISO)
+    assert record["header"] == previous["header"]
+    assert record["version"] == previous["version"]
+    assert record["vector_layers"] == previous["vector_layers"]
+    assert record["fail_count"] == 1
+    assert record["status"] == "ok"
+    assert record["fail_reason"] == probe.fail_reason
 
 
 def test_build_tileset_record_failure_increments_fail_count_and_sets_last_probed():

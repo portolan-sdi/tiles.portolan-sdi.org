@@ -8,21 +8,27 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
+import struct
 from dataclasses import replace
 
 import pytest
 from _pmtiles_fixtures import build_archive
-from pmtiles.tile import Compression, TileType
+from pmtiles.tile import Compression, Entry, TileType, serialize_directory, write_varint
 
 from portolan_tiles_sync.pmtiles import (
     HEADER_LENGTH,
+    MAX_GATEWAY_READ_BYTES,
     MAX_METADATA_DECOMPRESSED_BYTES,
+    MAX_ROOT_DIRECTORY_DECOMPRESSED_BYTES,
     TILE_EXTENSIONS,
     PmtilesError,
     decompress_metadata,
+    max_leaf_directory_length,
     parse_header,
     parse_metadata,
+    root_directory_limits,
     tile_extension,
     version_token,
 )
@@ -271,3 +277,188 @@ def test_decompress_metadata_refuses_trailing_garbage_after_a_complete_stream():
 
 def test_decompress_metadata_still_accepts_one_complete_member():
     assert decompress_metadata(gzip.compress(b'{"a": 1}'), "gzip") == b'{"a": 1}'
+
+
+# --- task-15: header's leaf_directory_offset/length ------------------------
+
+
+def test_parse_header_reads_leaf_directory_offset_and_length():
+    data = build_archive()
+    header = parse_header(data)
+    numbers = struct.unpack_from("<11Q", data, 8)
+    assert header.leaf_directory_offset == numbers[4]
+    assert header.leaf_directory_length == numbers[5]
+
+
+# --- task-15: max_leaf_directory_length -------------------------------------
+
+
+def _header_with_compression(compression: str):
+    return replace(parse_header(build_archive()), internal_compression=compression)
+
+
+def _raw_root(entries: list[Entry]) -> bytes:
+    """Raw (un-gzipped) PMTiles v3 root-directory bytes for ``entries``."""
+    return gzip.decompress(serialize_directory(entries))
+
+
+def test_max_leaf_directory_length_no_leaves():
+    entries = [Entry(0, 0, 100, 1), Entry(1, 100, 50, 2)]
+    root = _raw_root(entries)
+    assert max_leaf_directory_length(root, _header_with_compression("none")) == 0
+
+
+def test_max_leaf_directory_length_one_leaf():
+    entries = [Entry(0, 0, 500, 1), Entry(5, 0, 12345, 0)]
+    root = _raw_root(entries)
+    assert max_leaf_directory_length(root, _header_with_compression("none")) == 12345
+
+
+def test_max_leaf_directory_length_several_leaves_largest_wins():
+    entries = [Entry(0, 0, 10, 0), Entry(1, 0, 99999, 0), Entry(2, 0, 500, 0)]
+    root = _raw_root(entries)
+    assert max_leaf_directory_length(root, _header_with_compression("none")) == 99999
+
+
+def test_max_leaf_directory_length_leaf_pointers_mixed_with_tile_entries():
+    entries = [
+        Entry(0, 0, 100, 3),  # ordinary tile entry, run_length 3
+        Entry(3, 0, 70000, 0),  # leaf pointer
+        Entry(4, 0, 55, 1),  # ordinary tile entry
+    ]
+    root = _raw_root(entries)
+    assert max_leaf_directory_length(root, _header_with_compression("none")) == 70000
+
+
+# --- amendment 1: root_directory_limits distinguishes leaf vs tile --------
+
+
+def test_root_directory_limits_separates_leaf_and_tile_maxima():
+    entries = [
+        Entry(0, 0, 100, 3),  # ordinary tile entry, run_length 3
+        Entry(3, 0, 70000, 0),  # leaf pointer
+        Entry(4, 0, 55, 1),  # ordinary tile entry
+        Entry(5, 0, 90000, 2),  # ordinary tile entry, run_length 2 -- counts as a tile
+    ]
+    root = _raw_root(entries)
+    limits = root_directory_limits(root, _header_with_compression("none"))
+    assert limits.max_leaf_length == 70000
+    assert limits.max_tile_length == 90000
+
+
+def test_root_directory_limits_an_entry_with_run_length_greater_than_1_is_a_tile():
+    entries = [Entry(0, 0, 500, 7)]
+    root = _raw_root(entries)
+    limits = root_directory_limits(root, _header_with_compression("none"))
+    assert limits.max_leaf_length == 0
+    assert limits.max_tile_length == 500
+
+
+def test_root_directory_limits_no_leaves_at_all():
+    entries = [Entry(0, 0, 100, 1), Entry(1, 100, 200, 1)]
+    root = _raw_root(entries)
+    limits = root_directory_limits(root, _header_with_compression("none"))
+    assert limits.max_leaf_length == 0
+    assert limits.max_tile_length == 200
+
+
+def test_root_directory_limits_no_tiles_at_all():
+    entries = [Entry(0, 0, 123, 0), Entry(1, 0, 456, 0)]
+    root = _raw_root(entries)
+    limits = root_directory_limits(root, _header_with_compression("none"))
+    assert limits.max_leaf_length == 456
+    assert limits.max_tile_length == 0
+
+
+def test_root_directory_limits_the_real_riveratlas_shape():
+    # Amendment 1's confirmed real shape: no leaf pointers at all
+    # (leaf_directory_length == 0), ordinary root-level tile entries, two
+    # of which are the task's own named bytes.
+    entries = [
+        Entry(0, 0, 52_746_532, 1),
+        Entry(1, 0, 1000, 1),
+        Entry(2, 0, 67_571_250, 1),
+        Entry(3, 0, 2000, 1),
+    ]
+    root = _raw_root(entries)
+    limits = root_directory_limits(root, _header_with_compression("none"))
+    assert limits.max_leaf_length == 0
+    assert limits.max_tile_length == 67_571_250
+
+
+def test_max_leaf_directory_length_is_a_thin_wrapper_over_root_directory_limits():
+    entries = [Entry(0, 0, 999, 1), Entry(1, 0, 12345, 0)]
+    root = _raw_root(entries)
+    header = _header_with_compression("none")
+    expected = root_directory_limits(root, header).max_leaf_length
+    assert max_leaf_directory_length(root, header) == expected
+
+
+def test_max_leaf_directory_length_decodes_gzip_compression():
+    entries = [Entry(0, 0, 10, 1), Entry(1, 0, 8_000_000, 0)]
+    root = serialize_directory(entries)  # gzip-compressed, as the library always writes
+    assert max_leaf_directory_length(root, _header_with_compression("gzip")) == 8_000_000
+
+
+@pytest.mark.parametrize("codec", ["brotli", "zstd"])
+def test_max_leaf_directory_length_refuses_a_codec_this_job_cannot_bound(codec):
+    with pytest.raises(PmtilesError, match=codec):
+        max_leaf_directory_length(b"\x00", _header_with_compression(codec))
+
+
+def test_max_leaf_directory_length_refuses_a_gzip_bomb():
+    huge = b"\x00" * (8 * 1024 * 1024)  # past the 4 MiB root-directory bound
+    blob = gzip.compress(huge)
+    with pytest.raises(PmtilesError, match="root directory larger than 4 MiB after decompression"):
+        max_leaf_directory_length(blob, _header_with_compression("gzip"))
+
+
+# --- task-15: max_leaf_directory_length -- hostile shapes -------------------
+
+
+def test_max_leaf_directory_length_refuses_zero_entries():
+    buf = io.BytesIO()
+    write_varint(buf, 0)
+    with pytest.raises(PmtilesError, match="root directory has no entries"):
+        max_leaf_directory_length(buf.getvalue(), _header_with_compression("none"))
+
+
+def test_max_leaf_directory_length_refuses_empty_data():
+    with pytest.raises(PmtilesError):
+        max_leaf_directory_length(b"", _header_with_compression("none"))
+
+
+def test_max_leaf_directory_length_refuses_a_count_larger_than_the_bytes_available():
+    buf = io.BytesIO()
+    write_varint(buf, 1000)  # claims 1000 entries
+    buf.write(b"\x00\x00\x00")  # far fewer bytes than that could ever need
+    with pytest.raises(PmtilesError, match="entry count exceeds the bytes available"):
+        max_leaf_directory_length(buf.getvalue(), _header_with_compression("none"))
+
+
+def test_max_leaf_directory_length_refuses_a_varint_that_runs_past_the_end_of_the_data():
+    data = bytes([0x80])  # continuation bit set, then nothing
+    with pytest.raises(PmtilesError, match="runs past the end"):
+        max_leaf_directory_length(data, _header_with_compression("none"))
+
+
+def test_max_leaf_directory_length_refuses_a_varint_longer_than_10_bytes():
+    data = bytes([0x80] * 10)  # 10 continuation bytes, never terminates
+    with pytest.raises(PmtilesError, match="longer than 10 bytes"):
+        max_leaf_directory_length(data, _header_with_compression("none"))
+
+
+def test_max_leaf_directory_length_refuses_a_varint_above_2_64_minus_1():
+    # 9 continuation bytes of all-ones payload, then a 10th (terminating)
+    # byte whose contribution alone (2 << 63) already exceeds 2**64 - 1.
+    data = bytes([0xFF] * 9 + [0x02])
+    with pytest.raises(PmtilesError, match=r"exceeds 2\*\*64 - 1"):
+        max_leaf_directory_length(data, _header_with_compression("none"))
+
+
+def test_max_gateway_read_bytes_is_8_mebibytes():
+    assert MAX_GATEWAY_READ_BYTES == 8 * 1024 * 1024
+
+
+def test_max_root_directory_decompressed_bytes_is_4_mebibytes():
+    assert MAX_ROOT_DIRECTORY_DECOMPRESSED_BYTES == 4 * 1024 * 1024

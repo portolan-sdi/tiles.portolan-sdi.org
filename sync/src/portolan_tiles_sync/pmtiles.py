@@ -27,6 +27,13 @@ TILE_TYPES = {1: "mvt", 2: "png", 3: "jpg", 4: "webp", 5: "avif"}
 
 COMPRESSIONS = {0: "unknown", 1: "none", 2: "gzip", 3: "brotli", 4: "zstd"}
 
+#: contracts.md §4: "any single upstream read is refused above 8 MiB" --
+#: mirrors the gateway's own ``MAX_UPSTREAM_READ_BYTES`` in
+#: ``engines/pmtiles-gateway/src/archive.rs`` (test is ``length > max_read``).
+#: The gateway reads a leaf directory in one read of exactly its pointer's
+#: ``length`` bytes, so a leaf longer than this can never be served.
+MAX_GATEWAY_READ_BYTES = 8 * 1024 * 1024
+
 #: Tile-type name -> route extension (contracts.md §2/§8). The one shared
 #: mapping ``documents.py`` and ``styles.py`` both import (review fix round
 #: 1, item 5), rather than each keeping its own private copy.
@@ -60,6 +67,11 @@ class Header:
     root_length: int
     metadata_offset: int
     metadata_length: int
+    #: Task-15 brief: header bytes 40-47 and 48-55 (``numbers[4]``,
+    #: ``numbers[5]`` of ``parse_header``'s existing unpack), needed to find
+    #: and bound-check the root directory's leaf pointers.
+    leaf_directory_offset: int
+    leaf_directory_length: int
     internal_compression: str
     tile_compression: str
     tile_type: str
@@ -97,6 +109,8 @@ def parse_header(data: bytes) -> Header:
         root_length=numbers[1],
         metadata_offset=numbers[2],
         metadata_length=numbers[3],
+        leaf_directory_offset=numbers[4],
+        leaf_directory_length=numbers[5],
         internal_compression=COMPRESSIONS.get(flags[1], "unknown"),
         tile_compression=COMPRESSIONS.get(flags[2], "unknown"),
         tile_type=tile_type,
@@ -121,15 +135,22 @@ def version_token(data: bytes) -> str:
 #: anything past this is refused as an ordinary probe failure.
 MAX_METADATA_DECOMPRESSED_BYTES = 4 * 1024 * 1024
 
+#: The most decompressed root-directory bytes this job will hold in memory
+#: (task-15 brief), for the same reason as ``MAX_METADATA_DECOMPRESSED_BYTES``
+#: above: the *compressed* read is already capped by ``probe.py``'s initial
+#: 16384-byte range, but a small compressed blob can still expand without
+#: limit.
+MAX_ROOT_DIRECTORY_DECOMPRESSED_BYTES = 4 * 1024 * 1024
+
 #: How much compressed input is fed to the decompressor at a time.
 _DECOMPRESS_INPUT_CHUNK = 64 * 1024
 
 
-def _too_large(limit: int) -> PmtilesError:
-    return PmtilesError(f"metadata larger than {limit // (1024 * 1024)} MiB after decompression")
+def _too_large(limit: int, *, what: str = "metadata") -> PmtilesError:
+    return PmtilesError(f"{what} larger than {limit // (1024 * 1024)} MiB after decompression")
 
 
-def _decompress_gzip_bounded(data: bytes, limit: int) -> bytes:
+def _decompress_gzip_bounded(data: bytes, limit: int, *, what: str = "metadata") -> bytes:
     """Inflate one gzip member, never allocating more than ``limit`` + 1
     bytes of output.
 
@@ -159,9 +180,9 @@ def _decompress_gzip_bounded(data: bytes, limit: int) -> bytes:
                 break
             out.extend(obj.decompress(chunk, limit + 1 - len(out)))
             if len(out) > limit:
-                raise _too_large(limit)
+                raise _too_large(limit, what=what)
         if not obj.eof:
-            raise PmtilesError("metadata gzip stream is truncated")
+            raise PmtilesError(f"{what} gzip stream is truncated")
         out.extend(obj.flush())
         # Review fix round 5, item 8: one member, and nothing after it. A
         # multi-member stream used to decode as its first member alone,
@@ -171,16 +192,16 @@ def _decompress_gzip_bounded(data: bytes, limit: int) -> bytes:
         if obj.unused_data or obj.unconsumed_tail or offset < len(data):
             raise PmtilesError("unexpected data after the gzip stream")
     except zlib.error as exc:
-        raise PmtilesError(f"metadata gzip stream is not decodable: {exc}") from None
+        raise PmtilesError(f"{what} gzip stream is not decodable: {exc}") from None
     if len(out) > limit:
-        raise _too_large(limit)
+        raise _too_large(limit, what=what)
     return bytes(out)
 
 
-def decompress_metadata(
-    data: bytes, compression: str, *, limit: int = MAX_METADATA_DECOMPRESSED_BYTES
+def _decompress_bounded(
+    data: bytes, compression: str, *, limit: int, what: str = "metadata"
 ) -> bytes:
-    """The archive's metadata bytes, decompressed and bounded at ``limit``.
+    """``data`` decompressed per ``compression`` and bounded at ``limit``.
 
     Raises ``PmtilesError`` -- which ``probe.py`` records as an ordinary
     probe failure, never a crash -- when the output would exceed ``limit``,
@@ -195,14 +216,30 @@ def decompress_metadata(
     *incremental* decompressor with a bounded output allowance per call, the
     way the gzip path above does, never a one-shot ``decompress`` of
     publisher-supplied bytes.
+
+    Shared by ``decompress_metadata`` (metadata JSON) and
+    ``max_leaf_directory_length`` (the root directory, task-15 brief): same
+    rules, same bound, just a different ``what`` for the error message and
+    a different caller-supplied ``limit``.
     """
     if compression in ("none", "unknown"):
         if len(data) > limit:
-            raise _too_large(limit)
+            raise _too_large(limit, what=what)
         return data
     if compression == "gzip":
-        return _decompress_gzip_bounded(data, limit)
+        return _decompress_gzip_bounded(data, limit, what=what)
     raise PmtilesError(f"{compression} internal compression is not supported")
+
+
+def decompress_metadata(
+    data: bytes, compression: str, *, limit: int = MAX_METADATA_DECOMPRESSED_BYTES
+) -> bytes:
+    """The archive's metadata bytes, decompressed and bounded at ``limit``.
+
+    See ``_decompress_bounded`` for the rules (bounded gzip, unsupported
+    codecs refused outright).
+    """
+    return _decompress_bounded(data, compression, limit=limit)
 
 
 def parse_metadata(raw: bytes, header: Header) -> dict[str, Any]:
@@ -221,3 +258,123 @@ def vector_layers(metadata: dict[str, Any]) -> list[dict[str, Any]]:
     """The ``vector_layers`` array from decoded metadata, or ``[]``."""
     layers = metadata.get("vector_layers")
     return layers if isinstance(layers, list) else []
+
+
+#: PMTiles v3 varints are unsigned LEB128, at most 10 bytes (70 bits of
+#: payload for a 64-bit value) -- the same bound the reference Go/Rust
+#: implementations use.
+_MAX_VARINT_BYTES = 10
+_MAX_UINT64 = 2**64 - 1
+
+
+def _read_uvarint(data: bytes, pos: int) -> tuple[int, int]:
+    """Read one unsigned LEB128 varint from ``data`` at ``pos``.
+
+    Returns ``(value, new_pos)``. Raises ``PmtilesError`` -- never any other
+    exception -- for a varint that runs past the end of ``data``, that is
+    longer than 10 bytes, or whose value exceeds 2**64 - 1: the three
+    hostile shapes the task brief calls out, each caught in O(1) extra work.
+    """
+    value = 0
+    shift = 0
+    for _ in range(_MAX_VARINT_BYTES):
+        if pos >= len(data):
+            raise PmtilesError("root directory varint runs past the end of the data")
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            if value > _MAX_UINT64:
+                raise PmtilesError("root directory varint exceeds 2**64 - 1")
+            return value, pos
+        shift += 7
+    raise PmtilesError("root directory varint is longer than 10 bytes")
+
+
+@dataclass(frozen=True, slots=True)
+class RootDirectoryLimits:
+    """The largest single-read length ``root`` names, split by kind.
+
+    ``max_leaf_length``: the largest ``length`` among entries whose
+    ``run_length`` is 0 (leaf-directory pointers). ``max_tile_length``: the
+    largest ``length`` among entries whose ``run_length`` is 1 or more
+    (ordinary tile entries, addressed directly from the root -- amendment 1:
+    the gateway reads one of these in one read of its ``length`` too, the
+    same defect as an oversize leaf, visible in the same bytes). ``0`` for
+    either kind with no entries.
+    """
+
+    max_leaf_length: int
+    max_tile_length: int
+
+
+def root_directory_limits(root: bytes, header: Header) -> RootDirectoryLimits:
+    """The largest leaf-pointer and largest tile-entry ``length`` named by
+    ``root``, decoded once (amendment 1, requirement A1: ``probe_archive``
+    decompresses and decodes the root directory exactly once, however many
+    of its limits it then checks).
+
+    ``root`` is decompressed per ``header.internal_compression`` (same
+    rules, and the same bound, as ``decompress_metadata``), then decoded as
+    a PMTiles v3 directory: an entry count, then that many tile-ID deltas,
+    run lengths, lengths and offsets, all unsigned LEB128 varints. Only the
+    run-length and length columns matter here; the tile-ID column is walked
+    (not interpreted) to reach them, and the offset column is never read at
+    all.
+
+    Only the root directory is inspected here. A leaf directory that itself
+    points at an oversize leaf or tile cannot be seen without reading
+    leaves, and doing that is out of scope for this probe (task-15 brief).
+
+    Raises ``PmtilesError`` for anything hostile or malformed -- an entry
+    count of 0, an entry count larger than the bytes actually available (so
+    a huge claimed count never drives unbounded work), or a truncated/
+    oversized varint -- and never allocates a list sized from the claimed
+    count before that count has been checked against the data in hand.
+    """
+    data = _decompress_bounded(
+        root,
+        header.internal_compression,
+        limit=MAX_ROOT_DIRECTORY_DECOMPRESSED_BYTES,
+        what="root directory",
+    )
+    count, pos = _read_uvarint(data, 0)
+    if count == 0:
+        raise PmtilesError("root directory has no entries")
+    # Each of the three columns this function walks needs at least one byte
+    # per entry, so a count that already exceeds the bytes remaining can
+    # never be satisfied -- reject it before doing any of that walking.
+    if count > len(data) - pos:
+        raise PmtilesError("root directory entry count exceeds the bytes available")
+
+    # Tile-ID delta column: must be walked to reach run_length/length, but
+    # its values are never used.
+    for _ in range(count):
+        _, pos = _read_uvarint(data, pos)
+
+    run_lengths: list[int] = []
+    for _ in range(count):
+        value, pos = _read_uvarint(data, pos)
+        run_lengths.append(value)
+
+    largest_leaf_length = 0
+    largest_tile_length = 0
+    for run_length in run_lengths:
+        length, pos = _read_uvarint(data, pos)
+        if run_length == 0:
+            largest_leaf_length = max(largest_leaf_length, length)
+        else:
+            largest_tile_length = max(largest_tile_length, length)
+    # The offset column follows; this function never reads it.
+    return RootDirectoryLimits(
+        max_leaf_length=largest_leaf_length, max_tile_length=largest_tile_length
+    )
+
+
+def max_leaf_directory_length(root: bytes, header: Header) -> int:
+    """The largest ``length`` among ``root``'s leaf-directory pointers, or 0
+    when there are none. A standalone convenience wrapper over
+    ``root_directory_limits``; ``probe_archive`` calls that directly so it
+    only decodes the root directory once.
+    """
+    return root_directory_limits(root, header).max_leaf_length

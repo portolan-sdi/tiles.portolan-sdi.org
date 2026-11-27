@@ -297,6 +297,60 @@ async def probe_archive(
     except Exception as exc:  # noqa: BLE001 - any parse failure is a probe failure, not a crash
         return _failed(url, status_code=response.status_code, fail_reason=f"invalid header: {exc}")
 
+    # Task-15 brief / contracts.md §4+§7: the gateway takes the header and
+    # root directory from this same first read, and a root directory that
+    # does not lie wholly inside it is InvalidHeader there -- the archive
+    # never serves. Checked (and any failure returned) before the metadata
+    # fetch below, so a refused archive costs no second request.
+    if (
+        header.root_offset < pmtiles.HEADER_LENGTH
+        or header.root_length == 0
+        or header.root_offset + header.root_length > len(body)
+    ):
+        return _failed(
+            url,
+            status_code=response.status_code,
+            fail_reason=f"root directory is not within the first {INITIAL_RANGE_LENGTH} bytes",
+        )
+
+    root = body[header.root_offset : header.root_offset + header.root_length]
+    try:
+        # Amendment 1, requirement A1: one decode gives both limits, so a
+        # refused archive -- leaf or tile -- still costs no second request.
+        limits = pmtiles.root_directory_limits(root, header)
+    except Exception as exc:  # noqa: BLE001 - any parse failure is a probe failure, not a crash
+        return _failed(
+            url, status_code=response.status_code, fail_reason=f"invalid root directory: {exc}"
+        )
+
+    # The gateway reads a leaf directory, or a root-level tile entry, in
+    # one read of exactly its pointer's length; either one longer than that
+    # single-read limit can never be served -- a leaf takes every tile
+    # under it down with it, a tile only itself, but both are the same
+    # defect, visible in the same bytes (amendment 1). Only the root
+    # directory is inspected -- an oversize leaf or tile one level down
+    # cannot be seen without reading leaves, and that is out of scope here
+    # (task-15 brief, requirement 3). The leaf check runs first and wins
+    # when both are oversize (amendment 1, requirement A2).
+    if limits.max_leaf_length > pmtiles.MAX_GATEWAY_READ_BYTES:
+        return _failed(
+            url,
+            status_code=response.status_code,
+            fail_reason=(
+                f"leaf directory of {limits.max_leaf_length} bytes exceeds the gateway's "
+                f"{pmtiles.MAX_GATEWAY_READ_BYTES}-byte single-read limit"
+            ),
+        )
+    if limits.max_tile_length > pmtiles.MAX_GATEWAY_READ_BYTES:
+        return _failed(
+            url,
+            status_code=response.status_code,
+            fail_reason=(
+                f"tile of {limits.max_tile_length} bytes exceeds the gateway's "
+                f"{pmtiles.MAX_GATEWAY_READ_BYTES}-byte single-read limit"
+            ),
+        )
+
     metadata_end = header.metadata_offset + header.metadata_length
     if header.metadata_length == 0:
         metadata_bytes = b""

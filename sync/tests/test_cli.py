@@ -178,6 +178,31 @@ def test_main_build_force_writes_despite_tripped_breaker_and_exits_0(tmp_path, m
     assert (tmp_path / "manifest" / "full.json").exists()
 
 
+def test_main_build_registry_unreadable_exits_1_with_one_line_not_a_traceback(
+    tmp_path, monkeypatch, capsys
+):
+    # review I2: textio.read_text's https-only/timeout/size-cap/redirect
+    # checks, or malformed catalogs.json, surface as
+    # manifest.RegistryUnreadableError. cli.py must map it to one clear
+    # line and exit 1, never an unhandled traceback, and must write
+    # nothing to --out.
+    async def failing_prepare(**_kwargs):
+        raise manifest.RegistryUnreadableError(
+            "refusing to fetch a non-HTTPS URL: http://registry.example.com/catalogs.json"
+        )
+
+    monkeypatch.setattr(manifest, "prepare_manifests", failing_prepare)
+
+    exit_code = cli.main(["build", "--out", str(tmp_path), "--skip-basemaps"])
+
+    assert exit_code == 1
+    assert not (tmp_path / "manifest" / "full.json").exists()
+    out = capsys.readouterr().out
+    assert "Registry could not be read" in out
+    assert "http://registry.example.com/catalogs.json" in out
+    assert "Traceback" not in out
+
+
 def test_main_build_prints_warnings(tmp_path, monkeypatch, capsys):
     result = make_result(warnings=["tileset ID collision: ..."])
     _fake_prepare.result = result
@@ -398,6 +423,51 @@ def test_main_build_a_few_skipped_keys_still_succeeds_and_records_them(
     written = json.loads((tmp_path / "manifest" / "full.json").read_text())
     assert written["skipped"] == ["vector/cat/one/tilejson.json"]
     assert written["skipped_count"] == 1
+
+
+def test_main_build_basemap_style_keys_count_toward_the_skipped_denominator(
+    tmp_path, monkeypatch
+):
+    # Review D3: _copy_basemap_styles copies the real, committed
+    # basemaps/styles/*.json files unconditionally (even with
+    # --skip-basemaps), but its written keys used to never reach
+    # write_written, so intended_total (contracts.md §6's 1% denominator)
+    # silently undercounted them. Crafted so the difference changes the
+    # outcome: 1 skipped key against 98 other written keys is just over
+    # 1% (too many, exit 5) -- but against 98 + the real style count it
+    # drops back under 1% (succeeds, exit 0).
+    from portolan_tiles_sync import basemaps as basemaps_mod
+
+    style_count = len(list(basemaps_mod.DEFAULT_STYLES_DIR.glob("*.json")))
+    assert style_count > 0, "fixture assumption: basemaps/styles/*.json is non-empty"
+    assert 1 / 98 > 0.01  # without the fix: too many
+    assert 1 / (98 + style_count) <= 0.01  # with the fix: fine
+
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    def fake_write_documents(**kwargs):
+        return documents_mod.DocumentsWritten(
+            keys=[f"index-{i}.json" for i in range(98)],
+            warnings=["x"],
+            skipped=["vector/cat/one/tilejson.json"],
+        )
+
+    monkeypatch.setattr(documents_mod, "write_documents", fake_write_documents)
+    _fake_write_pages.calls = []
+    _fake_write_pages.warnings = []
+    monkeypatch.setattr(pages_mod, "write_pages", _fake_write_pages)
+
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
+
+    assert exit_code == 0
+    written = json.loads((tmp_path / "manifest" / "full.json").read_text())
+    assert written["skipped"] == ["vector/cat/one/tilejson.json"]
 
 
 def test_main_build_skip_pages_skips_only_pages(tmp_path, monkeypatch):

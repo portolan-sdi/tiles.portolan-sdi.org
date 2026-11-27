@@ -31,10 +31,38 @@ export class EdgeStack extends Stack {
       validation: acm.CertificateValidation.fromDns(hostedZone),
     });
 
+    // review C1b: two modes, selected by -c rateLimitAction (config.ts
+    // validates it to exactly "count" or "block"). "count" only observes
+    // (today's rule, unchanged: no request is ever blocked). "block"
+    // returns a 429 with a custom JSON body instead of CloudFront's
+    // default block page -- a custom response is required here because
+    // cdn-stack.ts remaps every origin 403 to /errors/404.json, and
+    // without one a WAF block would be silently rewritten into a cached
+    // 404. The default is "block", at 3,000 requests per 5 minutes per
+    // IP -- decided by the user on 2026-11-27, in place of the approved
+    // plan's observe-first "count" default (plan.md component 8).
+    const rateLimitAction: wafv2.CfnWebACL.RuleActionProperty =
+      config.rateLimitAction === "block"
+        ? {
+            block: {
+              customResponse: {
+                responseCode: 429,
+                customResponseBodyKey: "rateLimited",
+              },
+            },
+          }
+        : { count: {} };
+
     this.webAcl = new wafv2.CfnWebACL(this, "WebAcl", {
       name: "tiles-portolan-sdi-org",
       scope: "CLOUDFRONT",
       defaultAction: { allow: {} },
+      customResponseBodies: {
+        rateLimited: {
+          contentType: "APPLICATION_JSON",
+          content: '{"error":"rate limited"}',
+        },
+      },
       visibilityConfig: {
         sampledRequestsEnabled: true,
         cloudWatchMetricsEnabled: true,
@@ -44,8 +72,7 @@ export class EdgeStack extends Stack {
         {
           name: "RateLimitPerIp",
           priority: 0,
-          // Count mode: observe real traffic before this ever blocks anyone (plan.md component 8).
-          action: { count: {} },
+          action: rateLimitAction,
           statement: {
             rateBasedStatement: {
               limit: 3000,

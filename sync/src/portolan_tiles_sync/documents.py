@@ -585,7 +585,7 @@ def _write_critical(out_dir: Path, key: str, doc: Any, *, keys: list[str]) -> No
         raise DocumentTooLargeError(
             f"{key} is {size} bytes, over the {MAX_CRITICAL_DOCUMENT_BYTES}-byte hard "
             "limit for a document that must always be written; nothing was written "
-            "this step"
+            "this step. The output tree is incomplete and must not be published."
         )
     siteio.write_site_file(out_dir, key, body)
     keys.append(key)
@@ -627,7 +627,8 @@ def write_documents(
             raise DocumentTooLargeError(
                 f"{key} is {size} bytes, over the {MAX_CRITICAL_DOCUMENT_BYTES}-byte "
                 "hard limit for a document that must always be written; nothing was "
-                "written this step"
+                "written this step. The output tree is incomplete and must not be "
+                "published."
             )
 
     for tileset_id in sorted(gateway.get("vector", {})):

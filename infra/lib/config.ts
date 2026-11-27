@@ -34,7 +34,20 @@ export interface AppConfig {
   readonly gatewayAssetPath: string;
   /** Optional reserved concurrency ceiling for the gateway Lambda (circuit breaker). Omitted by default. */
   readonly gatewayReservedConcurrency?: number;
+  /**
+   * What the WAF per-IP rate rule (EdgeStack) does once its limit is hit:
+   * "block" returns a 429 with a custom JSON body; "count" only observes
+   * (today's rule, no request ever blocked). Default "block", at 3,000
+   * requests per 5 minutes per IP -- decided by the user on 2026-11-27 in
+   * place of the approved plan's observe-first "count" default (see
+   * infra/README.md). `-c rateLimitAction=count` switches back to
+   * observing only.
+   */
+  readonly rateLimitAction: "count" | "block";
 }
+
+/** review C1b: anything else is a synth error. */
+const RATE_LIMIT_ACTIONS = ["count", "block"] as const;
 
 /**
  * Reads and validates CDK context (cdk.json, overridable with `-c`).
@@ -88,19 +101,38 @@ export function loadConfig(app: App): AppConfig {
     app.node.tryGetContext("gatewayAssetPath") ??
     "../engines/pmtiles-gateway/target/lambda/lambda/bootstrap.zip";
 
+  // review C1a: when set, this is the documented kill switch (0 = no
+  // gateway invocations at all) as well as the normal spend ceiling, so a
+  // value that silently coerces to 0 (an empty string: Number("") === 0)
+  // must be rejected with a clear error rather than quietly becoming the
+  // kill switch. Omitted entirely (undefined) is the only way to mean "no
+  // ceiling" -- the account's own Lambda concurrency limit is still 10
+  // while a quota increase is pending, and AWS refuses any reservation
+  // that leaves fewer than 10 unreserved, so infra/cdk.json must never
+  // set a default here (see infra/README.md).
   const gatewayReservedConcurrencyRaw = app.node.tryGetContext(
     "gatewayReservedConcurrency",
   );
-  const gatewayReservedConcurrency =
-    gatewayReservedConcurrencyRaw === undefined
-      ? undefined
-      : Number(gatewayReservedConcurrencyRaw);
-  if (
-    gatewayReservedConcurrency !== undefined &&
-    !Number.isFinite(gatewayReservedConcurrency)
-  ) {
+  let gatewayReservedConcurrency: number | undefined;
+  if (gatewayReservedConcurrencyRaw !== undefined) {
+    const trimmed = String(gatewayReservedConcurrencyRaw).trim();
+    const parsed = Number(trimmed);
+    if (trimmed === "" || !Number.isInteger(parsed) || parsed < 0) {
+      throw new Error(
+        'CDK context "gatewayReservedConcurrency" must be a non-negative integer when set ' +
+          `(0 is the documented kill switch; omit it entirely for "no ceiling"), got: ` +
+          `${JSON.stringify(gatewayReservedConcurrencyRaw)}`,
+      );
+    }
+    gatewayReservedConcurrency = parsed;
+  }
+
+  const rateLimitActionRaw = app.node.tryGetContext("rateLimitAction");
+  const rateLimitAction = rateLimitActionRaw ?? "block";
+  if (!RATE_LIMIT_ACTIONS.includes(rateLimitAction)) {
     throw new Error(
-      `CDK context "gatewayReservedConcurrency" must be a number if set, got: ${gatewayReservedConcurrencyRaw}`,
+      `CDK context "rateLimitAction" must be one of ${RATE_LIMIT_ACTIONS.join(", ")}, got: ` +
+        `${JSON.stringify(rateLimitActionRaw)}`,
     );
   }
 
@@ -112,5 +144,6 @@ export function loadConfig(app: App): AppConfig {
     monthlyBudgetUsd,
     gatewayAssetPath,
     gatewayReservedConcurrency,
+    rateLimitAction,
   };
 }

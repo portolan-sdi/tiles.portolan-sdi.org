@@ -134,6 +134,45 @@ def test_plan_uploads_new_file_not_in_index():
 
 
 # ---------------------------------------------------------------------------
+# review I3: an unrecognized basemap asset suffix is skipped, not fatal
+# ---------------------------------------------------------------------------
+
+
+def test_partition_uploads_skips_an_unrecognized_basemap_fonts_suffix():
+    keys = [
+        "basemaps/fonts/Noto Sans Regular/0-255.pbf",
+        "basemaps/fonts/Noto Sans Regular/README.md",
+    ]
+    uploadable, skipped = publish.partition_uploads_for_unknown_basemap_assets(keys)
+    assert uploadable == ["basemaps/fonts/Noto Sans Regular/0-255.pbf"]
+    assert skipped == ["basemaps/fonts/Noto Sans Regular/README.md"]
+
+
+def test_partition_uploads_skips_an_unrecognized_basemap_sprites_suffix():
+    keys = ["basemaps/sprites/v4/light.json", "basemaps/sprites/v4/light.woff2"]
+    uploadable, skipped = publish.partition_uploads_for_unknown_basemap_assets(keys)
+    assert uploadable == ["basemaps/sprites/v4/light.json"]
+    assert skipped == ["basemaps/sprites/v4/light.woff2"]
+
+
+def test_partition_uploads_leaves_an_unrecognized_suffix_elsewhere_fatal():
+    # Everywhere else, an unknown suffix must stay in `uploadable` so it
+    # still reaches headers_for_key inside upload_many and fails the
+    # publish, exactly as before this fix.
+    keys = ["index.json", "LICENSE", "catalogs/acme/README.md"]
+    uploadable, skipped = publish.partition_uploads_for_unknown_basemap_assets(keys)
+    assert uploadable == keys
+    assert skipped == []
+
+
+def test_partition_uploads_with_only_recognized_suffixes_is_unchanged():
+    keys = ["basemaps/fonts/Noto Sans Regular/0-255.pbf", "basemaps/sprites/v4/light.png"]
+    uploadable, skipped = publish.partition_uploads_for_unknown_basemap_assets(keys)
+    assert uploadable == keys
+    assert skipped == []
+
+
+# ---------------------------------------------------------------------------
 # deletion planning + guard
 # ---------------------------------------------------------------------------
 
@@ -158,6 +197,48 @@ def test_plan_deletions_never_includes_runtime_manifests():
     local: set[str] = set()
     previous = {publish.PUBLISHED_INDEX_KEY, publish.INVALIDATIONS_KEY, "other.json"}
     assert publish.plan_deletions(local, previous) == ["other.json"]
+
+
+# ---------------------------------------------------------------------------
+# review D4: can --delete remove a catalogs/{c}/index.json the current
+# build did not write? (contracts.md §8: "always written")
+#
+# A catalog PRESENT in this run's full.json always gets its index.json
+# either written (documents._write_catalog_index never skips for size) or,
+# on an unexpected per-catalog failure, added to `skipped` -- and
+# plan_deletions excludes skipped_keys from its candidate set, same as any
+# other guarded write. Either way it can never be a deletion candidate.
+#
+# A catalog ABSENT from this run's full.json entirely (its registry entry
+# is gone) is a different case contracts.md §8's promise does not cover --
+# catalogs have no retirement/grace status the way tilesets do (§7), so
+# cleaning up its orphaned page under --delete is this system's only
+# mechanism for that, not a violation of "always written" (which concerns
+# catalogs the run actually has).
+# ---------------------------------------------------------------------------
+
+
+def test_plan_deletions_never_deletes_a_catalog_index_the_run_skipped():
+    # The guarded write failed for some unexpected reason this run (the
+    # catalog IS in full.json, but its index.json was never produced
+    # locally) -- skipped_keys is exactly how that is protected.
+    local_keys: set[str] = set()
+    previous_keys = {"catalogs/acme/index.json"}
+    deletions = publish.plan_deletions(
+        local_keys, previous_keys, skipped_keys=["catalogs/acme/index.json"]
+    )
+    assert deletions == []
+
+
+def test_plan_deletions_removes_a_catalog_index_for_a_catalog_no_longer_in_this_run():
+    # A catalog genuinely removed from the registry: not written, not
+    # skipped (the per-catalog loop never even considers it, since it
+    # iterates full["catalogs"]) -- an ordinary stale-key removal, which
+    # is this system's only cleanup path for a retired catalog's page.
+    local_keys: set[str] = set()
+    previous_keys = {"catalogs/retired-catalog/index.json"}
+    deletions = publish.plan_deletions(local_keys, previous_keys)
+    assert deletions == ["catalogs/retired-catalog/index.json"]
 
 
 def test_check_delete_guard_allows_under_ten_percent():

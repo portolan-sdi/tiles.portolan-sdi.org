@@ -712,7 +712,12 @@ def test_write_documents_raises_and_writes_nothing_when_lookup_json_is_impossibl
 ):
     full, gateway = _full_with_a_huge_lookup(count=50)
     monkeypatch.setattr(documents, "MAX_CRITICAL_DOCUMENT_BYTES", 1024)
-    with pytest.raises(documents.DocumentTooLargeError, match="lookup.json"):
+    with pytest.raises(documents.DocumentTooLargeError, match="lookup.json") as excinfo:
         documents.write_documents(tmp_path, full, gateway)
     # a partial site must not be publishable: nothing at all was written.
     assert list(tmp_path.rglob("*")) == []
+    # review D2: the exception's own message says so too, not just cli.py's
+    # print statements -- a direct caller (not going through the CLI) must
+    # see this without reading cli.py's source.
+    assert "incomplete" in str(excinfo.value)
+    assert "must not be published" in str(excinfo.value)

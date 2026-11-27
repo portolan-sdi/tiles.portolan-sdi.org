@@ -27,6 +27,8 @@ from pathlib import Path
 
 import pytest
 
+from portolan_tiles_sync import publish
+
 SCRIPT = Path(__file__).parent.parent.parent / "basemaps" / "fetch-assets.sh"
 FIXTURE_PREFIX = "basemaps-assets-testfixture0000000000000000000000000"
 
@@ -74,13 +76,21 @@ def build_fixture_archive(path: Path, *, include_escaping_symlink: bool) -> None
             "../Noto Sans Regular/0-255.pbf",
         )
         if include_escaping_symlink:
+            # Must still match the narrowed site-member pattern (review
+            # I3's {range}.pbf shape) so this test keeps exercising the
+            # escape check rather than being excluded by the narrowing.
             _add_symlink(
                 tar,
-                f"{FIXTURE_PREFIX}/fonts/evil/escape.pbf",
+                f"{FIXTURE_PREFIX}/fonts/evil/0-255.pbf",
                 "../../../../../../../../../../etc/passwd",
             )
         _add_file(tar, f"{FIXTURE_PREFIX}/sprites/v4/light.json", b"{}")
         _add_file(tar, f"{FIXTURE_PREFIX}/sprites/v4/light.png", b"\x89PNG-fake-bytes")
+        # review I3: a file upstream could add under fonts/ or sprites/v4/
+        # with a suffix publish.headers_for_key does not know -- must be
+        # silently excluded by the narrowed member selection, not break
+        # the script (and, independently, never fail a publish).
+        _add_file(tar, f"{FIXTURE_PREFIX}/fonts/Noto Sans Regular/README.md", b"not a glyph")
 
 
 def _sha256(path: Path) -> str:
@@ -91,6 +101,7 @@ def run_fetch_assets(
     archive_path: Path,
     dest: Path,
     *,
+    licenses_dest: Path | None = None,
     expected_sha256: str | None = "__use_actual__",
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
@@ -99,8 +110,12 @@ def run_fetch_assets(
     ``expected_sha256``: the default computes and passes the archive's own
     real hash (the normal, succeeding case); pass ``None`` to omit
     ``FETCH_ASSETS_EXPECTED_SHA256`` entirely, or any other string to pass a
-    deliberately wrong one.
+    deliberately wrong one. ``licenses_dest`` (review I3) defaults to a
+    sibling of ``dest`` rather than the script's own real-repo default, so
+    a test never writes outside its own tmp_path.
     """
+    if licenses_dest is None:
+        licenses_dest = dest.parent / "basemaps-licenses"
     env = {**os.environ, "FETCH_ASSETS_LOCAL_ARCHIVE": str(archive_path)}
     env.pop("CI", None)
     env.pop("GITHUB_ACTIONS", None)
@@ -111,7 +126,7 @@ def run_fetch_assets(
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["bash", str(SCRIPT), str(dest)],
+        ["bash", str(SCRIPT), str(dest), str(licenses_dest)],
         env=env,
         capture_output=True,
         text=True,
@@ -124,8 +139,9 @@ def test_in_tree_symlink_is_dereferenced_into_a_regular_file(tmp_path):
     archive_path = tmp_path / "fixture.tar.gz"
     build_fixture_archive(archive_path, include_escaping_symlink=False)
     dest = tmp_path / "dest"
+    licenses_dest = tmp_path / "licenses"
 
-    result = run_fetch_assets(archive_path, dest)
+    result = run_fetch_assets(archive_path, dest, licenses_dest=licenses_dest)
 
     assert result.returncode == 0, result.stderr
     deduped = dest / "fonts" / "Noto Sans Devanagari Regular v1" / "0-255.pbf"
@@ -142,13 +158,42 @@ def test_in_tree_symlink_is_dereferenced_into_a_regular_file(tmp_path):
     symlinks = [p for p in dest.rglob("*") if p.is_symlink()]
     assert symlinks == []
     assert non_regular == []
-    licenses_text = (dest / "LICENSES.txt").read_text()
+
+    # review I3: licence text is OUTSIDE the site tree entirely -- neither
+    # LICENSES.txt nor OFL.txt is reachable by any route, so neither
+    # belongs where publish would upload it.
+    assert not (dest / "LICENSES.txt").exists()
+    assert not (dest / "fonts" / "OFL.txt").exists()
+    assert not (dest / "fonts" / "Noto Sans Regular" / "README.md").exists()
+    licenses_text = (licenses_dest / "LICENSES.txt").read_text()
     assert "SIL Open Font License" in licenses_text
     assert "tangrams/icons" in licenses_text
     # Review finding 6: the npm style-build package's own licence belongs
     # here too, not just in basemaps/README.md.
     assert "@protomaps/basemaps" in licenses_text
     assert "BSD-3-Clause" in licenses_text
+    assert (licenses_dest / "OFL.txt").read_text() == "OFL license text\n"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
+def test_every_fetched_site_key_is_a_suffix_headers_for_key_recognizes(tmp_path):
+    # Review I3: the script's output shape and publish.headers_for_key's
+    # recognized suffixes must not disagree -- every key the script
+    # actually writes into the site tree must be one headers_for_key
+    # accepts (it is narrowed to exactly the shapes the routes serve), so
+    # this can never again be the thing that blocks a publish.
+    archive_path = tmp_path / "fixture.tar.gz"
+    build_fixture_archive(archive_path, include_escaping_symlink=False)
+    dest = tmp_path / "dest"
+    licenses_dest = tmp_path / "licenses"
+
+    result = run_fetch_assets(archive_path, dest, licenses_dest=licenses_dest)
+
+    assert result.returncode == 0, result.stderr
+    site_keys = [str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file()]
+    assert site_keys, "the fixture archive produced no site files to check"
+    for key in site_keys:
+        publish.headers_for_key(f"basemaps/{key}")  # must not raise
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
@@ -156,14 +201,17 @@ def test_escaping_symlink_fails_the_script_and_leaves_nothing_in_the_destination
     archive_path = tmp_path / "fixture.tar.gz"
     build_fixture_archive(archive_path, include_escaping_symlink=True)
     dest = tmp_path / "dest"
+    licenses_dest = tmp_path / "licenses"
 
-    result = run_fetch_assets(archive_path, dest)
+    result = run_fetch_assets(archive_path, dest, licenses_dest=licenses_dest)
 
     assert result.returncode != 0
     assert "escape" in result.stderr.lower() or "escapes" in result.stderr.lower()
     assert not (dest / "fonts").exists()
     assert not (dest / "sprites").exists()
     assert not (dest / "LICENSES.txt").exists()
+    assert not (licenses_dest / "LICENSES.txt").exists()
+    assert not (licenses_dest / "OFL.txt").exists()
 
 
 # --- review finding 5: the checksum is always verified -----------------------
@@ -233,7 +281,9 @@ def test_local_override_with_correct_hash_still_succeeds(tmp_path):
     build_fixture_archive(archive_path, include_escaping_symlink=False)
     dest = tmp_path / "dest"
 
-    result = run_fetch_assets(archive_path, dest)
+    licenses_dest = tmp_path / "licenses"
+    result = run_fetch_assets(archive_path, dest, licenses_dest=licenses_dest)
 
     assert result.returncode == 0, result.stderr
-    assert (dest / "fonts" / "OFL.txt").is_file()
+    assert not (dest / "fonts" / "OFL.txt").exists()
+    assert (licenses_dest / "OFL.txt").is_file()

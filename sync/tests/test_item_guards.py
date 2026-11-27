@@ -79,7 +79,8 @@ def test_one_malformed_collection_row_costs_only_that_row(monkeypatch, original)
         _row("good", "after", json.dumps(GOOD_ORIGINAL)),
     ]
     monkeypatch.setattr(crawl, "load_collection_rows", lambda _s: rows)
-    monkeypatch.setattr(crawl, "load_catalog_links", lambda _s: [_link("good")])
+    monkeypatch.setattr(crawl, "fetch_catalogs_document", lambda _s: {})
+    monkeypatch.setattr(crawl, "load_catalog_links", lambda _d: [_link("good")])
     catalogs, collections, warnings = crawl.crawl("x.parquet", "x.json")
     assert [catalog.id for catalog in catalogs] == ["good"]
     assert [collection.id for collection in collections] == ["before", "after"]
@@ -101,7 +102,8 @@ def test_a_poisoned_row_missing_a_key_entirely_costs_only_that_row(monkeypatch):
         _row("good", "after", json.dumps(GOOD_ORIGINAL)),
     ]
     monkeypatch.setattr(crawl, "load_collection_rows", lambda _s: rows)
-    monkeypatch.setattr(crawl, "load_catalog_links", lambda _s: [_link("good")])
+    monkeypatch.setattr(crawl, "fetch_catalogs_document", lambda _s: {})
+    monkeypatch.setattr(crawl, "load_catalog_links", lambda _d: [_link("good")])
     _catalogs, collections, warnings = crawl.crawl("x.parquet", "x.json")
     assert [collection.id for collection in collections] == ["before", "after"]
     assert len(warnings) == 1

@@ -104,6 +104,11 @@ def parse_header(data: bytes) -> Header:
     if tile_type is None:
         raise PmtilesError(f"unsupported archive tile type {tile_type_code}")
 
+    min_zoom = flags[4]
+    max_zoom = flags[5]
+    if not (0 <= min_zoom <= max_zoom <= 30):
+        raise PmtilesError(f"header zoom range {min_zoom}-{max_zoom} is outside 0-30")
+
     return Header(
         root_offset=numbers[0],
         root_length=numbers[1],
@@ -114,8 +119,8 @@ def parse_header(data: bytes) -> Header:
         internal_compression=COMPRESSIONS.get(flags[1], "unknown"),
         tile_compression=COMPRESSIONS.get(flags[2], "unknown"),
         tile_type=tile_type,
-        min_zoom=flags[4],
-        max_zoom=flags[5],
+        min_zoom=min_zoom,
+        max_zoom=max_zoom,
         bounds=(west / 1e7, south / 1e7, east / 1e7, north / 1e7),
         center=(center_lon / 1e7, center_lat / 1e7, center_zoom),
     )
@@ -341,10 +346,12 @@ def root_directory_limits(root: bytes, header: Header) -> RootDirectoryLimits:
     count, pos = _read_uvarint(data, 0)
     if count == 0:
         raise PmtilesError("root directory has no entries")
-    # Each of the three columns this function walks needs at least one byte
-    # per entry, so a count that already exceeds the bytes remaining can
-    # never be satisfied -- reject it before doing any of that walking.
-    if count > len(data) - pos:
+    # Each of the three columns this function walks (tile-ID delta,
+    # run_length, length) needs at least one byte per entry, so a count
+    # whose 3x can never be satisfied by the bytes remaining is rejected
+    # before doing any of that walking (review D1: this used to compare
+    # against 1x, disagreeing with this very comment).
+    if 3 * count > len(data) - pos:
         raise PmtilesError("root directory entry count exceeds the bytes available")
 
     # Tile-ID delta column: must be walked to reach run_length/length, but

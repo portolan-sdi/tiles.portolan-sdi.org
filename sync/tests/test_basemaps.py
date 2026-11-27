@@ -348,6 +348,30 @@ def test_resolve_single_failed_probe_first_run_is_absent_with_warning():
     assert "protomaps" in warnings[0]
 
 
+def test_resolve_single_header_zoom_range_outside_0_30_is_an_ordinary_probe_failure():
+    # Review C2: the freshly-probed basemap path must bound the zoom range
+    # the same way as the registry tileset path (both now share
+    # pmtiles.parse_header's bound), so a hostile header byte never writes
+    # an entry normalize_previous_entry would have to drop next run.
+    archive = bytearray(build_archive(tile_type=TileType.MVT))
+    archive[100] = 0
+    archive[101] = 31
+    client = make_client(make_range_server(bytes(archive)))
+    cfg = single_cfg()
+
+    async def run():
+        async with client:
+            return await resolve_single(
+                cfg, previous=None, client=client, limiter=Limiter(), now_iso=NOW_ISO, styles=[]
+            )
+
+    entry, gateway_entries, warnings = asyncio.run(run())
+    assert entry is None
+    assert gateway_entries == {}
+    assert len(warnings) == 1
+    assert "protomaps" in warnings[0]
+
+
 def test_resolve_single_failed_probe_keeps_previous_build():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(404)
@@ -469,6 +493,93 @@ def test_resolve_releases_falls_back_when_the_newest_release_is_incomplete():
     for theme in cfg.themes:
         assert full_entries[f"overture-{theme}"]["build"] == "2026-10-21.0"
     assert any("incomplete" in w for w in warnings)
+
+
+def _listing_xml_for(*releases: str) -> bytes:
+    prefixes = "".join(
+        f"<CommonPrefixes><Prefix>tiles/{r}/</Prefix></CommonPrefixes>" for r in releases
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        "<Name>overturemaps-extras-us-west-2</Name><Prefix>tiles/</Prefix>"
+        "<KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><Delimiter>/</Delimiter>"
+        f"<IsTruncated>false</IsTruncated>{prefixes}</ListBucketResult>"
+    ).encode()
+
+
+def test_resolve_releases_never_probes_past_max_release_candidates():
+    # Review I1: 7 listed releases, newest 5 all incomplete, but the 6th
+    # newest (just past MAX_RELEASE_CANDIDATES) probes completely. Without
+    # the slice, resolve_releases would find and select it; with it, the
+    # candidate loop must never even request its archives.
+    releases = [f"2026-01-0{n}.0" for n in range(1, 8)]  # 01 (oldest) .. 07 (newest)
+    good_release = "2026-01-02.0"  # rank 6 of 7 newest-first: past the cap
+    cfg = releases_cfg(themes=("base",))
+    requested_releases: set[str] = set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        for release in releases:
+            if f"/tiles/{release}/" in url:
+                requested_releases.add(release)
+        return _releases_server(good_release=good_release, themes=cfg.themes)(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await resolve_releases(
+                cfg,
+                previous_by_theme={"base": None},
+                client=client,
+                limiter=Limiter(),
+                now_iso=NOW_ISO,
+                listing_xml=_listing_xml_for(*releases),
+                style_refs={},
+            )
+
+    full_entries, _gateway_entries, warnings = asyncio.run(run())
+    assert full_entries["overture-base"] is None
+    assert any("no release currently probes completely" in w for w in warnings)
+    assert good_release not in requested_releases
+    assert requested_releases == {
+        "2026-01-07.0",
+        "2026-01-06.0",
+        "2026-01-05.0",
+        "2026-01-04.0",
+        "2026-01-03.0",
+    }
+
+
+def test_resolve_releases_stops_at_an_already_expired_deadline_without_crashing():
+    # Review I1: a deadline exceeded before any candidate is tried must
+    # fall through to the same "no release currently probes completely"
+    # branch, with a warning, rather than probing anyway.
+    cfg = releases_cfg(themes=("base",))
+    client = make_client(_releases_server(good_release="2026-11-18.0", themes=cfg.themes))
+    previous_entry = full_entry_fixture(
+        build="2026-10-21.0",
+        read_url=cfg.url_template.format(release="2026-10-21.0", theme="base"),
+    )
+
+    async def run():
+        async with client:
+            return await resolve_releases(
+                cfg,
+                previous_by_theme={"base": previous_entry},
+                client=client,
+                limiter=Limiter(),
+                now_iso=NOW_ISO,
+                listing_xml=LISTING_XML,
+                style_refs={},
+                probe_deadline_seconds=0.0,
+            )
+
+    full_entries, _gateway_entries, warnings = asyncio.run(run())
+    assert full_entries["overture-base"]["build"] == "2026-10-21.0"  # previous kept, not re-probed
+    assert any("deadline" in w and "overture" in w for w in warnings)
+    assert any("no release currently probes completely" in w for w in warnings)
 
 
 def test_resolve_releases_no_complete_release_keeps_previous_build():
@@ -981,6 +1092,54 @@ def test_resolve_basemaps_isolated_error_carries_forward_a_well_formed_previous_
     assert result.full_basemaps["protomaps"] == previous_entry
     assert f"protomaps/{previous_entry['build']}" in result.gateway_basemaps
     assert any("internal error" in w for w in result.warnings)
+
+
+def test_resolve_basemaps_isolates_a_naive_previous_last_ok_as_an_internal_error(tmp_path):
+    # Review I4: normalize_previous_entry's _is_valid_iso_or_none accepts a
+    # timezone-naive previous_last_ok (it only checks that
+    # datetime.fromisoformat parses, not awareness), so _within_grace can
+    # still raise TypeError subtracting it from the aware now_iso. This is
+    # the "basemaps._within_grace" call site the review names as already
+    # guarded: resolve_basemaps's per-set isolation must turn that
+    # exception into a warning and carry the previous entry forward
+    # unchanged, never crash the run.
+    styles_dir = tmp_path / "styles"
+    styles_dir.mkdir()
+    cfg = releases_cfg(themes=("base",))
+    old_release = "2026-10-21.0"
+    previous_entry = full_entry_fixture(
+        previous_build=old_release,
+        previous_read_url=cfg.url_template.format(release=old_release, theme="base"),
+        previous_version="bbbb22223333",
+        previous_header=header_fixture(),
+        previous_last_ok="2026-11-20T00:00:00",  # naive: no UTC offset
+    )
+    previous_full = {"basemaps": {"overture-base": previous_entry}}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/?" in url:
+            return httpx.Response(200, content=LISTING_XML)
+        return httpx.Response(404)  # every archive URL, including old_release's, 404s
+
+    client = make_client(handler)
+    config = BasemapsConfig(single=(), releases=(cfg,))
+
+    async def run():
+        async with client:
+            return await resolve_basemaps(
+                config,
+                previous_full=previous_full,
+                client=client,
+                now_iso=NOW_ISO,
+                styles_dir=styles_dir,
+            )
+
+    result = asyncio.run(run())
+    assert any(
+        "overture" in w and "internal error" in w and "TypeError" in w for w in result.warnings
+    )
+    assert result.full_basemaps["overture-base"]["previous_last_ok"] == "2026-11-20T00:00:00"
 
 
 # --- normalize_previous_entry: the one normalizing reader (review round 3) --

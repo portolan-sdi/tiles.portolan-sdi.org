@@ -236,6 +236,32 @@ def plan_uploads(local_hashes: Mapping[str, str], published: Mapping[str, str] |
     return sorted(key for key, digest in local_hashes.items() if published.get(key) != digest)
 
 
+def partition_uploads_for_unknown_basemap_assets(
+    keys: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    """Split ``keys`` into ``(uploadable, skipped)`` (review I3).
+
+    A key under ``NEVER_DELETE_PREFIXES`` (``basemaps/fonts/``,
+    ``basemaps/sprites/`` -- a third-party asset tree this job does not
+    control the shape of) whose suffix ``headers_for_key`` does not
+    recognize is moved to ``skipped`` instead of ``uploadable``, so the
+    caller can warn and never upload it rather than let the whole publish
+    fail on one upstream file this job did not expect. Every other key
+    with an unknown suffix is left in ``uploadable`` unchanged: it still
+    reaches ``headers_for_key`` inside ``upload_many`` and raises there,
+    which stays a fatal ``PublishError`` as before -- this function only
+    ever removes keys from the upload set, never adds a reason to fail.
+    """
+    uploadable: list[str] = []
+    skipped: list[str] = []
+    for key in keys:
+        if key.startswith(NEVER_DELETE_PREFIXES) and Path(key).suffix not in _CONTENT_TYPES:
+            skipped.append(key)
+        else:
+            uploadable.append(key)
+    return uploadable, skipped
+
+
 # ---------------------------------------------------------------------------
 # deletion planning + guard
 # ---------------------------------------------------------------------------
@@ -599,6 +625,13 @@ def run_publish(
     special_keys = (FULL_MANIFEST_KEY, GATEWAY_MANIFEST_KEY)
     ordinary_hashes = {k: v for k, v in local_hashes.items() if k not in special_keys}
     to_upload_ordinary = plan_uploads(ordinary_hashes, None if fallback else published)
+    to_upload_ordinary, skipped_basemap_assets = partition_uploads_for_unknown_basemap_assets(
+        to_upload_ordinary
+    )
+    tree_warnings.extend(
+        f"unrecognized suffix for basemap asset key {key!r}; skipped, not uploaded"
+        for key in skipped_basemap_assets
+    )
 
     def _changed(key: str) -> bool:
         return key in local_hashes and (fallback or published.get(key) != local_hashes[key])

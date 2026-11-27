@@ -33,7 +33,6 @@ from . import sources as sources_mod
 from .ids import NaturalKey
 from .models import Catalog, Collection, TilesetCandidate
 from .probe import ProbeOutcome
-from .textio import read_text
 
 #: Retirement rule (contracts.md §7).
 RETIREMENT_PERIOD = timedelta(days=30)
@@ -610,6 +609,19 @@ class UnusablePreviousManifestError(RuntimeError):
     reason, before anything is written."""
 
 
+class RegistryUnreadableError(RuntimeError):
+    """The registry (``--registry-parquet``/``--registry-catalogs``) could
+    not be fetched or parsed (review I2).
+
+    ``textio.read_text``'s https-only, timeout, size-cap and redirect
+    checks, and malformed JSON, each raise a plain ``OSError``/
+    ``ValueError`` naming the URL; ``prepare_manifests`` wraps the one it
+    gets fetching ``catalogs.json`` in this type instead, so ``cli.py`` can
+    map exactly this failure to one exit code without also catching an
+    unrelated ``OSError``/``ValueError`` from elsewhere in the same
+    function. Nothing is written to ``--out`` when this is raised."""
+
+
 def load_previous_full(path: Path | None) -> dict[str, Any] | None:
     """The previous ``full.json``, or ``None`` when there isn't one.
 
@@ -693,15 +705,24 @@ _TIMESTAMP_FIELDS: dict[str, tuple[str, ...]] = {
 
 
 def _parseable_timestamp(value: Any) -> bool:
+    """``True`` for ``None`` or a parseable, timezone-AWARE ISO timestamp.
+
+    A naive timestamp (no UTC offset) parses fine but cannot be subtracted
+    from the aware ``now`` used throughout this job (``probe.needs_probe``,
+    ``retire_record``, ``basemaps._within_grace``) without raising
+    ``TypeError`` -- so it is treated the same as any other shape failure
+    here: the record is dropped with a warning instead of reaching that
+    arithmetic (review I4).
+    """
     if value is None:
         return True
     if not isinstance(value, str):
         return False
     try:
-        datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         return False
-    return True
+    return parsed.tzinfo is not None
 
 
 def record_shape_errors(def_name: str, record: Any) -> list[str]:
@@ -900,10 +921,13 @@ def previous_ids_mapping(full: Mapping[str, Any] | None) -> dict[NaturalKey, str
     }
 
 
-def read_registry_generated(catalogs_source: str) -> str | None:
-    """The registry's own ``portolan_registry:generated`` timestamp (contracts.md §6)."""
-    document = json.loads(read_text(catalogs_source))
-    return document.get("portolan_registry:generated")
+def read_registry_generated(catalogs_document: Mapping[str, Any]) -> str | None:
+    """The registry's own ``portolan_registry:generated`` timestamp (contracts.md §6).
+
+    Takes an already-fetched ``catalogs.json`` document (review I2: this
+    and ``crawl.load_catalog_links`` used to each fetch the same URL
+    independently, once each, every run) rather than fetching it itself."""
+    return catalogs_document.get("portolan_registry:generated")
 
 
 # ---------------------------------------------------------------------------
@@ -1446,7 +1470,20 @@ async def prepare_manifests(
     ``sources/extra/*.yaml``; when ``None`` (the default) ``sources/`` is
     never touched and behaviour is unchanged from before task 7.
     """
-    all_catalogs, collections, crawl_warnings = crawl.crawl(registry_parquet, registry_catalogs)
+    # review I2: fetch catalogs.json once and share it with crawl.crawl,
+    # instead of crawl.load_catalog_links and read_registry_generated each
+    # fetching the same URL independently, every run. Wrapped in
+    # RegistryUnreadableError so cli.py can map exactly this failure to one
+    # exit code and a clean message, never a traceback (textio.read_text's
+    # https-only/timeout/size-cap/redirect checks, and malformed JSON, each
+    # raise a plain OSError/ValueError naming the URL).
+    try:
+        catalogs_document = crawl.fetch_catalogs_document(registry_catalogs)
+        all_catalogs, collections, crawl_warnings = crawl.crawl(
+            registry_parquet, registry_catalogs, catalogs_document=catalogs_document
+        )
+    except (OSError, ValueError) as exc:
+        raise RegistryUnreadableError(str(exc)) from exc
 
     previous_full, previous_check_warnings = checked_previous_full(
         load_previous_full(previous_path)
@@ -1455,7 +1492,7 @@ async def prepare_manifests(
     previous_map = previous_ids_mapping(previous_full)
 
     now_iso = iso_z(now)
-    registry_generated = read_registry_generated(registry_catalogs)
+    registry_generated = read_registry_generated(catalogs_document)
 
     async def _run(active_client: httpx.AsyncClient) -> PrepareResult:
         # Shared with apply_overrides below (fix round 1, item 7): the run

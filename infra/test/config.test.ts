@@ -80,4 +80,61 @@ describe("loadConfig", () => {
     expect(config.monthlyBudgetUsd).toBe(500);
     expect(config.gatewayReservedConcurrency).toBe(5);
   });
+
+  // review C1a: the documented kill switch is 0; an empty string must
+  // never silently become it (Number("") === 0).
+  describe("gatewayReservedConcurrency", () => {
+    function withContext(gatewayReservedConcurrency: unknown) {
+      return new App({
+        context: {
+          account: "111111111111",
+          domainName: "tiles.portolan-sdi.org",
+          alertEmail: "alerts@example.com",
+          gatewayReservedConcurrency,
+        },
+      });
+    }
+
+    it("accepts 0 as the explicit kill switch", () => {
+      expect(loadConfig(withContext(0)).gatewayReservedConcurrency).toBe(0);
+    });
+
+    it("accepts 0 passed as a string (the -c command-line form)", () => {
+      expect(loadConfig(withContext("0")).gatewayReservedConcurrency).toBe(0);
+    });
+
+    it("accepts an ordinary positive integer", () => {
+      expect(loadConfig(withContext(50)).gatewayReservedConcurrency).toBe(50);
+    });
+
+    it("rejects an empty string rather than silently becoming 0", () => {
+      expect(() => loadConfig(withContext(""))).toThrow(
+        /gatewayReservedConcurrency/,
+      );
+    });
+
+    it("rejects a whitespace-only string", () => {
+      expect(() => loadConfig(withContext("   "))).toThrow(
+        /gatewayReservedConcurrency/,
+      );
+    });
+
+    it("rejects a negative value", () => {
+      expect(() => loadConfig(withContext(-1))).toThrow(
+        /gatewayReservedConcurrency/,
+      );
+    });
+
+    it("rejects a fraction", () => {
+      expect(() => loadConfig(withContext(1.5))).toThrow(
+        /gatewayReservedConcurrency/,
+      );
+    });
+
+    it("rejects a non-numeric string", () => {
+      expect(() => loadConfig(withContext("fifty"))).toThrow(
+        /gatewayReservedConcurrency/,
+      );
+    });
+  });
 });

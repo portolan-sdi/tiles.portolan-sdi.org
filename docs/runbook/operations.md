@@ -160,13 +160,25 @@ previously-uncached tiles failing instead of reaching a broken origin.
 To restore service, remove the override (this is a plain Lambda API call,
 not a CloudFormation-managed property — `ComputeStack` only sets reserved
 concurrency when `gatewayReservedConcurrency` CDK context is passed, which
-it isn't by default, so there is nothing for `cdk deploy` to "put back"; you
-must remove the override yourself):
+it isn't by default (and **cannot** be set at all while the account's Lambda
+concurrency limit is 10 — a reservation always needs 10 unreserved; raising
+that quota is a named pre-launch step, see `infra/README.md`), so there is
+nothing for `cdk deploy` to "put back"; you must remove the override
+yourself):
 
 ```sh
 aws lambda delete-function-concurrency --profile portolan-tiles --region us-west-2 \
   --function-name pmtiles-gateway
 ```
+
+## Alarms (`OpsStack`, all to the `alertEmail` SNS topic)
+
+| Alarm | Metric | Threshold | Why |
+|---|---|---|---|
+| `FiveXxErrorRateAlarm` | `5xxErrorRate` (Average, 10 min) | > 1% | the gateway or origin is failing |
+| `RequestVolume4xxAlarm` | `Requests` (Sum) × `4xxErrorRate` (Average) ÷ 100, both 5 min | > 3,000 per period, 2 consecutive periods | request **volume**, not rate, so scanner noise on a quiet site (a high rate over a handful of requests) doesn't alarm; `treatMissingData: notBreaching`. `CdnStack` remaps every origin 403 (OAC/WAF) to a cached 404, which hides them from the 5xx alarm above — this is what catches a flood of them instead (an unknown-key scan, or the WAF rate rule itself once `rateLimitAction` is `block`) |
+| `HourlyRequestsAlarm` | `Requests` (Sum, 1 hr) | > 2,000,000 | spend tripwire |
+| `HourlyBytesDownloadedAlarm` | `BytesDownloaded` (Sum, 1 hr) | > 100 GB | spend tripwire |
 
 ## Where costs show up
 
@@ -180,7 +192,16 @@ aws lambda delete-function-concurrency --profile portolan-tiles --region us-west
   to every resource at the CDK `App` level), for a breakdown once that tag
   is activated for cost allocation and has accrued data.
 - **CloudWatch alarms** (`OpsStack`): distribution-level request/byte count
-  alarms as hourly tripwires, separate from the monthly budget.
+  alarms as hourly tripwires, separate from the monthly budget — see the
+  table above.
+- **The WAF per-IP rate rule** (`EdgeStack`, `rateLimitAction`, default
+  `block`): the one control that can actually say no to a single host
+  driving unbounded spend, rather than only describing it after the fact.
+  3,000 requests per 5 minutes per IP get a 429 instead of reaching
+  CloudFront/the origin at all. `-c rateLimitAction=count` (or
+  `RATE_LIMIT_ACTION=count`) switches to observing only, matching the
+  approved plan's original default — the user decided to ship blocking
+  instead on 2026-11-27.
 - **CloudFront flat-rate billing** (Pro, $15/month once subscribed — a
   manual Billing Console step, not managed by CDK; see `infra/README.md`)
   replaces most pay-as-you-go CloudFront line items once active.

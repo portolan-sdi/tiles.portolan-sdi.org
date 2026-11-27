@@ -59,8 +59,9 @@ import asyncio
 import json
 import math
 import re
+import time
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -96,6 +97,15 @@ MAX_LISTING_BYTES = 1024 * 1024
 #: finding: `IsTruncated` must not be silently ignored, but pagination must
 #: still be bounded).
 MAX_LISTING_PAGES = 10
+
+#: Review I1: the newest releases ``resolve_releases`` will probe looking
+#: for one that probes completely, before falling back to "no release
+#: currently probes completely". Unsliced, a theme Overture stops
+#: publishing (or a bucket that starts 503-ing) made it walk every release
+#: in the listing, each with its own retries -- bounded enough to run past
+#: sync.yml's job timeout and publish nothing at all, for the whole
+#: service, not just this basemap set.
+MAX_RELEASE_CANDIDATES = 5
 
 #: A build identifier -- a release string like ``2026-11-18.0`` or a 12-hex
 #: version token -- must be a safe URL path segment before it is ever used
@@ -1251,12 +1261,24 @@ async def resolve_releases(
     now_iso: str,
     style_refs: Mapping[str, list[str]],
     listing_xml: bytes | None = None,
+    probe_deadline_seconds: float = probe_mod.DEFAULT_PROBE_DEADLINE_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[dict[str, dict[str, Any] | None], dict[str, dict[str, dict[str, Any]]], list[str]]:
     """Resolve every theme of one ``releases`` basemap set together (they
     share one release; task brief: pick the greatest release whose archives
     ALL probe successfully, falling back on an incomplete newest release).
     Every theme's previous build (if any) is re-verified this same run,
     whether or not the current build changed (review finding).
+
+    The candidate loop below tries at most ``MAX_RELEASE_CANDIDATES``
+    releases, newest first, and is bounded by a wall-clock deadline in the
+    style of ``probe.probe_many`` (review I1): unbounded, one theme
+    Overture stopped publishing (or a bucket that started 503-ing) made it
+    walk every release in the listing with its own retries each, long
+    enough to run past the whole sync job's timeout and publish nothing at
+    all -- not just this basemap set. Either limit reached falls through
+    to the same "no release currently probes completely" branch a listing
+    with no complete release already uses.
 
     Returns ``(full_entries_by_theme_set, gateway_entries_by_theme_set, warnings)``.
     """
@@ -1276,11 +1298,19 @@ async def resolve_releases(
 
     releases, release_warnings = valid_releases(releases)
     warnings.extend(release_warnings)
-    candidates = sorted_releases_desc(releases)
+    candidates = sorted_releases_desc(releases)[:MAX_RELEASE_CANDIDATES]
 
+    deadline_at = clock() + probe_deadline_seconds
     selected_release: str | None = None
     selected_outcomes: dict[str, ProbeOutcome] = {}
     for candidate in candidates:
+        if clock() >= deadline_at:
+            warnings.append(
+                f"basemap set {cfg.name!r}: release selection deadline "
+                f"({probe_deadline_seconds}s) exceeded before any candidate release "
+                "probed completely; trying no further releases"
+            )
+            break
         outcomes = await _probe_release_themes(cfg, candidate, client=client, limiter=limiter)
         failed = [theme for theme, outcome in outcomes.items() if not outcome.ok]
         if not failed:

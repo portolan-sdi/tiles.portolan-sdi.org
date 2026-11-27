@@ -18,6 +18,7 @@ from portolan_tiles_sync.crawl import (
     build_collection,
     catalogs_from_links,
     crawl,
+    fetch_catalogs_document,
     load_catalog_links,
     load_collection_rows,
     pmtiles_candidates,
@@ -51,14 +52,19 @@ def _build(catalog: str, row: dict):
 # --- catalogs.json / catalog admission --------------------------------------------
 
 
+def test_fetch_catalogs_document_reads_the_live_fixture():
+    document = fetch_catalogs_document(CATALOGS_JSON)
+    assert document["id"] == json.loads(Path(CATALOGS_JSON).read_text())["id"]
+
+
 def test_load_catalog_links_returns_only_child_links():
-    links = load_catalog_links(CATALOGS_JSON)
+    links = load_catalog_links(fetch_catalogs_document(CATALOGS_JSON))
     assert len(links) == 13
     assert all(link.get("rel") == "child" for link in links)
 
 
 def test_catalogs_from_links_records_stac_valid_without_filtering():
-    links = load_catalog_links(CATALOGS_JSON)
+    links = load_catalog_links(fetch_catalogs_document(CATALOGS_JSON))
     catalogs, warnings = catalogs_from_links(links)
     assert warnings == []
     by_id = {c.id: c for c in catalogs}
@@ -71,7 +77,7 @@ def test_catalogs_from_links_records_stac_valid_without_filtering():
 
 
 def test_admitted_catalogs_excludes_non_valid_status():
-    links = load_catalog_links(CATALOGS_JSON)
+    links = load_catalog_links(fetch_catalogs_document(CATALOGS_JSON))
     catalogs, _warnings = catalogs_from_links(links)
     admitted_ids = {c.id for c in admitted_catalogs(catalogs)}
     assert "bot-open-data" not in admitted_ids

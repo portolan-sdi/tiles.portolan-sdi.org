@@ -185,8 +185,9 @@ def test_collections_of_a_rejected_catalog_are_dropped(monkeypatch):
         },
     ]
     monkeypatch.setattr(crawl, "load_collection_rows", lambda _s: rows)
+    monkeypatch.setattr(crawl, "fetch_catalogs_document", lambda _s: {})
     monkeypatch.setattr(
-        crawl, "load_catalog_links", lambda _s: [_link("Bad Catalog"), _link("good-catalog")]
+        crawl, "load_catalog_links", lambda _d: [_link("Bad Catalog"), _link("good-catalog")]
     )
     catalogs, collections, warnings = crawl.crawl("x.parquet", "x.json")
     assert [catalog.id for catalog in catalogs] == ["good-catalog"]
@@ -204,7 +205,8 @@ def test_collections_of_an_unknown_catalog_are_dropped(monkeypatch):
         }
     ]
     monkeypatch.setattr(crawl, "load_collection_rows", lambda _s: rows)
-    monkeypatch.setattr(crawl, "load_catalog_links", lambda _s: [_link("good-catalog")])
+    monkeypatch.setattr(crawl, "fetch_catalogs_document", lambda _s: {})
+    monkeypatch.setattr(crawl, "load_catalog_links", lambda _d: [_link("good-catalog")])
     _catalogs, collections, _warnings = crawl.crawl("x.parquet", "x.json")
     assert collections == []
 

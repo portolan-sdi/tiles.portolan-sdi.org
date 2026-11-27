@@ -10,6 +10,7 @@ export interface TestContext {
   readonly monthlyBudgetUsd?: number;
   readonly gatewayAssetPath?: string;
   readonly gatewayReservedConcurrency?: number;
+  readonly rateLimitAction?: "count" | "block";
 }
 
 const DEFAULT_TEST_CONTEXT: TestContext = {

@@ -398,6 +398,25 @@ def test_probe_archive_fails_clearly_on_unsupported_tile_type():
     assert outcome.header is None
 
 
+def test_probe_archive_fails_clearly_on_header_zoom_range_outside_0_30():
+    # Shared by the vector-tileset and basemap probe paths (both call
+    # probe_archive): a header byte the publisher controls (contracts.md
+    # §7) must never reach a build record unvalidated (review C2).
+    archive = bytearray(build_archive())
+    archive[100] = 0
+    archive[101] = 31
+    client = make_client(make_range_server(bytes(archive)))
+
+    async def run():
+        async with client:
+            return await probe_archive(client, ARCHIVE_URL, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is False
+    assert "header zoom range 0-31 is outside 0-30" in outcome.fail_reason
+    assert outcome.header is None
+
+
 def test_probe_archive_fails_on_timeout():
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("simulated timeout")

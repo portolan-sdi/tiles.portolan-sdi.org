@@ -101,6 +101,45 @@ export class OpsStack extends Stack {
       new cwActions.SnsAction(this.alertsTopic),
     );
 
+    // review C1c: cdn-stack.ts remaps every origin 403 (OAC/WAF) to a
+    // cached 404, which hides them from the 5xx alarm above -- so a flood
+    // of unknown-key 404s (a scanner, or a WAF block once rateLimitAction
+    // is "block") is otherwise invisible. Volume, not rate (4xxErrorRate
+    // alone), so scanner noise on a quiet site -- a handful of 404s out
+    // of a handful of requests, a high rate but a low absolute count --
+    // does not alarm; the math (Requests Sum * 4xxErrorRate Average / 100)
+    // turns the percentage back into a request count.
+    const requestVolume4xxAlarm = new cloudwatch.Alarm(
+      this,
+      "RequestVolume4xxAlarm",
+      {
+        alarmDescription: `${config.domainName}: more than 3,000 4xx responses in a 5-minute period, for 2 consecutive periods.`,
+        metric: new cloudwatch.MathExpression({
+          expression: "requests * rate / 100",
+          usingMetrics: {
+            requests: distribution.metricRequests({
+              period: Duration.minutes(5),
+              statistic: "Sum",
+            }),
+            rate: distribution.metric4xxErrorRate({
+              period: Duration.minutes(5),
+              statistic: "Average",
+            }),
+          },
+          period: Duration.minutes(5),
+          label: "4xx response volume",
+        }),
+        threshold: 3000,
+        evaluationPeriods: 2,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      },
+    );
+    requestVolume4xxAlarm.addAlarmAction(
+      new cwActions.SnsAction(this.alertsTopic),
+    );
+
     const hourlyRequestsAlarm = new cloudwatch.Alarm(
       this,
       "HourlyRequestsAlarm",

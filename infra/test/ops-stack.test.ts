@@ -100,4 +100,56 @@ describe("OpsStack", () => {
     );
     expect(bytesDownloaded?.Threshold).toBe(100 * 1000 * 1000 * 1000);
   });
+
+  // review C1c: volume, not rate, so a flood of 4xx responses the 403->404
+  // remap hides from the 5xx alarm is still caught.
+  it("alarms on 4xx response VOLUME over 3,000 per 5-minute period for 2 consecutive periods", () => {
+    const alarms = Object.values(
+      template.findResources("AWS::CloudWatch::Alarm"),
+    ).map(
+      (alarm) =>
+        (
+          alarm as {
+            Properties: {
+              Metrics?: Array<{
+                Id: string;
+                Expression?: string;
+                MetricStat?: {
+                  Metric: { MetricName: string; Namespace: string };
+                  Period: number;
+                  Stat: string;
+                };
+                ReturnData?: boolean;
+              }>;
+              Threshold: number;
+              EvaluationPeriods: number;
+              ComparisonOperator: string;
+              TreatMissingData: string;
+            };
+          }
+        ).Properties,
+    );
+
+    const volumeAlarm = alarms.find((a) =>
+      a.Metrics?.some((m) => m.Expression === "requests * rate / 100"),
+    );
+    expect(volumeAlarm).toBeDefined();
+    expect(volumeAlarm?.Threshold).toBe(3000);
+    expect(volumeAlarm?.EvaluationPeriods).toBe(2);
+    expect(volumeAlarm?.ComparisonOperator).toBe("GreaterThanThreshold");
+    expect(volumeAlarm?.TreatMissingData).toBe("notBreaching");
+
+    const metrics = volumeAlarm?.Metrics ?? [];
+    const requests = metrics.find(
+      (m) => m.MetricStat?.Metric.MetricName === "Requests",
+    );
+    expect(requests?.MetricStat?.Stat).toBe("Sum");
+    expect(requests?.MetricStat?.Period).toBe(300);
+
+    const rate = metrics.find(
+      (m) => m.MetricStat?.Metric.MetricName === "4xxErrorRate",
+    );
+    expect(rate?.MetricStat?.Stat).toBe("Average");
+    expect(rate?.MetricStat?.Period).toBe(300);
+  });
 });

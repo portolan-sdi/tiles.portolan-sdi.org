@@ -162,7 +162,7 @@ def _copy_basemap_styles(
     styles_dir: Path = basemaps_mod.DEFAULT_STYLES_DIR,
     warnings: list[str] | None = None,
     skipped: list[str] | None = None,
-) -> None:
+) -> list[str]:
     """Copy the committed ``basemaps/styles/*.json`` into the build output
     (contracts.md §2 ``/basemaps/styles/{name}.json``). Unconditional: these
     are static, checked-in documents, never derived from a probe, so they are
@@ -172,11 +172,17 @@ def _copy_basemap_styles(
     B): it is the one writer allowed to put bytes into the output tree, so a
     committed style whose filename would traverse out of ``basemaps/styles/``
     is refused there rather than copied by ``shutil``.
+
+    Returns the site-bucket keys actually written, so the caller can add
+    them to ``write_written`` (review D3): without this, these keys counted
+    toward neither side of contracts.md §6's 1%-skipped-keys denominator
+    (``intended_total``), silently understating it.
     """
     if not styles_dir.is_dir():
-        return
+        return []
     collected = warnings if warnings is not None else []
     collected_skipped = skipped if skipped is not None else []
+    written: list[str] = []
     counts: dict[str, int] = {}
     for style_path in sorted(styles_dir.glob("*.json")):
         # contracts.md §8: a committed style whose filename the writer
@@ -191,7 +197,9 @@ def _copy_basemap_styles(
             counts=counts,
         ):
             siteio.write_site_file(out, key, style_path.read_bytes())
+            written.append(key)
     guard.finish_counts(counts, collected)
+    return written
 
 
 def _summarize_styles(styles: dict) -> str | None:
@@ -290,6 +298,13 @@ async def _run_build(args: argparse.Namespace) -> int:
                 "try again; it is never treated as absent."
             )
             return 3
+        except manifest.RegistryUnreadableError as exc:
+            # review I2: textio.read_text's https-only, timeout, size-cap
+            # and redirect checks, or a malformed catalogs.json, raise this
+            # (naming the URL). One clear line and a non-zero exit, never a
+            # traceback. Nothing has been written to --out at this point.
+            print(f"Registry could not be read: {exc}")
+            return 1
         # The previous manifest this run already loaded (fix round 1, item
         # 11 of task 6): never read from disk a second time.
         previous_full = result.previous_full
@@ -435,7 +450,9 @@ async def _run_build(args: argparse.Namespace) -> int:
         # contracts.md §7 / task-13 brief B4: the breaker's "writes nothing"
         # covers the committed basemap styles too -- they used to be copied
         # unconditionally, leaving a tripped run with a part-written tree.
-        _copy_basemap_styles(args.out, warnings=write_warnings, skipped=write_skipped)
+        write_written.extend(
+            _copy_basemap_styles(args.out, warnings=write_warnings, skipped=write_skipped)
+        )
 
         # contracts.md §6, fix round 2 M2: every guard warning from the
         # write steps reaches full.json["warnings"] (it used to be only

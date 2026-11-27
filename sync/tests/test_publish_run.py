@@ -226,6 +226,39 @@ def test_run_publish_changed_file_uploads_once_with_right_headers(s3, tmp_path):
     assert published == new_hashes
 
 
+def test_run_publish_skips_an_unrecognized_basemap_asset_with_a_warning_not_a_failure(
+    s3, tmp_path
+):
+    # Review I3: a file under basemaps/fonts/ or basemaps/sprites/ whose
+    # suffix headers_for_key does not know must not fail the whole
+    # publish -- it is skipped with a warning and never uploaded.
+    files = {
+        "index.html": "<html></html>",
+        "manifest/full.json": "{}",
+        "manifest/gateway.json": "{}",
+        "basemaps/fonts/Noto Sans Regular/0-255.pbf": "glyph-bytes",
+        "basemaps/fonts/Noto Sans Regular/README.md": "not a glyph",
+    }
+    _write_site_tree(tmp_path, files)
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path, bucket=BUCKET, s3_client=s3, now=NOW, allow_partial=True
+    )
+
+    assert code == 0
+    assert "basemaps/fonts/Noto Sans Regular/0-255.pbf" in result.uploaded
+    assert "basemaps/fonts/Noto Sans Regular/README.md" not in result.uploaded
+    assert any(
+        "basemaps/fonts/Noto Sans Regular/README.md" in w and "skipped" in w
+        for w in result.warnings
+    )
+    with pytest.raises(s3.exceptions.ClientError):
+        s3.head_object(Bucket=BUCKET, Key="basemaps/fonts/Noto Sans Regular/README.md")
+    # The recognized sibling file still uploaded fine.
+    head = s3.head_object(Bucket=BUCKET, Key="basemaps/fonts/Noto Sans Regular/0-255.pbf")
+    assert head["ContentType"] == "application/protobuf"
+
+
 def test_run_publish_uploads_manifest_objects_after_ordinary_and_in_order(s3, tmp_path):
     files = {
         "index.html": "<html></html>",
@@ -314,6 +347,49 @@ def test_run_publish_delete_removes_stale_objects_within_guard(s3, tmp_path):
     assert result.deleted == ["stale.json"]
     remaining = publish.list_all_keys(s3, BUCKET)
     assert "stale.json" not in remaining
+
+
+def test_run_publish_delete_removes_a_catalog_index_only_once_its_catalog_is_gone(s3, tmp_path):
+    # Review D4: documents.py always writes catalogs/{c}/index.json for
+    # every catalog the current run's full.json has (contracts.md §8), so
+    # --delete can never remove one for a catalog this build still
+    # processes -- it is always present in the local tree, same as
+    # keep.json here. Once a catalog's own registry entry is gone
+    # entirely (simulated here by it simply never being in the local
+    # tree, like any other file this run no longer produces), its stale
+    # index.json is an ordinary deletion candidate: contracts.md §8's
+    # "always written" is a promise about catalogs the run HAS, not a
+    # retirement grace period (which only tilesets get, contracts.md §7)
+    # -- this is this system's one cleanup path for a retired catalog's
+    # page, not a violation of that promise.
+    files = {"keep.json": "{}", "catalogs/current/index.json": "{}"}
+    for i in range(18):  # padding: 1 deletion out of 20 keys stays within the 10% guard.
+        files[f"other-{i}.json"] = "{}"
+    _write_site_tree(tmp_path, files)
+    local_hashes = publish.compute_local_hashes(tmp_path)
+    previous_objects = {**local_hashes, "catalogs/retired/index.json": "deadbeef"}
+    _put_published_index(s3, previous_objects)
+    for key in files:
+        s3.put_object(Bucket=BUCKET, Key=key, Body=b"{}")
+    s3.put_object(Bucket=BUCKET, Key="catalogs/retired/index.json", Body=b"{}")
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        delete=True,
+        force=False,
+        now=NOW,
+        allow_partial=True,
+    )
+
+    assert code == 0
+    assert result.deleted == ["catalogs/retired/index.json"]
+    remaining = publish.list_all_keys(s3, BUCKET)
+    assert "catalogs/retired/index.json" not in remaining
+    # The current catalog's own index, still in the local tree, is
+    # untouched and never a deletion candidate.
+    assert "catalogs/current/index.json" in remaining
 
 
 def test_run_publish_delete_failure_stops_before_manifest_objects(s3, tmp_path):

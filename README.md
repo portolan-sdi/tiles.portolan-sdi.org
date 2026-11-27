@@ -101,6 +101,8 @@ stored:
 | `SITE_BUCKET_NAME` | `sync.yml` | the site bucket's name, from `DataStack` |
 | `DISTRIBUTION_ID` | `sync.yml` | the CloudFront distribution ID, from `CdnStack` |
 | `ALERT_EMAIL` | `deploy.yml` | address subscribed to budget/ops alarms (CDK context `alertEmail`) |
+| `GATEWAY_RESERVED_CONCURRENCY` | `deploy.yml` | optional; CDK context `gatewayReservedConcurrency` on the `ComputeStack` deploy, only passed when this variable is non-empty. With no value, the gateway Lambda has no concurrency ceiling of its own, and it **cannot be set at all while the account's Lambda concurrency limit is 10** (any reservation needs 10 unreserved). Set to `50` as a named pre-launch step once a quota increase is granted (see `infra/README.md`). `0` is the documented kill switch. |
+| `RATE_LIMIT_ACTION` | `deploy.yml` | optional; CDK context `rateLimitAction` on the `EdgeStack` deploy, only passed when this variable is non-empty. Default (when unset, same as the CDK default) is `block`: the WAF per-IP rate rule (3,000 requests/5 min) returns a 429. Set to `count` to switch to observing only (blocks nothing). |
 
 > `GHA_PLAN_ROLE_ARN` (`arn:aws:iam::<account>:role/gha-plan`) is not in the
 > table above because no workflow in this repository consumes it yet — see

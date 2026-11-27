@@ -97,13 +97,36 @@ jobs:
         run: pnpm exec cdk deploy DnsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
       - name: Deploy EdgeStack
         working-directory: infra
-        run: pnpm exec cdk deploy EdgeStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+        # review C1b: RATE_LIMIT_ACTION is optional (default: block -- see
+        # infra/README.md) and passed through env:, never interpolated
+        # into the shell script text, with -n guarding whether the -c flag
+        # is added at all.
+        env:
+          RATE_LIMIT_ACTION: ${{ vars.RATE_LIMIT_ACTION }}
+        run: |
+          args=(-c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH")
+          if [ -n "$RATE_LIMIT_ACTION" ]; then
+            args+=(-c rateLimitAction="$RATE_LIMIT_ACTION")
+          fi
+          pnpm exec cdk deploy EdgeStack --require-approval never "${args[@]}"
       - name: Deploy DataStack
         working-directory: infra
         run: pnpm exec cdk deploy DataStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
       - name: Deploy ComputeStack
         working-directory: infra
-        run: pnpm exec cdk deploy ComputeStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+        # review C1a: GATEWAY_RESERVED_CONCURRENCY is optional (see
+        # infra/README.md) and passed through env:, never interpolated
+        # into the shell script text, with -n guarding whether the -c flag
+        # is added at all -- an unset/empty variable must deploy with no
+        # concurrency ceiling, not with CDK context's own Number("") === 0.
+        env:
+          GATEWAY_RESERVED_CONCURRENCY: ${{ vars.GATEWAY_RESERVED_CONCURRENCY }}
+        run: |
+          args=(-c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH")
+          if [ -n "$GATEWAY_RESERVED_CONCURRENCY" ]; then
+            args+=(-c gatewayReservedConcurrency="$GATEWAY_RESERVED_CONCURRENCY")
+          fi
+          pnpm exec cdk deploy ComputeStack --require-approval never "${args[@]}"
       - name: Deploy CdnStack
         working-directory: infra
         run: pnpm exec cdk deploy CdnStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"

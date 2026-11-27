@@ -661,9 +661,9 @@ def test_previous_ids_mapping_empty_for_none():
 
 
 def test_read_registry_generated_reads_the_live_fixture_field():
-    value = read_registry_generated(CATALOGS_JSON)
-    expected = json.loads(Path(CATALOGS_JSON).read_text())["portolan_registry:generated"]
-    assert value == expected
+    document = json.loads(Path(CATALOGS_JSON).read_text())
+    value = read_registry_generated(document)
+    assert value == document["portolan_registry:generated"]
 
 
 # --- schema validation ----------------------------------------------------------
@@ -737,6 +737,30 @@ def test_gateway_schema_rejects_an_uppercase_version_token():
         jsonschema.validate(gateway, schema)
 
 
+def test_build_tileset_record_from_a_successful_probe_always_validates_against_schema():
+    # Review C2: the gap was that a tileset record built from a successful
+    # probe was never checked against the project's own schemas before
+    # this fix wave -- only a previously-written record was (via
+    # checked_previous_full). A header with an out-of-range zoom can no
+    # longer reach parse_header's caller (pmtiles.py bounds it), so this
+    # pins that build_tileset_record's output, and its gateway_entry, are
+    # schema-valid for every probe outcome the probe layer can now produce.
+    full_schema = _load_schema("manifest-full.schema.json")
+    tileset_schema = {**full_schema["$defs"]["tileset"], "$defs": full_schema["$defs"]}
+    tileset_validator = jsonschema.Draft7Validator(tileset_schema)
+
+    gateway_schema = _load_schema("manifest-gateway.schema.json")
+    entry_schema = {**gateway_schema["$defs"]["entry"], "$defs": gateway_schema["$defs"]}
+    entry_validator = jsonschema.Draft7Validator(entry_schema)
+
+    candidate = make_candidate()
+    probe = make_probe()
+    record = build_tileset_record(candidate=candidate, previous=None, probe=probe, now=NOW_ISO)
+
+    tileset_validator.validate(record)
+    entry_validator.validate(gateway_entry(record))
+
+
 # --- prepare_manifests: owned HTTP client is safe by default -------------------
 
 
@@ -770,6 +794,70 @@ def test_prepare_manifests_constructs_its_own_client_with_redirects_disabled(mon
 
 
 # --- golden end-to-end build (mocked probes) ------------------------------------
+
+
+def test_prepare_manifests_drops_a_tileset_with_a_naive_last_probed_without_crashing(tmp_path):
+    # Review I4: a previous manifest's last_probed with no UTC offset used
+    # to reach probe.needs_probe's `now - last_probed` and raise an
+    # unhandled TypeError, aborting the whole run. _parseable_timestamp now
+    # requires an aware timestamp, so contracts.md §6's own shape check
+    # drops the record (with a warning) before that arithmetic, and the
+    # tileset is simply re-probed fresh this run instead of crashing it.
+    archive = build_archive(
+        tile_type=TileType.MVT,
+        metadata={"vector_layers": [{"id": "layer", "fields": {}, "minzoom": 0, "maxzoom": 5}]},
+    )
+    client = make_client(make_range_server(archive))
+
+    async def run_first():
+        async with client:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=None,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW,
+                client=client,
+            )
+
+    first = asyncio.run(run_first())
+    assert first.full["tilesets"], "fixture must produce at least one tileset"
+    tileset_id, record = next(iter(first.full["tilesets"].items()))
+    poisoned_full = dict(first.full)
+    poisoned_full["tilesets"] = {
+        **first.full["tilesets"],
+        tileset_id: {**record, "last_probed": "2026-11-25T04:31:07"},  # no UTC offset
+    }
+    previous_path = tmp_path / "previous-full.json"
+    previous_path.write_text(json.dumps(poisoned_full))
+    client2 = make_client(make_range_server(archive))
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW + timedelta(hours=1),
+                client=client2,
+            )
+
+    second = asyncio.run(run_second())  # must not raise
+
+    jsonschema.validate(second.full, _load_schema("manifest-full.schema.json"))
+    jsonschema.validate(second.gateway, _load_schema("manifest-gateway.schema.json"))
+    assert any(
+        tileset_id in w and "invalid record shape" in w and "dropped" in w
+        for w in second.warnings
+    )
+    # Dropped, not carried forward: re-probed fresh this run rather than
+    # keeping the (now-unparseable-as-aware) previous first_seen/last_probed.
+    assert second.full["tilesets"][tileset_id]["first_seen"] != record["first_seen"]
 
 
 def test_golden_build_from_task3_fixtures_validates_and_covers_statuses():

@@ -360,6 +360,32 @@ def test_a_previous_catalog_entry_that_is_not_an_object_does_not_abort_assemble_
     assert "other" in result.full["catalogs"]
 
 
+def test_a_previous_retired_tileset_with_a_naive_retired_since_does_not_abort_assemble_manifests():
+    """Review I4's second named call site, ``manifest.retire_record:207``:
+    ``datetime.fromisoformat(previous["retired_since"])`` subtracted from the
+    aware ``now_dt`` would raise ``TypeError`` for a naive ``retired_since``.
+    ``_parseable_timestamp`` requiring an aware timestamp means
+    ``checked_previous_full`` drops this record before ``retire_record`` is
+    ever called with it, so the run completes with a warning instead."""
+    previous = _good_previous_full()
+    previous["tilesets"]["cat/roads"]["status"] = "retired"
+    previous["tilesets"]["cat/roads"]["retired_since"] = "2026-10-01T00:00:00"  # naive
+    result = manifest.assemble_manifests(
+        all_catalogs=[],
+        candidates=[],
+        previous_full=previous,
+        outcomes={},
+        relevant_catalog_ids=None,
+        now=NOW,
+        now_iso=NOW_Z,
+        crawl_warnings=[],
+        registry_generated=None,
+    )
+    assert "cat/roads" not in result.full["tilesets"]
+    assert "cat/trails" in result.full["tilesets"]
+    assert any("cat/roads" in w and "invalid record shape" in w for w in result.warnings)
+
+
 def test_a_previous_tileset_missing_status_and_last_probed_does_not_abort_prepare_manifests():
     """A record missing ``status``/``last_probed`` raised ``KeyError`` from
     deep inside the build (``_status_for_fail_count``, ``needs_probe``)."""

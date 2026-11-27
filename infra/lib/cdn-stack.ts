@@ -159,6 +159,13 @@ export class CdnStack extends Stack {
         },
       },
       errorResponses: [
+        // review I5 ruling: this 5s error-caching TTL applies even to the
+        // gateway's own 502/503 (whose Cache-Control is `no-store`) --
+        // CloudFront's error cache is a distinct layer from the origin's
+        // Cache-Control, and this is the only damping on an error storm.
+        // contracts.md §4 states this explicitly; kept at 5s (CloudFront's
+        // own default for an unconfigured 5xx is 10s, so this already
+        // shortens it) rather than narrowed to 500/504 only.
         ...[500, 502, 503, 504].map((httpStatus) => ({
           httpStatus,
           ttl: Duration.seconds(5),

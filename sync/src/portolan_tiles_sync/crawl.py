@@ -114,9 +114,17 @@ def _is_pmtiles_asset(asset: Mapping[str, Any]) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def load_catalog_links(source: str) -> list[dict[str, Any]]:
-    """The ``rel: child`` links of ``catalogs.json`` (local path or HTTPS URL)."""
-    document = json.loads(read_text(source))
+def fetch_catalogs_document(source: str) -> dict[str, Any]:
+    """Fetch and parse ``catalogs.json`` once (local path or HTTPS URL).
+
+    The single fetch shared by ``load_catalog_links`` (below) and
+    ``manifest.read_registry_generated`` -- both used to independently
+    fetch the same document, once each, every run (review I2)."""
+    return json.loads(read_text(source))
+
+
+def load_catalog_links(document: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The ``rel: child`` links of an already-fetched ``catalogs.json`` document."""
     return [link for link in document.get("links", []) if link.get("rel") == "child"]
 
 
@@ -546,15 +554,26 @@ def build_collection(catalog: str, row: Mapping[str, Any]) -> tuple[Collection |
 
 
 def crawl(
-    collections_source: str, catalogs_source: str
+    collections_source: str,
+    catalogs_source: str,
+    *,
+    catalogs_document: Mapping[str, Any] | None = None,
 ) -> tuple[list[Catalog], list[Collection], list[str]]:
     """Read both inputs and return ``(all catalogs, admitted collections, warnings)``.
 
     ``all catalogs`` includes catalogs that are not admitted (so callers can
     still record their ``stac_valid`` flag etc., contracts.md §6); only
     collections belonging to an admitted catalog are crawled.
+
+    ``catalogs_document`` (review I2) lets a caller that already fetched
+    ``catalogs_source`` itself (``manifest.prepare_manifests``, to also read
+    ``portolan_registry:generated`` from it) pass that same document
+    through instead of this function fetching it a second time. ``None``
+    (the default) fetches it here, unchanged from before.
     """
-    all_catalogs, warnings = catalogs_from_links(load_catalog_links(catalogs_source))
+    if catalogs_document is None:
+        catalogs_document = fetch_catalogs_document(catalogs_source)
+    all_catalogs, warnings = catalogs_from_links(load_catalog_links(catalogs_document))
     admitted_ids = {catalog.id for catalog in admitted_catalogs(all_catalogs)}
 
     collections: list[Collection] = []

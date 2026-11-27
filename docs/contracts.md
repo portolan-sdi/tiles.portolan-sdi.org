@@ -108,7 +108,9 @@ only, no leading zeros except `0` itself.
 
 CloudFront cache behaviors, in order: `*.json` → site bucket; `/vector/*` →
 gateway; `/basemaps/tiles/*` → gateway; default → site bucket. The cache key is
-the path only: no query strings, headers or cookies anywhere.
+the path only: no query strings, headers or cookies anywhere, except the
+normalised `Accept-Encoding` the CachingOptimized policy adds (needed for
+compression).
 
 ## 3. Gateway manifest (`manifest/gateway.json` in the site bucket)
 
@@ -166,6 +168,9 @@ Methods: `GET`, `HEAD`, `OPTIONS`. Anything else → 405.
 | tile larger than the size limits below | 502 | short JSON | `no-store` |
 | archive changed underneath (header hash ≠ manifest `v`, or header tile type ≠ manifest `t`) | 503 | short JSON | `no-store`, after dropping the cached directory |
 | no manifest has ever been loaded, for any well-formed tile route | 503 | short JSON | `no-store` |
+
+CloudFront may serve a gateway 5xx from its error cache for up to 5 s (its
+error-caching minimum TTL), whatever the response's own Cache-Control says.
 
 - Mutable policy (`/vector/*`):
   `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800`
@@ -325,6 +330,7 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   is incremented and `fail_reason` set.
 - A probe also fails, with a `fail_reason` saying so, when the archive's root
   directory does not lie within its first 16,384 bytes or cannot be decoded,
+  when its header's zoom range is not within 0–30 with minzoom ≤ maxzoom,
   or when the root directory names a single read — a leaf directory or a
   tile — longer than §4's 8 MiB single-read limit: the gateway could not
   serve it. Leaf directories are not themselves read, so an oversize

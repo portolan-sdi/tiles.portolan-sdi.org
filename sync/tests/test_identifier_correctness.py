@@ -469,8 +469,9 @@ def test_a_full_build_never_writes_outside_the_output_directory(tmp_path, monkey
         },
     ]
     monkeypatch.setattr(crawl, "load_collection_rows", lambda _source: rows)
-    monkeypatch.setattr(crawl, "load_catalog_links", lambda _source: links)
-    monkeypatch.setattr(manifest, "read_registry_generated", lambda _source: NOW_Z)
+    monkeypatch.setattr(crawl, "fetch_catalogs_document", lambda _source: {})
+    monkeypatch.setattr(crawl, "load_catalog_links", lambda _document: links)
+    monkeypatch.setattr(manifest, "read_registry_generated", lambda _document: NOW_Z)
 
     sources_dir = tmp_path / "sources"
     (sources_dir / "extra").mkdir(parents=True)
@@ -663,8 +664,9 @@ def test_iso_z_is_whole_seconds_with_a_trailing_z():
 
 def test_iso_z_is_what_prepare_manifests_stamps(monkeypatch):
     monkeypatch.setattr(crawl, "load_collection_rows", lambda _s: [])
-    monkeypatch.setattr(crawl, "load_catalog_links", lambda _s: [])
-    monkeypatch.setattr(manifest, "read_registry_generated", lambda _s: None)
+    monkeypatch.setattr(crawl, "fetch_catalogs_document", lambda _s: {})
+    monkeypatch.setattr(crawl, "load_catalog_links", lambda _d: [])
+    monkeypatch.setattr(manifest, "read_registry_generated", lambda _d: None)
 
     async def run():
         async with httpx.AsyncClient(

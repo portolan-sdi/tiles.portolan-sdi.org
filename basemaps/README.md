@@ -9,7 +9,7 @@ which version/commit is pinned, and its licence.
 |---|---|---|---|
 | Overture style definitions | `overture-pmtiles-styles` (owner's own repo; vendored into `basemaps/vendor/overture/`, see its own `README.md`) | commit `a512b6e249dc25de597350824643504a98764bb6` (2026-05-06) | Style JSON derived from the Overture Maps Explorer; no separate licence stated for the style JSON/build tooling itself beyond that attribution |
 | `@protomaps/basemaps` (npm) | `github.com/protomaps/basemaps` | `5.7.2` (`basemaps/package.json`) | **BSD-3-Clause** (the installed package's own `package.json` `"license"` field) |
-| Fonts (`fonts/`) | `github.com/protomaps/basemaps-assets` | commit `028c18f713baecad011301ff7a69acc39bcc2ae7` (2025-10-31), fetched by `fetch-assets.sh` | **SIL Open Font License 1.1** (bundled as `fonts/OFL.txt` in the fetched output; Copyright 2022 The Noto Project Authors, `github.com/notofonts`) |
+| Fonts (`fonts/`) | `github.com/protomaps/basemaps-assets` | commit `028c18f713baecad011301ff7a69acc39bcc2ae7` (2025-10-31), fetched by `fetch-assets.sh` | **SIL Open Font License 1.1** (full text at `build/basemaps-licenses/OFL.txt`, outside the site tree -- see "What's generated vs. vendored vs. fetched" below; Copyright 2022 The Noto Project Authors, `github.com/notofonts`) |
 | Sprites (`sprites/v4/`) | `github.com/protomaps/basemaps-assets` | same commit as fonts | Derived from **MIT**-licensed `tangrams/icons` (`github.com/tangrams/icons/blob/master/LICENSE.md`), per that repository's own README |
 | Map data: Protomaps/OpenStreetMap | `data.source.coop/protomaps/openstreetmap/v4.pmtiles` | n/a (read live; `sources/basemaps.yaml`) | **ODbL** (© OpenStreetMap contributors) |
 | Map data: Overture Maps | `overturemaps-extras-us-west-2` S3 bucket | n/a (read live; `sources/basemaps.yaml`) | Overture Maps Foundation (see Overture's own terms; this service's attribution string is `© OpenStreetMap contributors, Overture Maps Foundation`, per `sources/basemaps.yaml`) |
@@ -29,7 +29,16 @@ which version/commit is pinned, and its licence.
 - **Fetched, never committed**: `fonts/` and `sprites/v4/`, written by
   `fetch-assets.sh` into `build/site/basemaps/` (gitignored). Re-run
   `basemaps/fetch-assets.sh` to refresh them locally; nothing under
-  `build/` is ever checked in.
+  `build/` is ever checked in. Only the shapes the routes actually serve
+  are written -- `fonts/{family}/{start}-{end}.pbf` and
+  `sprites/v4/*.{json,png}` (review I3) -- so a future pin of
+  `basemaps-assets` adding any other file under `fonts/` or `sprites/v4/`
+  (an index, a `.woff2`, an extensionless file) is simply never selected,
+  rather than blocking the whole publish with an unrecognised suffix.
+  `LICENSES.txt` and the archive's own `fonts/OFL.txt` (when the pinned
+  commit carries one) are written to `build/basemaps-licenses/` instead --
+  a sibling of `build/site/`, never served and never published, since
+  neither is reachable by any route.
 
 ## Verifying the URL backstop
 

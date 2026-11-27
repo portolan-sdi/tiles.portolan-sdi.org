@@ -234,10 +234,6 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "validate-sources reachability report; runs ensure_safe_to_fetch first "
         "and pins follow_redirects=False"
     ),
-    ("textio.py", "read_text", "urlopen"): (
-        "operator-configured registry URL (--registry-parquet / "
-        "--registry-catalogs), never a publisher-supplied one"
-    ),
     ("crawl.py", "load_collection_rows", "connection.execute"): (
         "placeholder; replaced below by the duckdb entry"
     ),
@@ -253,6 +249,13 @@ NON_HTTPX_FETCHES = {
     ("crawl.py", "load_collection_rows", "duckdb read_parquet over httpfs"): (
         "operator-configured registry URL (--registry-parquet); httpfs is only "
         "installed and loaded for an http(s) source"
+    ),
+    ("textio.py", "read_text", "build_opener(...).open"): (
+        "operator-configured registry URL (--registry-parquet / "
+        "--registry-catalogs), never a publisher-supplied one; review I2 wraps "
+        "it in a custom opener (https-only except loopback, size cap, timeout, "
+        "a checked redirect handler), so the bare urlopen/urlretrieve shape "
+        "URL_OPENERS matches no longer appears -- this entry is the record"
     ),
 }
 

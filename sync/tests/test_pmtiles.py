@@ -96,6 +96,37 @@ def test_parse_header_rejects_unsupported_version():
         parse_header(bytes(data))
 
 
+def test_parse_header_accepts_max_zoom_30():
+    data = bytearray(build_archive())
+    data[100] = 0
+    data[101] = 30
+    assert parse_header(bytes(data)).max_zoom == 30
+
+
+def test_parse_header_rejects_max_zoom_31():
+    data = bytearray(build_archive())
+    data[100] = 0
+    data[101] = 31
+    with pytest.raises(PmtilesError, match=r"header zoom range 0-31 is outside 0-30"):
+        parse_header(bytes(data))
+
+
+def test_parse_header_rejects_min_zoom_greater_than_max_zoom():
+    data = bytearray(build_archive())
+    data[100] = 5
+    data[101] = 4
+    with pytest.raises(PmtilesError, match=r"header zoom range 5-4 is outside 0-30"):
+        parse_header(bytes(data))
+
+
+def test_parse_header_rejects_max_zoom_255():
+    data = bytearray(build_archive())
+    data[100] = 0
+    data[101] = 255
+    with pytest.raises(PmtilesError, match=r"header zoom range 0-255 is outside 0-30"):
+        parse_header(bytes(data))
+
+
 def test_version_token_is_first_12_hex_of_sha256_of_header_bytes():
     data = build_archive()
     expected = hashlib.sha256(data[:HEADER_LENGTH]).hexdigest()[:12]
@@ -434,6 +465,30 @@ def test_max_leaf_directory_length_refuses_a_count_larger_than_the_bytes_availab
     buf.write(b"\x00\x00\x00")  # far fewer bytes than that could ever need
     with pytest.raises(PmtilesError, match="entry count exceeds the bytes available"):
         max_leaf_directory_length(buf.getvalue(), _header_with_compression("none"))
+
+
+def test_max_leaf_directory_length_refuses_a_count_that_only_just_cannot_fit_three_columns():
+    # Review D1: the guard compares against three bytes per entry (one
+    # each for the tile-ID delta, run_length and length columns this
+    # function walks -- its own comment already said so), not one. 100
+    # entries need >= 300 bytes; this gives 250, enough to satisfy the old
+    # (wrong) 1x check and start walking, but not enough to actually
+    # finish -- it must be rejected up front with this exact message,
+    # never reaching the "runs past the end" error a partial walk would
+    # hit instead.
+    buf = io.BytesIO()
+    write_varint(buf, 100)
+    buf.write(b"\x00" * 250)
+    with pytest.raises(PmtilesError, match="entry count exceeds the bytes available"):
+        max_leaf_directory_length(buf.getvalue(), _header_with_compression("none"))
+
+
+def test_max_leaf_directory_length_accepts_a_count_that_exactly_fits_three_columns():
+    buf = io.BytesIO()
+    write_varint(buf, 100)
+    buf.write(b"\x00" * 300)  # exactly 3 bytes/entry: tile-ID, run_length, length
+    # Must not raise: this is the boundary's accepting side.
+    max_leaf_directory_length(buf.getvalue(), _header_with_compression("none"))
 
 
 def test_max_leaf_directory_length_refuses_a_varint_that_runs_past_the_end_of_the_data():

@@ -93,6 +93,12 @@ jobs:
 
       - name: Verify the gateway Lambda artifact was actually built
         working-directory: infra
+        # Final fix wave, C1 audit: `size=$(wc -c < "$path")` is a command
+        # substitution assigned to a plain variable with nothing else on
+        # the line -- under this shell's default `-e`, a failing `wc`
+        # fails the whole simple command and the step exits immediately,
+        # same as every `context_args="$(...)"` line below relies on. No
+        # pipe, no `|| true`, nothing to swallow.
         run: |
           path="$GATEWAY_ASSET_PATH"
           if [ ! -f "$path" ]; then

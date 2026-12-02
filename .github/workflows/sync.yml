@@ -139,6 +139,12 @@ jobs:
       - name: Read gatewayRegions from infra/cdk.json
         id: gateway_regions
         if: vars.ROUTING_KVS_ARN != ''
+        # Final fix wave, C1 audit: `regions="$(jq ...)"` is a command
+        # substitution assigned to a plain variable with nothing else on
+        # the line -- a failing `jq` (bad JSON, missing file) fails this
+        # simple command under the step's default `-e` and exits
+        # immediately, same as the explicit `__ERROR__*` case below for a
+        # well-formed-but-wrong value. No pipe, no swallowed exit code.
         run: |
           regions="$(jq -r '
             if (.context.gatewayRegions // null) == null then
@@ -263,8 +269,17 @@ jobs:
           ROUTING_KVS_ARN: ${{ vars.ROUTING_KVS_ARN }}
           FORCE_DELETE: ${{ inputs.force_delete }}
           FORCE_ROUTING: ${{ inputs.force_routing }}
+          # Final fix wave, C1: moved from being interpolated inline as
+          # `${{ vars.* }}` straight into the shell text (every other
+          # value this step needs already goes through env: -- these two
+          # were the odd ones out) to a plain env var like everything
+          # else here. Same values, same behaviour; this also lets
+          # scripts/tests/test-sync-publish-step.sh extract and run this
+          # step's real script text verbatim against a fake `uv`.
+          SITE_BUCKET_NAME: ${{ vars.SITE_BUCKET_NAME }}
+          DISTRIBUTION_ID: ${{ vars.DISTRIBUTION_ID }}
         run: |
-          args=(--site build/site --bucket "${{ vars.SITE_BUCKET_NAME }}" --distribution "${{ vars.DISTRIBUTION_ID }}" --delete)
+          args=(--site build/site --bucket "$SITE_BUCKET_NAME" --distribution "$DISTRIBUTION_ID" --delete)
           if [ "$FORCE_DELETE" = "true" ]; then
             args+=(--force)
           fi
@@ -279,7 +294,31 @@ jobs:
           if [ "$FORCE_ROUTING" = "true" ]; then
             args+=(--force-routing)
           fi
-          uv run --project sync portolan-tiles-sync publish "${args[@]}" | tee publish_output.txt
+          # Final fix wave, C1: this step has no `shell:` key, so GitHub
+          # Actions runs it as `bash -e {0}` -- NO `pipefail`. Piping
+          # straight into `tee` (the original form) made the step's exit
+          # status `tee`'s, which is always 0: a refused or failed publish
+          # (an incomplete tree, the object-delete guard, an S3 error
+          # mid-upload) left a green run and a half-published site with no
+          # signal. The pipeline is written as the condition of an `if`
+          # here specifically so `set -e` never fires on ITS failure (one
+          # of bash's own documented -e exemptions) and `code` is always
+          # captured -- a bare `cmd | tee f; code=$?` would never reach the
+          # second statement under `-e`, since the shell exits right after
+          # the failing pipeline. `set -o pipefail` then makes the
+          # pipeline's own exit status `uv run`'s (the leftmost command),
+          # never `tee`'s, so a real publish failure is what the `if`
+          # below actually observes.
+          set -o pipefail
+          if uv run --project sync portolan-tiles-sync publish "${args[@]}" | tee publish_output.txt; then
+            code=0
+          else
+            code=$?
+          fi
+          # Written whether publish succeeded or failed (C1: "the summary
+          # block must be written on failure too") -- publish_output.txt
+          # holds whatever `uv run` printed before it exited, success or
+          # not.
           if [ -n "$ROUTING_KVS_ARN" ]; then
             {
               echo "## Gateway routing table publish"
@@ -289,3 +328,4 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+          exit "$code"

@@ -57,6 +57,9 @@ jobs:
       - name: deploy.yml regional-stacks step tests
         run: bash scripts/tests/test-deploy-regional-stacks.sh
 
+      - name: sync.yml publish step tests (incl. generic unguarded-tee-pipe guard)
+        run: bash scripts/tests/test-sync-publish-step.sh
+
   edge:
     name: edge (CloudFront Function tests)
     runs-on: ubuntu-latest

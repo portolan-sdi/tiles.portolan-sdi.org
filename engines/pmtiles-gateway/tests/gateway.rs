@@ -394,6 +394,30 @@ async fn method_not_allowed_for_other_methods() {
 }
 
 #[tokio::test]
+async fn method_not_allowed_carries_the_gateway_region_header_when_configured() {
+    let manifest = json!({"schema": 1, "generated": "g", "vector": {}, "basemaps": {}});
+    let (state, _path) = state_from_manifest(&manifest).await;
+    let state = state.with_gateway_region(Some("eu-central-1".to_string()));
+
+    let resp = handle(req(Method::POST, "/vector/anything/0/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        header_str(&resp, "x-portolan-gateway-region"),
+        "eu-central-1"
+    );
+}
+
+#[tokio::test]
+async fn method_not_allowed_omits_the_gateway_region_header_when_unconfigured() {
+    let manifest = json!({"schema": 1, "generated": "g", "vector": {}, "basemaps": {}});
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::POST, "/vector/anything/0/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(resp.headers().get("x-portolan-gateway-region").is_none());
+}
+
+#[tokio::test]
 async fn a_nested_key_four_segments_deep_and_one_with_a_colon() {
     let archive = build_mvt_archive();
     let version = archive_version(&archive);

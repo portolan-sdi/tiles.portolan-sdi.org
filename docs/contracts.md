@@ -198,7 +198,11 @@ re-fetched by each.
   `Timing-Allow-Origin: *`, `X-Content-Type-Options: nosniff`,
   `X-Portolan-Build: {manifest generated}` and
   `X-Portolan-Gateway-Region: {the region the gateway runs in, from its own
-  environment}`. A tile response (success or a
+  environment}`. CloudFront caches this header with the response under one
+  cache key shared by all regions, so on a cache hit it names the region
+  that produced the cached copy, not necessarily a region that handled this
+  request; it identifies the serving region only on a cache miss. A tile
+  response (success or a
   gateway-generated error with timings to report) also carries
   `Server-Timing` with `hdr`, `leaf`, `tile` (when a tile-data read
   happened), `dec` (when decompression happened), `total`, and `retry`

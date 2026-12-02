@@ -17,7 +17,7 @@ const DEFAULT_TEST_CONTEXT: TestContext = {
   account: "111111111111",
   domainName: "tiles.portolan-sdi.org",
   alertEmail: "alerts@example.com",
-  githubRepo: "portolan-sdi/tiles.portolan-sdi.org",
+  githubRepo: "portolan-sdi@247465468/tiles.portolan-sdi.org@1480527127",
   monthlyBudgetUsd: 300,
 };
 

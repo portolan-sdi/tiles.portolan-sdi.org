@@ -22,7 +22,15 @@ export interface AppConfig {
   readonly domainName: string;
   /** Email address subscribed to the ops SNS topic and the AWS Budget alerts. */
   readonly alertEmail: string;
-  /** GitHub repo in "owner/name" form, used in the OIDC trust conditions. */
+  /**
+   * GitHub repo identifier used in the OIDC trust conditions: the part of
+   * GitHub's OIDC `sub` claim between `repo:` and the next `:`. For a
+   * repository with GitHub's immutable subject claims turned on (the
+   * default for this repo), that is `owner@ownerId/name@repoId`; for a
+   * repository without them, it is plain `owner/name`. Read it with
+   * `gh api repos/OWNER/REPO/actions/oidc/customization/sub` (the
+   * `sub_claim_prefix` field, minus its leading `repo:`).
+   */
   readonly githubRepo: string;
   /** Monthly budget ceiling in USD (design target: 300). */
   readonly monthlyBudgetUsd: number;
@@ -48,6 +56,21 @@ export interface AppConfig {
 
 /** review C1b: anything else is a synth error. */
 const RATE_LIMIT_ACTIONS = ["count", "block"] as const;
+
+/**
+ * `githubRepo` is interpolated straight into an IAM `StringLike` trust
+ * condition (see oidc-stack.ts), where `*` and `?` are wildcards and `:`
+ * would shift which `sub` claim segment is matched -- so only GitHub's
+ * allowed owner/repo characters (letters, digits, `-`, `_`, `.`) are
+ * accepted, in either of GitHub's two subject-claim shapes.
+ */
+const GITHUB_REPO_SEGMENT = "[A-Za-z0-9._-]+";
+const GITHUB_REPO_PLAIN_RE = new RegExp(
+  `^${GITHUB_REPO_SEGMENT}/${GITHUB_REPO_SEGMENT}$`,
+);
+const GITHUB_REPO_IMMUTABLE_RE = new RegExp(
+  `^${GITHUB_REPO_SEGMENT}@\\d+/${GITHUB_REPO_SEGMENT}@\\d+$`,
+);
 
 /**
  * Reads and validates CDK context (cdk.json, overridable with `-c`).
@@ -86,7 +109,17 @@ export function loadConfig(app: App): AppConfig {
 
   const githubRepo =
     app.node.tryGetContext("githubRepo") ??
-    "portolan-sdi/tiles.portolan-sdi.org";
+    "portolan-sdi@247465468/tiles.portolan-sdi.org@1480527127";
+  if (
+    !GITHUB_REPO_PLAIN_RE.test(githubRepo) &&
+    !GITHUB_REPO_IMMUTABLE_RE.test(githubRepo)
+  ) {
+    throw new Error(
+      'CDK context "githubRepo" must be "owner/name", or ' +
+        '"owner@ownerId/name@repoId" for a repository with GitHub\'s immutable ' +
+        `subject claims, got: ${JSON.stringify(githubRepo)}`,
+    );
+  }
 
   const monthlyBudgetUsdRaw = app.node.tryGetContext("monthlyBudgetUsd");
   const monthlyBudgetUsd =

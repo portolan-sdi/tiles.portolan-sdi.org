@@ -1,6 +1,13 @@
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { buildStacks } from "./helpers/build-app";
 
+// This repository has GitHub's immutable subject claims turned on
+// (`gh api repos/portolan-sdi/tiles.portolan-sdi.org/actions/oidc/customization/sub`),
+// so the default `githubRepo` context -- and therefore every subject below
+// -- uses the `owner@ownerId/name@repoId` form, not plain `owner/name`.
+const IMMUTABLE_REPO =
+  "portolan-sdi@247465468/tiles.portolan-sdi.org@1480527127";
+
 describe("OidcStack", () => {
   const { oidc } = buildStacks();
   const template = Template.fromStack(oidc);
@@ -27,7 +34,7 @@ describe("OidcStack", () => {
             Condition: Match.objectLike({
               StringLike: Match.objectLike({
                 "token.actions.githubusercontent.com:sub": [
-                  "repo:portolan-sdi/tiles.portolan-sdi.org:environment:production",
+                  `repo:${IMMUTABLE_REPO}:environment:production`,
                 ],
               }),
             }),
@@ -64,7 +71,7 @@ describe("OidcStack", () => {
             Condition: Match.objectLike({
               StringLike: Match.objectLike({
                 "token.actions.githubusercontent.com:sub": [
-                  "repo:portolan-sdi/tiles.portolan-sdi.org:ref:refs/heads/main",
+                  `repo:${IMMUTABLE_REPO}:ref:refs/heads/main`,
                 ],
               }),
             }),
@@ -125,7 +132,7 @@ describe("OidcStack", () => {
             Condition: Match.objectLike({
               StringLike: Match.objectLike({
                 "token.actions.githubusercontent.com:sub": [
-                  "repo:portolan-sdi/tiles.portolan-sdi.org:pull_request",
+                  `repo:${IMMUTABLE_REPO}:pull_request`,
                 ],
               }),
             }),
@@ -184,5 +191,29 @@ describe("OidcStack", () => {
     expect(JSON.stringify(ssmStatement?.Resource)).toContain(
       "parameter/cdk-bootstrap/",
     );
+  });
+
+  it("still accepts an explicit owner/name githubRepo override (a repository without immutable subject claims)", () => {
+    const { oidc: plainOidc } = buildStacks({
+      githubRepo: "portolan-sdi/tiles.portolan-sdi.org",
+    });
+    const plainTemplate = Template.fromStack(plainOidc);
+
+    plainTemplate.hasResourceProperties("AWS::IAM::Role", {
+      RoleName: "gha-sync",
+      AssumeRolePolicyDocument: Match.objectLike({
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Condition: Match.objectLike({
+              StringLike: Match.objectLike({
+                "token.actions.githubusercontent.com:sub": [
+                  "repo:portolan-sdi/tiles.portolan-sdi.org:ref:refs/heads/main",
+                ],
+              }),
+            }),
+          }),
+        ]),
+      }),
+    });
   });
 });

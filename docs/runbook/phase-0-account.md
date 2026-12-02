@@ -376,10 +376,20 @@ Before `OidcStack` is deployed (or re-deployed), create a `production`
 environment in the GitHub repository's settings (Settings → Environments)
 and restrict its deployment branches to `main`. `deploy.yml`'s job declares
 `environment: production`, which makes GitHub mint the `gha-deploy` OIDC
-token's `sub` claim as `repo:portolan-sdi/tiles.portolan-sdi.org:environment:production`
+token's `sub` claim as
+`repo:portolan-sdi@247465468/tiles.portolan-sdi.org@1480527127:environment:production`
 rather than the ref-based form `gha-sync` uses — `OidcStack` trusts exactly
 that subject for `gha-deploy`, so deploys cannot assume that role until this
 environment exists.
+
+This repository has GitHub's immutable subject claims turned on, so that
+`sub` claim carries the owner and repository IDs GitHub issued
+(`owner@ownerId/name@repoId`), not plain `owner/name` — see
+`infra/README.md`, "GitHub OIDC trust uses the repository's immutable
+subject". If the repository is ever transferred or re-created, `githubRepo`
+(`infra/cdk.json`) must be updated and `OidcStack` redeployed from a
+workstation before any of the three GitHub Actions roles can be assumed
+again.
 
 ## Checks that prove phase 0 is done
 

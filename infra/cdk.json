@@ -18,7 +18,7 @@
     "account": "REPLACE_WITH_AWS_ACCOUNT_ID",
     "domainName": "tiles.portolan-sdi.org",
     "alertEmail": "REPLACE_WITH_ALERT_EMAIL@example.invalid",
-    "githubRepo": "portolan-sdi/tiles.portolan-sdi.org",
+    "githubRepo": "portolan-sdi@247465468/tiles.portolan-sdi.org@1480527127",
     "monthlyBudgetUsd": 300,
     "gatewayAssetPath": "../engines/pmtiles-gateway/target/lambda/lambda/bootstrap.zip",
     "@aws-cdk/aws-lambda:recognizeLayerVersion": true,

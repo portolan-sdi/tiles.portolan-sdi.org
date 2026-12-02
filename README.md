@@ -100,7 +100,6 @@ stored:
 | `GHA_SYNC_ROLE_ARN` | `sync.yml` | `arn:aws:iam::<account>:role/gha-sync` |
 | `SITE_BUCKET_NAME` | `sync.yml` | the site bucket's name, from `DataStack` |
 | `DISTRIBUTION_ID` | `sync.yml` | the CloudFront distribution ID, from `CdnStack` |
-| `ALERT_EMAIL` | `deploy.yml` | address subscribed to budget/ops alarms (CDK context `alertEmail`) |
 | `GATEWAY_RESERVED_CONCURRENCY` | `deploy.yml` | optional; CDK context `gatewayReservedConcurrency` on the `ComputeStack` deploy, only passed when this variable is non-empty. With no value, the gateway Lambda has no concurrency ceiling of its own, and it **cannot be set at all while the account's Lambda concurrency limit is 10** (any reservation needs 10 unreserved). Set to `50` as a named pre-launch step once a quota increase is granted (see `infra/README.md`). `0` is the documented kill switch. |
 | `RATE_LIMIT_ACTION` | `deploy.yml` | optional; CDK context `rateLimitAction` on the `EdgeStack` deploy, only passed when this variable is non-empty. Default (when unset, same as the CDK default) is `block`: the WAF per-IP rate rule (3,000 requests/5 min) returns a 429. Set to `count` to switch to observing only (blocks nothing). |
 
@@ -108,6 +107,13 @@ stored:
 > table above because no workflow in this repository consumes it yet — see
 > the `gha-plan` paragraph just above. Set it only once a PR-time `cdk diff`
 > workflow is added that actually reads it.
+
+This repository **secret** (Settings → Secrets and variables → Actions →
+Secrets) must also be set before `deploy.yml` can run for real:
+
+| Secret | Used by | Value |
+|---|---|---|
+| `ALERT_EMAIL` | `deploy.yml` | address subscribed to budget/ops alarms (CDK context `alertEmail`). A secret, not a variable, because repository variables are unmasked in this public repo's Actions logs. |
 
 All actions in these workflows are pinned to full commit SHAs (see the
 trailing comment on each `uses:` line for the tag that SHA corresponds to).

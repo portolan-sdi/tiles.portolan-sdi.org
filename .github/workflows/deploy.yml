@@ -38,6 +38,20 @@ jobs:
         with:
           persist-credentials: false
 
+      # scrub: ALERT_EMAIL is a repository SECRET (see README.md, "repository
+      # secrets"), never a repository variable -- variables are unmasked in
+      # this public repo's Actions logs. A missing secret must be a readable
+      # failure here, not an opaque CDK context-validation error several
+      # steps later.
+      - name: Verify ALERT_EMAIL secret is set
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: |
+          if [ -z "$ALERT_EMAIL" ]; then
+            echo "::error::The ALERT_EMAIL repository secret is not set (Settings -> Secrets and variables -> Actions -> Secrets). It is required for every cdk deploy step below." >&2
+            exit 1
+          fi
+
       # Builds engines/pmtiles-gateway's Lambda artifact. cargo-lambda needs
       # Zig to cross-compile for arm64 from the x86_64 runner; installing it
       # from PyPI brings Zig along automatically (see cargo-lambda's own
@@ -94,7 +108,9 @@ jobs:
       # with their own credentials, never by gha-deploy itself.
       - name: Deploy DnsStack
         working-directory: infra
-        run: pnpm exec cdk deploy DnsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy DnsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
       - name: Deploy EdgeStack
         working-directory: infra
         # review C1b: RATE_LIMIT_ACTION is optional (default: block -- see
@@ -102,16 +118,19 @@ jobs:
         # into the shell script text, with -n guarding whether the -c flag
         # is added at all.
         env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
           RATE_LIMIT_ACTION: ${{ vars.RATE_LIMIT_ACTION }}
         run: |
-          args=(-c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH")
+          args=(-c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH")
           if [ -n "$RATE_LIMIT_ACTION" ]; then
             args+=(-c rateLimitAction="$RATE_LIMIT_ACTION")
           fi
           pnpm exec cdk deploy EdgeStack --require-approval never "${args[@]}"
       - name: Deploy DataStack
         working-directory: infra
-        run: pnpm exec cdk deploy DataStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy DataStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
       - name: Deploy ComputeStack
         working-directory: infra
         # review C1a: GATEWAY_RESERVED_CONCURRENCY is optional (see
@@ -120,16 +139,21 @@ jobs:
         # is added at all -- an unset/empty variable must deploy with no
         # concurrency ceiling, not with CDK context's own Number("") === 0.
         env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
           GATEWAY_RESERVED_CONCURRENCY: ${{ vars.GATEWAY_RESERVED_CONCURRENCY }}
         run: |
-          args=(-c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH")
+          args=(-c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH")
           if [ -n "$GATEWAY_RESERVED_CONCURRENCY" ]; then
             args+=(-c gatewayReservedConcurrency="$GATEWAY_RESERVED_CONCURRENCY")
           fi
           pnpm exec cdk deploy ComputeStack --require-approval never "${args[@]}"
       - name: Deploy CdnStack
         working-directory: infra
-        run: pnpm exec cdk deploy CdnStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy CdnStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
       - name: Deploy OpsStack
         working-directory: infra
-        run: pnpm exec cdk deploy OpsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail=${{ vars.ALERT_EMAIL }} -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy OpsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"

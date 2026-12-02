@@ -2,9 +2,14 @@
 #
 # One-time phase 0 account setup for tiles.portolan-sdi.org (docs/plan.md,
 # "Phase 0 -- Foundation"). Run from the Radiant Earth management account
-# (424242424242, AWS CLI profile "radiant-earth"). May be run from any
+# (<MGMT_ACCOUNT_ID>, AWS CLI profile "radiant-earth"). May be run from any
 # directory -- infra/ paths below are absolute, derived from this script's
 # own location, not the caller's cwd.
+#
+# MGMT_ACCOUNT_ID and SSO_START_URL identify this organisation's AWS
+# management account and IAM Identity Center start URL and are never
+# hardcoded here -- see resolve_bootstrap_config_values() below and
+# scripts/bootstrap-account.local.env.example.
 #
 # Without --execute this prints every command it would run and changes
 # nothing. With --execute, before doing anything irreversible it looks up
@@ -29,8 +34,6 @@ WORKLOAD_PROFILE="portolan-tiles"
 LAMBDA_QUOTA_CODE="L-B99A9384"
 TARGET_LAMBDA_CONCURRENCY=1000
 REGIONS=(us-west-2 us-east-1)
-
-MGMT_ACCOUNT_ID="424242424242"
 
 # Resolves ${BASH_SOURCE[0]} through any chain of symlinks (looping on
 # plain `readlink`, handling both absolute and relative link targets) so a
@@ -67,6 +70,149 @@ SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_NAME"
 # Overridable via BOOTSTRAP_CDK_SH for tests, the same way BOOTSTRAP_INFRA_DIR
 # overrides INFRA_DIR above.
 CDK_SH="${BOOTSTRAP_CDK_SH:-$SCRIPT_DIR/cdk.sh}"
+
+# --- organisation-specific config (never hardcoded; see the pre-publication
+# scrub that removed the real values from this file) --------------------
+#
+# MGMT_ACCOUNT_ID (required) and SSO_START_URL (optional) are resolved
+# below, in this precedence: the PORTOLAN_MGMT_ACCOUNT_ID /
+# PORTOLAN_SSO_START_URL environment variables; else the config file at
+# $PORTOLAN_BOOTSTRAP_CONFIG, or else bootstrap-account.local.env next to
+# this script's own (symlink-resolved) location. That file is PARSED, never
+# sourced or eval'd (see parse_bootstrap_config_file_or_exit), so nothing in
+# it can ever run as a command. A missing MGMT_ACCOUNT_ID is NOT treated as
+# fatal here -- see require_mgmt_account_id_or_exit below, called only from
+# the direct-execution path at the bottom of this file, after the
+# --help/usage checks, so both those checks and sourcing this file for
+# tests work with no config present at all.
+
+# Trims leading/trailing [:space:] from $1. Portable to bash 3.2.
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+# Truncates $1 to a sane display length, so an invalid (and possibly very
+# long) config value is never echoed back to the terminal in full.
+truncate_for_display() {
+  local s="$1" max=60
+  if [[ "${#s}" -gt "$max" ]]; then
+    printf '%s...' "${s:0:$max}"
+  else
+    printf '%s' "$s"
+  fi
+}
+
+# Parses $1 (a KEY=VALUE config file) into CONFIG_FILE_MGMT_ACCOUNT_ID /
+# CONFIG_FILE_SSO_START_URL. Every line is read with `read -r` and every
+# value reaches its destination only via plain parameter expansion --
+# never `eval`, never `source`, never a command-substitution context -- so
+# a `$(...)` or backtick sequence embedded in a line is just inert text,
+# never executed. Blank lines and lines whose first non-blank character is
+# `#` are ignored. Any other line that isn't KEY=VALUE, an unknown key, or
+# a key repeated more than once is a fatal error naming the key and/or
+# line number. Neither value's shape (digits-only, URL form) is validated
+# here -- that happens once in resolve_bootstrap_config_values, on
+# whichever value wins after applying the environment variables'
+# precedence over this file.
+parse_bootstrap_config_file_or_exit() {
+  local file="$1" lineno=0 raw_line line key value first last
+  local seen_mgmt=false seen_sso=false
+  CONFIG_FILE_MGMT_ACCOUNT_ID=""
+  CONFIG_FILE_SSO_START_URL=""
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    lineno=$((lineno + 1))
+    line="$(trim "$raw_line")"
+    [[ -z "$line" ]] && continue
+    [[ "${line:0:1}" == "#" ]] && continue
+    if [[ "$line" != *=* ]]; then
+      echo "error: $file line $lineno: expected KEY=VALUE, got: $(truncate_for_display "$line")" >&2
+      exit 1
+    fi
+    key="$(trim "${line%%=*}")"
+    value="$(trim "${line#*=}")"
+    if [[ "${#value}" -ge 2 ]]; then
+      first="${value:0:1}"
+      last="${value:$((${#value} - 1)):1}"
+      if { [[ "$first" == '"' ]] && [[ "$last" == '"' ]]; } || { [[ "$first" == "'" ]] && [[ "$last" == "'" ]]; }; then
+        value="${value:1:${#value} - 2}"
+      fi
+    fi
+    case "$key" in
+      MGMT_ACCOUNT_ID)
+        if [[ "$seen_mgmt" == true ]]; then
+          echo "error: $file line $lineno: duplicate key MGMT_ACCOUNT_ID" >&2
+          exit 1
+        fi
+        seen_mgmt=true
+        CONFIG_FILE_MGMT_ACCOUNT_ID="$value"
+        ;;
+      SSO_START_URL)
+        if [[ "$seen_sso" == true ]]; then
+          echo "error: $file line $lineno: duplicate key SSO_START_URL" >&2
+          exit 1
+        fi
+        seen_sso=true
+        CONFIG_FILE_SSO_START_URL="$value"
+        ;;
+      *)
+        echo "error: $file line $lineno: unknown key '$key'" >&2
+        exit 1
+        ;;
+    esac
+  done < "$file"
+}
+
+# Resolves MGMT_ACCOUNT_ID and SSO_START_URL (environment variables win
+# over the config file) and validates whichever value is actually used.
+# Does NOT treat an unset MGMT_ACCOUNT_ID as an error -- see
+# require_mgmt_account_id_or_exit, called separately so --help/usage and
+# sourcing this file for tests both work with no config present. Called
+# unconditionally below, exactly where the hardcoded MGMT_ACCOUNT_ID
+# constant used to be assigned.
+resolve_bootstrap_config_values() {
+  BOOTSTRAP_CONFIG_FILE="${PORTOLAN_BOOTSTRAP_CONFIG:-$SCRIPT_DIR/bootstrap-account.local.env}"
+  CONFIG_FILE_MGMT_ACCOUNT_ID=""
+  CONFIG_FILE_SSO_START_URL=""
+  if [[ -f "$BOOTSTRAP_CONFIG_FILE" ]]; then
+    parse_bootstrap_config_file_or_exit "$BOOTSTRAP_CONFIG_FILE"
+  fi
+
+  local mgmt_source="$BOOTSTRAP_CONFIG_FILE" sso_source="$BOOTSTRAP_CONFIG_FILE"
+  MGMT_ACCOUNT_ID="$CONFIG_FILE_MGMT_ACCOUNT_ID"
+  if [[ -n "${PORTOLAN_MGMT_ACCOUNT_ID:-}" ]]; then
+    MGMT_ACCOUNT_ID="$PORTOLAN_MGMT_ACCOUNT_ID"
+    mgmt_source="the PORTOLAN_MGMT_ACCOUNT_ID environment variable"
+  fi
+  SSO_START_URL="$CONFIG_FILE_SSO_START_URL"
+  if [[ -n "${PORTOLAN_SSO_START_URL:-}" ]]; then
+    SSO_START_URL="$PORTOLAN_SSO_START_URL"
+    sso_source="the PORTOLAN_SSO_START_URL environment variable"
+  fi
+
+  if [[ -n "$MGMT_ACCOUNT_ID" ]] && [[ ! "$MGMT_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+    echo "error: MGMT_ACCOUNT_ID from $mgmt_source is not exactly 12 digits: '$(truncate_for_display "$MGMT_ACCOUNT_ID")'" >&2
+    exit 1
+  fi
+  if [[ -n "$SSO_START_URL" ]] && [[ ! "$SSO_START_URL" =~ ^https://[a-z0-9-]+\.awsapps\.com/start/?$ ]]; then
+    echo "error: SSO_START_URL from $sso_source does not look like https://d-xxxxxxxxxx.awsapps.com/start: '$(truncate_for_display "$SSO_START_URL")'" >&2
+    exit 1
+  fi
+}
+resolve_bootstrap_config_values
+
+# Called only from the direct-execution path at the bottom of this file,
+# after the --help/usage checks (so those still work with no config at
+# all): a missing MGMT_ACCOUNT_ID must stop the script before any AWS call
+# or prompt, in dry-run and --execute alike.
+require_mgmt_account_id_or_exit() {
+  if [[ -z "$MGMT_ACCOUNT_ID" ]]; then
+    echo "error: no management account id configured. Checked the PORTOLAN_MGMT_ACCOUNT_ID environment variable and $BOOTSTRAP_CONFIG_FILE. Copy $SCRIPT_DIR/bootstrap-account.local.env.example to $BOOTSTRAP_CONFIG_FILE and fill in MGMT_ACCOUNT_ID, or export PORTOLAN_MGMT_ACCOUNT_ID." >&2
+    exit 1
+  fi
+}
 
 # Mutable state, given sane defaults here so this file can also be sourced
 # (by scripts/tests/test-bootstrap-account.sh) without running argument
@@ -114,7 +260,7 @@ Usage: $SCRIPT_NAME <root-email> [--execute] [--account-id ID] [--from-step N] [
                   SSO session.
 
 Runs the one-time phase 0 steps from docs/plan.md against the Radiant
-Earth management account (424242424242, AWS CLI profile "$MGMT_PROFILE"):
+Earth management account (<MGMT_ACCOUNT_ID>, AWS CLI profile "$MGMT_PROFILE"):
   1. Find or create the "$NEW_ACCOUNT_NAME" member account
   2. Create the "$OU_NAME" organizational unit (if needed) and move the
      account into it (if it isn't already there)
@@ -898,6 +1044,14 @@ require_workload_profile_or_exit() {
   echo "  never edits ~/.aws/config itself -- add this block by hand:"
   echo
 
+  local sso_start_url_display
+  if [[ -n "$SSO_START_URL" ]]; then
+    sso_start_url_display="sso_start_url = $SSO_START_URL"
+  else
+    sso_start_url_display="sso_start_url = <SSO_START_URL>
+# take this value from your organisation's IAM Identity Center settings"
+  fi
+
   if [[ -n "$sso_session_name" ]]; then
     echo "  (your existing [sso-session $sso_session_name] is reused)"
     echo
@@ -911,7 +1065,7 @@ EOF
   else
     cat <<EOF
 [sso-session $WORKLOAD_PROFILE]
-sso_start_url = https://d-1111111111.awsapps.com/start
+$sso_start_url_display
 sso_region = us-west-2
 sso_registration_scopes = sso:account:access
 
@@ -1093,6 +1247,8 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     usage
     exit 0
   fi
+
+  require_mgmt_account_id_or_exit
 
   ROOT_EMAIL="$1"
   shift

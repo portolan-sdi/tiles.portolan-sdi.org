@@ -12,10 +12,16 @@ that prove the phase is done — none of which the script does.
 - A monitored email address for the new account's root user. It can never
   be reused for another AWS account once used here.
 - The `radiant-earth` AWS CLI profile configured against the Radiant Earth
-  management account (`424242424242`, alias `radiantearth`), via IAM
-  Identity Center: SSO region `us-west-2`, start URL
-  `https://d-1111111111.awsapps.com/start`.
+  management account (`<MGMT_ACCOUNT_ID>`, alias `radiantearth`), via IAM
+  Identity Center: SSO region `us-west-2`, start URL `<SSO_START_URL>`
+  (from your organisation's IAM Identity Center settings).
 - A recent AWS CLI (old versions are missing commands used here).
+- Copy `scripts/bootstrap-account.local.env.example` to
+  `scripts/bootstrap-account.local.env` and fill in `MGMT_ACCOUNT_ID` (and,
+  optionally, `SSO_START_URL`) with values from the organisation's AWS
+  access portal / IAM Identity Center settings -- or export
+  `PORTOLAN_MGMT_ACCOUNT_ID` / `PORTOLAN_SSO_START_URL` instead. Never
+  commit `scripts/bootstrap-account.local.env` (it's git-ignored).
 
 ## Before you run it
 
@@ -73,7 +79,7 @@ Identity Center permission set (`PortolanTilesAdministrator`,
 **Finding or creating the account (step 1).** Before anything else in
 `--execute` mode, the script runs `aws sts get-caller-identity --profile
 radiant-earth` and aborts if that fails or returns anything other than
-`424242424242` — it refuses to guess which management account it's
+`<MGMT_ACCOUNT_ID>` — it refuses to guess which management account it's
 pointed at. (If you resume from step 2 or later with `--account-id`, this
 same check, plus the `--account-id` verification described next, runs as
 a preflight before that step — step 1 isn't the only place it happens.)
@@ -220,7 +226,7 @@ the `radiant-earth` profile:
 
   ```ini
   [sso-session portolan-tiles]
-  sso_start_url = https://d-1111111111.awsapps.com/start
+  sso_start_url = <SSO_START_URL>
   sso_region = us-west-2
   sso_registration_scopes = sso:account:access
 
@@ -230,6 +236,10 @@ the `radiant-earth` profile:
   sso_role_name = PortolanTilesAdministrator
   region = us-west-2
   ```
+
+  (If `SSO_START_URL` isn't configured, the script prints this same
+  placeholder plus a line pointing at your organisation's IAM Identity
+  Center settings, rather than guessing or erroring.)
 
 Either way, add the printed block to `~/.aws/config` by hand (remove the
 dead `portolan-cdn` stub entry if one is still present) — the script never

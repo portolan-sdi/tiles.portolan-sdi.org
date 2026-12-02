@@ -48,8 +48,8 @@ if [[ "$joined" == *" sts get-caller-identity "* ]]; then
     exit "${FAKE_CALLER_IDENTITY_EXIT_CODE}"
   fi
   printf '%s\t%s\n' \
-    "${FAKE_CALLER_IDENTITY_ACCOUNT:-424242424242}" \
-    "${FAKE_CALLER_IDENTITY_ARN:-arn:aws:sts::424242424242:assumed-role/AWSReservedSSO_PortolanTilesAdministrator_abc1234567890def/testuser}"
+    "${FAKE_CALLER_IDENTITY_ACCOUNT:-222222222222}" \
+    "${FAKE_CALLER_IDENTITY_ARN:-arn:aws:sts::222222222222:assumed-role/AWSReservedSSO_PortolanTilesAdministrator_abc1234567890def/testuser}"
   exit 0
 fi
 
@@ -69,7 +69,7 @@ if [[ "$joined" == *" organizations list-accounts "* ]]; then
       printf '%s\n' "$FAKE_LIST_ACCOUNTS_ROWS"
     fi
   else
-    printf '424242424242\tRadiant Earth\tmanagement@example.org\tACTIVE\n'
+    printf '222222222222\tRadiant Earth\tmanagement@example.org\tACTIVE\n'
   fi
   exit 0
 fi
@@ -382,6 +382,19 @@ export AWS_SHARED_CREDENTIALS_FILE="$WORKDIR/empty-aws-credentials"
 : > "$AWS_CONFIG_FILE"
 : > "$AWS_SHARED_CREDENTIALS_FILE"
 
+# --- bootstrap-account.sh config fixtures --------------------------------
+# Default PORTOLAN_MGMT_ACCOUNT_ID / PORTOLAN_SSO_START_URL for every test
+# below -- environment variables always win over a config file (see
+# resolve_bootstrap_config_values in the script), so this is deterministic
+# whether or not a real scripts/bootstrap-account.local.env happens to
+# exist on this machine. The fixture values below are NOT the real
+# organisation's management account id or SSO start URL (those were
+# scrubbed from this repository); the config-mechanism tests in their own
+# section further down unset these within their own subshell to exercise
+# the file-based path (and the "missing" error path) instead.
+export PORTOLAN_MGMT_ACCOUNT_ID="222222222222"
+export PORTOLAN_SSO_START_URL="https://d-0000000000.awsapps.com/start"
+
 new_log() {
   FAKE_AWS_LOG="$WORKDIR/aws-calls-$$-$RANDOM.log"
   : > "$FAKE_AWS_LOG"
@@ -534,7 +547,7 @@ set +e
   ROOT_EMAIL="root@example.org"
   EXECUTE=true
   ACCOUNT_ID_OVERRIDE=""
-  FAKE_LIST_ACCOUNTS_ROWS=$'424242424242\tRadiant Earth\tmanagement@example.org\tACTIVE\n111111111111\tPortolan Tiles\troot@example.org\tACTIVE' \
+  FAKE_LIST_ACCOUNTS_ROWS=$'222222222222\tRadiant Earth\tmanagement@example.org\tACTIVE\n111111111111\tPortolan Tiles\troot@example.org\tACTIVE' \
     step1_create_account < /dev/null
   echo "NEW_ACCOUNT_ID=$NEW_ACCOUNT_ID" > "$WORKDIR/step1-existing-result.txt"
 )
@@ -722,7 +735,7 @@ set +e
   ROOT_EMAIL="root@example.org"
   EXECUTE=true
   ACCOUNT_ID_OVERRIDE=""
-  FAKE_LIST_ACCOUNTS_ROWS=$'424242424242\tRadiant Earth\tmanagement@example.org\tACTIVE\n111111111111\tPortolan Tiles\troot@example.org\tSUSPENDED' \
+  FAKE_LIST_ACCOUNTS_ROWS=$'222222222222\tRadiant Earth\tmanagement@example.org\tACTIVE\n111111111111\tPortolan Tiles\troot@example.org\tSUSPENDED' \
     step1_create_account < /dev/null
 ) > "$WORKDIR/out-status-suspended.txt" 2>&1
 status_suspended_exit=$?
@@ -802,7 +815,7 @@ set +e
   source "$SCRIPT"
   ROOT_EMAIL="root@example.org"
   EXECUTE=true
-  ACCOUNT_ID_OVERRIDE="424242424242"
+  ACCOUNT_ID_OVERRIDE="222222222222"
   step1_create_account < /dev/null
 ) > "$WORKDIR/out-override-mgmt.txt" 2>&1
 override_mgmt_exit=$?
@@ -916,7 +929,7 @@ set -e
 log_contents="$(cat "$FAKE_AWS_LOG")"
 assert_eq "missing workload profile exits 0" "0" "$profile_missing_exit"
 assert_contains "missing workload profile prints the sso-session block" "$(cat "$WORKDIR/out-profile-missing.txt")" "[sso-session portolan-tiles]"
-assert_contains "missing workload profile prints the start url" "$(cat "$WORKDIR/out-profile-missing.txt")" "https://d-1111111111.awsapps.com/start"
+assert_contains "missing workload profile prints the start url" "$(cat "$WORKDIR/out-profile-missing.txt")" "https://d-0000000000.awsapps.com/start"
 assert_contains "missing workload profile prints the profile block header" "$(cat "$WORKDIR/out-profile-missing.txt")" "[profile portolan-tiles]"
 assert_contains "missing workload profile prints the real account id" "$(cat "$WORKDIR/out-profile-missing.txt")" "sso_account_id = 123456789012"
 assert_contains "missing workload profile prints the role name" "$(cat "$WORKDIR/out-profile-missing.txt")" "sso_role_name = PortolanTilesAdministrator"
@@ -1022,7 +1035,7 @@ assert_contains "wrong-account caller identity names the unexpected account" "$(
 # together in one place (checked against the happy-path output captured
 # in section 6 above).
 happy_path_confirm_output="$(cat "$WORKDIR/out-step1-happy.txt")"
-assert_contains "create-account confirmation shows the management account id" "$happy_path_confirm_output" "424242424242"
+assert_contains "create-account confirmation shows the management account id" "$happy_path_confirm_output" "222222222222"
 assert_contains "create-account confirmation shows the account name" "$happy_path_confirm_output" "Portolan Tiles"
 assert_contains "create-account confirmation shows the root email" "$happy_path_confirm_output" "root@example.org"
 
@@ -1096,7 +1109,7 @@ set +e
   source "$SCRIPT"
   ROOT_EMAIL="root@example.org"
   EXECUTE=true
-  ACCOUNT_ID_OVERRIDE="424242424242"
+  ACCOUNT_ID_OVERRIDE="222222222222"
   preflight_resume_checks < /dev/null
 ) > "$WORKDIR/out-preflight-mgmt.txt" 2>&1
 preflight_mgmt_exit=$?
@@ -1285,7 +1298,7 @@ set +e
   EXECUTE=true
   ACCOUNT_ID_OVERRIDE=""
   export FAKE_DESCRIBE_ACCOUNT_EMAIL="other@example.org"
-  FAKE_LIST_ACCOUNTS_ROWS=$'424242424242\tRadiant Earth\tmanagement@example.org\tACTIVE\n111111111111\tPortolan Tiles\tother@example.org\tACTIVE' \
+  FAKE_LIST_ACCOUNTS_ROWS=$'222222222222\tRadiant Earth\tmanagement@example.org\tACTIVE\n111111111111\tPortolan Tiles\tother@example.org\tACTIVE' \
     step1_create_account < /dev/null
 ) > "$WORKDIR/out-lookup-email-mismatch.txt" 2>&1
 lookup_email_mismatch_exit=$?
@@ -1316,7 +1329,7 @@ assert_contains "just-created account with mismatched email names the email" "$(
 #     is set explicitly (step3 doesn't call verify_caller_identity_or_exit
 #     itself -- that's step1's/preflight's job).
 # =========================================================================
-DEFAULT_SSO_ARN="arn:aws:sts::424242424242:assumed-role/AWSReservedSSO_PortolanTilesAdministrator_abc1234567890def/testuser"
+DEFAULT_SSO_ARN="arn:aws:sts::222222222222:assumed-role/AWSReservedSSO_PortolanTilesAdministrator_abc1234567890def/testuser"
 
 # 19a. Happy path: exactly one create-account-assignment call, after "yes".
 new_log
@@ -1369,7 +1382,7 @@ set +e
   source "$SCRIPT"
   EXECUTE=true
   NEW_ACCOUNT_ID="123456789012"
-  CALLER_ARN="arn:aws:iam::424242424242:user/not-an-sso-session"
+  CALLER_ARN="arn:aws:iam::222222222222:user/not-an-sso-session"
   step3_permission_set < /dev/null
 ) > "$WORKDIR/out-assignment-unresolvable.txt" 2>&1
 assignment_unresolvable_exit=$?
@@ -1430,7 +1443,7 @@ set +e
   source "$SCRIPT"
   EXECUTE=true
   NEW_ACCOUNT_ID="123456789012"
-  CALLER_ARN="arn:aws:iam::424242424242:user/irrelevant"
+  CALLER_ARN="arn:aws:iam::222222222222:user/irrelevant"
   PRINCIPAL_ID_OVERRIDE="abc1234567-89abcdef-0123-4567-89ab-cdef01234567"
   step3_permission_set <<< "yes"
 ) > "$WORKDIR/out-assignment-principal-override.txt" 2>&1
@@ -1513,7 +1526,7 @@ set +e
   # shellcheck source=/dev/null
   source "$SCRIPT"
   EXECUTE=true
-  NEW_ACCOUNT_ID="424242424242"
+  NEW_ACCOUNT_ID="222222222222"
   step3_permission_set < /dev/null
 ) > "$WORKDIR/out-step3-mgmt.txt" 2>&1
 step3_mgmt_exit=$?
@@ -1989,7 +2002,7 @@ set +e
   source "$SCRIPT"
   EXECUTE=true
   NEW_ACCOUNT_ID="123456789012"
-  CALLER_ARN="arn:aws:iam::424242424242:user/irrelevant"
+  CALLER_ARN="arn:aws:iam::222222222222:user/irrelevant"
   PRINCIPAL_ID_OVERRIDE="a1b2c3d4-5678-90ab-cdef-1234567890ab"
   export FAKE_DESCRIBE_USER_ROW=$'realuser\tReal User'
   step3_permission_set <<< "yes"
@@ -2013,7 +2026,7 @@ set +e
   source "$SCRIPT"
   EXECUTE=true
   NEW_ACCOUNT_ID="123456789012"
-  CALLER_ARN="arn:aws:iam::424242424242:user/irrelevant"
+  CALLER_ARN="arn:aws:iam::222222222222:user/irrelevant"
   PRINCIPAL_ID_OVERRIDE="a1b2c3d4-5678-90ab-cdef-1234567890ab"
   export FAKE_DESCRIBE_USER_EXIT_CODE="1"
   step3_permission_set < /dev/null
@@ -2192,7 +2205,7 @@ set +e
   source "$SCRIPT"
   EXECUTE=true
   NEW_ACCOUNT_ID="123456789012"
-  CALLER_ARN="arn:aws:iam::424242424242:user/irrelevant"
+  CALLER_ARN="arn:aws:iam::222222222222:user/irrelevant"
   PRINCIPAL_ID_OVERRIDE="a1b2c3d4-5678-90ab-cdef-1234567890ab"
   export FAKE_DESCRIBE_USER_ROW=$'realuser\tNone'
   step3_permission_set < /dev/null
@@ -2244,6 +2257,273 @@ new_log
 run_capture "$WORKDIR/out-symlink-rel.txt" "$SYMLINK_DIR_REL/bootstrap-account.sh" "root@example.org" < /dev/null
 assert_eq "relative-symlink invocation exits 0" "0" "$LAST_EXIT_CODE"
 assert_contains "relative-symlink invocation resolves the real infra dir" "$(cat "$WORKDIR/out-symlink-rel.txt")" "pnpm --dir $FAKE_BOOTSTRAP_REPO/infra install"
+
+# =========================================================================
+# 32. MGMT_ACCOUNT_ID / SSO_START_URL config resolution (the pre-publication
+#     scrub -- resolve_bootstrap_config_values / parse_bootstrap_config_
+#     file_or_exit / require_mgmt_account_id_or_exit in the script). Every
+#     sub-test below that exercises the FILE-based path or the "missing"
+#     path unsets the global PORTOLAN_MGMT_ACCOUNT_ID / PORTOLAN_SSO_
+#     START_URL fixtures (exported near the top of this file) within its
+#     own subshell/child process first, since an environment variable
+#     always wins over the file and would otherwise mask it.
+# =========================================================================
+
+# 32a. Environment variables win over a config file that sets different
+#      (well-formed) values.
+TESTCFG_ENVWINS="$WORKDIR/testcfg-envwins"
+mkdir -p "$TESTCFG_ENVWINS"
+cat > "$TESTCFG_ENVWINS/bootstrap.env" <<'EOF'
+MGMT_ACCOUNT_ID=333333333333
+SSO_START_URL=https://d-fromfile0000.awsapps.com/start
+EOF
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  export PORTOLAN_BOOTSTRAP_CONFIG="$TESTCFG_ENVWINS/bootstrap.env"
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  printf 'MGMT=%s SSO=%s\n' "$MGMT_ACCOUNT_ID" "$SSO_START_URL"
+) > "$WORKDIR/out-config-envwins.txt" 2>&1
+assert_contains "env var wins over file: MGMT_ACCOUNT_ID" "$(cat "$WORKDIR/out-config-envwins.txt")" "MGMT=222222222222"
+assert_contains "env var wins over file: SSO_START_URL" "$(cat "$WORKDIR/out-config-envwins.txt")" "SSO=https://d-0000000000.awsapps.com/start"
+
+# 32b. PORTOLAN_BOOTSTRAP_CONFIG overrides the default file path (env vars
+#      themselves unset within this subshell, so the file is actually used).
+TESTCFG_FILEOVERRIDE="$WORKDIR/testcfg-fileoverride"
+mkdir -p "$TESTCFG_FILEOVERRIDE"
+cat > "$TESTCFG_FILEOVERRIDE/custom.env" <<'EOF'
+MGMT_ACCOUNT_ID=444444444444
+SSO_START_URL=https://d-override0000.awsapps.com/start
+EOF
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  unset PORTOLAN_MGMT_ACCOUNT_ID PORTOLAN_SSO_START_URL
+  export PORTOLAN_BOOTSTRAP_CONFIG="$TESTCFG_FILEOVERRIDE/custom.env"
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  printf 'MGMT=%s SSO=%s\n' "$MGMT_ACCOUNT_ID" "$SSO_START_URL"
+) > "$WORKDIR/out-config-fileoverride.txt" 2>&1
+assert_contains "file path override: MGMT_ACCOUNT_ID" "$(cat "$WORKDIR/out-config-fileoverride.txt")" "MGMT=444444444444"
+assert_contains "file path override: SSO_START_URL" "$(cat "$WORKDIR/out-config-fileoverride.txt")" "SSO=https://d-override0000.awsapps.com/start"
+
+# 32c. Default file location: bootstrap-account.local.env next to the
+#      script's own (symlink-resolved) location -- a copy of the script in
+#      a temp dir, so this never reads or writes the real scripts/ local
+#      file. Reuses FAKE_BOOTSTRAP_REPO's copy from section 31 above.
+cat > "$FAKE_BOOTSTRAP_REPO/scripts/bootstrap-account.local.env" <<'EOF'
+MGMT_ACCOUNT_ID=555555555555
+SSO_START_URL=https://d-defaultloc00.awsapps.com/start
+EOF
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  unset PORTOLAN_MGMT_ACCOUNT_ID PORTOLAN_SSO_START_URL PORTOLAN_BOOTSTRAP_CONFIG
+  # shellcheck source=/dev/null
+  source "$FAKE_BOOTSTRAP_REPO/scripts/bootstrap-account.sh"
+  printf 'MGMT=%s SSO=%s\n' "$MGMT_ACCOUNT_ID" "$SSO_START_URL"
+) > "$WORKDIR/out-config-defaultlocation.txt" 2>&1
+assert_contains "default file location next to the script: MGMT_ACCOUNT_ID" "$(cat "$WORKDIR/out-config-defaultlocation.txt")" "MGMT=555555555555"
+assert_contains "default file location next to the script: SSO_START_URL" "$(cat "$WORKDIR/out-config-defaultlocation.txt")" "SSO=https://d-defaultloc00.awsapps.com/start"
+
+# 32d. Missing MGMT_ACCOUNT_ID (no env var, no file at all): non-zero exit,
+#      BEFORE any aws invocation, naming the file it looked at, the
+#      .example template, and the env var -- via `env`, not a subshell, so
+#      this is a real CLI invocation whose exit code run_capture can see.
+new_log
+run_capture "$WORKDIR/out-config-missingid.txt" \
+  env -u PORTOLAN_MGMT_ACCOUNT_ID -u PORTOLAN_SSO_START_URL \
+  PORTOLAN_BOOTSTRAP_CONFIG="$WORKDIR/nonexistent-config-missing-id.env" \
+  "$SCRIPT" "root@example.org" < /dev/null
+assert_eq "missing MGMT_ACCOUNT_ID exits non-zero" "1" "$LAST_EXIT_CODE"
+assert_eq "missing MGMT_ACCOUNT_ID makes no aws call" "" "$(cat "$FAKE_AWS_LOG")"
+assert_contains "missing MGMT_ACCOUNT_ID names the config file path" "$(cat "$WORKDIR/out-config-missingid.txt")" "$WORKDIR/nonexistent-config-missing-id.env"
+assert_contains "missing MGMT_ACCOUNT_ID names the .example template" "$(cat "$WORKDIR/out-config-missingid.txt")" "bootstrap-account.local.env.example"
+assert_contains "missing MGMT_ACCOUNT_ID names the env var" "$(cat "$WORKDIR/out-config-missingid.txt")" "PORTOLAN_MGMT_ACCOUNT_ID"
+
+# 32e. Malformed MGMT_ACCOUNT_ID (from the file) aborts, naming the key.
+TESTCFG_BADID="$WORKDIR/testcfg-badid"
+mkdir -p "$TESTCFG_BADID"
+printf 'MGMT_ACCOUNT_ID=not-a-valid-id\n' > "$TESTCFG_BADID/bootstrap.env"
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  unset PORTOLAN_MGMT_ACCOUNT_ID PORTOLAN_SSO_START_URL
+  export PORTOLAN_BOOTSTRAP_CONFIG="$TESTCFG_BADID/bootstrap.env"
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+) > "$WORKDIR/out-config-badid.txt" 2>&1
+badid_exit=$?
+set -e
+assert_eq "malformed MGMT_ACCOUNT_ID aborts non-zero" "1" "$badid_exit"
+assert_contains "malformed MGMT_ACCOUNT_ID names the key" "$(cat "$WORKDIR/out-config-badid.txt")" "MGMT_ACCOUNT_ID"
+
+# 32f. Malformed SSO_START_URL (from the file) aborts, naming the key.
+TESTCFG_BADURL="$WORKDIR/testcfg-badurl"
+mkdir -p "$TESTCFG_BADURL"
+printf 'MGMT_ACCOUNT_ID=222222222222\nSSO_START_URL=not-a-url\n' > "$TESTCFG_BADURL/bootstrap.env"
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  unset PORTOLAN_MGMT_ACCOUNT_ID PORTOLAN_SSO_START_URL
+  export PORTOLAN_BOOTSTRAP_CONFIG="$TESTCFG_BADURL/bootstrap.env"
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+) > "$WORKDIR/out-config-badurl.txt" 2>&1
+badurl_exit=$?
+set -e
+assert_eq "malformed SSO_START_URL aborts non-zero" "1" "$badurl_exit"
+assert_contains "malformed SSO_START_URL names the key" "$(cat "$WORKDIR/out-config-badurl.txt")" "SSO_START_URL"
+
+# 32g. An unknown key aborts, naming the key and the line number.
+TESTCFG_UNKNOWN="$WORKDIR/testcfg-unknownkey"
+mkdir -p "$TESTCFG_UNKNOWN"
+printf 'MGMT_ACCOUNT_ID=222222222222\nSOME_OTHER_KEY=value\n' > "$TESTCFG_UNKNOWN/bootstrap.env"
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  unset PORTOLAN_MGMT_ACCOUNT_ID PORTOLAN_SSO_START_URL
+  export PORTOLAN_BOOTSTRAP_CONFIG="$TESTCFG_UNKNOWN/bootstrap.env"
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+) > "$WORKDIR/out-config-unknownkey.txt" 2>&1
+unknownkey_exit=$?
+set -e
+assert_eq "unknown key aborts non-zero" "1" "$unknownkey_exit"
+assert_contains "unknown key names the key" "$(cat "$WORKDIR/out-config-unknownkey.txt")" "SOME_OTHER_KEY"
+assert_contains "unknown key names the line number" "$(cat "$WORKDIR/out-config-unknownkey.txt")" "line 2"
+
+# 32h. A duplicate key aborts, naming the key.
+TESTCFG_DUP="$WORKDIR/testcfg-dupkey"
+mkdir -p "$TESTCFG_DUP"
+printf 'MGMT_ACCOUNT_ID=222222222222\nMGMT_ACCOUNT_ID=333333333333\n' > "$TESTCFG_DUP/bootstrap.env"
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  unset PORTOLAN_MGMT_ACCOUNT_ID PORTOLAN_SSO_START_URL
+  export PORTOLAN_BOOTSTRAP_CONFIG="$TESTCFG_DUP/bootstrap.env"
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+) > "$WORKDIR/out-config-dupkey.txt" 2>&1
+dupkey_exit=$?
+set -e
+assert_eq "duplicate key aborts non-zero" "1" "$dupkey_exit"
+assert_contains "duplicate key names the key" "$(cat "$WORKDIR/out-config-dupkey.txt")" "duplicate key MGMT_ACCOUNT_ID"
+
+# 32i. Quoted values (double and single) are accepted with the quotes
+#      stripped, and blank lines / comments are ignored.
+TESTCFG_QUOTED="$WORKDIR/testcfg-quoted"
+mkdir -p "$TESTCFG_QUOTED"
+cat > "$TESTCFG_QUOTED/bootstrap.env" <<'EOF'
+# a comment, ignored
+
+  MGMT_ACCOUNT_ID = "222222222222"
+SSO_START_URL='https://d-0000000000.awsapps.com/start'
+EOF
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  unset PORTOLAN_MGMT_ACCOUNT_ID PORTOLAN_SSO_START_URL
+  export PORTOLAN_BOOTSTRAP_CONFIG="$TESTCFG_QUOTED/bootstrap.env"
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  printf 'MGMT=%s SSO=%s\n' "$MGMT_ACCOUNT_ID" "$SSO_START_URL"
+) > "$WORKDIR/out-config-quoted.txt" 2>&1
+assert_contains "quoted values: double-quoted MGMT_ACCOUNT_ID, quotes stripped" "$(cat "$WORKDIR/out-config-quoted.txt")" "MGMT=222222222222"
+assert_contains "quoted values: single-quoted SSO_START_URL, quotes stripped" "$(cat "$WORKDIR/out-config-quoted.txt")" "SSO=https://d-0000000000.awsapps.com/start"
+assert_not_contains "quoted values: no literal quote character leaks through" "$(cat "$WORKDIR/out-config-quoted.txt")" '"222222222222"'
+
+# 32j. A config value containing a command substitution or backtick
+#      sequence is never executed -- it is inert text that fails format
+#      validation (and so the run aborts), not a command. Checked for both
+#      $(...) and backtick forms.
+TESTCFG_INJECT1="$WORKDIR/testcfg-inject1"
+mkdir -p "$TESTCFG_INJECT1"
+MARKER_FILE1="$WORKDIR/should-never-exist-marker-1"
+rm -f "$MARKER_FILE1"
+printf 'MGMT_ACCOUNT_ID=222222222222\n' > "$TESTCFG_INJECT1/bootstrap.env"
+# shellcheck disable=SC2016
+printf 'SSO_START_URL=$(touch %s)\n' "$MARKER_FILE1" >> "$TESTCFG_INJECT1/bootstrap.env"
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  unset PORTOLAN_MGMT_ACCOUNT_ID PORTOLAN_SSO_START_URL
+  export PORTOLAN_BOOTSTRAP_CONFIG="$TESTCFG_INJECT1/bootstrap.env"
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+) > "$WORKDIR/out-config-inject1.txt" 2>&1
+inject1_exit=$?
+set -e
+assert_eq "a \$(...) config value aborts (fails format validation)" "1" "$inject1_exit"
+if [[ -f "$MARKER_FILE1" ]]; then
+  fail "a \$(...) config value is never executed"
+else
+  ok "a \$(...) config value is never executed"
+fi
+
+TESTCFG_INJECT2="$WORKDIR/testcfg-inject2"
+mkdir -p "$TESTCFG_INJECT2"
+MARKER_FILE2="$WORKDIR/should-never-exist-marker-2"
+rm -f "$MARKER_FILE2"
+printf 'MGMT_ACCOUNT_ID=222222222222\n' > "$TESTCFG_INJECT2/bootstrap.env"
+# shellcheck disable=SC2016
+printf 'SSO_START_URL=`touch %s`\n' "$MARKER_FILE2" >> "$TESTCFG_INJECT2/bootstrap.env"
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  unset PORTOLAN_MGMT_ACCOUNT_ID PORTOLAN_SSO_START_URL
+  export PORTOLAN_BOOTSTRAP_CONFIG="$TESTCFG_INJECT2/bootstrap.env"
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+) > "$WORKDIR/out-config-inject2.txt" 2>&1
+inject2_exit=$?
+set -e
+assert_eq "a backtick config value aborts (fails format validation)" "1" "$inject2_exit"
+if [[ -f "$MARKER_FILE2" ]]; then
+  fail "a backtick config value is never executed"
+else
+  ok "a backtick config value is never executed"
+fi
+
+# 32k. A missing SSO_START_URL is NOT an error: require_workload_profile_
+#      or_exit's printed ~/.aws/config block shows the <SSO_START_URL>
+#      placeholder plus the explanatory line, instead of a real value.
+new_log
+set +e
+# shellcheck disable=SC2030,SC2031,SC2034
+(
+  unset PORTOLAN_SSO_START_URL
+  export PORTOLAN_BOOTSTRAP_CONFIG="$WORKDIR/nonexistent-no-sso-config.env"
+  # shellcheck source=/dev/null
+  source "$SCRIPT"
+  NEW_ACCOUNT_ID="123456789012"
+  EXECUTE=true
+  step4_lambda_quota < /dev/null
+) > "$WORKDIR/out-config-missing-sso.txt" 2>&1
+missing_sso_exit=$?
+set -e
+assert_eq "missing SSO_START_URL: step4 exits 0 (not an error)" "0" "$missing_sso_exit"
+assert_contains "missing SSO_START_URL: prints the placeholder" "$(cat "$WORKDIR/out-config-missing-sso.txt")" "sso_start_url = <SSO_START_URL>"
+assert_contains "missing SSO_START_URL: explains where to get the real value" "$(cat "$WORKDIR/out-config-missing-sso.txt")" "take this value from your organisation's IAM Identity Center settings"
+assert_not_contains "missing SSO_START_URL: never shows a resolved start url" "$(cat "$WORKDIR/out-config-missing-sso.txt")" "https://d-0000000000.awsapps.com/start"
+
+# 32l. --help and the no-args usage message both work with NO config
+#      present at all (no env vars, no file), and make no aws call.
+new_log
+run_capture "$WORKDIR/out-help-noconfig.txt" \
+  env -u PORTOLAN_MGMT_ACCOUNT_ID -u PORTOLAN_SSO_START_URL \
+  PORTOLAN_BOOTSTRAP_CONFIG="$WORKDIR/nonexistent-help-config.env" \
+  "$SCRIPT" --help < /dev/null
+assert_eq "--help works with no config at all" "0" "$LAST_EXIT_CODE"
+assert_eq "--help with no config makes no aws call" "" "$(cat "$FAKE_AWS_LOG")"
+assert_contains "--help with no config still prints usage" "$(cat "$WORKDIR/out-help-noconfig.txt")" "Usage:"
+assert_contains "--help with no config uses the MGMT_ACCOUNT_ID placeholder" "$(cat "$WORKDIR/out-help-noconfig.txt")" "<MGMT_ACCOUNT_ID>"
+
+new_log
+run_capture "$WORKDIR/out-noargs-noconfig.txt" \
+  env -u PORTOLAN_MGMT_ACCOUNT_ID -u PORTOLAN_SSO_START_URL \
+  PORTOLAN_BOOTSTRAP_CONFIG="$WORKDIR/nonexistent-noargs-config.env" \
+  "$SCRIPT" < /dev/null
+assert_eq "no-args usage works with no config at all" "1" "$LAST_EXIT_CODE"
+assert_eq "no-args usage with no config makes no aws call" "" "$(cat "$FAKE_AWS_LOG")"
+assert_contains "no-args usage with no config still prints usage" "$(cat "$WORKDIR/out-noargs-noconfig.txt")" "Usage:"
 
 # =========================================================================
 echo

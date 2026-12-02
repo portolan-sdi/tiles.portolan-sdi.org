@@ -945,3 +945,255 @@ fn replace_z100_tile(new_z100: &[u8]) -> Vec<u8> {
     writer.finalize().unwrap();
     buffer.into_inner()
 }
+
+// --- Fix round 2: G1 (any error on a cache-served attempt disqualifies
+// it, not just `SourceModified`) and G2 (the retry must not reuse a
+// leaf-directory handle populated under now-suspect state) -----------------
+
+/// Path for `leafy_tile_coord(0)` under `cat/coll`, and a sanity check that
+/// the fixture really has a leaf level and that this specific tile really
+/// resolves through one (fix round 2: "verify ... assert on the harness's
+/// recorded request ranges, not on assumption").
+fn leafy_tile0_path_after_proving_a_real_leaf(archive: &[u8]) -> String {
+    assert!(
+        leaf_directory_length(archive) > 0,
+        "fixture must have a real leaf-directory level"
+    );
+    let (z, x, y) = leafy_tile_coord(0);
+    format!("/vector/cat/coll/{z}/{x}/{y}.mvt")
+}
+
+#[tokio::test]
+async fn fixture_tile_0_resolves_through_a_real_leaf_fetch() {
+    let archive = build_mvt_archive_with_leaves();
+    let path = leafy_tile0_path_after_proving_a_real_leaf(&archive);
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 20]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.body(), &leafy_tile_bytes(0));
+    // header (offset 0), a leaf-directory read, and the tile-data read:
+    // three distinct, non-zero-offset-after-the-first requests.
+    let starts = server.request_starts();
+    assert_eq!(starts.len(), 3, "{starts:?}");
+    assert_eq!(starts[0], 0, "{starts:?}");
+    assert_ne!(
+        starts[1], 0,
+        "the leaf read must be a real, separate request: {starts:?}"
+    );
+}
+
+#[tokio::test]
+async fn g1a_a_status_error_on_a_cache_served_attempt_is_version_drift_not_502() {
+    let archive = build_mvt_archive_with_leaves();
+    let path = leafy_tile0_path_after_proving_a_real_leaf(&archive);
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start_with_etags(archive, vec![Some("\"v1\"".to_string())]);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 20]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest_with_header_cache(&manifest, 512).await;
+
+    // Request 1: caches the header; warms the leaf-directory cache for
+    // this tile's leaf.
+    let resp1 = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert!(state.header_cache_has_entry_for_test(&server.url(), &version));
+
+    // Replaced by a much SHORTER archive (different header bytes, a new
+    // validator); the manifest's `v` is not updated (a stale sync).
+    let shorter = build_mvt_archive();
+    server.replace_bytes(shorter);
+    server.set_etag("\"v2\"");
+
+    // Request 2: the cache-served header + warm leaf point past the new,
+    // shorter archive's end -> the test server answers an error status for
+    // the out-of-range range -> G1 discards the attempt (ANY error
+    // disqualifies a cache-served attempt, not only `SourceModified`),
+    // drops both caches, and retries uncached with a FRESH leaf handle
+    // (G2). The retry's fresh header hash now mismatches the (stale)
+    // manifest `v` -> `VersionDrift` -> 503, exactly as the gateway
+    // answers a stale manifest today -- not a 502.
+    let resp2 = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(
+        resp2.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "must be 503 version-drift, not 502"
+    );
+    assert_eq!(header_str(&resp2, "cache-control"), "no-store");
+    assert!(
+        header_str(&resp2, "server-timing").contains("retry;desc=\"1\""),
+        "{}",
+        header_str(&resp2, "server-timing")
+    );
+    assert!(!state.header_cache_has_entry_for_test(&server.url(), &version));
+}
+
+#[tokio::test]
+async fn g1b_a_decompression_error_on_a_cache_served_attempt_also_discards_and_retries() {
+    let archive = build_mvt_archive_with_leaves();
+    let path = leafy_tile0_path_after_proving_a_real_leaf(&archive);
+    let version = archive_version(&archive);
+    // A constant, never-changing validator: this case must discard and
+    // retry even though nothing about the validator is ever wrong.
+    let server =
+        TestArchiveServer::start_with_etags(archive.clone(), vec![Some("\"c1\"".to_string())]);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 20]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest_with_header_cache(&manifest, 512).await;
+
+    let resp1 = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let ranges_after_request_1 = server.request_ranges();
+    assert_eq!(
+        ranges_after_request_1.len(),
+        3,
+        "{ranges_after_request_1:?}"
+    );
+    let (tile_start, tile_end) = ranges_after_request_1[2];
+
+    // Corrupt EXACTLY the tile-data bytes request 1 read (same length, so
+    // no other offset in the archive shifts) with bytes that cannot
+    // decompress -- a non-status error kind.
+    let mut corrupted = archive;
+    for b in &mut corrupted[tile_start as usize..=tile_end as usize] {
+        *b = 0xFF;
+    }
+    server.replace_bytes(corrupted);
+
+    // Request 2: the cache-served attempt's tile read gets the SAME
+    // validator (no `SourceModified`) but the bytes now fail to
+    // decompress -- G1's "any error, whatever its kind" still discards the
+    // attempt, drops both caches, and retries with a fresh leaf handle.
+    // The retry reads the exact same (still corrupted) bytes, so it fails
+    // the same way for real -- 502, not a false 200.
+    let resp2 = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp2.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(header_str(&resp2, "cache-control"), "no-store");
+    assert!(
+        header_str(&resp2, "server-timing").contains("retry;desc=\"1\""),
+        "{}",
+        header_str(&resp2, "server-timing")
+    );
+}
+
+#[tokio::test]
+async fn g2_the_retry_fetches_its_own_fresh_leaf_directory_read() {
+    let archive = build_mvt_archive_with_leaves();
+    let path = leafy_tile0_path_after_proving_a_real_leaf(&archive);
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start_with_etags(archive, vec![Some("\"orig\"".to_string())]);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 20]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest_with_header_cache(&manifest, 512).await;
+
+    let resp1 = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let starts_after_1 = server.request_starts();
+    assert_eq!(starts_after_1.len(), 3, "{starts_after_1:?}"); // header, leaf, tile
+
+    // A validator-only change (no content change): the cache-served
+    // attempt's tile read sees a different validator -> `SourceModified`
+    // -> discard, drop both caches, retry.
+    server.set_etag("\"changed\"");
+    let resp2 = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(
+        resp2.status(),
+        StatusCode::OK,
+        "a validator-only change must be served normally"
+    );
+    assert_eq!(resp2.body(), &leafy_tile_bytes(0));
+
+    // G2: the retry must issue its OWN leaf-directory read rather than
+    // reusing the pre-retry handle -- proven by a second range starting at
+    // the same leaf offset the first request used, not by assumption.
+    // Request 1: header, leaf, tile (indices 0-2). Request 2's cache-served
+    // attempt: header and leaf both come from the warm cache (no network),
+    // so its only network read is the tile read that detects
+    // `SourceModified` (index 3). The retry then makes its own fresh
+    // header, leaf, and tile reads (indices 4-6).
+    let all_ranges = server.request_ranges();
+    assert_eq!(
+        all_ranges.len(),
+        7,
+        "request 1's 3 reads + the cache-served attempt's 1 failing read + the retry's 3 reads: {all_ranges:?}"
+    );
+    let first_leaf_start = all_ranges[1].0;
+    let retry_leaf_start = all_ranges[5].0;
+    assert_eq!(
+        retry_leaf_start, first_leaf_start,
+        "same leaf offset in this archive, but it must be a genuinely NEW request, not a cache reuse: {all_ranges:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_error_on_a_non_cache_served_attempt_never_retries() {
+    // Every request here is a fresh miss (header cache starts empty and
+    // stays empty, since nothing upstream ever gives a validator) -- an
+    // error must be returned exactly as it is today, with no retry.
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": unreachable_addr(), "v": "000000000000", "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let value = header_str(&resp, "server-timing");
+    assert!(!value.contains("retry"), "{value}");
+}
+
+#[tokio::test]
+async fn the_retry_happens_at_most_once_even_when_it_also_errors() {
+    let archive = build_mvt_archive_with_leaves();
+    let path = leafy_tile0_path_after_proving_a_real_leaf(&archive);
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start_with_etags(archive, vec![Some("\"orig\"".to_string())]);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 20]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest_with_header_cache(&manifest, 512).await;
+
+    let resp1 = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let requests_after_1 = server.request_starts().len();
+
+    // Replace with a shorter archive AND make the server fail every
+    // request from here on (a persistent failure, so the retry itself
+    // also errors): the cache-served attempt errors (G1 discards it), the
+    // one retry is made and ALSO fails -- there must be no third attempt.
+    let shorter = build_mvt_archive();
+    server.replace_bytes(shorter);
+    server.set_etag("\"v2\"");
+    server.fail_every_request();
+
+    let resp2 = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp2.status(), StatusCode::BAD_GATEWAY);
+    let requests_after_2 = server.request_starts().len();
+    // Exactly one more request than if no retry happened at all: the
+    // cache-served attempt's single failing tile read, consuming the
+    // retry's one allowed real header read before THAT also fails. Either
+    // way, this must not be unbounded -- a tight, small constant.
+    assert!(
+        requests_after_2 - requests_after_1 <= 2,
+        "requests_after_1={requests_after_1} requests_after_2={requests_after_2}"
+    );
+}

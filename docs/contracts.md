@@ -214,12 +214,18 @@ re-fetched by each.
   bounded by entry count — moka's TinyLFU admission/eviction, not a strict
   LRU — default 512, clamped to at most 65,536, `HEADER_CACHE_ENTRIES=0`
   disables it). A response is built from a cache-served initial read only
-  if a later upstream read in the same request both carried a validator and
-  the crate found it equal to the stored one; otherwise (including a
-  detected mid-request archive change) that attempt is discarded and the
-  gateway retries once with the initial-read cache bypassed, and only the
-  retry's outcome is the response. A detected mid-request archive change
-  additionally drops both caches' entries for that archive.
+  if it completed without error and was validated: a later upstream read in
+  the same request both carried a validator and the crate found it equal
+  to the stored one. Otherwise — any error at all (a detected mid-request
+  archive change, an upstream status, a read limit, decompression, a tile-
+  type mismatch) just as much as a successful but unvalidated read — that
+  attempt is discarded and the gateway retries once with the initial-read
+  cache bypassed, and only the retry's outcome is the response. An error on
+  the cache-served attempt additionally drops both caches' entries for that
+  archive and gets the retry a fresh directory-cache handle, never the one
+  taken before the discarded attempt; a successful but unvalidated attempt
+  (no later read happened at all) keeps both caches and the handle, since
+  the retry's own fresh initial read re-validates the header for real.
 
 ## 5. Edge function (CloudFront Functions, viewer request)
 

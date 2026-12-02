@@ -485,19 +485,36 @@ struct Attempt {
 /// decompressed tile above [`MAX_DECOMPRESSED_TILE_BYTES`] is refused as
 /// soon as decompression would cross that line.
 ///
-/// A1 (issue #4) + fix round 1: `attempt_read` first tries `state.header_caches`
-/// for this archive version's initial (header + root directory) read. A
-/// cache-served attempt is accepted only if a *later* upstream read in the
-/// same attempt both carried a validator and the crate found it equal to
-/// the stored one (`Attempt::had_later_read` and `!any_read_without_validator`,
-/// and the result is not `PmtError::SourceModified`) — see `headercache`'s
-/// module docs for why. Otherwise the cache-served attempt is discarded and
-/// this function makes exactly ONE retry with the cache bypassed; only the
-/// retry's outcome is ever returned. Both attempts run inside the same
-/// `tokio::time::timeout` the caller (`serve_tile`) already wraps this whole
-/// call in, so a retry never gets an extended time budget — if there isn't
-/// enough left, the caller's existing timeout branch answers as it does
-/// today.
+/// A1 (issue #4) + fix rounds 1-2: `attempt_read` first tries
+/// `state.header_caches` for this archive version's initial (header + root
+/// directory) read. A cache-served attempt is accepted only if it completed
+/// WITHOUT ERROR (tile found or confirmed absent) AND was validated: a
+/// *later* upstream read in the same attempt carried a validator and the
+/// crate found it equal to the stored one (`Attempt::had_later_read` and
+/// `!any_read_without_validator`) — see `headercache`'s module docs for why.
+/// Otherwise the cache-served attempt is discarded — ANY error at all
+/// (`SourceModified`, an upstream status, a read-limit, decompression, a
+/// tile-type mismatch, whatever kind) disqualifies it just as much as an
+/// unvalidated success does — and this function makes exactly ONE retry
+/// with the header cache bypassed; only the retry's outcome is ever
+/// returned.
+///
+/// Fix round 2 G2: an error on the cache-served attempt also means its
+/// leaf-directory cache handle is suspect (the discarded attempt, or an
+/// earlier request under the same now-dropped state, may have populated it
+/// from content that has since moved) — the retry must fetch a *fresh*
+/// handle after dropping, never reuse the one taken before this request's
+/// first attempt. R1/R3 (no error, just unvalidated) do NOT drop either
+/// cache or fetch a fresh handle: nothing here says the archive actually
+/// changed, and R3 in particular (zero upstream reads at all) is re-
+/// validated for real once the retry's own fresh initial read checks its
+/// header hash against `v`, exactly as the pre-cache gateway did on every
+/// request.
+///
+/// Both attempts run inside the same `tokio::time::timeout` the caller
+/// (`serve_tile`) already wraps this whole call in, so a retry never gets
+/// an extended time budget — if there isn't enough left, the caller's
+/// existing timeout branch answers as it does today.
 async fn read_tile(
     state: &State,
     entry: &Entry,
@@ -514,25 +531,27 @@ async fn read_tile(
         return (attempt.timings, attempt.result);
     }
 
-    let source_modified = matches!(&attempt.result, Err(ArchiveFailure::Upstream(err)) if matches!(err, PmtError::SourceModified));
     let validated =
-        !source_modified && attempt.had_later_read && !attempt.any_read_without_validator;
+        attempt.result.is_ok() && attempt.had_later_read && !attempt.any_read_without_validator;
     if validated {
         return (attempt.timings, attempt.result);
     }
 
-    if source_modified {
-        // R2: the crate itself detected a mismatch against the stored
-        // validator. Drop both caches' entries before retrying — the
-        // bytes a cached directory was built from are now suspect too.
+    let retry_cache = if attempt.result.is_err() {
+        // G1: any error on a cache-served attempt is untrusted. G2: drop
+        // both caches' entries and get a FRESH leaf-directory handle for
+        // the retry — never the one this request (or an earlier one)
+        // already populated under the now-suspect state.
         state.dir_caches.drop_entry(&entry.u, &entry.v);
         state.header_caches.drop_entry(&entry.u, &entry.v);
-    }
-    // R1 (a later read had no validator) and R3 (no later read happened at
-    // all) are NOT grounds to drop either cache pre-emptively — the
-    // retry's own success may simply refresh the header-cache entry, and
-    // nothing here says the directory cache is actually stale.
-    let retry = attempt_read(state, entry, cache, coord, requested_kind, None).await;
+        state.dir_caches.for_archive(&entry.u, &entry.v).0
+    } else {
+        // R1/R3: a successful but unvalidated attempt. Keep both caches
+        // and the same leaf-directory handle — the retry's own fresh
+        // initial read re-validates the header for real.
+        cache
+    };
+    let retry = attempt_read(state, entry, retry_cache, coord, requested_kind, None).await;
     (retry.timings.with_retried(), retry.result)
 }
 

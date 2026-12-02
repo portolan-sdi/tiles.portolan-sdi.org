@@ -13,9 +13,9 @@
 //! this module only guarantees the *count* stays at or under the limit, not
 //! which particular entries moka keeps warm.
 //!
-//! # Correctness (fix round 1 — see `issue4-fix-round-1.md`'s invariant,
-//! which replaces brief A1.4's "answer exactly what the gateway answers
-//! today")
+//! # Correctness (fix rounds 1-2 — see `issue4-fix-round-1.md` and
+//! `issue4-fix-round-2.md`'s invariant, which replaces brief A1.4's
+//! "answer exactly what the gateway answers today")
 //!
 //! `pmtiles` detects an archive changing mid-request by comparing an
 //! upstream validator (`BackendResponse::data_version_string` — the ETag,
@@ -31,17 +31,30 @@
 //! enough on its own: if every later read in a request also lacks a
 //! validator (R1), or there simply is no later read at all (R3 — e.g. an
 //! absent tile resolved entirely from the cached root directory, 204),
-//! nothing has actually confirmed the cached header is still good. The
-//! ruling: a response may be built from a cache-served initial read only if
-//! at least one later upstream read in the same request carried a validator
-//! and the crate found it equal to the stored one. [`HeaderCachingBackend`]
-//! records enough for `lib.rs::read_tile` to tell: a hit, a later read with
-//! no validator, and whether any later read happened at all. When the
-//! condition is not met (including `SourceModified`, R2), `read_tile` drops
-//! both caches' entries (R2 only — R3 must NOT drop pre-emptively, per the
-//! ruling, since the retry's own success may simply refresh the entry) and
-//! retries once with the cache bypassed; only the retry's outcome is the
-//! response.
+//! nothing has actually confirmed the cached header is still good — and
+//! round 2's review found a cache-served attempt can also fail outright
+//! (any upstream status, a read limit, decompression, a tile-type
+//! mismatch — not only `SourceModified`) against an archive that has
+//! genuinely moved underneath it, which must not be reported as a plain
+//! 502 the way an ordinary failure is (G1).
+//!
+//! The ruling: a response may be built from a cache-served initial read
+//! only if it completed WITHOUT ERROR *and* was validated — at least one
+//! later upstream read in the same request carried a validator and the
+//! crate found it equal to the stored one. [`HeaderCachingBackend`] records
+//! enough for `lib.rs::read_tile` to tell: a hit, a later read with no
+//! validator, and whether any later read happened at all; the attempt's
+//! own `Result` carries whether it errored at all, of any kind. When the
+//! condition is not met, `read_tile` discards the attempt and retries once
+//! with the header cache bypassed; only the retry's outcome is the
+//! response. On ANY error (G1), it also drops both caches' entries and
+//! gets the retry a FRESH leaf-directory handle (G2) — the discarded
+//! attempt, or an earlier request under the same now-suspect state, may
+//! have populated the old one from content that has since moved, and the
+//! crate never polls a leaf-cache hit's fetcher to notice. A successful but
+//! unvalidated attempt (R1, R3) drops neither cache and keeps the same
+//! handle: nothing says the archive actually changed, and the retry's own
+//! fresh initial read re-validates the header for real.
 //!
 //! An entry is only ever constructed with a validator present: an upstream
 //! that gives none on the INITIAL read is never cached (there would be

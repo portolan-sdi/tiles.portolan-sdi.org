@@ -9,8 +9,17 @@ import { buildStacks } from "./helpers/build-app";
  * resources, in every stack, through that shared path.
  */
 describe("project tag", () => {
-  const { dns, edge, data, compute, cdn, ops, oidc, regionProbes } =
-    buildStacks();
+  const {
+    dns,
+    edge,
+    data,
+    compute,
+    cdn,
+    ops,
+    oidc,
+    regionProbes,
+    regionalGateways,
+  } = buildStacks({ gatewayRegions: ["us-west-2", "eu-central-1"] });
 
   // CloudFront Distribution does not support CFN-level tags at all via its
   // DistributionConfig; it is tagged through the generic `AWS::CloudFront::Distribution`
@@ -76,6 +85,27 @@ describe("project tag", () => {
   // instance must get the tag through the same `Tags.of(app)` path.
   it.each(regionProbes.map((stack) => [stack.node.id, stack] as const))(
     "tags the probe Lambda function in %s with project=portolan-tiles",
+    (_id, stack) => {
+      const template = Template.fromStack(stack);
+      const resources = Object.values(
+        template.findResources("AWS::Lambda::Function"),
+      ) as Array<{
+        Properties?: { Tags?: Array<{ Key: string; Value: string }> };
+      }>;
+      expect(resources.length).toBeGreaterThan(0);
+      const tagged = resources.some((resource) =>
+        (resource.Properties?.Tags ?? []).some(
+          (tag) => tag.Key === "project" && tag.Value === "portolan-tiles",
+        ),
+      );
+      expect(tagged).toBe(true);
+    },
+  );
+
+  // One RegionalGatewayStack per non-home gateway region -- checked
+  // separately for the same reason as regionProbes above.
+  it.each(regionalGateways.map((stack) => [stack.node.id, stack] as const))(
+    "tags the gateway Lambda function in %s with project=portolan-tiles",
     (_id, stack) => {
       const template = Template.fromStack(stack);
       const resources = Object.values(

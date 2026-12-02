@@ -1,13 +1,14 @@
 import { Tags, type App } from "aws-cdk-lib";
 import { CdnStack } from "./cdn-stack";
 import type { AppConfig } from "./config";
-import { COMPUTE_REGION, EDGE_REGION } from "./config";
+import { COMPUTE_REGION, EDGE_REGION, nonHomeGatewayRegions } from "./config";
 import { ComputeStack } from "./compute-stack";
 import { DataStack } from "./data-stack";
 import { DnsStack } from "./dns-stack";
 import { EdgeStack } from "./edge-stack";
 import { OidcStack } from "./oidc-stack";
 import { OpsStack } from "./ops-stack";
+import { RegionalGatewayStack } from "./regional-gateway-stack";
 import { RegionProbeStack } from "./region-probe-stack";
 
 /**
@@ -38,6 +39,19 @@ export function buildApp(app: App, config: AppConfig) {
     env: computeEnv,
     manifestBucket: data.siteBucket,
   });
+
+  // One regional gateway stack per non-home gateway region, each reading
+  // the gateway manifest cross-region from the home-region site bucket
+  // (D1: Task 4). CdnStack does not yet take these as props -- that is
+  // Task 7's wiring.
+  const regionalGateways = nonHomeGatewayRegions(config).map(
+    (region) =>
+      new RegionalGatewayStack(app, `GatewayStack-${region}`, {
+        config,
+        region,
+        env: { account: config.account, region },
+      }),
+  );
 
   const cdn = new CdnStack(app, "CdnStack", {
     config,
@@ -77,5 +91,15 @@ export function buildApp(app: App, config: AppConfig) {
 
   Tags.of(app).add("project", "portolan-tiles");
 
-  return { dns, edge, data, compute, cdn, ops, oidc, regionProbes };
+  return {
+    dns,
+    edge,
+    data,
+    compute,
+    cdn,
+    ops,
+    oidc,
+    regionProbes,
+    regionalGateways,
+  };
 }

@@ -274,3 +274,150 @@ def test_styles_notice_matches_pages_py(index):
 def test_style_count_uses_the_true_total(tileset, shown, expected):
     script = f"console.log(JSON.stringify(m.styleCount({json.dumps(tileset)}, {shown})))"
     assert _run_node(script) == expected
+
+
+# --- buildOpenLayersSnippet: byte parity with pages.py (phase-1 pages brief
+# part 4) ----------------------------------------------------------------
+
+
+def _ol_tileset(**overrides):
+    base = {
+        "kind": "vector",
+        "tiles_url": "https://x/{z}/{x}/{y}.mvt",
+        "minzoom": 0,
+        "maxzoom": 12,
+        "attribution": "",
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize(
+    ("tileset", "style_links"),
+    [
+        (_ol_tileset(), []),
+        (_ol_tileset(kind="raster", tiles_url="https://x/{z}/{x}/{y}.png"), []),
+        (_ol_tileset(attribution="Some &lt;b&gt;Publisher&lt;/b&gt;"), []),
+        (
+            _ol_tileset(),
+            [{"key": "k", "id": "default", "url": "https://x/styles/default.json"}],
+        ),
+        # hostile attribution: quotes, backslash, newline, U+2028, a
+        # "</pre><script>" marker -- stored the way sanitize.plain_attribution
+        # would leave it (HTML-entity-escaped), decoded by both sides the
+        # same way before being JSON-encoded as a JS string literal.
+        (
+            _ol_tileset(
+                attribution='&lt;/pre&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot;\\\n '
+            ),
+            [],
+        ),
+    ],
+)
+def test_build_open_layers_snippet_matches_pages_py_byte_for_byte(tileset, style_links):
+    from portolan_tiles_sync import pages
+
+    py_snippet = pages._openlayers_snippet(tileset, style_links)
+    js_snippet = _run_node(
+        "console.log(JSON.stringify(m.buildOpenLayersSnippet("
+        f"{json.dumps(tileset)}, {json.dumps(style_links)})));"
+    )
+    assert js_snippet == py_snippet
+
+
+def test_build_open_layers_snippet_key_order_is_url_then_min_then_max_zoom():
+    result = _run_node(
+        f"console.log(JSON.stringify(m.buildOpenLayersSnippet({json.dumps(_ol_tileset())}, [])));"
+    )
+    assert result.index("url:") < result.index("minZoom:") < result.index("maxZoom:")
+
+
+# --- buildCombinedStyle: basemap-under-preview merge (phase-1 pages brief
+# part 1) ------------------------------------------------------------------
+
+
+def test_build_combined_style_returns_overlay_unchanged_when_there_is_no_basemap():
+    # "the basemap is an enhancement, never a dependency": a missing/failed
+    # basemap must leave the preview exactly as it was before this feature.
+    overlay = {"version": 8, "sources": {"preview": {"type": "vector"}}, "layers": [{"id": "a"}]}
+    result = _run_node(
+        f"console.log(JSON.stringify(m.buildCombinedStyle(null, {json.dumps(overlay)})));"
+    )
+    assert result == overlay
+
+
+def test_build_combined_style_is_null_when_there_is_no_overlay():
+    basemap = {"version": 8, "sources": {"b": {"type": "vector"}}, "layers": [{"id": "bg"}]}
+    result = _run_node(
+        f"console.log(JSON.stringify(m.buildCombinedStyle({json.dumps(basemap)}, null)));"
+    )
+    assert result is None
+
+
+def test_build_combined_style_puts_basemap_layers_before_overlay_layers():
+    basemap = {
+        "version": 8,
+        "sources": {"b": {"type": "vector", "url": "https://x/b.json"}},
+        "layers": [{"id": "background", "type": "background"}, {"id": "water", "source": "b"}],
+        "glyphs": "https://x/fonts/{fontstack}/{range}.pbf",
+    }
+    overlay = {
+        "version": 8,
+        "sources": {"preview": {"type": "vector", "url": "https://x/preview.json"}},
+        "layers": [{"id": "preview-fill-0", "source": "preview", "source-layer": "roads"}],
+    }
+    result = _run_node(
+        "console.log(JSON.stringify(m.buildCombinedStyle("
+        f"{json.dumps(basemap)}, {json.dumps(overlay)})));"
+    )
+    layer_ids = [layer["id"] for layer in result["layers"]]
+    # basemap layers (renamed) come first, so they paint underneath.
+    assert layer_ids == ["basemap-background", "basemap-water", "overlay-preview-fill-0"]
+    assert set(result["sources"].keys()) == {"basemap-b", "overlay-preview"}
+    # a renamed layer's "source" is renamed to match its renamed source.
+    water = next(layer for layer in result["layers"] if layer["id"] == "basemap-water")
+    assert water["source"] == "basemap-b"
+    fill = next(layer for layer in result["layers"] if layer["id"] == "overlay-preview-fill-0")
+    assert fill["source"] == "overlay-preview"
+    # a basemap's own attribution/other source fields survive the rename
+    # (MapLibre's default AttributionControl reads them from the active
+    # style's sources), and glyphs comes from the basemap.
+    assert result["sources"]["basemap-b"]["url"] == "https://x/b.json"
+    assert result["glyphs"] == basemap["glyphs"]
+
+
+def test_build_combined_style_keeps_a_background_layer_with_no_source():
+    basemap = {
+        "version": 8,
+        "sources": {},
+        "layers": [{"id": "background", "type": "background"}],
+    }
+    overlay = {"version": 8, "sources": {}, "layers": []}
+    result = _run_node(
+        "console.log(JSON.stringify(m.buildCombinedStyle("
+        f"{json.dumps(basemap)}, {json.dumps(overlay)})));"
+    )
+    assert result["layers"] == [{"id": "basemap-background", "type": "background"}]
+
+
+def test_build_combined_style_never_collides_same_named_sources_or_layers():
+    # Both styles independently use the same source/layer ids -- the
+    # namespacing must keep them distinct rather than one silently
+    # overwriting the other.
+    basemap = {
+        "version": 8,
+        "sources": {"preview": {"type": "vector", "url": "https://basemap/x.json"}},
+        "layers": [{"id": "water", "source": "preview"}],
+    }
+    overlay = {
+        "version": 8,
+        "sources": {"preview": {"type": "vector", "url": "https://overlay/x.json"}},
+        "layers": [{"id": "water", "source": "preview"}],
+    }
+    result = _run_node(
+        "console.log(JSON.stringify(m.buildCombinedStyle("
+        f"{json.dumps(basemap)}, {json.dumps(overlay)})));"
+    )
+    assert len(result["layers"]) == 2
+    assert result["sources"]["basemap-preview"]["url"] == "https://basemap/x.json"
+    assert result["sources"]["overlay-preview"]["url"] == "https://overlay/x.json"

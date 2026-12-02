@@ -44,6 +44,9 @@
 <code>{{ s.source_url_display }}</code>
 {% endif %}
 &mdash; ours: <a href="{{ s.tilejson_url }}">{{ s.tilejson_url }}</a>
+{% if s.browser_url %}
+&mdash; <a href="{{ s.browser_url }}" rel="noopener noreferrer nofollow">Open in Portolan Browser</a>
+{% endif %}
 </dd>
 </dl>
 <details>
@@ -53,6 +56,10 @@
 <details>
 <summary>Use in MapLibre</summary>
 <pre>{{ s.maplibre_snippet }}</pre>
+</details>
+<details>
+<summary>Use in OpenLayers</summary>
+<pre>{{ s.openlayers_snippet }}</pre>
 </details>
 </section>
 

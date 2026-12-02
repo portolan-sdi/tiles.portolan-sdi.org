@@ -80,7 +80,7 @@ def _parse(html: str) -> _TagBalanceChecker:
     return checker
 
 
-ALLOWED_HOSTS = {"tiles.portolan-sdi.org", "unpkg.com"}
+ALLOWED_HOSTS = {"tiles.portolan-sdi.org", "unpkg.com", "browser.portolan-sdi.org"}
 
 
 def _publisher_hosts(full: dict) -> set[str]:
@@ -335,7 +335,7 @@ def test_site_js_shows_the_same_facts_as_the_server_rendered_section(built_pages
         "Publisher source (original archive)",
     }
     detail_labels = re.findall(r"<summary>([^<]+)</summary>", section_html)
-    assert set(detail_labels) == {"Use in QGIS", "Use in MapLibre"}
+    assert set(detail_labels) == {"Use in QGIS", "Use in MapLibre", "Use in OpenLayers"}
 
     js_text = (out_dir / "assets" / "site.js").read_text()
     for label in [*dt_labels, *detail_labels]:
@@ -1280,3 +1280,268 @@ def test_an_oversized_page_is_replaced_by_a_minimal_valid_page(tmp_path, monkeyp
     ), result.warnings
     # the other pages are still written normally.
     assert (tmp_path / "index.html").exists()
+
+
+# --- "index.json" is not a TileJSON: catalog-index link text (brief part 3) --
+
+
+def test_catalogs_index_page_names_the_catalog_index_link_catalog_index_json(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "index.html").read_text()
+    assert ">catalog index (JSON)<" in text
+    # every per-catalog index.json link uses the new text; only the root
+    # /index.json link (base.html, out of scope) still says "index.json".
+    assert re.search(r'/catalogs/[^"]+/index\.json">index\.json<', text) is None
+
+
+def test_catalog_detail_page_names_every_catalog_index_link_catalog_index_json(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    # the catalog-index link(s) (header; the rejected-styles footer is not
+    # on this particular page) no longer use the bare filename as text --
+    # only the root /index.json link (base.html, out of scope) still does.
+    assert '/catalogs/trimet/index.json">index.json<' not in text
+    assert '/catalogs/trimet/index.json">catalog index (JSON)<' in text
+    # the root API index link (base.html) is out of scope for this
+    # brief part and must be unchanged.
+    assert '<a href="/index.json">API index</a>' in text
+
+
+def test_root_index_page_keeps_its_own_index_json_link_text_unchanged(built_pages):
+    # base.html's two /index.json links (the root API index, not a catalog
+    # index) are explicitly out of this brief part's scope.
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "index.html").read_text()
+    assert '<a href="/index.json">API index</a>' in text
+    assert ">index.json</a> records" in text
+
+
+def test_catalog_with_none_small_enough_to_preview_still_uses_the_new_link_text(
+    tmp_path, monkeypatch
+):
+    # Forcing the per-section byte budget to 0 keeps zero sections inline
+    # (review fix round 4, task-13 brief C4: a page never holds a section
+    # that alone exceeds the budget), which is what puts the page in its
+    # "none of them is small enough" branch.
+    monkeypatch.setattr(pages, "MAX_INLINE_SECTION_BYTES", 0)
+    full, _gateway = build_full_and_gateway()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert "None of them is small enough to" in text
+    # the "none of them is small enough" fallback paragraph links to
+    # index.json too, with plain prose around it -- its link text is the
+    # bare filename and must change like the others.
+    assert '/catalogs/trimet/index.json">catalog index (JSON)<' in text
+
+
+# --- Portolan Browser link (brief part 2) ------------------------------------
+
+
+def test_catalog_detail_page_links_catalog_to_portolan_browser(built_pages):
+    out_dir, full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    expected = documents.browser_url(full["catalogs"]["trimet"]["catalog_url"])
+    assert f'href="{expected}"' in text
+    assert "Open in Portolan Browser" in text
+
+
+def test_catalog_detail_page_links_each_tileset_to_portolan_browser(built_pages):
+    out_dir, full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    expected = documents.browser_url(full["tilesets"]["trimet/roads"]["collection_href"])
+    assert f'href="{expected}"' in text
+
+
+def test_catalog_detail_page_omits_browser_link_when_collection_href_is_unsafe(tmp_path):
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["collection_href"] = "javascript:alert(1)"
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    # trimet/roads itself gets no browser link; its section has none at all
+    # (trimet/stops, section 2, is unaffected and still gets one).
+    section_start = text.index('id="tileset-1"')
+    section_end = text.index("</section>", section_start)
+    assert "Open in Portolan Browser" not in text[section_start:section_end]
+    assert "Open in Portolan Browser" in text[section_end:]
+
+
+def test_catalog_index_document_carries_browser_url_for_the_client_renderer(built_pages):
+    # The link itself is never built client-side (site.js only ever reads
+    # the field); this confirms the field is present in the exact document
+    # catalogs/{catalog}/index.json is written from, so the client-side
+    # renderOneTileset (used for tilesets past the first 50) can use it.
+    _out_dir, full, _gateway = built_pages
+    index_doc = documents.catalog_index_document("trimet", full)[0]
+    entry = next(t for t in index_doc["tilesets"] if t["id"] == "trimet/roads")
+    assert entry["browser_url"].startswith("https://browser.portolan-sdi.org/")
+
+
+# --- OpenLayers snippet (brief part 4) ---------------------------------------
+
+
+def test_catalog_detail_page_has_openlayers_snippet_for_vector_tileset(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    assert "Use in OpenLayers" in text
+    ol_start = text.index("Use in OpenLayers")
+    snippet_start = text.index("<pre>", ol_start) + len("<pre>")
+    snippet_end = text.index("</pre>", snippet_start)
+    import html as _html
+
+    snippet = _html.unescape(text[snippet_start:snippet_end])
+    assert "import VectorTileLayer from 'ol/layer/VectorTile.js';" in snippet
+    assert "import VectorTileSource from 'ol/source/VectorTile.js';" in snippet
+    assert "import MVT from 'ol/format/MVT.js';" in snippet
+    assert "new MVT()" in snippet
+    assert f"{PUBLIC_BASE}/vector/trimet/roads/{{z}}/{{x}}/{{y}}.mvt" in snippet
+    assert "minZoom: 0" in snippet
+    assert "maxZoom: 12" in snippet
+
+
+def test_openlayers_snippet_for_raster_tileset_uses_xyz_source(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "unosat" / "index.html").read_text()
+    ol_start = text.index("Use in OpenLayers")
+    snippet_start = text.index("<pre>", ol_start) + len("<pre>")
+    snippet_end = text.index("</pre>", snippet_start)
+    import html as _html
+
+    snippet = _html.unescape(text[snippet_start:snippet_end])
+    assert "import TileLayer from 'ol/layer/Tile.js';" in snippet
+    assert "import XYZ from 'ol/source/XYZ.js';" in snippet
+    assert "VectorTile" not in snippet
+    assert f"{PUBLIC_BASE}/vector/unosat/imagery/{{z}}/{{x}}/{{y}}.png" in snippet
+
+
+def test_openlayers_snippet_includes_attribution_when_present():
+    tileset = {
+        "kind": "vector",
+        "tiles_url": "https://x/{z}/{x}/{y}.mvt",
+        "minzoom": 0,
+        "maxzoom": 12,
+        "attribution": "Some &lt;b&gt;Publisher&lt;/b&gt;",
+    }
+    snippet = pages._openlayers_snippet(tileset, [])
+    assert 'attributions: "Some <b>Publisher</b>"' in snippet
+
+
+def test_openlayers_snippet_omits_attribution_when_absent():
+    tileset = {
+        "kind": "vector",
+        "tiles_url": "https://x/{z}/{x}/{y}.mvt",
+        "minzoom": 0,
+        "maxzoom": 12,
+        "attribution": "",
+    }
+    snippet = pages._openlayers_snippet(tileset, [])
+    assert "attributions" not in snippet
+
+
+def test_openlayers_snippet_notes_a_mirrored_style_with_ol_mapbox_style():
+    tileset = {
+        "kind": "vector",
+        "tiles_url": "https://x/{z}/{x}/{y}.mvt",
+        "minzoom": 0,
+        "maxzoom": 12,
+        "attribution": "",
+    }
+    style_links = [{"key": "k", "id": "default", "url": "https://x/styles/default.json"}]
+    snippet = pages._openlayers_snippet(tileset, style_links)
+    assert "ol-mapbox-style" in snippet
+    assert "https://x/styles/default.json" in snippet
+
+
+def test_openlayers_snippet_never_breaks_out_of_the_js_string_literal():
+    # U+2028 is itself a line terminator for str.splitlines(), so the
+    # literal is decoded with a JSON scanner (robust to that) rather than
+    # by splitting the snippet into lines.
+    hostile = '</pre><script>alert(1)</script>"\\\n '
+    tileset = {
+        "kind": "vector",
+        "tiles_url": "https://x/{z}/{x}/{y}.mvt",
+        "minzoom": 0,
+        "maxzoom": 12,
+        "attribution": hostile,
+    }
+    snippet = pages._openlayers_snippet(tileset, [])
+    marker = "attributions: "
+    start = snippet.index(marker) + len(marker)
+    decoded, end = json.JSONDecoder().raw_decode(snippet, start)
+    assert decoded == hostile
+    # the literal ends cleanly -- nothing unescaped follows it but a
+    # trailing comma/newline, never raw markup breaking out.
+    assert snippet[end : end + 1] in (",", "\n", "")
+
+
+def test_catalog_detail_page_openlayers_script_never_breaks_the_page(tmp_path):
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["attribution"] = (
+        '</pre><script>alert(1)</script>"\'\\' + "\n" + " "
+    )
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    checker = _parse(text)
+    assert checker.errors == []
+    assert checker.javascript_urls == []
+
+
+def test_openlayers_snippet_key_order_matches_what_site_js_would_produce(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    ol_start = text.index("Use in OpenLayers")
+    snippet_start = text.index("<pre>", ol_start) + len("<pre>")
+    snippet_end = text.index("</pre>", snippet_start)
+    import html as _html
+
+    snippet = _html.unescape(text[snippet_start:snippet_end])
+    url_pos = snippet.index("url:")
+    min_pos = snippet.index("minZoom:")
+    max_pos = snippet.index("maxZoom:")
+    assert url_pos < min_pos < max_pos
+
+
+# --- basemap under the preview map (brief part 1) -----------------------------
+
+
+def test_preview_map_has_no_basemap_attribute_when_manifest_has_no_basemaps(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    assert "data-basemap-url" not in text
+
+
+def test_preview_map_has_basemap_attribute_when_protomaps_light_is_built(tmp_path):
+    full, _gateway = build_full_and_gateway()
+    full["basemaps"] = {
+        "protomaps": {
+            "build": "2026-11-20",
+            "read_url": "https://example.org/protomaps.pmtiles",
+            "version": "abc123abc123",
+            "header": {},
+            "attribution": "OpenStreetMap contributors",
+            "license": "ODbL",
+            "styles": ["protomaps-light"],
+        }
+    }
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert f'data-basemap-url="{PUBLIC_BASE}/basemaps/styles/protomaps-light.json"' in text
+
+
+def test_preview_map_has_no_basemap_attribute_when_protomaps_light_is_not_among_built_styles(
+    tmp_path,
+):
+    full, _gateway = build_full_and_gateway()
+    full["basemaps"] = {
+        "protomaps": {
+            "build": "2026-11-20",
+            "read_url": "https://example.org/protomaps.pmtiles",
+            "version": "abc123abc123",
+            "header": {},
+            "attribution": "OpenStreetMap contributors",
+            "license": "ODbL",
+            "styles": ["dark"],
+        }
+    }
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert "data-basemap-url" not in text

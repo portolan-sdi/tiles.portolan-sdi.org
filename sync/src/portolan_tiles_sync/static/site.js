@@ -62,6 +62,7 @@
     SOURCE: "Publisher source (original archive)",
     QGIS: "Use in QGIS",
     MAPLIBRE: "Use in MapLibre",
+    OPENLAYERS: "Use in OpenLayers",
   };
 
   // --- a parsed https-URL check, equivalent to pages.py's is_https_url
@@ -149,6 +150,82 @@
     };
   }
 
+  // --- combining the preview's basemap with the tileset's own overlay
+  // style (preview-map brief part 1) ---------------------------------------
+
+  // A copy of every key of ``obj`` (a style's "sources" or "layers" id
+  // space) renamed under ``prefix``, so merging two independently-built
+  // styles can never collide one's source/layer ids with the other's
+  // (e.g. a basemap's own "background" layer against a published style's
+  // layer of the same name).
+  function namespacedSources(sources, prefix) {
+    var result = {};
+    Object.keys(sources || {}).forEach(function (key) {
+      result[prefix + key] = sources[key];
+    });
+    return result;
+  }
+
+  function namespacedLayers(layers, prefix) {
+    return (layers || []).map(function (layer) {
+      var copy = Object.assign({}, layer, { id: prefix + layer.id });
+      if (layer.source) {
+        copy.source = prefix + layer.source;
+      }
+      return copy;
+    });
+  }
+
+  // The basemap's layers underneath, the overlay's (the tileset's own
+  // generated outline or published style) on top -- preview-map brief
+  // part 1: "the tileset's layers go on top of the basemap's". Returns
+  // ``overlayStyle`` unchanged when there is no basemap (fetch failed, no
+  // basemap built, or the page carries no ``data-basemap-url`` at all):
+  // the basemap is an enhancement, never a dependency. ``glyphs`` is
+  // taken from the basemap when there is one -- contracts.md §8 fixes
+  // every rebuilt style's glyphs at the same
+  // ``{PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`` template, so
+  // either style's value would resolve identically; the basemap's is
+  // simply always present when this merge runs at all.
+  function buildCombinedStyle(basemapStyle, overlayStyle) {
+    if (!overlayStyle) {
+      return null;
+    }
+    if (!basemapStyle) {
+      return overlayStyle;
+    }
+    return {
+      version: 8,
+      sources: Object.assign(
+        {},
+        namespacedSources(basemapStyle.sources, "basemap-"),
+        namespacedSources(overlayStyle.sources, "overlay-")
+      ),
+      layers: namespacedLayers(basemapStyle.layers, "basemap-").concat(
+        namespacedLayers(overlayStyle.layers, "overlay-")
+      ),
+      glyphs: basemapStyle.glyphs,
+    };
+  }
+
+  // A style document fetched from this same origin (CSP's connect-src
+  // 'self'), or ``null`` on any failure (network error, non-2xx status,
+  // invalid JSON) -- never thrown, so a missing/broken basemap or
+  // mirrored style degrades to "no preview" / "basemap-less preview"
+  // rather than breaking the page.
+  function fetchStyleJson(url) {
+    return fetch(url)
+      .then(function (response) {
+        if (!response.ok) {
+          throw new Error("style fetch failed: " + response.status);
+        }
+        return response.json();
+      })
+      .catch(function () {
+        return null;
+      });
+  }
+
   function parseLayersAttribute(value) {
     // review fix round 2, item 4: data-layers is JSON-encoded (never
     // comma-joined, which would split a layer id containing a comma into
@@ -193,6 +270,13 @@
     });
     map.addControl(new maplibregl.NavigationControl());
 
+    // preview-map brief part 1: fetched once, up front; a missing
+    // attribute, a 404, or a network failure all resolve to null (never
+    // reject), in which case every load() below falls back to exactly the
+    // overlay-only behaviour this preview had before the basemap existed.
+    var basemapUrl = mapEl.getAttribute("data-basemap-url");
+    var basemapStylePromise = basemapUrl ? fetchStyleJson(basemapUrl) : Promise.resolve(null);
+
     function selectedOption() {
       return picker.options[picker.selectedIndex] || null;
     }
@@ -212,32 +296,47 @@
       }
     }
 
+    // The overlay style for one <option>: the tileset's own mirrored
+    // style (fetched, same as MapLibre would have fetched it from
+    // map.setStyle(url) before this feature) when it has one, else the
+    // generated outline style built synchronously -- wrapped in a
+    // resolved promise so both branches join the same Promise.all below.
+    function overlayStyleForOption(option) {
+      var styleUrl = option.getAttribute("data-style-url");
+      if (styleUrl) {
+        return fetchStyleJson(styleUrl);
+      }
+      return Promise.resolve(
+        buildOutlineStyle({
+          kind: option.getAttribute("data-kind"),
+          tilejsonUrl: option.getAttribute("data-tilejson-url"),
+          layers: parseLayersAttribute(option.getAttribute("data-layers")),
+        })
+      );
+    }
+
     function load() {
       var option = selectedOption();
       if (!option) {
         return;
       }
-      var styleUrl = option.getAttribute("data-style-url");
-      if (styleUrl) {
-        showMap();
-        map.setStyle(styleUrl);
-      } else {
-        var style = buildOutlineStyle({
-          kind: option.getAttribute("data-kind"),
-          tilejsonUrl: option.getAttribute("data-tilejson-url"),
-          layers: parseLayersAttribute(option.getAttribute("data-layers")),
-        });
-        if (style === null) {
+      Promise.all([basemapStylePromise, overlayStyleForOption(option)]).then(function (
+        results
+      ) {
+        var basemapStyle = results[0];
+        var overlayStyle = results[1];
+        var combined = buildCombinedStyle(basemapStyle, overlayStyle);
+        if (combined === null) {
           showNoPreview();
           return;
         }
         showMap();
-        map.setStyle(style);
-      }
-      var bounds = parseBounds(option.getAttribute("data-bounds"));
-      if (bounds) {
-        map.fitBounds(bounds, { padding: 20, animate: false });
-      }
+        map.setStyle(combined);
+        var bounds = parseBounds(option.getAttribute("data-bounds"));
+        if (bounds) {
+          map.fitBounds(bounds, { padding: 20, animate: false });
+        }
+      });
     }
 
     picker.addEventListener("change", load);
@@ -304,6 +403,54 @@
     var sources = {};
     sources[sourceId] = source;
     return JSON.stringify({ sources: sources }, null, 2);
+  }
+
+  // The "Use in OpenLayers" snippet, mirroring pages.py's
+  // _openlayers_snippet exactly (pages-brief part 4): same import paths
+  // (ol/layer/VectorTile.js + ol/source/VectorTile.js + ol/format/MVT.js
+  // for vector, ol/layer/Tile.js + ol/source/XYZ.js for raster, checked
+  // against the OpenLayers docs), same property order, same JSON-encoded
+  // string/number literals. JSON.stringify never backslash-escapes a
+  // non-ASCII character or U+2028/U+2029 either -- only '"', '\\' and the
+  // C0 control characters are -- which is exactly why pages.py's
+  // json.dumps(..., ensure_ascii=False) was required for byte parity.
+  function buildOpenLayersSnippet(tileset, styleLinks) {
+    var attribution = decodeAttributionEntities(tileset.attribution || "");
+    var lines;
+    if (tileset.kind === "raster") {
+      lines = [
+        "import TileLayer from 'ol/layer/Tile.js';",
+        "import XYZ from 'ol/source/XYZ.js';",
+        "",
+        "const layer = new TileLayer({",
+        "  source: new XYZ({",
+      ];
+    } else {
+      lines = [
+        "import VectorTileLayer from 'ol/layer/VectorTile.js';",
+        "import VectorTileSource from 'ol/source/VectorTile.js';",
+        "import MVT from 'ol/format/MVT.js';",
+        "",
+        "const layer = new VectorTileLayer({",
+        "  source: new VectorTileSource({",
+        "    format: new MVT(),",
+      ];
+    }
+    lines.push("    url: " + JSON.stringify(tileset.tiles_url) + ",");
+    lines.push("    minZoom: " + tileset.minzoom + ",");
+    lines.push("    maxZoom: " + tileset.maxzoom + ",");
+    if (attribution) {
+      lines.push("    attributions: " + JSON.stringify(attribution) + ",");
+    }
+    lines.push("  }),");
+    lines.push("});");
+    if (styleLinks.length) {
+      lines.push(
+        "// A published style is available; apply it with ol-mapbox-style: " +
+          styleLinks[0].url
+      );
+    }
+    return lines.join("\n");
   }
 
   // The exact four entities sanitize.plain_attribution introduces, and
@@ -509,11 +656,24 @@
       ours.href = tileset.tilejson_url;
       ours.textContent = tileset.tilejson_url;
       dd.appendChild(ours);
+      // pages-brief part 2: the field is only ever read here, never built
+      // -- documents.py's browser_url already gated it to a safe https
+      // href, so a present value is rendered exactly like any other link
+      // (property assignment, never innerHTML/string concatenation).
+      if (tileset.browser_url) {
+        dd.appendChild(document.createTextNode(" — "));
+        var browserLink = document.createElement("a");
+        browserLink.href = tileset.browser_url;
+        browserLink.rel = "noopener noreferrer nofollow";
+        browserLink.textContent = "Open in Portolan Browser";
+        dd.appendChild(browserLink);
+      }
     });
 
     section.appendChild(dl);
     appendDetails(section, FIELD_LABELS.QGIS, buildQgisSnippet(tileset, styleLinks));
     appendDetails(section, FIELD_LABELS.MAPLIBRE, buildMaplibreSnippet(tileset));
+    appendDetails(section, FIELD_LABELS.OPENLAYERS, buildOpenLayersSnippet(tileset, styleLinks));
 
     return section;
   }
@@ -672,10 +832,12 @@
     module.exports = {
       isHttpsUrl: isHttpsUrl,
       buildOutlineStyle: buildOutlineStyle,
+      buildCombinedStyle: buildCombinedStyle,
       parseLayersAttribute: parseLayersAttribute,
       qgisTilesUrl: qgisTilesUrl,
       buildQgisSnippet: buildQgisSnippet,
       buildMaplibreSnippet: buildMaplibreSnippet,
+      buildOpenLayersSnippet: buildOpenLayersSnippet,
       decodeAttributionEntities: decodeAttributionEntities,
       displayText: displayText,
       layerCount: layerCount,

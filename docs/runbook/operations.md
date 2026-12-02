@@ -171,6 +171,18 @@ aws lambda delete-function-concurrency --profile portolan-tiles --region us-west
   --function-name pmtiles-gateway
 ```
 
+**Why every deploy must carry the same context.** The first production
+deploy (2026-12-02) silently removed a configured `gatewayReservedConcurrency`
+30 seconds after an unrelated stack's `cdk deploy` finished: CDK
+resynthesizes and redeploys a stack's dependency stacks as part of
+deploying any other stack, using whatever context that deploy command was
+given, so a step that didn't pass `-c gatewayReservedConcurrency=...`
+reverted it (and `rateLimitAction` likewise) to `infra/cdk.json`'s
+defaults. Every `cdk deploy` in `deploy.yml` now passes the same complete
+context via `scripts/ci-cdk-context.sh`; from a workstation, pass
+`--exclusively` (see `infra/README.md`, "Bootstrap and deploy") or supply
+the same full context on every stack.
+
 ## Alarms (`OpsStack`, all to the `alertEmail` SNS topic)
 
 | Alarm | Metric | Threshold | Why |

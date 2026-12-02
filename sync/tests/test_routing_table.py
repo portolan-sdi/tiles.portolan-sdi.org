@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import boto3
 import pytest
@@ -82,15 +83,20 @@ def _write_routing_doc(site_dir: Path, keys: dict[str, str] | None, *, schema: o
 
 
 def _write_full_manifest(
-    site_dir: Path, *, regions: list[str] | None = (HOME_REGION, "eu-west-1", "ap-south-1")
+    site_dir: Path,
+    *,
+    regions: list[str] | None = (HOME_REGION, "eu-west-1", "ap-south-1"),
+    partial: Any = False,
 ) -> None:
     """``manifest/full.json`` with a usable ``gateway_routing.regions``
     list (fix round 1, M1) -- home region first, then whichever non-home
     regions a test's routing.json values use. Pass ``regions=None`` to
     simulate a build whose routing state is absent (the dangerous case
-    ``publish_routing_table`` must never guess around)."""
+    ``publish_routing_table`` must never guess around). ``partial``
+    defaults to the real ``False`` every complete build writes
+    (``manifest.py``'s own default) -- fix round 1 (final fix wave), M3."""
     (site_dir / "manifest").mkdir(parents=True, exist_ok=True)
-    body: dict = {"schema": 1}
+    body: dict = {"schema": 1, "partial": partial}
     if regions is not None:
         body["gateway_routing"] = {
             "schema": 1,
@@ -489,6 +495,96 @@ def test_missing_full_manifest_also_means_no_api_calls(tmp_path):
     )
     assert result.errors == []
     assert any("routing state absent" in w for w in result.warnings)
+
+
+# ---------------------------------------------------------------------------
+# Final fix wave, M3: a partial build's routing table must never be
+# applied.
+# ---------------------------------------------------------------------------
+
+
+def test_a_partial_build_is_never_applied(tmp_path):
+    _write_routing_doc(tmp_path, {KEY_A: "eu-west-1"})
+    _write_full_manifest(tmp_path, partial=True)
+
+    def fail_if_called():
+        raise AssertionError("a partial build must never touch the KVS")
+
+    result = publish_routing_table(
+        site_dir=tmp_path, kvs_arn=KVS_ARN, kvs_client_factory=fail_if_called
+    )
+    assert result.errors == []
+    assert result.applied_puts == 0
+    assert result.applied_deletes == 0
+    assert any("partial" in w for w in result.warnings)
+
+
+def test_a_non_boolean_partial_flag_is_never_applied(tmp_path):
+    # "partial" present but not a real boolean (e.g. a string) -- M3's
+    # "or the flag cannot be read as a boolean" branch.
+    _write_routing_doc(tmp_path, {KEY_A: "eu-west-1"})
+    _write_full_manifest(tmp_path, partial="no")
+
+    def fail_if_called():
+        raise AssertionError("an unreadable partial flag must never touch the KVS")
+
+    result = publish_routing_table(
+        site_dir=tmp_path, kvs_arn=KVS_ARN, kvs_client_factory=fail_if_called
+    )
+    assert result.errors == []
+    assert result.applied_puts == 0
+    assert any("partial" in w for w in result.warnings)
+
+
+def test_a_missing_partial_key_is_never_applied(tmp_path):
+    # manifest/full.json has gateway_routing.regions but no "partial" key
+    # at all -- still "cannot be read as a boolean", per M3.
+    (tmp_path / "manifest").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "manifest" / "full.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "gateway_routing": {
+                    "schema": 1,
+                    "measured": "2026-12-02T00:00:00Z",
+                    "regions": list(_DEFAULT_TEST_REGIONS),
+                    "groups": {},
+                },
+            }
+        )
+    )
+    _write_routing_doc(tmp_path, {KEY_A: "eu-west-1"})
+
+    def fail_if_called():
+        raise AssertionError("a missing partial key must never touch the KVS")
+
+    result = publish_routing_table(
+        site_dir=tmp_path, kvs_arn=KVS_ARN, kvs_client_factory=fail_if_called
+    )
+    assert result.errors == []
+    assert any("partial" in w for w in result.warnings)
+
+
+def test_an_explicit_false_partial_flag_proceeds_normally(tmp_path):
+    # Control: the common real case (partial: false, written by every
+    # complete build) must proceed exactly as before M3.
+    _ready_site(tmp_path, {KEY_A: "eu-west-1"})
+    client = _client()
+    stubber = Stubber(client)
+    stubber.add_response("describe_key_value_store", _describe_response("etag-0"))
+    stubber.add_response("list_keys", _list_response({}))
+    stubber.add_response(
+        "update_keys",
+        {"ItemCount": 1, "TotalSizeInBytes": 10, "ETag": "etag-1"},
+        {"KvsARN": KVS_ARN, "IfMatch": "etag-0", "Puts": [{"Key": KEY_A, "Value": "eu-west-1"}]},
+    )
+    with stubber:
+        result = publish_routing_table(
+            site_dir=tmp_path, kvs_arn=KVS_ARN, kvs_client_factory=lambda: client
+        )
+    stubber.assert_no_pending_responses()
+    assert result.applied_puts == 1
+    assert result.errors == []
 
 
 # ---------------------------------------------------------------------------

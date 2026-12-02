@@ -212,6 +212,36 @@ def load_routing_document(site_dir: Path) -> dict[str, str] | None:
     return dict(keys)
 
 
+def _is_partial_or_unreadable(site_dir: Path) -> bool:
+    """Final fix wave, M3: ``manifest/full.json``'s ``partial`` flag
+    (contracts.md §6), read defensively. ``True`` here means
+    ``publish_routing_table`` must leave the routing table untouched this
+    run: the flag is literally ``True``, or it cannot be read as a boolean
+    at all (missing file, unreadable bytes, invalid JSON, a non-object
+    root, or a missing/non-boolean ``partial`` member). Only an explicit
+    ``partial: false`` returns ``False`` and lets publishing proceed -- a
+    partial build's `gateway_routing` state describes only part of the
+    catalog this run (``cli.py`` already carries the previous assignment
+    forward untouched for exactly this reason), so applying it to the live
+    KeyValueStore could move a group whose current region simply wasn't
+    re-probed this run."""
+    path = site_dir / "manifest" / "full.json"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return True
+    try:
+        document = json.loads(raw)
+    except ValueError:
+        return True
+    if not isinstance(document, Mapping):
+        return True
+    partial = document.get("partial")
+    if not isinstance(partial, bool):
+        return True
+    return partial
+
+
 def _load_configured_non_home_regions(site_dir: Path) -> list[str] | None:
     """The non-home entries of ``manifest/full.json``'s
     ``gateway_routing.regions`` (contracts.md §6) -- the exact configured
@@ -431,6 +461,14 @@ def publish_routing_table(
             warnings.append(
                 "gateway_routing: manifest/full.json has no usable gateway_routing.regions "
                 "state (routing state absent); leaving the routing table unchanged this run"
+            )
+            return RoutingPublishResult(0, 0, 0, dry_run, warnings, errors)
+
+        if _is_partial_or_unreadable(site_dir):
+            warnings.append(
+                "gateway_routing: manifest/full.json says this build is partial (or its "
+                "'partial' flag could not be read as a boolean); a partial run's routing "
+                "state is incomplete, so the routing table is left unchanged this run"
             )
             return RoutingPublishResult(0, 0, 0, dry_run, warnings, errors)
 

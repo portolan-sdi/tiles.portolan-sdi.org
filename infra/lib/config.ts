@@ -9,6 +9,14 @@ export const COMPUTE_REGION = "us-west-2";
 /** Region required by CloudFront for certificates and CLOUDFRONT-scope WAF. */
 export const EDGE_REGION = "us-east-1";
 
+/**
+ * Ceiling on `gatewayRegions.length`: the viewer-request CloudFront
+ * Function embeds the region list and must stay under its 10 KB code
+ * limit, and each region also carries its own fixed cost (a regional
+ * gateway stack and probe function) -- see the multi-region gateway plan.
+ */
+export const MAX_GATEWAY_REGIONS = 6;
+
 /** Obviously-wrong placeholder so an un-set account fails loudly instead of deploying. */
 const PLACEHOLDER_ACCOUNT = "REPLACE_WITH_AWS_ACCOUNT_ID";
 
@@ -60,6 +68,23 @@ export interface AppConfig {
    * change. See infra/README.md.
    */
   readonly gatewayOriginShield: "on" | "off";
+  /**
+   * D1: the single ordered list everything else derives from. `[0]` is the
+   * home region and always equals `COMPUTE_REGION`; every other entry gets
+   * its own `RegionalGatewayStack`. Adding a region is: enable it if
+   * opt-in, `cdk bootstrap` it once, add it here, merge. At most
+   * `MAX_GATEWAY_REGIONS` entries.
+   */
+  readonly gatewayRegions: readonly string[];
+  /**
+   * Whether the viewer-request CloudFront Function consults the routing
+   * KeyValueStore to send a gateway request to its region ("on", the
+   * default) or always to the home region ("off"). The feature stays dark
+   * regardless of this value until Task 12 populates the store -- an empty
+   * store means every lookup falls back to the home region. Does not
+   * affect which regions get stacks, only which one serves a request.
+   */
+  readonly gatewayRouting: "on" | "off";
 }
 
 /** review C1b: anything else is a synth error. */
@@ -67,6 +92,12 @@ const RATE_LIMIT_ACTIONS = ["count", "block"] as const;
 
 /** Mirrors RATE_LIMIT_ACTIONS: anything else is a synth error. */
 const GATEWAY_ORIGIN_SHIELD_VALUES = ["on", "off"] as const;
+
+/** Mirrors RATE_LIMIT_ACTIONS: anything else is a synth error. */
+const GATEWAY_ROUTING_VALUES = ["on", "off"] as const;
+
+/** AWS region name shape, e.g. `us-west-2` or `eu-central-1`. */
+const GATEWAY_REGION_RE = /^[a-z]{2}(-[a-z]+)+-\d$/;
 
 /**
  * `githubRepo` is interpolated straight into an IAM `StringLike` trust
@@ -189,6 +220,61 @@ export function loadConfig(app: App): AppConfig {
     );
   }
 
+  // D1: accepts either a JSON array (cdk.json's native form) or a
+  // comma-separated string (the `-c gatewayRegions=...` CLI form).
+  const gatewayRegionsRaw = app.node.tryGetContext("gatewayRegions");
+  let gatewayRegions: string[];
+  if (gatewayRegionsRaw === undefined) {
+    gatewayRegions = [COMPUTE_REGION, "eu-central-1"];
+  } else if (Array.isArray(gatewayRegionsRaw)) {
+    gatewayRegions = gatewayRegionsRaw
+      .map((entry) => String(entry).trim())
+      .filter((entry) => entry !== "");
+  } else {
+    gatewayRegions = String(gatewayRegionsRaw)
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry !== "");
+  }
+
+  if (gatewayRegions.length === 0) {
+    throw new Error(
+      'CDK context "gatewayRegions" must list at least one region, got: ' +
+        JSON.stringify(gatewayRegionsRaw),
+    );
+  }
+  if (gatewayRegions[0] !== COMPUTE_REGION) {
+    throw new Error(
+      `CDK context "gatewayRegions": first entry (${gatewayRegions[0]}) must be the home region ${COMPUTE_REGION}`,
+    );
+  }
+  if (gatewayRegions.length > MAX_GATEWAY_REGIONS) {
+    throw new Error(
+      `CDK context "gatewayRegions" must list at most ${MAX_GATEWAY_REGIONS} regions, got ${gatewayRegions.length}: ${JSON.stringify(gatewayRegions)}`,
+    );
+  }
+  for (const region of gatewayRegions) {
+    if (!GATEWAY_REGION_RE.test(region)) {
+      throw new Error(
+        `CDK context "gatewayRegions": "${region}" is not a valid AWS region name`,
+      );
+    }
+  }
+  if (new Set(gatewayRegions).size !== gatewayRegions.length) {
+    throw new Error(
+      `CDK context "gatewayRegions": duplicate region in list: ${JSON.stringify(gatewayRegions)}`,
+    );
+  }
+
+  const gatewayRoutingRaw = app.node.tryGetContext("gatewayRouting");
+  const gatewayRouting = gatewayRoutingRaw ?? "on";
+  if (!GATEWAY_ROUTING_VALUES.includes(gatewayRouting)) {
+    throw new Error(
+      `CDK context "gatewayRouting" must be one of ${GATEWAY_ROUTING_VALUES.join(", ")}, got: ` +
+        `${JSON.stringify(gatewayRoutingRaw)}`,
+    );
+  }
+
   return {
     account,
     domainName,
@@ -199,5 +285,15 @@ export function loadConfig(app: App): AppConfig {
     gatewayReservedConcurrency,
     rateLimitAction,
     gatewayOriginShield,
+    gatewayRegions,
+    gatewayRouting,
   };
+}
+
+/**
+ * Every region in `gatewayRegions` except the home region (index 0) --
+ * the regions that get their own `RegionalGatewayStack`.
+ */
+export function nonHomeGatewayRegions(config: AppConfig): string[] {
+  return config.gatewayRegions.slice(1);
 }

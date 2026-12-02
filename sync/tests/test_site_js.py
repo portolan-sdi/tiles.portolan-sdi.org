@@ -531,10 +531,25 @@ def test_build_combined_style_never_collides_same_named_sources_or_layers():
 
 
 def test_fetch_style_json_resolves_null_when_the_fetch_never_settles():
+    # Fix round 2: this must not be able to pass by falling through to the
+    # real global fetch() (which would fail fast on DNS for a fake host
+    # and land on the same null via the old .catch(() => null) -- the
+    # exact false-positive the reviewer found). Guarded four ways: (1)
+    # globalThis.fetch is stubbed to throw a distinctive error, so any
+    # accidental real-network path crashes the script instead of quietly
+    # matching; (2) the injected fetchFn must actually have been called,
+    # (3) with an AbortSignal that is not yet aborted and the promise not
+    # yet settled before the clock reaches STYLE_FETCH_TIMEOUT_MS, and
+    # (4) only resolves null, with that signal aborted, once it does.
     result = _run_node_async(
         """
+        globalThis.fetch = function () {
+          throw new Error("REAL_FETCH_CALLED_UNEXPECTEDLY");
+        };
         var clock = makeClock();
+        var fetchCalls = [];
         function fakeFetch(url, opts) {
+          fetchCalls.push({ url: url, signal: opts && opts.signal });
           return new Promise(function (resolve, reject) {
             if (opts && opts.signal) {
               opts.signal.addEventListener("abort", function () {
@@ -543,26 +558,59 @@ def test_fetch_style_json_resolves_null_when_the_fetch_never_settles():
             }
           });
         }
-        var p = m.fetchStyleJson("https://x/style.json", {
-          fetchFn: fakeFetch,
-          setTimeoutFn: clock.setTimeoutFn,
-          clearTimeoutFn: function () {},
-        });
+        var settled = false;
+        var p = m
+          .fetchStyleJson("https://x/style.json", {
+            fetchFn: fakeFetch,
+            setTimeoutFn: clock.setTimeoutFn,
+            clearTimeoutFn: function () {},
+          })
+          .then(function (value) {
+            settled = true;
+            return value;
+          });
         await flush();
         await flush();
+        if (fetchCalls.length !== 1) {
+          throw new Error("expected fetchFn called once, got " + fetchCalls.length);
+        }
+        if (!fetchCalls[0].signal || typeof fetchCalls[0].signal.aborted !== "boolean") {
+          throw new Error("expected fetchFn to receive an AbortSignal");
+        }
+        if (fetchCalls[0].signal.aborted) {
+          throw new Error("signal must not be aborted before the timeout fires");
+        }
+        if (settled) {
+          throw new Error("fetchStyleJson must still be pending before the timeout fires");
+        }
         clock.advanceTo(m.STYLE_FETCH_TIMEOUT_MS);
+        await flush();
+        await flush();
         var result = await p;
-        console.log(JSON.stringify(result));
+        console.log(
+          JSON.stringify({
+            result: result,
+            settledAfterTimeout: settled,
+            abortedAfterTimeout: fetchCalls[0].signal.aborted,
+          })
+        );
         """
     )
-    assert result is None
+    assert result == {"result": None, "settledAfterTimeout": True, "abortedAfterTimeout": True}
 
 
 def test_fetch_style_json_returns_the_parsed_body_on_success():
+    # Same real-network guard as above, plus a call-count assertion, so
+    # this cannot coincidentally pass through the real fetch() either.
     result = _run_node_async(
         """
+        globalThis.fetch = function () {
+          throw new Error("REAL_FETCH_CALLED_UNEXPECTEDLY");
+        };
         var clock = makeClock();
-        function fakeFetch() {
+        var fetchCalls = [];
+        function fakeFetch(url) {
+          fetchCalls.push(url);
           return Promise.resolve({
             ok: true,
             json: function () {
@@ -576,6 +624,9 @@ def test_fetch_style_json_returns_the_parsed_body_on_success():
           clearTimeoutFn: function () {},
         });
         var result = await p;
+        if (fetchCalls.length !== 1 || fetchCalls[0] !== "https://x/style.json") {
+          throw new Error("expected fetchFn called once with the given url");
+        }
         console.log(JSON.stringify(result));
         """
     )

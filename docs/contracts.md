@@ -362,6 +362,28 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 - `index.json`: `{"schema":1,"service":"tiles.portolan-sdi.org","generated":"…","counts":{…},"endpoints":{…URL templates…},"catalogs":[{"id","title","tilesets","index","page"}]}`.
 - `catalogs/{catalog}/index.json`: every tileset and style of the catalog with
   its ready-to-paste URLs and the publisher's source URL.
+- `browser_url` (phase-1 pages brief part 2): an OPTIONAL string on the
+  catalog index document itself and on each tileset entry — a deep link to
+  that catalog/collection in Portolan Browser
+  (`https://browser.portolan-sdi.org`, one named constant in the Python
+  package). Built by one function (`documents.browser_url`) from the
+  catalog's `catalog_url` or the tileset's `collection_href`, used by both
+  the document writer and the server-rendered page; `assets/site.js` only
+  ever reads the field from the catalog index document, it never builds
+  the URL itself. Present only when that source href is `https://`,
+  passes `urlsafety.unsafe_url_reasons` (empty list), is at most 2,048
+  characters, and contains no backslash, ASCII control character or
+  whitespace anywhere (`browser_url`'s own extra, more conservative rule
+  — fix round 1, F4 — since the link is optional and
+  `unsafe_url_reasons` itself rejects a backslash only inside the
+  authority; this does not change `unsafe_url_reasons`'s behaviour for
+  its other callers); otherwise the key is omitted entirely (never
+  written `null`) and no link is rendered. The link form mirrors
+  Portolan Browser's own router for an `https` URL: no protocol segment,
+  then the href's authority, then its path with exactly one leading
+  slash dropped, then `?` + its query when it has one; the href's own
+  fragment (if any) is never reassembled, so the result always begins
+  with `https://browser.portolan-sdi.org/` and contains exactly one `#`.
 - Sanitized styles are **rebuilt from an allowlist**, never copied and patched.
   A published style contains only:
   - top level: `version` (8), `name`, `center`, `zoom`, `bearing`, `pitch`,
@@ -413,7 +435,10 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   `layers`, 100 `default_layers` and 50 `styles` (each list also ≤ 16,384 B)
   and carries the true totals as `layer_count`, `default_layer_count` and
   `style_count`. The catalog-level `styles` list holds at most 500 entries
-  with the true `style_count`.
+  with the true `style_count`. `browser_url`, where present, counts toward
+  a tileset entry's/the document's existing size budgets like any other
+  field; it is not separately bounded beyond the `collection_href`/
+  `catalog_url` it is built from.
 - `catalogs/{catalog}/index.json` is always written. Over 8 MiB it is cut to
   the first entries that fit (possibly none) and carries `"truncated": true`
   with the true `tileset_count` / `style_count`; the catalog page and the
@@ -437,6 +462,24 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   outside the output directory.
 - Every value placed in an HTML page is escaped (template auto-escaping on);
   pages load scripts only from the service itself and one pinned CDN URL.
+- A catalog page's "Use in MapLibre" snippet is joined by a "Use in
+  OpenLayers" one, for every tileset that gets a MapLibre snippet, in both
+  render paths (server template and `assets/site.js`). Every interpolated
+  value is a JSON-encoded string/number literal (never string
+  concatenation of raw metadata); the two snippets for one tileset are
+  byte-identical.
+- The preview map on a catalog page draws the tileset over the service's
+  own basemap style when one has been built (`protomaps-light`, named
+  once; read from `manifest/full.json`'s `basemaps` section, never a
+  second constant) — the tileset's layers on top of the basemap's,
+  sharing the basemap's `glyphs`. A missing/unbuildable/unfetchable
+  basemap leaves the preview exactly as it was before this feature; no
+  new external origin is added to the page's CSP (the basemap's tiles,
+  fonts, sprites and style are all served from this same origin already).
+- Wherever a visible link's text is the bare string `index.json` for a
+  catalog index — never the root `/index.json` API index, and never a
+  mention of the filename inside a sentence — the text reads `catalog
+  index (JSON)` instead; the URL and the route are unchanged.
 
 ## 9. Content types written to the site bucket
 

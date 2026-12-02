@@ -62,6 +62,7 @@
     SOURCE: "Publisher source (original archive)",
     QGIS: "Use in QGIS",
     MAPLIBRE: "Use in MapLibre",
+    OPENLAYERS: "Use in OpenLayers",
   };
 
   // --- a parsed https-URL check, equivalent to pages.py's is_https_url
@@ -149,6 +150,215 @@
     };
   }
 
+  // --- combining the preview's basemap with the tileset's own overlay
+  // style (preview-map brief part 1) ---------------------------------------
+
+  // A copy of every key of ``obj`` (a style's "sources" or "layers" id
+  // space) renamed under ``prefix``, so merging two independently-built
+  // styles can never collide one's source/layer ids with the other's
+  // (e.g. a basemap's own "background" layer against a published style's
+  // layer of the same name).
+  function namespacedSources(sources, prefix) {
+    var result = {};
+    Object.keys(sources || {}).forEach(function (key) {
+      result[prefix + key] = sources[key];
+    });
+    return result;
+  }
+
+  function namespacedLayers(layers, prefix) {
+    return (layers || []).map(function (layer) {
+      var copy = Object.assign({}, layer, { id: prefix + layer.id });
+      if (layer.source) {
+        copy.source = prefix + layer.source;
+      }
+      return copy;
+    });
+  }
+
+  // The basemap's layers underneath, the overlay's (the tileset's own
+  // generated outline or published style) on top -- preview-map brief
+  // part 1: "the tileset's layers go on top of the basemap's". Returns
+  // ``overlayStyle`` unchanged when there is no basemap (fetch failed, no
+  // basemap built, or the page carries no ``data-basemap-url`` at all):
+  // the basemap is an enhancement, never a dependency. ``glyphs`` is
+  // taken from the basemap when there is one -- contracts.md §8 fixes
+  // every rebuilt style's glyphs at the same
+  // ``{PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`` template, so
+  // either style's value would resolve identically; the basemap's is
+  // simply always present when this merge runs at all.
+  //
+  // Fix round 1, F5: ``sprite`` is taken from the basemap the same way.
+  // Without it, MapLibre logs "Image ... could not be loaded" for every
+  // basemap icon layer and draws no icons at all -- there was no
+  // ``sprite`` anywhere in the combined style. A mirrored collection
+  // style never carries its own ``sprite`` (contracts.md §8: dropped
+  // when a published style is rebuilt), so there is no real conflict in
+  // phase 1; if an overlay ever did carry one, the basemap's still wins
+  // here and the overlay's is dropped. With no basemap, ``overlayStyle``
+  // is returned unchanged above, so this can never add a ``sprite`` key
+  // that was not already there.
+  function buildCombinedStyle(basemapStyle, overlayStyle) {
+    if (!overlayStyle) {
+      return null;
+    }
+    if (!basemapStyle) {
+      return overlayStyle;
+    }
+    var combined = {
+      version: 8,
+      sources: Object.assign(
+        {},
+        namespacedSources(basemapStyle.sources, "basemap-"),
+        namespacedSources(overlayStyle.sources, "overlay-")
+      ),
+      layers: namespacedLayers(basemapStyle.layers, "basemap-").concat(
+        namespacedLayers(overlayStyle.layers, "overlay-")
+      ),
+      glyphs: basemapStyle.glyphs,
+    };
+    if (basemapStyle.sprite) {
+      combined.sprite = basemapStyle.sprite;
+    }
+    return combined;
+  }
+
+  //: Fix round 1, F1 ruling: one named constant -- no single style/
+  //: basemap fetch may stay pending longer than this; an abort/timeout
+  //: resolves ``null`` exactly like a 404 or a network error, so a hung
+  //: request can never block the preview for ever.
+  var STYLE_FETCH_TIMEOUT_MS = 8000;
+
+  // A style document fetched from this same origin (CSP's connect-src
+  // 'self'), or ``null`` on any failure (network error, non-2xx status,
+  // invalid JSON, or the ``STYLE_FETCH_TIMEOUT_MS`` abort) -- never
+  // thrown, so a missing/broken/hanging basemap or mirrored style
+  // degrades to "no preview" / "basemap-less preview" rather than
+  // breaking or blocking the page.
+  //
+  // ``deps`` is test-only (fix round 1, F1): production code (below)
+  // never passes it, so ``fetch``/``setTimeout``/``clearTimeout`` are
+  // always the real globals there; a test injects a ``fetchFn`` that
+  // never resolves plus a fake ``setTimeoutFn`` so the abort path is
+  // exercised without ever sleeping for real.
+  function fetchStyleJson(url, deps) {
+    var fetchFn = (deps && deps.fetchFn) || fetch;
+    var setTimeoutFn = (deps && deps.setTimeoutFn) || setTimeout;
+    var clearTimeoutFn = (deps && deps.clearTimeoutFn) || clearTimeout;
+    var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timeoutId = setTimeoutFn(function () {
+      if (controller) {
+        controller.abort();
+      }
+    }, STYLE_FETCH_TIMEOUT_MS);
+    return fetchFn(url, controller ? { signal: controller.signal } : undefined)
+      .then(function (response) {
+        if (!response.ok) {
+          throw new Error("style fetch failed: " + response.status);
+        }
+        return response.json();
+      })
+      .catch(function () {
+        return null;
+      })
+      .then(function (result) {
+        clearTimeoutFn(timeoutId);
+        return result;
+      });
+  }
+
+  // --- sequencing the basemap against the overlay for one load() call
+  // (fix round 1, F1 + F2) --------------------------------------------------
+
+  //: Fix round 1, F1 ruling: one named constant -- the first render waits
+  //: for the basemap at most this long; past it, the overlay is shown on
+  //: its own (exactly as before the basemap existed), and the basemap --
+  //: if and when it still resolves, non-null -- upgrades the preview
+  //: exactly once. A basemap that resolves ``null`` instead is never
+  //: retried.
+  var BASEMAP_GRACE_PERIOD_MS = 1500;
+
+  //: Distinguishes "the grace period elapsed before the basemap
+  //: settled" from an ordinary ``null`` result (a 404, a parse failure,
+  //: a timeout): only the latter is a real basemap answer that must
+  //: never be retried; the former is merely still pending and gets
+  //: exactly one later chance to upgrade the preview.
+  var BASEMAP_PENDING = { basemapPending: true };
+
+  // ``promise``'s own value if it settles within ``ms``, else
+  // ``timeoutValue`` -- without cancelling ``promise`` itself, which
+  // keeps running in the background for a caller that still wants its
+  // eventual result (the F1 late upgrade).
+  function raceWithTimeout(promise, ms, timeoutValue, setTimeoutFn) {
+    return new Promise(function (resolve) {
+      var settled = false;
+      setTimeoutFn(function () {
+        if (!settled) {
+          settled = true;
+          resolve(timeoutValue);
+        }
+      }, ms);
+      promise.then(function (value) {
+        if (!settled) {
+          settled = true;
+          resolve(value);
+        }
+      });
+    });
+  }
+
+  // The pure, DOM-free sequencing for one load() call -- extracted so the
+  // fix round 1 F1/F2 scenarios are unit-testable without a real MapLibre
+  // map, real timers or a real network:
+  //
+  // - the overlay is never delayed by the basemap: ``onRender`` fires as
+  //   soon as the overlay resolves AND either the basemap has already
+  //   settled or ``graceMs`` has elapsed, whichever is first (F1).
+  // - a basemap still pending at that point gets exactly one later
+  //   chance: if/when ``basemapPromise`` itself resolves to a non-null
+  //   style, ``onUpgrade`` fires once with the combined style; a
+  //   ``null`` result is never retried (F1).
+  // - ``isCurrent`` (F2's staleness guard) is re-checked before every one
+  //   of those callbacks, so a load() superseded by a later selection
+  //   never renders or upgrades anything.
+  function runPreviewLoad(deps) {
+    var basemapPromise = deps.basemapPromise;
+    var overlayPromise = deps.overlayPromise;
+    var graceMs = deps.graceMs;
+    var setTimeoutFn = deps.setTimeoutFn;
+    var isCurrent = deps.isCurrent;
+    var onRender = deps.onRender;
+    var onUpgrade = deps.onUpgrade;
+
+    var racedBasemap = raceWithTimeout(basemapPromise, graceMs, BASEMAP_PENDING, setTimeoutFn);
+
+    overlayPromise.then(function (overlayStyle) {
+      if (!isCurrent()) {
+        return;
+      }
+      racedBasemap.then(function (racedBasemapStyle) {
+        if (!isCurrent()) {
+          return;
+        }
+        var pending = racedBasemapStyle === BASEMAP_PENDING;
+        var basemapStyle = pending ? null : racedBasemapStyle;
+        onRender(buildCombinedStyle(basemapStyle, overlayStyle));
+
+        if (pending) {
+          basemapPromise.then(function (lateBasemapStyle) {
+            if (!isCurrent() || lateBasemapStyle === null) {
+              return;
+            }
+            var combined = buildCombinedStyle(lateBasemapStyle, overlayStyle);
+            if (combined !== null) {
+              onUpgrade(combined);
+            }
+          });
+        }
+      });
+    });
+  }
+
   function parseLayersAttribute(value) {
     // review fix round 2, item 4: data-layers is JSON-encoded (never
     // comma-joined, which would split a layer id containing a comma into
@@ -193,6 +403,20 @@
     });
     map.addControl(new maplibregl.NavigationControl());
 
+    // preview-map brief part 1: fetched once, up front; a missing
+    // attribute, a 404, a network failure, or the STYLE_FETCH_TIMEOUT_MS
+    // abort (fix round 1, F1) all resolve to null (never reject), in
+    // which case runPreviewLoad() below falls back to exactly the
+    // overlay-only behaviour this preview had before the basemap existed.
+    var basemapUrl = mapEl.getAttribute("data-basemap-url");
+    var basemapStylePromise = basemapUrl ? fetchStyleJson(basemapUrl) : Promise.resolve(null);
+
+    // Fix round 1, F2: a monotonically increasing token captured at each
+    // load() call. An async continuation from an older call becomes a
+    // no-op once a newer one has started -- select A (a slow fetch),
+    // then B (a fast one): A's late answer must never overwrite B's.
+    var loadGeneration = 0;
+
     function selectedOption() {
       return picker.options[picker.selectedIndex] || null;
     }
@@ -212,32 +436,63 @@
       }
     }
 
+    // The overlay style for one <option>: the tileset's own mirrored
+    // style (fetched, same as MapLibre would have fetched it from
+    // map.setStyle(url) before this feature) when it has one, else the
+    // generated outline style built synchronously -- never delayed by a
+    // fetch of any kind (fix round 1, F1), wrapped in a resolved promise
+    // so both branches join runPreviewLoad() the same way.
+    function overlayStyleForOption(option) {
+      var styleUrl = option.getAttribute("data-style-url");
+      if (styleUrl) {
+        return fetchStyleJson(styleUrl);
+      }
+      return Promise.resolve(
+        buildOutlineStyle({
+          kind: option.getAttribute("data-kind"),
+          tilejsonUrl: option.getAttribute("data-tilejson-url"),
+          layers: parseLayersAttribute(option.getAttribute("data-layers")),
+        })
+      );
+    }
+
+    function applyStyle(combined, option) {
+      if (combined === null) {
+        showNoPreview();
+        return;
+      }
+      showMap();
+      map.setStyle(combined);
+      var bounds = parseBounds(option.getAttribute("data-bounds"));
+      if (bounds) {
+        map.fitBounds(bounds, { padding: 20, animate: false });
+      }
+    }
+
     function load() {
       var option = selectedOption();
       if (!option) {
         return;
       }
-      var styleUrl = option.getAttribute("data-style-url");
-      if (styleUrl) {
-        showMap();
-        map.setStyle(styleUrl);
-      } else {
-        var style = buildOutlineStyle({
-          kind: option.getAttribute("data-kind"),
-          tilejsonUrl: option.getAttribute("data-tilejson-url"),
-          layers: parseLayersAttribute(option.getAttribute("data-layers")),
-        });
-        if (style === null) {
-          showNoPreview();
-          return;
-        }
-        showMap();
-        map.setStyle(style);
-      }
-      var bounds = parseBounds(option.getAttribute("data-bounds"));
-      if (bounds) {
-        map.fitBounds(bounds, { padding: 20, animate: false });
-      }
+      var token = ++loadGeneration;
+      runPreviewLoad({
+        basemapPromise: basemapStylePromise,
+        overlayPromise: overlayStyleForOption(option),
+        graceMs: BASEMAP_GRACE_PERIOD_MS,
+        setTimeoutFn: setTimeout,
+        isCurrent: function () {
+          return token === loadGeneration;
+        },
+        onRender: function (combined) {
+          applyStyle(combined, option);
+        },
+        // The late upgrade (F1) only ever replaces a style this preview
+        // is already showing -- the first render's applyStyle() already
+        // fit the bounds, so the upgrade only needs setStyle.
+        onUpgrade: function (combined) {
+          map.setStyle(combined);
+        },
+      });
     }
 
     picker.addEventListener("change", load);
@@ -304,6 +559,54 @@
     var sources = {};
     sources[sourceId] = source;
     return JSON.stringify({ sources: sources }, null, 2);
+  }
+
+  // The "Use in OpenLayers" snippet, mirroring pages.py's
+  // _openlayers_snippet exactly (pages-brief part 4): same import paths
+  // (ol/layer/VectorTile.js + ol/source/VectorTile.js + ol/format/MVT.js
+  // for vector, ol/layer/Tile.js + ol/source/XYZ.js for raster, checked
+  // against the OpenLayers docs), same property order, same JSON-encoded
+  // string/number literals. JSON.stringify never backslash-escapes a
+  // non-ASCII character or U+2028/U+2029 either -- only '"', '\\' and the
+  // C0 control characters are -- which is exactly why pages.py's
+  // json.dumps(..., ensure_ascii=False) was required for byte parity.
+  function buildOpenLayersSnippet(tileset, styleLinks) {
+    var attribution = decodeAttributionEntities(tileset.attribution || "");
+    var lines;
+    if (tileset.kind === "raster") {
+      lines = [
+        "import TileLayer from 'ol/layer/Tile.js';",
+        "import XYZ from 'ol/source/XYZ.js';",
+        "",
+        "const layer = new TileLayer({",
+        "  source: new XYZ({",
+      ];
+    } else {
+      lines = [
+        "import VectorTileLayer from 'ol/layer/VectorTile.js';",
+        "import VectorTileSource from 'ol/source/VectorTile.js';",
+        "import MVT from 'ol/format/MVT.js';",
+        "",
+        "const layer = new VectorTileLayer({",
+        "  source: new VectorTileSource({",
+        "    format: new MVT(),",
+      ];
+    }
+    lines.push("    url: " + JSON.stringify(tileset.tiles_url) + ",");
+    lines.push("    minZoom: " + tileset.minzoom + ",");
+    lines.push("    maxZoom: " + tileset.maxzoom + ",");
+    if (attribution) {
+      lines.push("    attributions: " + JSON.stringify(attribution) + ",");
+    }
+    lines.push("  }),");
+    lines.push("});");
+    if (styleLinks.length) {
+      lines.push(
+        "// A published style is available; apply it with ol-mapbox-style: " +
+          styleLinks[0].url
+      );
+    }
+    return lines.join("\n");
   }
 
   // The exact four entities sanitize.plain_attribution introduces, and
@@ -509,11 +812,24 @@
       ours.href = tileset.tilejson_url;
       ours.textContent = tileset.tilejson_url;
       dd.appendChild(ours);
+      // pages-brief part 2: the field is only ever read here, never built
+      // -- documents.py's browser_url already gated it to a safe https
+      // href, so a present value is rendered exactly like any other link
+      // (property assignment, never innerHTML/string concatenation).
+      if (tileset.browser_url) {
+        dd.appendChild(document.createTextNode(" — "));
+        var browserLink = document.createElement("a");
+        browserLink.href = tileset.browser_url;
+        browserLink.rel = "noopener noreferrer nofollow";
+        browserLink.textContent = "Open in Portolan Browser";
+        dd.appendChild(browserLink);
+      }
     });
 
     section.appendChild(dl);
     appendDetails(section, FIELD_LABELS.QGIS, buildQgisSnippet(tileset, styleLinks));
     appendDetails(section, FIELD_LABELS.MAPLIBRE, buildMaplibreSnippet(tileset));
+    appendDetails(section, FIELD_LABELS.OPENLAYERS, buildOpenLayersSnippet(tileset, styleLinks));
 
     return section;
   }
@@ -672,10 +988,16 @@
     module.exports = {
       isHttpsUrl: isHttpsUrl,
       buildOutlineStyle: buildOutlineStyle,
+      buildCombinedStyle: buildCombinedStyle,
+      fetchStyleJson: fetchStyleJson,
+      runPreviewLoad: runPreviewLoad,
+      BASEMAP_GRACE_PERIOD_MS: BASEMAP_GRACE_PERIOD_MS,
+      STYLE_FETCH_TIMEOUT_MS: STYLE_FETCH_TIMEOUT_MS,
       parseLayersAttribute: parseLayersAttribute,
       qgisTilesUrl: qgisTilesUrl,
       buildQgisSnippet: buildQgisSnippet,
       buildMaplibreSnippet: buildMaplibreSnippet,
+      buildOpenLayersSnippet: buildOpenLayersSnippet,
       decodeAttributionEntities: decodeAttributionEntities,
       displayText: displayText,
       layerCount: layerCount,

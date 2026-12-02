@@ -123,6 +123,14 @@ BASEMAP_STYLE_NAME_RE = re.compile(r"(?!\.+\Z)(?!.*\.\.)[A-Za-z0-9._~-]{1,64}")
 #: href (where there is one) always keeps the full URL.
 MAX_URL_DISPLAY_LENGTH = 200
 
+#: pages-brief part 1: the one basemap style this service's preview map
+#: looks for, named once here and read from the manifest's own
+#: ``basemaps`` section (never a second constant) -- so a build with no
+#: basemaps, or one that built a different style only, leaves the preview
+#: exactly as it was before this feature (no ``data-basemap-url``, no
+#: dependency on a basemap existing at all).
+DEFAULT_BASEMAP_STYLE_NAME = "protomaps-light"
+
 
 @dataclass(frozen=True, slots=True)
 class PagesWritten:
@@ -222,6 +230,90 @@ def _qgis_tiles_url(tileset: Mapping[str, Any]) -> str:
     return f"{prefix}.pbf"
 
 
+def _default_basemap_style_url(full: Mapping[str, Any]) -> str | None:
+    """The URL of the preview map's one basemap style
+    (``DEFAULT_BASEMAP_STYLE_NAME``), or ``None`` when no basemap set has
+    built that style -- in which case the preview renders exactly as it
+    did before this feature, with a plain background (pages-brief part
+    1: "the basemap is an enhancement, never a dependency").
+
+    Reads ``full["basemaps"]`` the same way ``_basemap_style_entries``
+    does for ``index.html``'s own basemap list, rather than hard-coding
+    the route a second time."""
+    for entry in full.get("basemaps", {}).values():
+        if DEFAULT_BASEMAP_STYLE_NAME in (entry.get("styles") or []):
+            return f"{PUBLIC_BASE}/basemaps/styles/{DEFAULT_BASEMAP_STYLE_NAME}.json"
+    return None
+
+
+def _openlayers_snippet(tileset: Mapping[str, Any], style_links: list[dict[str, str]]) -> str:
+    """The "Use in OpenLayers" snippet text (pages-brief part 4), next to
+    ``_maplibre_snippet`` for every tileset that gets one.
+
+    Checked against the OpenLayers API docs rather than memory (2026-12-02,
+    https://openlayers.org/en/latest/apidoc/):
+    - vector: ``import VectorTileLayer from 'ol/layer/VectorTile.js'``,
+      ``import VectorTileSource from 'ol/source/VectorTile.js'``,
+      ``import MVT from 'ol/format/MVT.js'``.
+    - raster: ``import TileLayer from 'ol/layer/Tile.js'``,
+      ``import XYZ from 'ol/source/XYZ.js'``.
+    - ``minZoom``/``maxZoom`` are placed on the *source* (both
+      ``VectorTileSource`` and ``XYZ`` accept them directly; each doc page
+      notes they are "not used if tileGrid is provided" -- no tile grid is
+      built here, so they take effect).
+
+    Every interpolated value is a JSON-encoded string/number LITERAL
+    (``json.dumps``), never raw string concatenation. ``ensure_ascii=False``
+    is deliberate: ``site.js``'s ``JSON.stringify`` never backslash-escapes
+    a non-ASCII character or U+2028/U+2029 either (only '"', '\\\\' and the
+    C0 control characters are escaped by either language's encoder), so
+    matching that -- not Python's default ``ensure_ascii=True`` -- is what
+    keeps the two snippets byte-identical (parity test in test_pages.py).
+    The attribution text used is the same already-HTML-decoded plain text
+    ``_tileset_section`` shows in its own "Attribution" row, so this
+    snippet and the page agree on what the publisher actually wrote.
+    """
+    attribution = sanitize.decode_plain_attribution_entities(tileset.get("attribution") or "")
+    tiles_url = tileset["tiles_url"]
+    minzoom = tileset["minzoom"]
+    maxzoom = tileset["maxzoom"]
+
+    def lit(value: str) -> str:
+        return json.dumps(value, ensure_ascii=False)
+
+    if tileset["kind"] == "raster":
+        lines = [
+            "import TileLayer from 'ol/layer/Tile.js';",
+            "import XYZ from 'ol/source/XYZ.js';",
+            "",
+            "const layer = new TileLayer({",
+            "  source: new XYZ({",
+        ]
+    else:
+        lines = [
+            "import VectorTileLayer from 'ol/layer/VectorTile.js';",
+            "import VectorTileSource from 'ol/source/VectorTile.js';",
+            "import MVT from 'ol/format/MVT.js';",
+            "",
+            "const layer = new VectorTileLayer({",
+            "  source: new VectorTileSource({",
+            "    format: new MVT(),",
+        ]
+    lines.append(f"    url: {lit(tiles_url)},")
+    lines.append(f"    minZoom: {minzoom},")
+    lines.append(f"    maxZoom: {maxzoom},")
+    if attribution:
+        lines.append(f"    attributions: {lit(attribution)},")
+    lines.append("  }),")
+    lines.append("});")
+    if style_links:
+        lines.append(
+            "// A published style is available; apply it with ol-mapbox-style: "
+            f"{style_links[0]['url']}"
+        )
+    return "\n".join(lines)
+
+
 def _qgis_snippet(tileset: Mapping[str, Any], style_links: list[dict[str, str]]) -> str:
     lines = [
         "Layer type: Vector Tiles" if tileset["kind"] == "vector" else "Layer type: Raster",
@@ -292,6 +384,7 @@ def _tileset_section(
         "layers_remaining": layers_remaining,
         "qgis_snippet": _qgis_snippet(tileset, style_links),
         "maplibre_snippet": _maplibre_snippet(tileset),
+        "openlayers_snippet": _openlayers_snippet(tileset, style_links),
         "source_is_https": is_https_url(tileset.get("source_url")),
         # Review fix round 3, item 1d: the href keeps the full URL (the
         # link must still work); the visible text is truncated like any
@@ -431,6 +524,7 @@ def _catalog_detail_context(
         "paginate": paginate,
         "shown": len(sections),
         "total": total,
+        "basemap_style_url": _default_basemap_style_url(full),
         "rejected_styles": rejected_shown,
         "rejected_styles_remaining": rejected_remaining,
     }
@@ -584,6 +678,7 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
 __all__ = [
     "CDN_ORIGIN",
     "CSP_CONTENT",
+    "DEFAULT_BASEMAP_STYLE_NAME",
     "MAPLIBRE_CSS_INTEGRITY",
     "MAPLIBRE_CSS_URL",
     "MAPLIBRE_JS_INTEGRITY",

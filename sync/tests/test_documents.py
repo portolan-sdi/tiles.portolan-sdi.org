@@ -721,3 +721,166 @@ def test_write_documents_raises_and_writes_nothing_when_lookup_json_is_impossibl
     # see this without reading cli.py's source.
     assert "incomplete" in str(excinfo.value)
     assert "must not be published" in str(excinfo.value)
+
+
+# --- browser_url: Portolan Browser deep link (phase-1 pages brief, part 2) ---
+#
+# portolan-browser's own toBrowserPath getter (~/repos/portolan-browser
+# src/store/index.js:491-503, read-only reference): for an https URL it
+# omits the protocol segment (https is the router's default) and builds
+# "/external/{authority}/{path}" + "?{query}" when there is one, with the
+# URL's own fragment dropped (it is never reassembled). documents.browser_url
+# mirrors exactly that, for the https-only case this field is gated to.
+
+
+def test_browser_url_builds_the_external_deep_link_for_an_https_href():
+    url = documents.browser_url("https://registry.example.com/catalogs/trimet.json")
+    assert url == (
+        f"{documents.PORTOLAN_BROWSER_ORIGIN}/#/external/"
+        "registry.example.com/catalogs/trimet.json"
+    )
+    assert url.startswith(f"{documents.PORTOLAN_BROWSER_ORIGIN}/")
+
+
+def test_browser_url_keeps_a_query_string():
+    url = documents.browser_url("https://registry.example.com/collection.json?a=1&b=2")
+    assert url == (
+        f"{documents.PORTOLAN_BROWSER_ORIGIN}/#/external/"
+        "registry.example.com/collection.json?a=1&b=2"
+    )
+
+
+def test_browser_url_drops_the_hrefs_own_fragment():
+    # urlsplit already separates the fragment out; browser_url never
+    # reassembles it, the same way portolan-browser's own getter (built
+    # from query() alone, never a fragment) does not either.
+    url = documents.browser_url("https://registry.example.com/x#ignored")
+    assert url == f"{documents.PORTOLAN_BROWSER_ORIGIN}/#/external/registry.example.com/x"
+    assert "ignored" not in url
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        None,
+        "",
+        "javascript:alert(1)",
+        "http://registry.example.com/x",  # not https
+        "https://user:pass@registry.example.com/x",  # userinfo -- unsafe_url_reasons rejects
+        "https://localhost/x",  # reserved top-level label
+        "https://registry.example.com:8443/x",  # explicit port -- rejected
+        "not a url at all",
+        "https://registry.example.com/has space",  # whitespace anywhere -- rejected
+        42,
+    ],
+)
+def test_browser_url_is_none_when_urlsafety_rejects_the_href(href):
+    assert documents.browser_url(href) is None
+
+
+def test_browser_url_never_breaks_out_of_its_origin_or_fragment_for_a_hostile_href():
+    # The exact hostile shapes the brief calls out: an embedded '#', an
+    # embedded '?', and quotes. None may change the string's origin
+    # prefix or introduce a second '#'. (A very-long href is its own case
+    # below -- fix round 1, F4 rejects it outright past 2,048 characters.)
+    hostile_hrefs = [
+        'https://registry.example.com/x"><script>alert(1)</script>',
+        "https://registry.example.com/x'y",
+        "https://registry.example.com/a#b?c=1",  # '#' starts the fragment; dropped entirely
+    ]
+    for href in hostile_hrefs:
+        url = documents.browser_url(href)
+        assert url is not None, href
+        assert url.startswith(f"{documents.PORTOLAN_BROWSER_ORIGIN}/"), href
+        # exactly one '#', immediately after the origin's trailing slash.
+        assert url.count("#") == 1, href
+        assert url.index("#") == len(documents.PORTOLAN_BROWSER_ORIGIN) + 1, href
+
+
+def test_build_catalog_index_tileset_entry_has_browser_url_from_collection_href():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert entry["browser_url"] == documents.browser_url(
+        full["tilesets"]["trimet/roads"]["collection_href"]
+    )
+
+
+def test_build_catalog_index_tileset_entry_omits_browser_url_when_collection_href_is_unsafe():
+    full, _gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["collection_href"] = "javascript:alert(1)"
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert "browser_url" not in entry
+
+
+def test_build_catalog_index_has_browser_url_from_catalog_url():
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+    assert doc["browser_url"] == documents.browser_url(full["catalogs"]["trimet"]["catalog_url"])
+
+
+def test_build_catalog_index_omits_browser_url_when_catalog_url_is_unsafe():
+    full, _gateway = build_full_and_gateway()
+    full["catalogs"]["trimet"]["catalog_url"] = "javascript:alert(1)"
+    doc = documents.build_catalog_index("trimet", full)
+    assert "browser_url" not in doc
+
+
+# --- fix round 1 ------------------------------------------------------------
+#
+# F3: toBrowserPath (~/repos/portolan-browser src/store/index.js:497) strips
+# only ONE leading slash from the path (``.replace(/^\//, '')``);
+# ``str.lstrip('/')`` stripped all of them, losing a "//" artifact a hostile
+# or malformed href's path can carry.
+
+
+def test_browser_url_strips_only_one_leading_slash_from_the_path():
+    url = documents.browser_url("https://registry.example.com//evil.com/path")
+    assert url == (
+        f"{documents.PORTOLAN_BROWSER_ORIGIN}/#/external/"
+        "registry.example.com//evil.com/path"
+    )
+
+
+# F4: unsafe_url_reasons only rejects a backslash inside the authority, so
+# "https://registry.example.com/a\\evil.com/b" passed through unchanged and
+# landed verbatim in the fragment. browser_url is conservative on top of it
+# (optional field): a backslash, any ASCII control character, or whitespace
+# anywhere in href, or an href over 2,048 characters, all omit the link --
+# without changing urlsafety's own shared behaviour for its other callers.
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "https://registry.example.com/a\\evil.com/b",
+        "https://registry.example.com/a\x07b",
+        "https://registry.example.com/a\tb",
+        "https://registry.example.com/a\nb",
+    ],
+)
+def test_browser_url_omits_the_link_for_a_backslash_control_char_or_whitespace(href):
+    assert documents.browser_url(href) is None
+
+
+def test_unsafe_url_reasons_itself_is_unchanged_by_the_backslash_case():
+    # browser_url's extra conservatism must not leak into urlsafety's
+    # shared behaviour for its other callers.
+    from portolan_tiles_sync import urlsafety
+
+    assert urlsafety.unsafe_url_reasons("https://registry.example.com/a\\evil.com/b") == []
+
+
+def test_browser_url_links_an_href_of_exactly_2048_characters():
+    prefix = "https://registry.example.com/"
+    href = prefix + "a" * (2048 - len(prefix))
+    assert len(href) == 2048
+    assert documents.browser_url(href) is not None
+
+
+def test_browser_url_omits_an_href_of_2049_characters():
+    prefix = "https://registry.example.com/"
+    href = prefix + "a" * (2049 - len(prefix))
+    assert len(href) == 2049
+    assert documents.browser_url(href) is None

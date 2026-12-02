@@ -10,7 +10,10 @@ Catalog ID: <code>{{ catalog.catalog }}</code>
 {% if catalog.catalog_url and catalog.catalog_url_is_https %}
 &middot; <a href="{{ catalog.catalog_url }}" rel="noopener noreferrer nofollow">publisher catalog metadata</a>
 {% endif %}
-&middot; <a href="/catalogs/{{ catalog.catalog }}/index.json">index.json</a>
+{% if catalog.browser_url %}
+&middot; <a href="{{ catalog.browser_url }}" rel="noopener noreferrer nofollow">Open in Portolan Browser</a>
+{% endif %}
+&middot; <a href="/catalogs/{{ catalog.catalog }}/index.json">catalog index (JSON)</a>
 </p>
 {% if truncation_notice %}
 <p class="notice" id="truncated-notice">{{ truncation_notice }}</p>
@@ -35,13 +38,13 @@ or approximate.</p>
 {% endfor %}
 </select>
 </p>
-<div id="preview-map" class="preview-map"></div>
+<div id="preview-map" class="preview-map"{% if basemap_style_url %} data-basemap-url="{{ basemap_style_url }}"{% endif %}></div>
 <p id="preview-message" class="notice" hidden></p>
 <noscript><p>Enable JavaScript to see a live map preview.</p></noscript>
 {% elif total %}
 <p>This catalog has {{ total }} tilesets. None of them is small enough to
 show here directly, so they are loaded in the browser from
-<a href="/catalogs/{{ catalog.catalog }}/index.json">index.json</a>.</p>
+<a href="/catalogs/{{ catalog.catalog }}/index.json">catalog index (JSON)</a>.</p>
 {% else %}
 <p>No published tilesets to preview in this catalog yet.</p>
 {% endif %}
@@ -78,7 +81,7 @@ rejected instead, with the reason noted.</p>
 </ul>
 {% if rejected_styles_remaining %}
 <p>&hellip;and {{ rejected_styles_remaining }} more; see
-<a href="/catalogs/{{ catalog.catalog }}/index.json">index.json</a> for the full list.</p>
+<a href="/catalogs/{{ catalog.catalog }}/index.json">catalog index (JSON)</a> for the full list.</p>
 {% endif %}
 {% endif %}
 {% endblock %}

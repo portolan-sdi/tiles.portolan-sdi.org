@@ -1,0 +1,25 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://tiles.portolan-sdi.org/schema/sources-overrides.schema.json",
+  "title": "Admin tileset overrides (sources/overrides.yaml, task-7 brief)",
+  "type": "object",
+  "properties": {
+    "tilesets": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/override" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "override": {
+      "type": "object",
+      "properties": {
+        "read_url": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "attribution": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    }
+  }
+}

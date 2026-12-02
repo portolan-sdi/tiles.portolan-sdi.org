@@ -1,0 +1,46 @@
+[project]
+name = "portolan-tiles-sync"
+version = "0.1.0"
+description = "Sync job for tiles.portolan-sdi.org: reads the Portolan registry and derives stable tileset/style identifiers and manifests."
+requires-python = ">=3.11"
+dependencies = [
+    "boto3>=1.44.11",
+    "defusedxml>=0.7.1",
+    "duckdb>=1.1,<2",
+    "httpx>=0.28.1",
+    "jinja2>=3.1,<4",
+    "jsonschema>=4.26.0",
+    "pyyaml>=6.0.2",
+]
+
+[project.scripts]
+portolan-tiles-sync = "portolan_tiles_sync.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/portolan_tiles_sync"]
+
+[dependency-groups]
+dev = [
+    "moto[cloudfront,s3]>=5.2.6",
+    "pmtiles>=3.8.1",
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "network: tests that need network access; excluded from the default run",
+]
+addopts = "-m 'not network'"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

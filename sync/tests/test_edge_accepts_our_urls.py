@@ -1,0 +1,177 @@
+"""Every URL this job publishes is one the edge will route (I14).
+
+``edge/viewer-request.js`` answers 404 for any URI *containing* ``..``
+(``if (uri.indexOf('..') !== -1) return true;``) and for any segment
+outside ``[A-Za-z0-9._~:@-]+``. An identifier that is legal under §1 but
+holds ``..`` inside a segment was therefore published at a URL the edge
+refuses to route -- the reviewer's
+``/vector/cat/roads..2024/0/0/0.mvt -> status 404``.
+
+This runs the real edge source (read-only, under ``node:vm``, the way
+``edge/test/viewer-request.test.js`` does) over every URL a deliberately
+hostile build produces.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from _hostile_fixtures import LONE_SURROGATE, build_hostile_site
+
+from portolan_tiles_sync import documents, ids
+
+EDGE_SOURCE = Path(__file__).parents[2] / "edge" / "viewer-request.js"
+
+pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+
+#: Runs the real handler over a list of URIs and reports, for each, whether
+#: the edge rewrote/allowed it (routed) or produced its own 404 response.
+_DRIVER = """
+'use strict';
+const fs = require('node:fs');
+const vm = require('node:vm');
+const sandbox = {};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox, {
+  filename: 'viewer-request.js',
+});
+const uris = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const out = uris.map(function (uri) {
+  const event = {
+    request: { method: 'GET', uri: uri, querystring: '', headers: {}, cookies: {} },
+  };
+  let result;
+  try {
+    result = sandbox.handler(event);
+  } catch (err) {
+    return { uri: uri, routed: false, why: 'threw: ' + err.message };
+  }
+  const isResponse = result && typeof result.statusCode !== 'undefined';
+  return {
+    uri: uri,
+    routed: !isResponse,
+    why: isResponse ? 'status ' + result.statusCode : 'rewritten to ' + result.uri,
+  };
+});
+console.log(JSON.stringify(out));
+"""
+
+
+def _route(uris: list[str], tmp_path: Path) -> list[dict]:
+    driver = tmp_path / "driver.js"
+    driver.write_text(_DRIVER)
+    payload = tmp_path / "uris.json"
+    payload.write_text(json.dumps(uris))
+    completed = subprocess.run(
+        ["node", str(driver), str(EDGE_SOURCE), str(payload)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+def _published_uris(full: dict, tree: Path) -> list[str]:
+    """Every URL a client is told about: one per written site-bucket key,
+    plus the tile route of every tileset and the TileJSON/style endpoints
+    the documents advertise."""
+    uris: list[str] = []
+    for path in sorted(tree.rglob("*")):
+        if not path.is_file():
+            continue
+        key = path.relative_to(tree).as_posix()
+        # Private, and never routed to (contracts §2 "includes /manifest/*").
+        if key.startswith("manifest/"):
+            continue
+        # CloudFront's own error page, not a route a client requests.
+        if key == "errors/404.json":
+            continue
+        if key == "index.html":
+            uris.append("/")
+        elif key.endswith("/index.html"):
+            # §2 routes the directory URL; the edge rewrites it to index.html.
+            uris.append("/" + key[: -len("index.html")])
+        else:
+            uris.append("/" + key)
+    for tileset_id, record in full["tilesets"].items():
+        ext = "mvt" if record["kind"] == "vector" else "png"
+        uris.append(f"/vector/{tileset_id}/0/0/0.{ext}")
+        uris.append(f"/vector/{tileset_id}/12/2048/1024.{ext}")
+        uris.append(f"/vector/{tileset_id}/tilejson.json")
+    for style_key in full["styles"]:
+        uris.append(f"/styles/{style_key}.json")
+    return uris
+
+
+def test_the_edge_routes_every_url_a_hostile_build_publishes(tmp_path):
+    site = tmp_path / "site"
+    site.mkdir()
+    full, _gateway, _written, _rendered = build_hostile_site(site)
+    uris = _published_uris(full, site)
+    assert len(uris) > 20, "the hostile build published almost nothing; check the fixture"
+    results = _route(uris, tmp_path)
+    refused = [row for row in results if not row["routed"]]
+    assert refused == [], refused
+
+
+def test_the_edge_routes_the_reviewers_own_identifier(tmp_path):
+    """``roads..2024`` is the reviewer's case. The dots rule turns it into
+    ``roads__2024`` at intake, which the edge routes."""
+    sanitized = ids.collection_path("roads..2024")
+    assert sanitized == "roads__2024"
+    results = _route(
+        [
+            f"/vector/cat/{sanitized}/0/0/0.mvt",
+            f"/vector/cat/{sanitized}/tilejson.json",
+            f"/styles/cat/{sanitized}/default.json",
+            "/catalogs/cat/index.json",
+        ],
+        tmp_path,
+    )
+    assert all(row["routed"] for row in results), results
+
+
+def test_the_driver_would_notice_a_url_the_edge_refuses(tmp_path):
+    """The test above is only meaningful if the driver can see a refusal:
+    the pre-fix identifier, and a few other shapes the edge must reject."""
+    results = _route(
+        [
+            "/vector/cat/roads..2024/0/0/0.mvt",  # what §1 used to allow
+            "/vector/cat/../escape/0/0/0.mvt",
+            "/vector/cat//roads/0/0/0.mvt",
+            "/nonsense/x",
+        ],
+        tmp_path,
+    )
+    assert [row["routed"] for row in results] == [False, False, False, False], results
+
+
+def test_every_endpoint_template_in_index_json_is_routable(tmp_path):
+    """``index.json`` advertises URL templates a client fills in itself
+    (contracts.md §8). Filled with hostile-but-legal identifiers, each must
+    still be a URL the edge routes."""
+    collection_path = ids.collection_path(f"roads..2024/{LONE_SURROGATE}x")
+    filled = [
+        documents.ENDPOINTS["tilejson"].format(tileset_id=f"cat/{collection_path}"),
+        documents.ENDPOINTS["tiles"].format(
+            tileset_id=f"cat/{collection_path}", z=0, x=0, y=0, ext="mvt"
+        ),
+        documents.ENDPOINTS["style"].format(
+            catalog="cat", collection_path=collection_path, style_id="default"
+        ),
+        documents.ENDPOINTS["catalog_index"].format(catalog="cat"),
+        documents.ENDPOINTS["catalog_page"].format(catalog="cat"),
+        documents.ENDPOINTS["basemap_tilejson"].format(set="protomaps"),
+        documents.ENDPOINTS["basemap_style"].format(name="light"),
+    ]
+    base = "https://tiles.portolan-sdi.org"
+    uris = [url[len(base) :] for url in filled]
+    assert all(uri.startswith("/") for uri in uris), uris
+    results = _route(uris, tmp_path)
+    assert all(row["routed"] for row in results), results

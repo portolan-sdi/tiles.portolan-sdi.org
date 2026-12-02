@@ -1,0 +1,159 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "edge/**"
+      - "engines/**"
+  workflow_dispatch: {}
+
+# Deploys are serialized too: a second push landing mid-deploy queues
+# instead of racing or cancelling a deploy in progress.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: build gateway, cdk deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      # Same relative-to-infra/ path as cdk.json's own default
+      # (lib/config.ts); passed explicitly on every cdk command below so a
+      # future change to that default can't silently retarget a production
+      # deploy, and so the artifact-exists check below guards the exact
+      # path CDK will actually read.
+      GATEWAY_ASSET_PATH: ../engines/pmtiles-gateway/target/lambda/lambda/bootstrap.zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # scrub: ALERT_EMAIL is a repository SECRET (see README.md, "repository
+      # secrets"), never a repository variable -- variables are unmasked in
+      # this public repo's Actions logs. A missing secret must be a readable
+      # failure here, not an opaque CDK context-validation error several
+      # steps later.
+      - name: Verify ALERT_EMAIL secret is set
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: |
+          if [ -z "$ALERT_EMAIL" ]; then
+            echo "::error::The ALERT_EMAIL repository secret is not set (Settings -> Secrets and variables -> Actions -> Secrets). It is required for every cdk deploy step below." >&2
+            exit 1
+          fi
+
+      # Builds engines/pmtiles-gateway's Lambda artifact. cargo-lambda needs
+      # Zig to cross-compile for arm64 from the x86_64 runner; installing it
+      # from PyPI brings Zig along automatically (see cargo-lambda's own
+      # installation docs), so no separate Zig setup step is needed.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable, pinned 2026-11-25
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install cargo-lambda
+        # 1.9.2 confirmed to exist on PyPI (https://pypi.org/pypi/cargo-lambda/json)
+        # and as the cargo-lambda/cargo-lambda GitHub release tag v1.9.2.
+        run: pip install cargo-lambda==1.9.2
+      - name: Build gateway Lambda artifact
+        working-directory: engines/pmtiles-gateway
+        run: cargo lambda build --release --arm64 --bin lambda --output-format zip
+
+      - name: Verify the gateway Lambda artifact was actually built
+        working-directory: infra
+        run: |
+          path="$GATEWAY_ASSET_PATH"
+          if [ ! -f "$path" ]; then
+            echo "error: $path does not exist after cargo lambda build; refusing to deploy a placeholder to production." >&2
+            exit 1
+          fi
+          size=$(wc -c < "$path")
+          min=1048576
+          if [ "$size" -lt "$min" ]; then
+            echo "error: $path is only $size bytes (< 1 MiB); that's too small to be the real gateway binary, refusing to deploy it." >&2
+            exit 1
+          fi
+          echo "Gateway artifact OK: $path ($size bytes)."
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "9"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: infra/pnpm-lock.yaml
+      - name: pnpm install
+        working-directory: infra
+        run: pnpm install --frozen-lockfile
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.GHA_DEPLOY_ROLE_ARN }}
+          aws-region: us-west-2
+
+      # Deploy order per infra/README.md ("Bootstrap and deploy"). OidcStack
+      # is deliberately not deployed here: it is applied by an administrator
+      # with their own credentials, never by gha-deploy itself.
+      - name: Deploy DnsStack
+        working-directory: infra
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy DnsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+      - name: Deploy EdgeStack
+        working-directory: infra
+        # review C1b: RATE_LIMIT_ACTION is optional (default: block -- see
+        # infra/README.md) and passed through env:, never interpolated
+        # into the shell script text, with -n guarding whether the -c flag
+        # is added at all.
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          RATE_LIMIT_ACTION: ${{ vars.RATE_LIMIT_ACTION }}
+        run: |
+          args=(-c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH")
+          if [ -n "$RATE_LIMIT_ACTION" ]; then
+            args+=(-c rateLimitAction="$RATE_LIMIT_ACTION")
+          fi
+          pnpm exec cdk deploy EdgeStack --require-approval never "${args[@]}"
+      - name: Deploy DataStack
+        working-directory: infra
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy DataStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+      - name: Deploy ComputeStack
+        working-directory: infra
+        # review C1a: GATEWAY_RESERVED_CONCURRENCY is optional (see
+        # infra/README.md) and passed through env:, never interpolated
+        # into the shell script text, with -n guarding whether the -c flag
+        # is added at all -- an unset/empty variable must deploy with no
+        # concurrency ceiling, not with CDK context's own Number("") === 0.
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          GATEWAY_RESERVED_CONCURRENCY: ${{ vars.GATEWAY_RESERVED_CONCURRENCY }}
+        run: |
+          args=(-c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH")
+          if [ -n "$GATEWAY_RESERVED_CONCURRENCY" ]; then
+            args+=(-c gatewayReservedConcurrency="$GATEWAY_RESERVED_CONCURRENCY")
+          fi
+          pnpm exec cdk deploy ComputeStack --require-approval never "${args[@]}"
+      - name: Deploy CdnStack
+        working-directory: infra
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy CdnStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+      - name: Deploy OpsStack
+        working-directory: infra
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: pnpm exec cdk deploy OpsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"

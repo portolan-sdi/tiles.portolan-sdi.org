@@ -1,0 +1,551 @@
+//! End-to-end tests against `pmtiles_gateway::handle`, serving fixture
+//! archives from a localhost range server (see `tests/common`). No network
+//! beyond localhost.
+
+mod common;
+
+use common::*;
+use http::{Method, Request, StatusCode, header};
+use pmtiles_gateway::{handle, respond};
+use serde_json::json;
+
+fn req(method: Method, path: &str) -> Request<()> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .body(())
+        .unwrap()
+}
+
+fn req_with_inm(path: &str, inm: &str) -> Request<()> {
+    Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(header::IF_NONE_MATCH, inm)
+        .body(())
+        .unwrap()
+}
+
+fn header_str<'a>(resp: &'a http::Response<Vec<u8>>, name: &str) -> &'a str {
+    resp.headers()
+        .get(name)
+        .unwrap_or_else(|| panic!("missing header {name}"))
+        .to_str()
+        .unwrap()
+}
+
+fn common_headers_present(resp: &http::Response<Vec<u8>>) {
+    assert_eq!(header_str(resp, "access-control-allow-origin"), "*");
+    assert_eq!(
+        header_str(resp, "access-control-expose-headers"),
+        "ETag, Content-Length, Content-Type, X-Portolan-Build"
+    );
+    assert_eq!(header_str(resp, "timing-allow-origin"), "*");
+    assert_eq!(header_str(resp, "x-content-type-options"), "nosniff");
+}
+
+#[tokio::test]
+async fn present_tile_mutable_policy() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1,
+        "generated": "2026-01-01T00:00:00Z",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let expected = tile_bytes(1, 0, 0);
+    assert_eq!(resp.body(), &expected);
+    assert_ne!(
+        resp.body()[0],
+        0x1f,
+        "must be decompressed, not relayed gzip"
+    );
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::MUTABLE_CACHE_CONTROL
+    );
+    assert_eq!(
+        header_str(&resp, "content-type"),
+        "application/vnd.mapbox-vector-tile"
+    );
+    assert_eq!(
+        header_str(&resp, "content-length"),
+        expected.len().to_string()
+    );
+    assert!(resp.headers().get("etag").is_some());
+    assert_eq!(
+        header_str(&resp, "x-portolan-build"),
+        "2026-01-01T00:00:00Z"
+    );
+    common_headers_present(&resp);
+}
+
+#[tokio::test]
+async fn present_tile_immutable_policy_for_basemaps() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1,
+        "generated": "g",
+        "vector": {},
+        "basemaps": {"base/build1": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(
+        req(Method::GET, "/basemaps/tiles/base/build1/1/0/0.mvt"),
+        &state,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::IMMUTABLE_CACHE_CONTROL
+    );
+}
+
+#[tokio::test]
+async fn pbf_is_an_alias_for_mvt() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.pbf"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.body(), &tile_bytes(1, 0, 0));
+}
+
+#[tokio::test]
+async fn png_archive_is_served_with_its_own_content_type() {
+    let archive = build_png_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/raster": {"u": server.url(), "v": version, "t": "png", "z": [0, 1]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/raster/0/0/0.png"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.body(), &tile_bytes(0, 0, 0));
+    assert_eq!(header_str(&resp, "content-type"), "image/png");
+}
+
+#[tokio::test]
+async fn absent_tile_is_204() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    // z3/3/3 was deliberately not added to the fixture.
+    let resp = handle(req(Method::GET, "/vector/cat/coll/3/3/3.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(resp.body().is_empty());
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::MUTABLE_CACHE_CONTROL
+    );
+}
+
+#[tokio::test]
+async fn unknown_key_is_404_with_max_age_300() {
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/nope/0/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(header_str(&resp, "cache-control"), "public, max-age=300");
+    assert_eq!(header_str(&resp, "content-type"), "application/json");
+}
+
+#[tokio::test]
+async fn bad_coordinates_are_404() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    for path in [
+        "/vector/cat/coll/99/0/0.mvt", // z > 30
+        "/vector/cat/coll/05/0/0.mvt", // leading zero
+    ] {
+        let resp = handle(req(Method::GET, path), &state).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn wrong_extension_is_404() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    // The archive is mvt; the URL asks for png.
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.png"), &state).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn if_none_match_variants_produce_304() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let first = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    let etag = header_str(&first, "etag").to_string();
+
+    // Strong match.
+    let resp = handle(req_with_inm("/vector/cat/coll/1/0/0.mvt", &etag), &state).await;
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    assert!(resp.body().is_empty());
+    assert_eq!(header_str(&resp, "etag"), etag);
+
+    // Weak-prefixed match.
+    let weak = format!("W/{etag}");
+    let resp = handle(req_with_inm("/vector/cat/coll/1/0/0.mvt", &weak), &state).await;
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+    // Wildcard.
+    let resp = handle(req_with_inm("/vector/cat/coll/1/0/0.mvt", "*"), &state).await;
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+    // Non-matching tag: ordinary 200.
+    let resp = handle(
+        req_with_inm(
+            "/vector/cat/coll/1/0/0.mvt",
+            "\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"",
+        ),
+        &state,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn head_reports_length_with_no_body() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::HEAD, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.body().is_empty());
+    assert_eq!(
+        header_str(&resp, "content-length"),
+        tile_bytes(1, 0, 0).len().to_string()
+    );
+}
+
+#[tokio::test]
+async fn options_preflight() {
+    let manifest = json!({"schema": 1, "generated": "g", "vector": {}, "basemaps": {}});
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::OPTIONS, "/vector/anything/0/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        header_str(&resp, "access-control-allow-methods"),
+        "GET, HEAD, OPTIONS"
+    );
+    assert_eq!(
+        header_str(&resp, "access-control-allow-headers"),
+        "Range, If-None-Match, If-Modified-Since"
+    );
+    assert_eq!(header_str(&resp, "access-control-max-age"), "86400");
+    common_headers_present(&resp);
+}
+
+#[tokio::test]
+async fn method_not_allowed_for_other_methods() {
+    let manifest = json!({"schema": 1, "generated": "g", "vector": {}, "basemaps": {}});
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::POST, "/vector/anything/0/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn a_nested_key_four_segments_deep_and_one_with_a_colon() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {
+            "a/b/c/d": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]},
+            "catalog:id": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}
+        },
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/a/b/c/d/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = handle(req(Method::GET, "/vector/catalog:id/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn numeric_key_segment_directly_before_zxy() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"catalog/123": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/catalog/123/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn upstream_down_is_502() {
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": unreachable_addr(), "v": "000000000000", "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(header_str(&resp, "cache-control"), "no-store");
+}
+
+#[tokio::test]
+async fn manifest_reload_picks_up_a_changed_version() {
+    let archive_v1 = build_mvt_archive();
+    let version_v1 = archive_version(&archive_v1);
+    let server = TestArchiveServer::start(archive_v1);
+    let manifest_v1 = json!({
+        "schema": 1, "generated": "g1",
+        "vector": {"cat/coll": {"u": server.url(), "v": version_v1, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, path) = state_from_manifest(&manifest_v1).await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.body(), &tile_bytes(1, 0, 0));
+
+    // A new archive version at the same URL, with different tile content —
+    // which also means a different real header hash.
+    let archive_v2 = replace_z100_tile(b"different-tile-content");
+    let version_v2 = archive_version(&archive_v2);
+    server.replace_bytes(archive_v2);
+
+    let manifest_v2 = json!({
+        "schema": 1, "generated": "g2",
+        "vector": {"cat/coll": {"u": server.url(), "v": version_v2, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    std::fs::write(&path, serde_json::to_vec(&manifest_v2).unwrap()).unwrap();
+    state.manifest.refresh().await;
+    state.prune_dir_caches().await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.body(), b"different-tile-content");
+    assert_eq!(header_str(&resp, "x-portolan-build"), "g2");
+}
+
+#[tokio::test]
+async fn version_mismatch_is_503_then_recovers() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    // Request 0 (the initial header+root read) sees etag "v1"; every request
+    // from the 1st onward (the first tile-data read, and everything after)
+    // sees "v2" — simulating the archive changing underneath the first read.
+    // The real bytes served never change, so the manifest's `v` (a content
+    // hash) still matches; only pmtiles' own ETag-based change detection
+    // should fire here.
+    let server = TestArchiveServer::start_with_etags(
+        archive,
+        vec![Some("\"v1\"".to_string()), Some("\"v2\"".to_string())],
+    );
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    // The handle this request's version lives under, before it is dropped.
+    let before = state.dir_cache_handle_for_test(&server.url(), &version);
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(header_str(&resp, "cache-control"), "no-store");
+
+    // Proves the cached directory was actually dropped (contracts §4), not
+    // just that the response happened to be a 503: the handle for this
+    // exact `(u, v)` is a different object after the failed request.
+    let after = state.dir_cache_handle_for_test(&server.url(), &version);
+    assert!(
+        !std::sync::Arc::ptr_eq(before.inner(), after.inner()),
+        "the directory cache entry should have been dropped"
+    );
+
+    // Recovery: every read from here on sees "v2" consistently.
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.body(), &tile_bytes(1, 0, 0));
+}
+
+#[tokio::test]
+async fn header_version_mismatch_is_503() {
+    let archive = build_mvt_archive();
+    let server = TestArchiveServer::start(archive);
+    // A `v` that does not match the real archive's header hash, simulating
+    // the manifest going stale relative to what's actually at `u` now.
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": "000000000000", "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(header_str(&resp, "cache-control"), "no-store");
+}
+
+#[tokio::test]
+async fn header_type_mismatch_is_503() {
+    // The archive really is mvt, but the manifest claims png. The URL has to
+    // ask for `.png` to pass the cheap pre-read check at all, so the
+    // mismatch is only caught once the real header is read.
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "png", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.png"), &state).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(header_str(&resp, "cache-control"), "no-store");
+}
+
+#[tokio::test]
+async fn no_manifest_ever_loaded_is_503_on_a_well_formed_route() {
+    let state = state_without_a_manifest();
+
+    let resp = handle(req(Method::GET, "/vector/anything/0/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(header_str(&resp, "cache-control"), "no-store");
+}
+
+#[tokio::test]
+async fn no_manifest_ever_loaded_is_still_404_on_a_malformed_route() {
+    let state = state_without_a_manifest();
+
+    // Missing the `.ext`, so this is not a tile route at all — a client
+    // error independent of whether a manifest has ever loaded.
+    let resp = handle(req(Method::GET, "/vector/anything/0/0/0"), &state).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_non_https_archive_url_is_refused() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    // Deliberately built WITHOUT `allow_insecure_archive_urls_for_tests`, to
+    // prove a plain `http://` manifest `u` is refused by default, the way
+    // production always is.
+    let path = write_manifest(&manifest);
+    let state = pmtiles_gateway::State::new(
+        pmtiles_gateway::manifest::ManifestSource::File(path),
+        1,
+        pmtiles_gateway::build_http_client(),
+    );
+    state.manifest.refresh().await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(header_str(&resp, "cache-control"), "no-store");
+}
+
+/// Rebuild the fixture archive with z1/0/0's content replaced, so a test can
+/// tell two archive "versions" apart by tile content (and so by header hash).
+fn replace_z100_tile(new_z100: &[u8]) -> Vec<u8> {
+    use pmtiles::{PmTilesWriter, TileCoord, TileType};
+    use std::io::Cursor;
+
+    let mut buffer = Cursor::new(Vec::new());
+    let mut writer = PmTilesWriter::new(TileType::Mvt)
+        .min_zoom(0)
+        .max_zoom(3)
+        .create(&mut buffer)
+        .unwrap();
+    for (z, x, y) in [(0u8, 0u32, 0u32), (1, 1, 1), (2, 1, 1), (3, 2, 2)] {
+        writer
+            .add_tile(TileCoord::new(z, x, y).unwrap(), &tile_bytes(z, x, y))
+            .unwrap();
+    }
+    writer
+        .add_tile(TileCoord::new(1, 0, 0).unwrap(), new_z100)
+        .unwrap();
+    writer.finalize().unwrap();
+    buffer.into_inner()
+}

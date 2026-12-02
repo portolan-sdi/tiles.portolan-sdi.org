@@ -1,0 +1,9 @@
+<li>
+<strong>{{ style.title }}</strong> (<code>{{ style.id }}</code>) &mdash; {{ style.result }}
+{% if style.source_url %}&middot; publisher source: <code>{{ style.source_url_display }}</code>{% endif %}
+{% if style.notes %}
+<ul class="notes">
+{% for note in style.notes %}<li>{{ note }}</li>{% endfor %}
+</ul>
+{% endif %}
+</li>

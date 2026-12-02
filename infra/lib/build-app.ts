@@ -1,0 +1,69 @@
+import { Tags, type App } from "aws-cdk-lib";
+import { CdnStack } from "./cdn-stack";
+import type { AppConfig } from "./config";
+import { COMPUTE_REGION, EDGE_REGION } from "./config";
+import { ComputeStack } from "./compute-stack";
+import { DataStack } from "./data-stack";
+import { DnsStack } from "./dns-stack";
+import { EdgeStack } from "./edge-stack";
+import { OidcStack } from "./oidc-stack";
+import { OpsStack } from "./ops-stack";
+
+/**
+ * Builds and wires every stack onto `app`. This is the single source of
+ * truth for how the stacks fit together - both `bin/app.ts` (the real CDK
+ * entrypoint) and `test/helpers/build-app.ts` (the test harness) call this,
+ * so they cannot drift apart the way they once did (a review caught the
+ * test helper silently missing the `project` tag that only `bin/app.ts`
+ * applied by hand).
+ */
+export function buildApp(app: App, config: AppConfig) {
+  const computeEnv = { account: config.account, region: COMPUTE_REGION };
+  const edgeEnv = { account: config.account, region: EDGE_REGION };
+
+  const dns = new DnsStack(app, "DnsStack", { config, env: computeEnv });
+
+  const edge = new EdgeStack(app, "EdgeStack", {
+    config,
+    env: edgeEnv,
+    hostedZone: dns.hostedZone,
+    crossRegionReferences: true,
+  });
+
+  const data = new DataStack(app, "DataStack", { config, env: computeEnv });
+
+  const compute = new ComputeStack(app, "ComputeStack", {
+    config,
+    env: computeEnv,
+    manifestBucket: data.siteBucket,
+  });
+
+  const cdn = new CdnStack(app, "CdnStack", {
+    config,
+    env: computeEnv,
+    crossRegionReferences: true,
+    hostedZone: dns.hostedZone,
+    certificate: edge.certificate,
+    webAclArn: edge.webAcl.attrArn,
+    siteBucket: data.siteBucket,
+    logBucket: data.logBucket,
+    gatewayFunctionUrl: compute.gatewayFunctionUrl,
+  });
+
+  const ops = new OpsStack(app, "OpsStack", {
+    config,
+    env: computeEnv,
+    distribution: cdn.distribution,
+  });
+
+  const oidc = new OidcStack(app, "OidcStack", {
+    config,
+    env: computeEnv,
+    siteBucket: data.siteBucket,
+    distribution: cdn.distribution,
+  });
+
+  Tags.of(app).add("project", "portolan-tiles");
+
+  return { dns, edge, data, compute, cdn, ops, oidc };
+}

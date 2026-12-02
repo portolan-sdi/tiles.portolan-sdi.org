@@ -1,0 +1,200 @@
+name: Sync
+
+on:
+  repository_dispatch:
+    types: [registry-export-updated]
+  schedule:
+    - cron: "23 5 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "sources/**"
+      - "sync/**"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: >-
+          Pass --force to the build command, overriding the circuit breaker
+          that would otherwise refuse to publish a run that changes or
+          removes too many tilesets.
+        type: boolean
+        default: false
+      force_delete:
+        description: >-
+          Pass --force to the publish command, overriding its refusal to
+          delete more than 10% of objects in one run.
+        type: boolean
+        default: false
+      first_run:
+        description: >-
+          Required to proceed when no previous manifest/full.json exists in
+          the site bucket (a genuine first-ever sync). Without this, a run
+          that finds no previous manifest fails instead of silently building
+          without --previous.
+        type: boolean
+        default: false
+
+# Never run two syncs at once: a second run queues behind the first rather
+# than racing it or cancelling it mid-publish.
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  sync:
+    name: build, fetch basemap assets, publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.GHA_SYNC_ROLE_ARN }}
+          aws-region: us-west-2
+
+      # head-bucket first, then head-object: a missing *key* in a bucket
+      # that exists (the object-level 404) is "no previous manifest", but a
+      # missing *bucket* (NoSuchBucket, or head-bucket failing outright) is
+      # a configuration error, not a first run -- and head-object's error
+      # text alone can't reliably tell the two apart, since both can
+      # surface as "404" / "not found". A transient error here (throttling,
+      # a permissions problem, a network blip) must fail the job too, not
+      # silently fall through to building without --previous, which would
+      # disable the anti-flap/circuit-breaker comparison against the prior
+      # manifest.
+      - name: Check for a previous manifest/full.json
+        id: previous
+        run: |
+          set +e
+          bucket_err="$(aws s3api head-bucket --bucket "${{ vars.SITE_BUCKET_NAME }}" 2>&1 1>/dev/null)"
+          bucket_code=$?
+          set -e
+          if [ "$bucket_code" -ne 0 ]; then
+            echo "::error::head-bucket on ${{ vars.SITE_BUCKET_NAME }} failed; the site bucket must exist before sync can run. Details: $bucket_err"
+            exit 1
+          fi
+
+          set +e
+          err="$(aws s3api head-object --bucket "${{ vars.SITE_BUCKET_NAME }}" --key manifest/full.json 2>&1 1>/dev/null)"
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "$err" | grep -qi '404\|not found'; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "No previous manifest/full.json found (404)."
+          else
+            echo "::error::head-object on manifest/full.json failed with a non-404 error; aborting before build rather than guessing this is a first run. Details: $err"
+            exit 1
+          fi
+
+      - name: Download previous manifest/full.json
+        if: steps.previous.outputs.found == 'true'
+        run: |
+          mkdir -p previous
+          aws s3 cp "s3://${{ vars.SITE_BUCKET_NAME }}/manifest/full.json" previous/full.json
+
+      - name: Require an explicit first_run opt-in
+        run: |
+          if [ "${{ steps.previous.outputs.found }}" = "false" ] && [ "${{ inputs.first_run }}" != "true" ]; then
+            echo "::error::No previous manifest/full.json exists in the site bucket, and this run was not started with first_run set. If this is genuinely the first-ever sync, re-run via workflow_dispatch with first_run: true. See docs/runbook/operations.md."
+            exit 1
+          fi
+
+      - name: Build site
+        id: build
+        run: |
+          set +e
+          args=(--out build/site)
+          if [ "${{ steps.previous.outputs.found }}" = "true" ]; then
+            args+=(--previous previous/full.json)
+          fi
+          if [ "${{ inputs.force }}" = "true" ]; then
+            args+=(--force)
+          fi
+          uv run --project sync portolan-tiles-sync build "${args[@]}"
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - name: Note build failure
+        # contracts.md §6 / fix round 2, M4: every build exit code gets its
+        # own summary -- code 2 used to be the only one that did, and was
+        # also (wrongly) described as the sole meaning of exit 2, before
+        # "--out not empty" moved to its own code (6).
+        if: always() && steps.build.outputs.exit_code != '0'
+        run: |
+          code="${{ steps.build.outputs.exit_code }}"
+          {
+            case "$code" in
+              2)
+                echo "## Sync circuit breaker tripped"
+                echo
+                echo "\`build\` exited 2 and wrote nothing: compared with the"
+                echo "previous manifest, more than 5% of tilesets (minimum 20)"
+                echo "would change status or be removed, or more than 200 would"
+                echo "be removed. See docs/runbook/operations.md, \"Read the"
+                echo "circuit-breaker failure\"."
+                ;;
+              3)
+                echo "## Previous manifest unusable"
+                echo
+                echo "\`build\` exited 3 and wrote nothing: the downloaded"
+                echo "\`previous/full.json\` could not be parsed, or its root is"
+                echo "not an object. See docs/runbook/operations.md."
+                ;;
+              4)
+                echo "## A required document is too large"
+                echo
+                echo "\`build\` exited 4: \`lookup.json\` or \`index.json\` is"
+                echo "over its hard size limit. Nothing was written this step."
+                echo "See docs/runbook/operations.md."
+                ;;
+              5)
+                echo "## Too many keys skipped"
+                echo
+                echo "\`build\` exited 5 and wrote no manifest: more than 50"
+                echo "site-bucket keys, or more than 1% of the keys this run"
+                echo "set out to write, could not be written. See the build"
+                echo "job's own log for which keys and why, and"
+                echo "docs/runbook/operations.md."
+                ;;
+              6)
+                echo "## Output directory not empty"
+                echo
+                echo "\`build\` exited 6: \`build/site\` was not empty and did"
+                echo "not look like a previous build of this job. This should"
+                echo "not happen on a fresh runner checkout; see"
+                echo "docs/runbook/operations.md."
+                ;;
+              *)
+                echo "## Build failed (exit $code)"
+                echo
+                echo "See the build job's own log. docs/runbook/operations.md"
+                echo "lists what each \`build\` exit code means."
+                ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fetch basemap assets
+        run: bash basemaps/fetch-assets.sh
+
+      - name: Publish
+        run: |
+          args=(--site build/site --bucket "${{ vars.SITE_BUCKET_NAME }}" --distribution "${{ vars.DISTRIBUTION_ID }}" --delete)
+          if [ "${{ inputs.force_delete }}" = "true" ]; then
+            args+=(--force)
+          fi
+          uv run --project sync portolan-tiles-sync publish "${args[@]}"

@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Catalogs &middot; Portolan Tiles{% endblock %}
+{% block content %}
+<h1>Catalogs</h1>
+<p>
+<label for="catalog-search">Search catalogs</label><br>
+<input id="catalog-search" type="search" placeholder="Filter by title or id">
+</p>
+<table>
+<thead><tr><th>Catalog</th><th>Tilesets</th><th>Links</th></tr></thead>
+<tbody id="catalog-table-body">
+{% for catalog in catalogs %}
+<tr>
+<td>{{ catalog.title }} <code>{{ catalog.id }}</code></td>
+<td>{{ catalog.tilesets }}</td>
+<td>
+<a href="/catalogs/{{ catalog.id }}/">page</a>
+&middot;
+<a href="/catalogs/{{ catalog.id }}/index.json">index.json</a>
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% endblock %}

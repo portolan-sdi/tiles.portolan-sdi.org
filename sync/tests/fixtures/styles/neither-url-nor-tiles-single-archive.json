@@ -1,0 +1,39 @@
+{
+  "version": 8,
+  "name": "Footprint size",
+  "sources": {
+    "data": {
+      "type": "vector"
+    }
+  },
+  "layers": [
+    {
+      "id": "footprint-size",
+      "type": "fill",
+      "source": "data",
+      "source-layer": "building-footprints-2018",
+      "paint": {
+        "fill-color": [
+          "step",
+          [
+            "get",
+            "area_m2"
+          ],
+          "#fee5d9",
+          50,
+          "#fcbba1",
+          100,
+          "#fc9272",
+          200,
+          "#fb6a4a",
+          400,
+          "#de2d26",
+          1000,
+          "#a50f15"
+        ],
+        "fill-opacity": 0.9,
+        "fill-outline-color": "#7f1d1d"
+      }
+    }
+  ]
+}

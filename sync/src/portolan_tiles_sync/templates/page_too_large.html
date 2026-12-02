@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}{{ heading }} &middot; Portolan Tiles{% endblock %}
+{% block content %}
+<h1>{{ heading }}</h1>
+<p class="notice">This listing is too large to render as a page. The same
+information is available as JSON.</p>
+<p><a href="{{ json_url }}">{{ json_url }}</a></p>
+{% endblock %}

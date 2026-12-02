@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{{ csp }}">
+<title>{% block title %}Portolan Tiles{% endblock %}</title>
+<link rel="stylesheet" href="/assets/site.css">
+{% block head_extra %}{% endblock %}
+</head>
+<body>
+<header class="site-header">
+<a class="site-title" href="/">Portolan Tiles</a>
+<nav>
+<a href="/catalogs/">Catalogs</a>
+<a href="/index.json">API index</a>
+</nav>
+</header>
+<main>
+{% block content %}{% endblock %}
+</main>
+<footer class="site-footer">
+<p>Every tileset, style and document here is also readable directly from
+its publisher's own public files &mdash; this service is a convenience
+layer, not a requirement. <a href="/index.json">index.json</a> records
+when this page's data was last generated.</p>
+</footer>
+<script src="/assets/site.js"></script>
+{% block scripts_extra %}{% endblock %}
+</body>
+</html>

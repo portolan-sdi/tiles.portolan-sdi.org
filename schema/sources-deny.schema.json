@@ -1,0 +1,53 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://tiles.portolan-sdi.org/schema/sources-deny.schema.json",
+  "title": "Admin deny rules (sources/deny.yaml, task-7 brief)",
+  "type": "object",
+  "properties": {
+    "catalogs": { "type": "array", "items": { "$ref": "#/$defs/catalog_deny" } },
+    "collections": { "type": "array", "items": { "$ref": "#/$defs/collection_deny" } },
+    "tilesets": { "type": "array", "items": { "$ref": "#/$defs/tileset_deny" } },
+    "hosts": { "type": "array", "items": { "$ref": "#/$defs/host_deny" } }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "catalog_deny": {
+      "type": "object",
+      "required": ["id", "reason", "added"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 },
+        "added": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" }
+      },
+      "additionalProperties": false
+    },
+    "collection_deny": {
+      "type": "object",
+      "required": ["catalog", "collection", "reason"],
+      "properties": {
+        "catalog": { "type": "string", "minLength": 1 },
+        "collection": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "tileset_deny": {
+      "type": "object",
+      "required": ["id", "reason"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "host_deny": {
+      "type": "object",
+      "required": ["host", "reason"],
+      "properties": {
+        "host": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    }
+  }
+}

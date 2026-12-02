@@ -1,0 +1,8 @@
+<option value="{{ s.id }}"
+data-kind="{{ s.kind }}"
+data-tilejson-url="{{ s.tilejson_url }}"
+data-layers='{{ s.layers_shown|tojson }}'
+data-bounds="{{ s.bounds|join(',') }}"
+{% if s.style_links %}data-style-url="{{ s.style_links[0].url }}"{% endif %}
+>{{ s.title }}</option>
+

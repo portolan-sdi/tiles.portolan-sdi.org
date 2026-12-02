@@ -1,0 +1,24 @@
+# sources/overrides.yaml
+#
+# Per-tileset overrides for the admin allowlist (see sources/README.md).
+# Keyed by stable tileset ID (the ID you see in an existing
+# manifest/full.json or on the site). Starts empty; nothing is overridden
+# until you add an entry. Overrides are applied after probing. Each entry
+# may set any of:
+#
+# - title: replaces the manifest's title for this tileset.
+# - attribution: replaces the manifest's attribution for this tileset.
+# - read_url: a mirror the gateway should read from instead of the
+#   publisher's URL. It is itself probed, and only takes effect when it
+#   yields the exact same PMTiles version token as the publisher's own
+#   archive; otherwise it is ignored and a build-time warning names it.
+#
+# Example (uncomment and edit to activate):
+#
+# tilesets:
+#   some-catalog/some/collection:
+#     title: "Nicer Display Title"
+#     attribution: "Publisher Name, used with permission"
+#     read_url: "https://mirror.example.com/same-archive.pmtiles"
+
+tilesets: {}

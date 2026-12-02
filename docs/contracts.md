@@ -10,27 +10,74 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
 
 - **catalog**: the registry ID (`portolan_registry:id`), unchanged. Sources added
   by an admin under `sources/extra/{stem}.yaml` get catalog ID `x-{stem}`.
-  A registry ID that starts with `x-` is rejected by the sync job.
+  A registry ID is accepted only if it matches the registry's own entry schema,
+  `^[a-z0-9]+(-[a-z0-9]+)*$`, is at most 100 characters long and does not start
+  with `x-`; otherwise the catalog is left out entirely (no tilesets, styles,
+  documents or pages) and a run-level warning is recorded that does not echo
+  the raw ID.
 - **collection path**: the STAC collection `id`, slashes kept. Each
   `/`-separated segment must match `[A-Za-z0-9._~:-]{1,200}`; any other
-  character is replaced by `-`. Empty segments are dropped.
+  character is replaced by `-`. Empty segments are dropped. A sanitized segment
+  longer than 200 characters is cut to its first 191 characters followed by `-`
+  and the first 8 hex characters of the SHA-256 of the full sanitized segment.
+  A segment made only of dots (`.`, `..`, `...`) has each dot replaced by `_`,
+  and inside any segment every `.` that is adjacent to another `.` is replaced
+  by `_` (`roads..2024` → `roads__2024`), so no identifier ever contains a `.`
+  or `..` path segment or the substring `..` (the edge answers 404 for any URI
+  containing `..`). A collection id with no usable segment at all becomes the
+  single segment `_`. A collection whose sanitized path is longer than 600
+  characters in total is left out with a warning (every site-bucket key must
+  stay within 1,024 characters).
+- Every pattern in this section is matched against the whole string (a
+  trailing newline never passes).
 - **archive stem**: file name of the PMTiles archive without `.pmtiles`,
   sanitized with the same rule.
 - **tileset ID**:
   - `{catalog}/{collection path}` when the collection has exactly one PMTiles archive;
   - `{catalog}/{collection path}/{archive stem}` when it has more than one.
 - **style ID**: the style asset key with a leading `styles/` removed, sanitized
-  with the same rule (one segment; `/` becomes `-`).
+  with the same rule (one segment; `/` becomes `-`). Two style assets of one
+  collection that sanitize to the same ID are ordered by asset key; the first
+  keeps the ID, later ones get `-2`, `-3`, … with a note on their records.
 - IDs are **sticky**: the natural key of a tileset is
   `(catalog, original collection id, absolute archive URL)`. If the previous
-  manifest has that key, its tileset ID is reused.
-- Collisions (two natural keys, one ID) are resolved deterministically: order
-  the contenders by absolute archive URL, the first keeps the ID, later ones get
-  `-2`, `-3`, … appended to the last segment. Each resolution is recorded as a
-  warning. A tileset ID never ends in three all-digit segments (append `-t` to
-  the last segment if it would).
+  manifest has that key, its tileset ID is reused, unconditionally. Every ID in
+  the previous manifest is reserved for its natural key: a different natural
+  key can never be given it, even when the previous owner is absent from this
+  run's inputs (it may be `retired` and still served).
+- Collisions among natural keys that have no previous ID (two keys wanting one
+  ID, or a key wanting a reserved or already assigned ID) are resolved
+  deterministically: process fresh keys ordered by (desired ID, absolute
+  archive URL, catalog, original collection id); the first contender for a free
+  ID keeps it, others get `-2`, `-3`, … appended to the last segment until the
+  ID is free. **Every** case where the assigned ID differs from the desired ID
+  is recorded as a warning naming the natural key, the desired ID and the
+  assigned ID. A tileset ID never ends in three all-digit segments (append `-t`
+  to the last segment if it would).
 - The same archive URL reachable from several collections yields one tileset
   entry per collection (each with its own ID) that share `read_url` and `version`.
+- **An ID follows its collection's archive when the file moves or is renamed.**
+  After exact natural-key matches, a key with no previous ID takes over the ID
+  of a previous record of the same `(catalog, original collection id)` that no
+  current key matched, in this order: (a) *moved* — the previous record's
+  archive file name (last URL path segment) equals this one's, and exactly one
+  such unmatched record and one such unmatched key exist; (b) *replaced* — the
+  collection has exactly one archive in this run and exactly one unmatched
+  previous record. The record's `href` is updated, its natural key becomes the
+  new one, and a warning names the old and new URLs. The same two rules apply
+  to entries in `retired_ids`. Anything else is a fresh key.
+
+- **Suffixes and reserved IDs.** A collision suffix (`-2`, `-3`, …) is added
+  to the last segment and the result is passed through the segment rule again,
+  so a suffixed segment never exceeds 200 characters. An ID that has ever been
+  published stays reserved for ever: when a retired tileset's record is
+  removed after its 30 days, its ID moves to `retired_ids` in the full
+  manifest with its natural key, is never given to a different archive, and
+  is given back if the same natural key reappears. A style's collection path
+  is resolved with the same ordering as tileset IDs (desired path, the
+  collection's first archive URL, catalog, collection id) and is sticky
+  through the style record's `collection_id`; a collection with no archive
+  sorts after every collection that has one.
 
 ## 2. URL routes (phase 0–1)
 
@@ -41,14 +88,14 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
 | `/assets/{file}` | site bucket | CSS/JS/images for the pages |
 | `/catalogs/`, `/catalogs/{catalog}/` | site bucket `…/index.html` | catalog pages live under `/catalogs/` so a catalog ID can never collide with a route prefix |
 | `/catalogs/{catalog}/index.json` | site bucket | |
-| `/vector/{tileset ID}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | raster PMTiles use `.png`, `.jpg`, `.webp`, `.avif` |
+| `/vector/{tileset ID}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | the edge also accepts `.png`, `.jpg`, `.jpeg`, `.webp`, `.avif` on this route (raster PMTiles); the gateway checks the extension against the archive's tile type |
 | `/vector/{tileset ID}/tilejson.json` | site bucket | |
 | `/styles/{catalog}/{collection path}/{style ID}.json` | site bucket | |
 | `/basemaps/tiles/{set}/{build}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | immutable |
 | `/basemaps/{set}.json` | site bucket | TileJSON pointing at the current build |
 | `/basemaps/styles/{name}.json` | site bucket | |
 | `/basemaps/fonts/{fontstack}/{range}.pbf` | site bucket | fontstack is aliased at the edge (section 5) |
-| `/basemaps/sprites/{path}` | site bucket | |
+| `/basemaps/sprites/{path}` | site bucket | `{path}` may have several segments (for example `v4/light@2x.png`) |
 | anything else | 404 generated at the edge | includes `/manifest/*` |
 
 Site-bucket keys equal the URL path without the leading slash
@@ -61,12 +108,16 @@ only, no leading zeros except `0` itself.
 
 CloudFront cache behaviors, in order: `*.json` → site bucket; `/vector/*` →
 gateway; `/basemaps/tiles/*` → gateway; default → site bucket. The cache key is
-the path only: no query strings, headers or cookies anywhere.
+the path only: no query strings, headers or cookies anywhere, except the
+normalised `Accept-Encoding` the CachingOptimized policy adds (needed for
+compression).
 
 ## 3. Gateway manifest (`manifest/gateway.json` in the site bucket)
 
 Loaded by the gateway at cold start and refreshed in the background at most
-every 60 s with a conditional GET. Never on the request path.
+every 60 s with a conditional GET. Never on the request path. Missed refresh
+ticks are skipped, never replayed (a Lambda thawed after an idle hour performs
+one refresh, not sixty).
 
 ```json
 {
@@ -90,9 +141,11 @@ every 60 s with a conditional GET. Never on the request path.
   us-west-2 the sync job writes the direct S3 HTTPS URL
   (`https://s3.us-west-2.amazonaws.com/{bucket}/{key}`), otherwise the
   publisher's URL.
-- `v`: version token = first 12 hex characters of SHA-256 over bytes 0–126 of
+- `v`: version token = first 12 lowercase hex characters of SHA-256 over bytes 0–126 of
   the PMTiles archive (its fixed header).
-- `t`: tile type from the header: `mvt`, `png`, `jpg`, `webp`, `avif`.
+- `t`: tile type from the header: 1 → `mvt`, 2 → `png`, 3 → `jpg`, 4 → `webp`,
+  5 → `avif`. An archive with any other type fails its probe and is never
+  written here. In `full.json`, `kind` is `vector` for `mvt` and `raster` otherwise.
 - `z`: `[minzoom, maxzoom]` from the header.
 - Unknown top-level or entry keys must be ignored by readers (forward compatible).
   A reader that sees `schema` greater than it supports keeps its previous
@@ -111,8 +164,13 @@ Methods: `GET`, `HEAD`, `OPTIONS`. Anything else → 405.
 | tile absent but coordinates valid | 204 | empty | same policy |
 | `If-None-Match` matches | 304 | empty | same policy |
 | key not in manifest, bad coordinates, or extension not matching the archive's tile type | 404 | short JSON | `public, max-age=300` |
-| archive unreadable / upstream error | 502 | short JSON | `no-store` |
-| archive changed underneath a cached directory (version mismatch) | 503 | short JSON | `no-store`, after dropping the cached directory |
+| archive unreadable / upstream error / upstream work exceeding 8 s in total | 502 | short JSON | `no-store` |
+| tile larger than the size limits below | 502 | short JSON | `no-store` |
+| archive changed underneath (header hash ≠ manifest `v`, or header tile type ≠ manifest `t`) | 503 | short JSON | `no-store`, after dropping the cached directory |
+| no manifest has ever been loaded, for any well-formed tile route | 503 | short JSON | `no-store` |
+
+CloudFront may serve a gateway 5xx from its error cache for up to 5 s (its
+error-caching minimum TTL), whatever the response's own Cache-Control says.
 
 - Mutable policy (`/vector/*`):
   `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800`
@@ -120,7 +178,14 @@ Methods: `GET`, `HEAD`, `OPTIONS`. Anything else → 405.
 - Extension ↔ tile type: `mvt` accepts `.mvt` and `.pbf`; `png` → `.png`;
   `jpg` → `.jpg` and `.jpeg`; `webp` → `.webp`; `avif` → `.avif`.
 - `Content-Type`: `application/vnd.mapbox-vector-tile`, `image/png`,
-  `image/jpeg`, `image/webp`, `image/avif`. `Content-Length` always set.
+  `image/jpeg`, `image/webp`, `image/avif`. `Content-Length` is set on every
+  response that has a body and omitted on 204 and 304.
+- The extension is checked against the manifest's `t` before any upstream read
+  (cheap 404), and the archive header's tile type must equal `t` once read.
+- Size limits (the function URL caps a response at 6 MB after base64): any
+  single upstream read is refused above 8 MiB, and a decompressed tile above
+  4 MiB is refused; decompression stops at the limit rather than after it.
+- Upstream timeouts: connect 3 s, 4 s per read, 8 s for all upstream work of one request.
 - `ETag`: strong, quoted, first 128 bits of SHA-256 of the response body, hex.
 - Every response carries `Access-Control-Allow-Origin: *`,
   `Access-Control-Expose-Headers: ETag, Content-Length, Content-Type, X-Portolan-Build`,
@@ -181,21 +246,79 @@ Authority for generated documents; never read by a Lambda.
       "attribution": "…", "license": "…",
       "status": "ok|degraded|unavailable|retired",
       "first_seen": "…", "last_ok": "…", "last_probed": "…",
-      "fail_count": 0, "fail_reason": null,
+      "fail_count": 0, "fail_reason": null, "retired_since": null,
       "styles": ["<style ID>"]
     }
   },
   "styles": {
     "<catalog>/<collection path>/<style ID>": {
+      "collection_id": "original STAC id",
       "tileset_ids": ["…"], "source_href": "…", "title": "…", "is_default": true,
       "result": "ok|ok_with_notes|rejected", "notes": []
     }
   },
+  "retired_ids": { "<tileset ID>": { "catalog": "…", "collection_id": "…",
+                                     "href": "…", "removed": "…" } },
   "basemaps": { "<set>": { "build": "…", "read_url": "…", "version": "…", "header": {},
-                           "attribution": "…", "license": "…", "styles": ["…"] } },
+                           "vector_layers": [], "attribution": "…", "license": "…",
+                           "styles": ["…"],
+                           "previous_build": "…", "previous_read_url": "…",
+                           "previous_version": "…", "previous_header": {},
+                           "previous_since": "…", "previous_vector_layers": [] } },
+  "partial": false,
   "warnings": []
 }
 ```
+
+The `previous_*` members of a basemap entry are present only while the set's
+previous build is still served (it stays in `gateway.json` next to the current
+one, so a TileJSON cached for up to an hour still resolves).
+
+`partial` is `true` when the run was limited or incomplete on purpose
+(`--catalog`, `--skip-styles`, `--skip-basemaps`, `--skip-pages`). A limited
+run carries forward, from the previous manifest, the style records and
+basemap entries it did not process, exactly as tileset records are carried.
+`publish` refuses a tree whose manifest does not state `partial` as the
+boolean `false`, and a tree that lacks any of `manifest/full.json`,
+`manifest/gateway.json`, `index.json` or `lookup.json`, unless
+`--allow-partial` is given (the reasons are then printed as warnings).
+
+A built tree is complete or it is not publishable: `build` refuses an output
+directory that is not empty (`--overwrite` empties it first, and only when it
+holds a previous build), and writes the two `manifest/` files last, after
+every style, document and page has been written. A run that stops early
+therefore leaves no manifest and cannot be published.
+
+Catalog IDs, tileset IDs and style keys read from a previous manifest are
+re-checked against §1 before they are carried forward, and every record's
+shape is checked (an object with the members and types this section shows);
+an entry that fails either check is dropped with a warning. A previous
+manifest that cannot be parsed, or is not an object, is an error: the run
+stops before writing anything (it is never treated as "no previous manifest",
+which would discard every sticky and reserved ID).
+
+`retired_ids` only grows; it is the one section with no bound.
+
+Files the run could not write (an item skipped under §8's "no single item may
+abort the run") are listed by site-bucket key in `"skipped": []` (at most
+1,000, with the true total in `"skipped_count"`), and their warnings are part
+of `warnings`. `publish` never deletes a key listed in `skipped`. If more than
+50 keys, or more than 1% of the keys the run set out to write, were skipped,
+the run fails without writing the manifests.
+
+`build` exit codes: 0 complete; 2 circuit breaker tripped; 3 previous manifest
+unusable; 4 `lookup.json` or `index.json` over its hard limit; 5 too many
+items skipped; 6 output directory not empty. Command-line usage errors are
+argparse's own.
+
+Record budgets, measured as the bytes written (`json.dumps(…, ensure_ascii=True)`):
+a tileset record or basemap entry ≤ 400,000 B, a style record ≤ 64,000 B, a
+catalog record ≤ 16,000 B. A record over budget is shrunk deterministically
+(layer `fields`, then layer descriptions, then layers from the end; `notes` /
+`warnings` for the other two) with one warning; if it still cannot fit, the
+warning says by how much. The manifests themselves are never truncated and
+have no hard size limit; a run warning is raised when either exceeds 64 MiB
+(the operator's remedy for a catalog that inflates them is `sources/deny.yaml`).
 
 `vector_layers` comes from the archive's metadata JSON. `default_layers` comes
 from the link's `pmtiles:layers` (it is the default-visible list, not the full list).
@@ -205,16 +328,27 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 - A failed probe never changes a tileset's `header`, `version`, or
   `vector_layers`; the previous good values are carried forward, `fail_count`
   is incremented and `fail_reason` set.
+- A probe also fails, with a `fail_reason` saying so, when the archive's root
+  directory does not lie within its first 16,384 bytes or cannot be decoded,
+  when its header's zoom range is not within 0–30 with minzoom ≤ maxzoom,
+  or when the root directory names a single read — a leaf directory or a
+  tile — longer than §4's 8 MiB single-read limit: the gateway could not
+  serve it. Leaf directories are not themselves read, so an oversize
+  directory or tile below the first level is not detected, and neither is a
+  tile over §4's 4 MiB decompressed limit.
 - `fail_count ≥ 3` → `degraded`. `fail_count ≥ 7` → `unavailable`. A successful
   probe resets `fail_count` to 0 and status to `ok`.
 - `gateway.json` contains tilesets with status `ok`, `degraded`, `unavailable`
   and `retired` (they keep answering). A tileset that has never been probed
   successfully is not written anywhere.
 - A tileset whose natural key disappears from the inputs becomes `retired`,
-  keeps its entry for 30 days counted from the first run that missed it, then is removed.
+  keeps its entry for 30 days counted from the first run that missed it
+  (`retired_since`), then is removed. If the key reappears it returns to
+  normal probing with the same ID.
 - Circuit breaker: compared with the previous manifest, if more than 5% of
   tilesets (minimum 20) would change status or be removed, or more than 200
-  would be removed, the run fails and writes nothing. `--force` overrides.
+  would be removed, the run fails and writes nothing — no manifest, document,
+  page, style or basemap file. `--force` overrides.
 
 ## 8. Generated documents (phase 1)
 
@@ -228,9 +362,81 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 - `index.json`: `{"schema":1,"service":"tiles.portolan-sdi.org","generated":"…","counts":{…},"endpoints":{…URL templates…},"catalogs":[{"id","title","tilesets","index","page"}]}`.
 - `catalogs/{catalog}/index.json`: every tileset and style of the catalog with
   its ready-to-paste URLs and the publisher's source URL.
-- Sanitized styles: see `docs/plan.md` component 4. Every URL in a published
-  style starts with `PUBLIC_BASE`. `glyphs` is always
-  `{PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`.
+- Sanitized styles are **rebuilt from an allowlist**, never copied and patched.
+  A published style contains only:
+  - top level: `version` (8), `name`, `center`, `zoom`, `bearing`, `pitch`,
+    `light`, `transition`, `sources`, `layers`, `glyphs`, `metadata`;
+    every other publisher key (`sprite`, `terrain`, `sky`, `projection`,
+    unknown keys) is dropped, with a note for `sprite`, `terrain`, `sky`, `projection`;
+  - `sources`: only sources the service rewrote, each exactly
+    `{"type", "tiles": ["{PUBLIC_BASE}/vector/{tileset ID}/{z}/{x}/{y}.{ext}"], "minzoom", "maxzoom"}`
+    plus `attribution` (omitted when empty) and, for raster, `tileSize`;
+  - `layers`: only layers whose `source` survived, each reduced to the keys
+    `id`, `type`, `source`, `source-layer`, `minzoom`, `maxzoom`, `filter`,
+    `layout`, `paint` (a `background` layer has no source and is kept);
+  - `glyphs`: always `{PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`;
+  - `metadata`: only `portolan:source` (the publisher's style URL),
+    `portolan:tilesets` and `portolan:notes`; notes never quote publisher URLs.
+- A style is accepted when at least one source (vector or raster PMTiles of the
+  same catalog) was rewritten and at least one layer remains.
+- A style is only processed when its own URL is `https`; non-finite numbers
+  (including overflow literals such as `1e999`) anywhere in it reject it; the
+  serialized result may not exceed 2 MB. No publisher input may abort the run:
+  any unexpected error while handling one style rejects that style only.
+- Backstop after rebuilding: every string in the document — **object keys as
+  well as values**; a key longer than 200 characters rejects the style — except
+  the values of `metadata.portolan:source` and `sources.*.attribution` is normalized (ASCII
+  whitespace and control characters stripped, `\` → `/`, lower-cased scheme)
+  and the style is rejected if any string then starts with `//`, or matches
+  `^[a-z][a-z0-9+.-]*:/`, or starts with `data:`, `javascript:` or `blob:`,
+  unless it is one of the service's own URLs. A service URL is recognised by
+  parsing, never by string prefix: scheme `https`, host exactly the host of
+  `PUBLIC_BASE`, no userinfo, no port.
+- Attribution text everywhere (style sources, TileJSON, pages, manifest
+  records) is plain text: HTML tags removed, then `&`, `<`, `>`, `"` escaped,
+  whitespace collapsed, cut to 2,000 written bytes (never inside an entity).
+- Bounds. Every publisher-supplied string is cut at intake and again where it
+  is displayed, measured in written bytes: title 800, description 4,000,
+  licence 400, attribution 2,000, a note 1,200 (≤ 20 notes), a layer id, field
+  key or field value 800. Control characters and lone surrogates
+  (U+D800–U+DFFF) are stripped; characters outside the BMP (emoji) are kept.
+  A style document containing a lone surrogate in any string is rejected.
+  JSON written to the tree never decodes to a lone surrogate. A URL (archive,
+  style, catalog, collection) longer than 2,048 written bytes is refused.
+  `vector_layers` as a whole ≤ 262,144 B. At most 20 styles are processed per
+  collection — the default style first, then by asset key; further ones are
+  skipped with a warning.
+- No single item may abort the run: a registry row, collection, archive or
+  style that cannot be parsed, and any site-bucket key the writer refuses, is
+  skipped with a warning and the run continues.
+- A tileset entry in `catalogs/{catalog}/index.json` lists at most 100
+  `layers`, 100 `default_layers` and 50 `styles` (each list also ≤ 16,384 B)
+  and carries the true totals as `layer_count`, `default_layer_count` and
+  `style_count`. The catalog-level `styles` list holds at most 500 entries
+  with the true `style_count`.
+- `catalogs/{catalog}/index.json` is always written. Over 8 MiB it is cut to
+  the first entries that fit (possibly none) and carries `"truncated": true`
+  with the true `tileset_count` / `style_count`; the catalog page and the
+  page script show the same notice. Other documents over 8 MiB are not
+  written and a run warning names them — except `lookup.json` and
+  `index.json`, which are always written whole: above 64 MiB each the
+  documents step fails (exit 4) before writing anything.
+- A catalog page renders tileset sections server-side until 50 sections or
+  250,000 B of section HTML, whichever comes first (possibly none); style
+  links and the rejected-styles list count toward that budget; the rest is
+  rendered in the browser from the catalog index. Any page over 2 MiB is
+  replaced by a short page that links to the catalog's `index.json`.
+- `publish` never deletes `lookup.json`, `index.json`, `errors/404.json`,
+  `robots.txt` or its own two `manifest/` bookkeeping objects.
+
+- `errors/404.json`: `{"error":"not found"}` — served by CloudFront when the
+  site bucket has no object for a routed path.
+- Everything the sync job writes into the output tree goes through one writer
+  that takes a site-bucket key and refuses a key that is absolute, has an empty,
+  `.` or `..` segment, a backslash or a control character, or would resolve
+  outside the output directory.
+- Every value placed in an HTML page is escaped (template auto-escaping on);
+  pages load scripts only from the service itself and one pinned CDN URL.
 
 ## 9. Content types written to the site bucket
 

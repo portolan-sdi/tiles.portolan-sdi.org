@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>overturemaps-extras-us-west-2</Name>
+  <Prefix>tiles/</Prefix>
+  <KeyCount>0</KeyCount>
+  <MaxKeys>1000</MaxKeys>
+  <Delimiter>/</Delimiter>
+  <IsTruncated>false</IsTruncated>
+  <CommonPrefixes>
+    <Prefix>tiles/2026-09-23.1/</Prefix>
+  </CommonPrefixes>
+  <CommonPrefixes>
+    <Prefix>tiles/2026-10-21.0/</Prefix>
+  </CommonPrefixes>
+  <CommonPrefixes>
+    <Prefix>tiles/2026-11-18.0/</Prefix>
+  </CommonPrefixes>
+</ListBucketResult>

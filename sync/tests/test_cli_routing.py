@@ -14,6 +14,8 @@ import io
 import json
 from pathlib import Path
 
+from botocore.exceptions import ClientError
+
 from portolan_tiles_sync import cli, manifest, probe
 from portolan_tiles_sync.manifest import BreakerResult, PrepareResult
 
@@ -499,3 +501,46 @@ def test_full_json_validates_against_the_schema_with_gateway_routing(tmp_path, m
     schema_path = Path(__file__).parent.parent.parent / "schema" / "manifest-full.schema.json"
     schema = json.loads(schema_path.read_text())
     jsonschema.validate(full, schema)
+
+
+def test_a_clienterror_during_the_routing_step_never_leaks_into_full_json_or_output(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    # Review fix round 2: an AccessDenied's message routinely carries the
+    # account id, role ARN and function ARN -- none of that may reach
+    # manifest/full.json or the (public, CI-logged) stdout/stderr.
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    hostile_response = {
+        "Error": {
+            "Code": "AccessDeniedException",
+            "Message": (
+                "User: arn:aws:sts::123456789012:assumed-role/gha-sync/session is not "
+                "authorized to perform: lambda:InvokeFunction on resource: "
+                "arn:aws:lambda:us-west-2:123456789012:function:portolan-region-probe"
+            ),
+        }
+    }
+
+    class RaisingClient:
+        def invoke(self, **kwargs: object) -> dict:
+            raise ClientError(hostile_response, "Invoke")
+
+    monkeypatch.setattr(cli, "_lambda_client_factory", lambda region: RaisingClient())
+
+    exit_code = cli.main(
+        ["build", "--out", str(tmp_path), "--gateway-regions", "us-west-2,eu-central-1"]
+    )
+
+    assert exit_code == 0
+    out, err = capsys.readouterr()
+    full = _read_full(tmp_path)
+    full_text = json.dumps(full)
+    for leaked in ("123456789012", "arn:aws"):
+        assert leaked not in out
+        assert leaked not in err
+        assert leaked not in full_text
+    assert "ClientError" in full_text
+    assert "AccessDeniedException" in full_text

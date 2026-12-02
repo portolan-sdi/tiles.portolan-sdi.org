@@ -544,16 +544,21 @@ def _apply_gateway_routing(
             carried_forward=False,
         )
     except Exception as exc:  # noqa: BLE001 - a routing failure must never fail the build
-        # Review fix round 1, minor 2: a fixed marker plus the exception's
-        # own class, so an operator (or an alert on this string) can tell
-        # an expected operational failure (_RoutingStepFailed) apart from
-        # an unexpected one (anything else, almost certainly a bug) --
-        # without either one ever failing the build.
-        logger.exception("%s exc_type=%s", _ROUTING_STEP_FAILURE_MARKER, type(exc).__name__)
+        # Review fix round 1, minor 2 / round 2: a fixed marker plus the
+        # exception's own class (never its message or a traceback -- both
+        # are public: this warning reaches manifest/full.json and a CI
+        # workflow log, and a botocore ClientError's message routinely
+        # carries the account id, role ARN and function ARN), so an
+        # operator (or an alert on this string) can still tell an expected
+        # operational failure (_RoutingStepFailed) apart from an
+        # unexpected one, without either one ever failing the build or
+        # leaking account-specific detail. ``logger.error`` (not
+        # ``.exception``) deliberately omits the traceback.
+        logger.error("%s exc_type=%s", _ROUTING_STEP_FAILURE_MARKER, type(exc).__name__)
         warnings.append(
             "gateway_routing: routing step failed this run "
-            f"({type(exc).__name__}: {exc}); carrying the previous assignment "
-            "forward for every group"
+            f"({regionprobe_mod.describe_exception_safely(exc)}); carrying the previous "
+            "assignment forward for every group"
         )
         carried_state, desired = _write_carried_forward_routing(
             result=result, out=out, now_iso=now_iso, regions=regions, warnings=warnings

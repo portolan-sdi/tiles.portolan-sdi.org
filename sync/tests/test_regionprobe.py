@@ -13,12 +13,14 @@ import io
 import json
 
 import pytest
+from botocore.exceptions import ClientError
 
 from portolan_tiles_sync.regionprobe import (
     DEFAULT_SAMPLE_PER_GROUP,
     MAX_URLS_PER_INVOKE,
     PROBE_FUNCTION_NAME,
     ROUTING_STEP_BUDGET_SECONDS,
+    describe_exception_safely,
     probe_regions,
 )
 
@@ -514,3 +516,106 @@ def test_budget_exhausted_mid_run_excludes_remaining_regions_with_a_warning() ->
     assert result.regions_reported == ["us-west-2"]
     assert any("eu-central-1" in warning and "budget" in warning for warning in result.warnings)
     assert result.medians_by_group["g1"] == {"us-west-2": 10.0}
+
+
+# ---------------------------------------------------------------------------
+# Review fix round 2: no exception message, or probe-supplied string, may
+# ever reach a warning -- both end up in manifest/full.json and a public
+# CI workflow log.
+# ---------------------------------------------------------------------------
+
+_HOSTILE_CLIENT_ERROR_RESPONSE = {
+    "Error": {
+        "Code": "AccessDeniedException",
+        "Message": (
+            "User: arn:aws:sts::123456789012:assumed-role/gha-sync/session is not "
+            "authorized to perform: lambda:InvokeFunction on resource: "
+            "arn:aws:lambda:us-west-2:123456789012:function:portolan-region-probe"
+        ),
+    }
+}
+
+
+def test_describe_exception_safely_keeps_the_class_and_code_never_the_message() -> None:
+    exc = ClientError(_HOSTILE_CLIENT_ERROR_RESPONSE, "Invoke")
+    described = describe_exception_safely(exc)
+    assert "123456789012" not in described
+    assert "arn:aws" not in described
+    assert "ClientError" in described
+    assert "AccessDeniedException" in described
+
+
+def test_describe_exception_safely_drops_an_unsafe_error_code() -> None:
+    hostile_code = {"Error": {"Code": "evil\narn:aws:iam::123456789012:role/x", "Message": "x"}}
+    exc = ClientError(hostile_code, "Invoke")
+    described = describe_exception_safely(exc)
+    assert "123456789012" not in described
+    assert described == "ClientError"
+
+
+def test_a_clienterror_from_invoke_never_leaks_its_message_into_a_warning() -> None:
+    class RaisingClient:
+        def invoke(self, **kwargs: object) -> dict:
+            raise ClientError(_HOSTILE_CLIENT_ERROR_RESPONSE, "Invoke")
+
+    result = probe_regions(
+        members_by_group={"g1": ["https://a.example.com/1.pmtiles"]},
+        regions=["us-west-2"],
+        client_factory=lambda region: RaisingClient(),
+    )
+    assert result.regions_reported == []
+    assert len(result.warnings) == 1
+    warning = result.warnings[0]
+    assert "123456789012" not in warning
+    assert "arn:aws" not in warning
+    assert "ClientError" in warning
+    assert "AccessDeniedException" in warning
+
+
+def test_a_clienterror_building_the_client_never_leaks_its_message() -> None:
+    def factory(region: str):
+        raise ClientError(_HOSTILE_CLIENT_ERROR_RESPONSE, "GetCallerIdentity")
+
+    result = probe_regions(
+        members_by_group={"g1": ["https://a.example.com/1.pmtiles"]},
+        regions=["us-west-2"],
+        client_factory=factory,
+    )
+    warning = result.warnings[0]
+    assert "123456789012" not in warning
+    assert "arn:aws" not in warning
+    assert "ClientError" in warning
+
+
+def test_a_hostile_region_value_in_the_payload_is_not_echoed_raw() -> None:
+    hostile = "<script>evil()</script>" + "x" * 200
+
+    class OneShotClient:
+        def invoke(self, **kwargs: object) -> dict:
+            return _ok_response(hostile, [])
+
+    result = probe_regions(
+        members_by_group={"g1": ["https://a.example.com/1.pmtiles"]},
+        regions=["us-west-2"],
+        client_factory=lambda region: OneShotClient(),
+    )
+    assert result.regions_reported == []
+    warning = result.warnings[0]
+    assert hostile not in warning
+    assert "invalid" in warning
+
+
+def test_a_plain_region_like_value_in_the_payload_is_still_echoed() -> None:
+    # A SAFE token (another real-looking region name) is still shown --
+    # the point is refusing hostile content, not hiding everything.
+    class OneShotClient:
+        def invoke(self, **kwargs: object) -> dict:
+            return _ok_response("ap-southeast-1", [])
+
+    result = probe_regions(
+        members_by_group={"g1": ["https://a.example.com/1.pmtiles"]},
+        regions=["us-west-2"],
+        client_factory=lambda region: OneShotClient(),
+    )
+    warning = result.warnings[0]
+    assert "ap-southeast-1" in warning

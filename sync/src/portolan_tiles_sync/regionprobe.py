@@ -45,18 +45,74 @@ invocation, not the whole step), so ``probe_regions`` also takes a
 (or mid-region, every chunk) not yet invoked is treated exactly like any
 other "did not report" region -- excluded with a warning, never a raised
 exception and never a reason to fail the whole step on its own.
+
+**Review fix round 2: no exception message, or probe-supplied string, may
+reach a warning.** Every warning in this module ends up in
+``manifest/full.json["warnings"]`` and a CI workflow log, both public. A
+real AWS error (notably ``botocore.exceptions.ClientError`` from an
+AccessDenied, since the permission to invoke the probes arrives in a later
+task) routinely carries the account id, role ARN and function ARN in its
+*message* -- never its exception class or (for a ``ClientError``) its
+short service error code, which are what every exception-derived warning
+here uses instead (``describe_exception_safely``). A string that came out
+of the probe's own response (a payload's ``region``, say) gets the same
+treatment in reverse: echoed only through ``guard.item_hint`` AND only
+when it is itself a short, plain token (``_safe_echo``) -- anything else,
+including anything the bounded-echo helper had to touch, is simply
+``"invalid"``.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from . import routing
+from botocore.exceptions import ClientError
+
+from . import guard, routing
+
+#: Review fix round 2: a region name, an AWS error code, and anything else
+#: this module ever echoes from an exception or a probe-supplied value are
+#: all short, plain identifiers -- letters, digits, ``.``, ``_`` and ``-``.
+#: Anything else is refused outright rather than echoed.
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def describe_exception_safely(exc: BaseException) -> str:
+    """``exc``, described WITHOUT its message -- only its class name, plus,
+    for a ``botocore.exceptions.ClientError``, the AWS service's own short
+    error code when it matches ``_SAFE_TOKEN_RE`` (Review fix round 2: a
+    ``ClientError``'s message routinely contains the account id, role ARN
+    and function ARN, and every description this module builds reaches
+    ``manifest/full.json`` and a public workflow log; the class name and
+    the bare error code never do)."""
+    name = type(exc).__name__
+    if isinstance(exc, ClientError):
+        error = exc.response.get("Error") if isinstance(exc.response, dict) else None
+        code = error.get("Code") if isinstance(error, dict) else None
+        if isinstance(code, str) and _SAFE_TOKEN_RE.fullmatch(code):
+            return f"{name} (code={code})"
+    return name
+
+
+def _safe_echo(value: Any) -> str:
+    """``repr(value)`` when ``value`` is a string short and plain enough to
+    be its own ``guard.item_hint`` AND match ``_SAFE_TOKEN_RE`` --
+    ``"invalid"`` for anything else (a different type, control characters,
+    an overlong string, or just one that doesn't look like a region name).
+    Review fix round 2: a hostile probe payload's ``region`` (or any other
+    value this module might someday echo) must never smuggle arbitrary
+    text into a warning this way."""
+    if not isinstance(value, str):
+        return "invalid"
+    if guard.item_hint(value) != value or not _SAFE_TOKEN_RE.fullmatch(value):
+        return "invalid"
+    return repr(value)
 
 #: contracts.md §10 / plan Global Constraints: the one name, everywhere.
 PROBE_FUNCTION_NAME = "portolan-region-probe"
@@ -146,18 +202,23 @@ def _parse_invoke_response(
     try:
         raw = payload_obj.read()
     except Exception as exc:  # noqa: BLE001 - any read failure excludes the region, never raises
-        return None, f"region {region!r} invoke response Payload could not be read: {exc!r}"
+        return None, (
+            f"region {region!r} invoke response Payload could not be read: "
+            f"{describe_exception_safely(exc)}"
+        )
     try:
         data = json.loads(raw)
     except (TypeError, ValueError) as exc:
-        return None, f"region {region!r} invoke returned unparseable JSON: {exc!r}"
+        return None, (
+            f"region {region!r} invoke returned unparseable JSON: {describe_exception_safely(exc)}"
+        )
     if not isinstance(data, Mapping):
         return None, f"region {region!r} invoke returned a non-object payload"
     reported_region = data.get("region")
     if reported_region != region:
         return None, (
             f"region {region!r} invoke returned a payload naming a different "
-            f"region ({reported_region!r})"
+            f"region ({_safe_echo(reported_region)})"
         )
     results = data.get("results")
     if not isinstance(results, list):
@@ -224,7 +285,7 @@ def _probe_one_region(
                 Payload=json.dumps({"urls": list(chunk)}).encode("utf-8"),
             )
         except Exception as exc:  # noqa: BLE001 - a region's own failure, never the build's
-            return None, 0, f"region {region!r} invoke raised {type(exc).__name__}: {exc}"
+            return None, 0, f"region {region!r} invoke raised {describe_exception_safely(exc)}"
         results, reason = _parse_invoke_response(response, region=region)
         if results is None:
             return None, 0, reason
@@ -309,7 +370,7 @@ def probe_regions(
         except Exception as exc:  # noqa: BLE001 - one region's client must not fail the run
             warnings.append(
                 f"gateway_routing: region {region!r} excluded: could not build its client "
-                f"({type(exc).__name__}: {exc})"
+                f"({describe_exception_safely(exc)})"
             )
             continue
         url_ms, non_usable_count, reason = _probe_one_region(

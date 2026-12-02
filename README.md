@@ -264,6 +264,13 @@ consumed by any workflow in this repository; its ARN is still exposed as a
 repository variable below so a future PR-time plan workflow can use it
 without a `infra/` change.
 
+The trust conditions match GitHub's **immutable** subject claim for this
+repository (`owner@ownerId/name@repoId`, not plain `owner/name`) -- see
+`infra/README.md`, "GitHub OIDC trust uses the repository's immutable
+subject" -- so these roles survive a repository rename, but must be
+redeployed (`OidcStack`) if the repository is ever transferred or
+re-created.
+
 These repository **variables** (Settings → Secrets and variables → Actions
 → Variables) must be set before `sync.yml` or `deploy.yml` can run for real;
 they are not secrets, since OIDC means no access keys ever need to be

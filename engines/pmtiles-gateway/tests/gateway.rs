@@ -714,11 +714,15 @@ async fn r2_a_real_replacement_the_manifest_has_not_caught_up_to_still_answers_5
 async fn r1_a_later_read_without_a_validator_forces_an_uncached_retry() {
     let archive = build_mvt_archive();
     let version = archive_version(&archive);
-    // Request 1 (the initial read) sees "e1"; every read from the 1st
-    // onward (including request 2's later, tile-data read) sees no
-    // validator at all — a host answering inconsistently.
-    let server =
-        TestArchiveServer::start_with_etags(archive, vec![Some("\"e1\"".to_string()), None]);
+    // Request 1's reads (header idx0, tile idx1) are both validated, so it
+    // stores normally (fix round 3 H1's store rule). Request 2's header is
+    // then cache-served; its later (tile-data) read (idx2) gets no
+    // validator at all — a host that behaves on the first request and
+    // omits it later.
+    let server = TestArchiveServer::start_with_etags(
+        archive,
+        vec![Some("\"e1\"".to_string()), Some("\"e1\"".to_string()), None],
+    );
     let manifest = json!({
         "schema": 1, "generated": "g",
         "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
@@ -729,6 +733,10 @@ async fn r1_a_later_read_without_a_validator_forces_an_uncached_retry() {
     let resp1 = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
     assert_eq!(resp1.status(), StatusCode::OK);
     assert_eq!(server.initial_read_count(), 1);
+    assert!(
+        state.header_cache_has_entry_for_test(&server.url(), &version),
+        "request 1 was fully validated and must have stored"
+    );
 
     // Request 2: the cache-served attempt's later (tile-data) read comes
     // back with no validator at all, so the crate's own comparison is
@@ -991,7 +999,14 @@ async fn fixture_tile_0_resolves_through_a_real_leaf_fetch() {
 }
 
 #[tokio::test]
-async fn g1a_a_status_error_on_a_cache_served_attempt_is_version_drift_not_502() {
+// This is a REGRESSION test (observable outcome), not proof of G1 itself:
+// here the failing read is the attempt's *first* later read (both header
+// and leaf come from cache/warm cache), so `other_reads` is still empty
+// when it errors and round-1's R3 path alone already forces the retry,
+// coincidentally independent of G1's `is_ok()` term. H2 (fix round 3) adds
+// the test that actually discriminates G1: a status error AFTER an
+// earlier validated network read in the same attempt.
+async fn g1a_regression_a_status_error_after_a_cache_hit_still_answers_version_drift() {
     let archive = build_mvt_archive_with_leaves();
     let path = leafy_tile0_path_after_proving_a_real_leaf(&archive);
     let version = archive_version(&archive);
@@ -1017,12 +1032,11 @@ async fn g1a_a_status_error_on_a_cache_served_attempt_is_version_drift_not_502()
 
     // Request 2: the cache-served header + warm leaf point past the new,
     // shorter archive's end -> the test server answers an error status for
-    // the out-of-range range -> G1 discards the attempt (ANY error
-    // disqualifies a cache-served attempt, not only `SourceModified`),
-    // drops both caches, and retries uncached with a FRESH leaf handle
-    // (G2). The retry's fresh header hash now mismatches the (stale)
-    // manifest `v` -> `VersionDrift` -> 503, exactly as the gateway
-    // answers a stale manifest today -- not a 502.
+    // the out-of-range range -> the attempt is discarded (R3: no later read
+    // ever succeeded), drops both caches, and retries uncached with a
+    // FRESH leaf handle (G2). The retry's fresh header hash now mismatches
+    // the (stale) manifest `v` -> `VersionDrift` -> 503, exactly as the
+    // gateway answers a stale manifest today -- not a 502.
     let resp2 = handle(req(Method::GET, &path), &state).await;
     assert_eq!(
         resp2.status(),
@@ -1036,6 +1050,99 @@ async fn g1a_a_status_error_on_a_cache_served_attempt_is_version_drift_not_502()
         header_str(&resp2, "server-timing")
     );
     assert!(!state.header_cache_has_entry_for_test(&server.url(), &version));
+}
+
+#[tokio::test]
+async fn h2_a_status_error_after_an_earlier_validated_network_read_in_the_same_attempt() {
+    // The literal original G1 sequence the review named: a non-
+    // `SourceModified` upstream status error AFTER an earlier validated
+    // NETWORK read (not served from cache) within the same cache-served
+    // attempt. g1a/g1b's errors both happen on the attempt's very first
+    // later read, leaving `other_reads` empty and so already caught by
+    // R3 alone; this one must be caught by G1's `is_ok()` term specifically.
+    let archive = build_mvt_archive_with_leaves();
+    let x_path = leafy_tile0_path_after_proving_a_real_leaf(&archive);
+    let (yz, yx, yy) = leafy_tile_coord(1);
+    let y_path = format!("/vector/cat/coll/{yz}/{yx}/{yy}.mvt");
+    let version = archive_version(&archive);
+
+    // Discover Y's tile-data byte range on a disposable server/state, so
+    // the real test below does not hardcode a byte offset that depends on
+    // the fixture's internal layout -- and confirm it resolves through a
+    // DIFFERENT leaf than X (tile 0), which the real test's step 1 alone
+    // will warm.
+    let discovery_server = TestArchiveServer::start(archive.clone());
+    let discovery_manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": discovery_server.url(), "v": version.clone(), "t": "mvt", "z": [0, 20]}},
+        "basemaps": {}
+    });
+    let (discovery_state, _path) = state_from_manifest(&discovery_manifest).await;
+    let discovery_resp = handle(req(Method::GET, &y_path), &discovery_state).await;
+    assert_eq!(discovery_resp.status(), StatusCode::OK);
+    let discovery_ranges = discovery_server.request_ranges();
+    assert_eq!(discovery_ranges.len(), 3, "{discovery_ranges:?}"); // header, leaf, tile
+    let (y_leaf_start, _) = discovery_ranges[1];
+    let (y_tile_start, _) = discovery_ranges[2];
+
+    // The real test, on its own server/state.
+    let server = TestArchiveServer::start_with_etags(archive, vec![Some("\"v1\"".to_string())]);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 20]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest_with_header_cache(&manifest, 512).await;
+
+    // Request 1: X. Caches the header; warms the leaf-directory cache for
+    // X's leaf only.
+    let resp1 = handle(req(Method::GET, &x_path), &state).await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let x_leaf_start = server.request_ranges()[1].0;
+    assert_ne!(
+        x_leaf_start, y_leaf_start,
+        "X and Y must resolve through DIFFERENT leaves, or this test proves nothing"
+    );
+
+    // Y's tile-data offset specifically fails with a status error (`416`,
+    // what a real object store answers for a range past its current
+    // length); Y's leaf directory, at a different offset, is untouched and
+    // still answers the SAME validator as the header cache's -- no
+    // `SourceModified` here, a pure status error.
+    server.fail_range_starting_at(y_tile_start);
+
+    // Request 2: Y. Its header is cache-served (hit). Its leaf is NOT yet
+    // warm (different from X's), so it goes to the network for real and
+    // validates normally. Only THEN does the tile read fail with a status
+    // error -- G1's `is_ok()` term must still discard this attempt (R1/R3
+    // do not apply: a later read DID happen and DID carry a validator) and
+    // take the uncached retry.
+    let resp2 = handle(req(Method::GET, &y_path), &state).await;
+    let ranges_after_2 = server.request_ranges();
+    // Request 1 (3) + request 2's cache-served attempt: Y's leaf (network,
+    // validated) then Y's tile (fails) = 2 more, then the retry's own
+    // header, leaf, tile = 3 more.
+    assert_eq!(ranges_after_2.len(), 8, "{ranges_after_2:?}");
+    let (attempt_leaf_start, _) = ranges_after_2[3];
+    let (attempt_tile_start, _) = ranges_after_2[4];
+    assert_eq!(
+        attempt_leaf_start, y_leaf_start,
+        "the validated leaf read must come before the failing read: {ranges_after_2:?}"
+    );
+    assert_eq!(attempt_tile_start, y_tile_start, "{ranges_after_2:?}");
+    assert!(
+        header_str(&resp2, "server-timing").contains("retry;desc=\"1\""),
+        "{}",
+        header_str(&resp2, "server-timing")
+    );
+    // `fail_range_starting_at` is a standing fault at that one byte offset
+    // (the archive itself is never modified), so the retry's own fresh
+    // tile read for Y fails there too -- a persistent failure, correctly
+    // reported as 502 "archive unreadable" once the retry has also failed,
+    // not a false 200. The point under test is that the FIRST (cache-
+    // served) attempt was discarded rather than answered directly as a
+    // 502 without ever trying the retry.
+    assert_eq!(resp2.status(), StatusCode::BAD_GATEWAY);
 }
 
 #[tokio::test]
@@ -1195,5 +1302,123 @@ async fn the_retry_happens_at_most_once_even_when_it_also_errors() {
     assert!(
         requests_after_2 - requests_after_1 <= 2,
         "requests_after_1={requests_after_1} requests_after_2={requests_after_2}"
+    );
+}
+
+// --- Fix round 3 H1: storing requires every later read to carry a
+// validator, and an R1 discard drops only the header cache -------------
+
+#[tokio::test]
+async fn h1_a_host_that_never_validates_later_reads_is_never_cached() {
+    // Validator present on the very first read only; every read after that
+    // (any request, any later read) gets none at all.
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server =
+        TestArchiveServer::start_with_etags(archive, vec![Some("\"only-once\"".to_string()), None]);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest_with_header_cache(&manifest, 512).await;
+
+    // Three requests for three different tiles: each must be a plain
+    // fresh miss (one initial read, no `retry` token) -- the archive must
+    // never get cached at all, so there is nothing to discard-and-retry
+    // from.
+    for (z, x, y) in [(1u8, 0u32, 0u32), (1, 1, 1), (2, 1, 1)] {
+        let path = format!("/vector/cat/coll/{z}/{x}/{y}.mvt");
+        let resp = handle(req(Method::GET, &path), &state).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let value = header_str(&resp, "server-timing");
+        assert!(!value.contains("retry"), "{path}: {value}");
+    }
+    assert_eq!(
+        server.initial_read_count(),
+        3,
+        "one initial read per request -- never cached, never re-fetched twice"
+    );
+    assert!(!state.header_cache_has_entry_for_test(&server.url(), &version));
+}
+
+#[tokio::test]
+async fn h1_a_host_that_omits_a_validator_once_is_cached_once_it_behaves() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    // Request 1: header (idx0) validated, tile (idx1) not -> must not
+    // store. Request 2: header (idx2) and tile (idx3) both validated ->
+    // must store. Request 3: cache-served; its only read (idx4) is
+    // validated too -> a hit, no retry.
+    let server = TestArchiveServer::start_with_etags(
+        archive,
+        vec![
+            Some("\"v1\"".to_string()),
+            None,
+            Some("\"v1\"".to_string()),
+            Some("\"v1\"".to_string()),
+            Some("\"v1\"".to_string()),
+        ],
+    );
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest_with_header_cache(&manifest, 512).await;
+
+    let resp1 = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert!(
+        !state.header_cache_has_entry_for_test(&server.url(), &version),
+        "request 1's own later read lacked a validator -- must not store"
+    );
+
+    let resp2 = handle(req(Method::GET, "/vector/cat/coll/1/1/1.mvt"), &state).await;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert!(
+        state.header_cache_has_entry_for_test(&server.url(), &version),
+        "request 2's own later read WAS validated -- must store"
+    );
+    assert_eq!(
+        server.initial_read_count(),
+        2,
+        "requests 1 and 2 are both fresh misses"
+    );
+
+    let resp3 = handle(req(Method::GET, "/vector/cat/coll/2/1/1.mvt"), &state).await;
+    assert_eq!(resp3.status(), StatusCode::OK);
+    assert!(
+        header_str(&resp3, "server-timing").starts_with("hdr;dur=0;desc=\"hit\""),
+        "{}",
+        header_str(&resp3, "server-timing")
+    );
+    assert_eq!(
+        server.initial_read_count(),
+        2,
+        "request 3 must reuse the entry request 2 stored, not re-read"
+    );
+}
+
+#[tokio::test]
+async fn h1_zero_later_reads_never_stores_even_with_a_validator() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start_with_etags(archive, vec![Some("\"c1\"".to_string())]);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest_with_header_cache(&manifest, 512).await;
+
+    // z3/3/3 was deliberately never added; absence is resolved purely from
+    // the root directory held in the just-read header, so this attempt
+    // makes zero later reads.
+    let resp = handle(req(Method::GET, "/vector/cat/coll/3/3/3.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !state.header_cache_has_entry_for_test(&server.url(), &version),
+        "an attempt with zero later reads must not store, even though its initial read had a validator"
     );
 }

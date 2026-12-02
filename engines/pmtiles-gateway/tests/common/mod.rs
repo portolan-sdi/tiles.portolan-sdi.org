@@ -56,7 +56,7 @@ pub fn build_mvt_archive() -> Vec<u8> {
 /// enforces (`MAX_ROOT_DIR_BYTES` in its `writer/mod.rs`), so it falls back
 /// to leaf pointers. `leaf_directory_length` asserts this directly from the
 /// built bytes rather than trusting this comment to stay true.
-pub const LEAFY_TILE_COUNT: usize = 2500;
+pub const LEAFY_TILE_COUNT: usize = 9000;
 
 /// A splitmix64 mix, used only to scatter [`leafy_tile_coord`]'s tile IDs
 /// across a wide range. Sequential/adjacent tile IDs risk `pmtiles`'
@@ -148,6 +148,9 @@ struct ServerState {
     /// (fix round 2 case (e): proving a retry happens at most once even
     /// when the retry's own attempt also errors).
     fail: bool,
+    /// When set, a request whose range starts at exactly this byte fails
+    /// with a `416` instead of being served (fix round 3 H2).
+    fail_start: Option<u64>,
 }
 
 /// A localhost HTTP server that answers range (`bytes=start-end`) `GET`
@@ -182,6 +185,7 @@ impl TestArchiveServer {
             bytes,
             etags,
             fail: false,
+            fail_start: None,
         }));
         let requests_served = Arc::new(AtomicU64::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -220,6 +224,17 @@ impl TestArchiveServer {
     /// Fail every request from now on with a `500` (fix round 2 case (e)).
     pub fn fail_every_request(&self) {
         self.state.lock().unwrap().fail = true;
+    }
+
+    /// Answer a `416` (Range Not Satisfiable — what a real object store
+    /// answers for a range past its current length) for any request whose
+    /// range starts at exactly `start`, regardless of the archive's actual
+    /// length — a status error on one specific read (fix round 3 H2: a
+    /// tile's data offset is unreachable while its leaf directory, at a
+    /// different offset, is still served normally with a matching
+    /// validator).
+    pub fn fail_range_starting_at(&self, start: u64) {
+        self.state.lock().unwrap().fail_start = Some(start);
     }
 
     /// How many requests have asked for a range starting at byte `0` — the
@@ -285,6 +300,13 @@ fn serve_one(
     };
     let (start, end) = range;
     requests.lock().unwrap().push((start as u64, end as u64));
+    if guard.fail_start == Some(start as u64) {
+        drop(guard);
+        // 416 Range Not Satisfiable: what a real object store answers for
+        // a range past its current length (fix round 3 H2).
+        let _ = request.respond(tiny_http::Response::empty(416));
+        return;
+    }
     let slice = bytes[start..=end].to_vec();
     let total = bytes.len();
     drop(guard);

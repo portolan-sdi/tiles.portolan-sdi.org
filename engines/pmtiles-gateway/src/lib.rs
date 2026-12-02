@@ -545,10 +545,21 @@ async fn read_tile(
         state.dir_caches.drop_entry(&entry.u, &entry.v);
         state.header_caches.drop_entry(&entry.u, &entry.v);
         state.dir_caches.for_archive(&entry.u, &entry.v).0
+    } else if attempt.any_read_without_validator {
+        // R1: a later read succeeded but carried no validator at all, so
+        // nothing confirmed the cached header is still good (fix round 3
+        // H1). Drop only the header-cache entry: an inconsistent host must
+        // not be re-cached and re-discarded forever (`maybe_store` already
+        // refuses to re-store this attempt's own result for the same
+        // reason). The leaf-directory cache and its handle are untouched —
+        // nothing here says the archive actually changed.
+        state.header_caches.drop_entry(&entry.u, &entry.v);
+        cache
     } else {
-        // R1/R3: a successful but unvalidated attempt. Keep both caches
-        // and the same leaf-directory handle — the retry's own fresh
-        // initial read re-validates the header for real.
+        // R3: zero later reads happened at all. Drop nothing; the retry's
+        // own fresh initial read re-validates the header for real, and
+        // will not store unless it too has at least one later read, all
+        // carrying validators.
         cache
     };
     let retry = attempt_read(state, entry, retry_cache, coord, requested_kind, None).await;
@@ -644,26 +655,13 @@ async fn attempt_read(
     }
     let compression = header.tile_compression;
 
-    // Both checks above passed: this archive version's initial read is safe
-    // to reuse on a later request. Store it only on a genuine miss this
-    // attempt (a hit has nothing new to store) and only when the upstream
-    // gave a validator to compare later reads against — without one,
-    // `pmtiles` cannot detect the archive changing, so caching it would
-    // silently defeat that check.
-    if !hdr_hit
-        && let Some((bytes, Some(validator))) =
-            captured.lock().unwrap_or_else(|e| e.into_inner()).take()
-    {
-        state.header_caches.store(
-            &entry.u,
-            &entry.v,
-            CachedHeader {
-                bytes,
-                data_version_string: validator,
-            },
-        );
-    }
-
+    // Fix round 3 H1: storing is decided once, below, after this attempt
+    // is fully known — not here, right after the checks above — because an
+    // attempt that completes without error but with a later read missing
+    // a validator must NOT store (see `maybe_store`'s docs): storing it
+    // anyway is exactly what made an inconsistent host's gateway reads
+    // double forever (cache-served attempt -> R1 discard -> retry ->
+    // retry re-stores -> next request repeats).
     let tile_result = reader.get_tile(coord).await;
     let other_reads_snapshot = other_reads
         .lock()
@@ -674,10 +672,12 @@ async fn attempt_read(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let had_later_read = !other_reads_snapshot.is_empty();
+    let may_store = !hdr_hit && had_later_read && !any_missing_snapshot;
 
     let compressed = match tile_result {
         Ok(Some(compressed)) => compressed,
         Ok(None) => {
+            maybe_store(state, entry, may_store, &captured);
             let timings =
                 Timings::from_reads(hdr_dur_snapshot, hdr_hit, other_reads_snapshot, false);
             return Attempt {
@@ -707,7 +707,10 @@ async fn attempt_read(
         .with_dec_dur(dec_dur);
 
     let result = match decompressed {
-        Ok(bytes) => Ok(TileOutcome::Tile(bytes)),
+        Ok(bytes) => {
+            maybe_store(state, entry, may_store, &captured);
+            Ok(TileOutcome::Tile(bytes))
+        }
         Err(DecompressError::TooLarge) => Err(ArchiveFailure::TooLarge),
         Err(DecompressError::Failed) => Err(ArchiveFailure::Upstream(
             PmtError::UnsupportedCompression(compression),
@@ -718,6 +721,41 @@ async fn attempt_read(
         result,
         had_later_read,
         any_read_without_validator: any_missing_snapshot,
+    }
+}
+
+/// Store this attempt's captured initial read, if `may_store` says it
+/// qualifies (fix round 3 H1): a genuine miss this attempt (a hit has
+/// nothing new to store), AND it completed without error with at least one
+/// later read, all of which carried a validator. An attempt with zero
+/// later reads (an absent tile resolved entirely from the root directory)
+/// does not store either way — nothing validated it, so storing it would
+/// let a later request trust an entry nothing ever checked.
+///
+/// The validator on the initial read itself is checked here too (as
+/// before): without one, `pmtiles` cannot compare later reads against it
+/// at all, so caching it would silently defeat the check regardless of
+/// what later reads do.
+fn maybe_store(
+    state: &State,
+    entry: &Entry,
+    may_store: bool,
+    captured: &headercache::CapturedInitialRead,
+) {
+    if !may_store {
+        return;
+    }
+    if let Some((bytes, Some(validator))) =
+        captured.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        state.header_caches.store(
+            &entry.u,
+            &entry.v,
+            CachedHeader {
+                bytes,
+                data_version_string: validator,
+            },
+        );
     }
 }
 

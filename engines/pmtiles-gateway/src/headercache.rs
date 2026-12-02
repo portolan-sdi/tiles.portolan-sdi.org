@@ -56,9 +56,20 @@
 //! handle: nothing says the archive actually changed, and the retry's own
 //! fresh initial read re-validates the header for real.
 //!
-//! An entry is only ever constructed with a validator present: an upstream
-//! that gives none on the INITIAL read is never cached (there would be
-//! nothing to compare later reads against at all).
+//! An entry is only ever constructed with a validator present on the
+//! initial read: an upstream that gives none there is never cached (there
+//! would be nothing to compare later reads against at all). Fix round 3
+//! H1: that alone is not enough — storing also requires at least one later
+//! read to have happened, and every one of them to have carried a
+//! validator too (`lib.rs::maybe_store`). Without that, a host that omits
+//! validators on later reads but not the first would get cached, then
+//! immediately discarded by R1 on the very next request, forever: cache
+//! -> R1 discard -> uncached retry -> the retry re-stores under the same
+//! loose rule -> repeat, permanently doubling that archive's upstream
+//! reads with no signal. An R1 discard (a later read without a validator)
+//! now also drops the stored entry itself, so the archive goes back to
+//! being read fresh — exactly as if this cache did not exist — until an
+//! attempt shows every later read validated.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

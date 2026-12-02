@@ -52,15 +52,20 @@ function injectRouting(source, regions, routing) {
 }
 
 /**
- * loadHandler({ regions, routing, kvs, kvsError }) -> { handler, selectCalls, getCalls }
+ * loadHandler({ regions, routing, kvs, kvsError, requireThrows }) ->
+ *   { handler, selectCalls, getCalls, requireCalls }
  *
  * - regions: full gateway region list, home region first (default ['us-west-2']).
  * - routing: "on" | "off" (default "off").
  * - kvs: map of kvs-key -> stored value, served by the stub store's get().
  * - kvsError: when true, every get() rejects (a generic store error, not KeyNotFound).
+ * - requireThrows: when true, the sandbox's require() always throws (simulates
+ *   crypto being unavailable), to prove that disables routing, not the site.
  * - selectCalls: every id passed to cf.selectRequestOriginById, in order.
  * - getCalls: every key passed to kvsHandle.get, in order (so a test can
  *   assert zero store lookups happened at all).
+ * - requireCalls: every module name passed to require, in order (so a test
+ *   can assert crypto was never even requested, e.g. with routing off).
  */
 function loadHandler(opts) {
   opts = opts || {};
@@ -68,14 +73,20 @@ function loadHandler(opts) {
   const routing = opts.routing || 'off';
   const kvsMap = opts.kvs || {};
   const kvsError = Boolean(opts.kvsError);
+  const requireThrows = Boolean(opts.requireThrows);
 
   const code = injectRouting(stripImportLine(SOURCE), regions, routing);
 
   const selectCalls = [];
   const getCalls = [];
+  const requireCalls = [];
 
   const sandbox = {
     require(name) {
+      requireCalls.push(name);
+      if (requireThrows) {
+        throw new Error('require is unavailable (simulated)');
+      }
       if (name === 'crypto') return nodeCrypto;
       throw new Error(`unexpected require("${name}") in sandbox`);
     },
@@ -105,7 +116,7 @@ function loadHandler(opts) {
   if (typeof sandbox.handler !== 'function') {
     throw new Error('handler() must be defined by the source file');
   }
-  return { handler: sandbox.handler, selectCalls, getCalls };
+  return { handler: sandbox.handler, selectCalls, getCalls, requireCalls };
 }
 
 function makeEvent(method, uri, querystring) {

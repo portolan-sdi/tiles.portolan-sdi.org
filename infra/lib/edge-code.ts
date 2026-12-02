@@ -13,8 +13,12 @@ export const EDGE_CODE_LIMIT_BYTES = 10240;
 const ROUTING_LINE_RE = /^var ROUTING = .*$/m;
 
 /**
- * Fills in edge/viewer-request.js's `var ROUTING = ` marker line with the
- * synth-time region set and routing on/off switch (contracts.md §5, §11).
+ * Pure text transform: fills in viewer-request.js's `var ROUTING = ` marker
+ * line in `source` with the synth-time region set and routing on/off switch
+ * (contracts.md §5, §11). Exported, and taking the source as a string
+ * rather than a path, so the marker-missing/duplicated error path can be
+ * tested with in-memory strings -- a test must never write under `edge/`
+ * to exercise this, since that directory holds the live function's source.
  *
  * `opts.regions` is the full `AppConfig.gatewayRegions` list, home region
  * first; only the non-home entries (mirrors `nonHomeGatewayRegions`) are
@@ -23,23 +27,14 @@ const ROUTING_LINE_RE = /^var ROUTING = .*$/m;
  * bare property access, so the value itself is never used as anything but
  * a map key (edge/viewer-request.js's `applyRouting`).
  */
-export function viewerRequestCode(opts: {
-  regions: readonly string[];
-  routing: "on" | "off";
-}): string {
-  const sourcePath = path.join(
-    __dirname,
-    "..",
-    "..",
-    "edge",
-    "viewer-request.js",
-  );
-  const source = fs.readFileSync(sourcePath, "utf8");
-
+export function injectRouting(
+  source: string,
+  opts: { regions: readonly string[]; routing: "on" | "off" },
+): string {
   const matches = source.match(new RegExp(ROUTING_LINE_RE.source, "gm"));
   if (!matches || matches.length !== 1) {
     throw new Error(
-      `${sourcePath} must contain exactly one line matching /^var ROUTING = /, found ${
+      `edge/viewer-request.js must contain exactly one line matching /^var ROUTING = /, found ${
         matches ? matches.length : 0
       }`,
     );
@@ -55,7 +50,27 @@ export function viewerRequestCode(opts: {
     regions,
   })};`;
 
-  const code = source.replace(ROUTING_LINE_RE, replacement);
+  return source.replace(ROUTING_LINE_RE, replacement);
+}
+
+/**
+ * Reads edge/viewer-request.js and returns it with the ROUTING marker
+ * filled in via `injectRouting`, enforcing `EDGE_CODE_LIMIT_BYTES` on the
+ * result (the real CloudFront Functions code-size limit).
+ */
+export function viewerRequestCode(opts: {
+  regions: readonly string[];
+  routing: "on" | "off";
+}): string {
+  const sourcePath = path.join(
+    __dirname,
+    "..",
+    "..",
+    "edge",
+    "viewer-request.js",
+  );
+  const source = fs.readFileSync(sourcePath, "utf8");
+  const code = injectRouting(source, opts);
 
   const size = Buffer.byteLength(code, "utf8");
   if (size > EDGE_CODE_LIMIT_BYTES) {

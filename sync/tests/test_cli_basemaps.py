@@ -210,8 +210,18 @@ def test_skip_basemaps_still_copies_committed_styles(tmp_path, monkeypatch):
 
 def test_build_merges_basemaps_result_into_manifests_and_writes_tilejson(tmp_path, monkeypatch):
     monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    # cli.py's build command calls ``load_basemaps_config_guarded`` (which
+    # returns a ``(config, errors)`` pair), not the unguarded
+    # ``load_basemaps_config`` -- see ``test_build_passes_basemaps_config_path_through``
+    # below for the same substitution. Patching the unguarded function left
+    # the real guarded loader in place, which tried to read the (absent)
+    # default ``sources/basemaps.yaml`` relative to the test's cwd, hit
+    # ``FileNotFoundError``, and fell back to an empty carried-forward
+    # basemaps section instead of calling ``resolve_basemaps`` at all.
     monkeypatch.setattr(
-        basemaps_mod, "load_basemaps_config", lambda path: BasemapsConfig(single=(), releases=())
+        basemaps_mod,
+        "load_basemaps_config_guarded",
+        lambda path: (BasemapsConfig(single=(), releases=()), []),
     )
 
     captured = {}

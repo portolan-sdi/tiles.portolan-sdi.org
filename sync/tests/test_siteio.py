@@ -119,9 +119,22 @@ def test_write_site_file_can_still_raise_oserror_when_out_dir_itself_is_long(tmp
     # operating system's own path-length limit when out_dir itself is
     # very long -- surfacing as an OSError from the filesystem, not a
     # ValueError from this module's own validation.
+    #
+    # The total depth below is sized to clear PATH_MAX on both platforms
+    # this suite runs on (macOS: 1024, Linux: 4096), not just the lower of
+    # the two -- an earlier version used 10 segments of 200 bytes (~2000
+    # total), which exceeded macOS's 1024 but stayed under Linux's 4096,
+    # so the test passed on a developer's Mac and silently did nothing on
+    # Linux CI (DID NOT RAISE). 30 segments of 250 bytes (~7700 total,
+    # well over even 4096) make the OS reject the combined path on either
+    # PATH_MAX. Each segment stays at 250 bytes, under NAME_MAX (255 on
+    # both platforms), so this is exclusively exercising the combined-path
+    # limit the docstring describes, not the per-segment one (which
+    # ``_MAX_SEGMENT_BYTES``/``test_site_path_refuses_a_segment_over_240_utf8_bytes``
+    # already covers).
     deeply_nested = tmp_path
-    for _ in range(10):
-        deeply_nested = deeply_nested / ("d" * 200)
+    for _ in range(30):
+        deeply_nested = deeply_nested / ("d" * 250)
     with pytest.raises(OSError):
         siteio.write_site_file(deeply_nested, "a.json", "x")
 

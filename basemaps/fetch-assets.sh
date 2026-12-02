@@ -95,7 +95,19 @@ echo "${expected_sha256}  ${archive_path}" | shasum -a 256 -c -
 # The archive's own top-level directory (codeload names it
 # "<repo>-<commit>/"; derived rather than hardcoded so a local fixture
 # archive used in tests does not need to mimic that exact name).
-archive_prefix="$(tar -tzf "${archive_path}" | head -n 1)"
+#
+# Listed to a file first, rather than "tar -tzf ... | head -n 1": under
+# `pipefail`, `head` exits (and closes the pipe) as soon as it has its one
+# line, while `tar` keeps writing the rest of a listing that, for the real
+# archive, is far larger than one pipe buffer -- so GNU tar's next write()
+# gets SIGPIPE/EPIPE, prints "tar: stdout: write error" and exits 2, which
+# `pipefail` then fails the whole script on (seen on the Linux CI runner;
+# bsdtar on macOS and the tiny fixture archives in the tests never hit it).
+# Writing the full listing to a file first means `head` reads from a
+# regular file, never from `tar`'s own pipe, so `tar` always finishes and
+# exits on its own before anything reads its output.
+tar -tzf "${archive_path}" > "${work_dir}/all_members.txt"
+archive_prefix="$(head -n 1 "${work_dir}/all_members.txt")"
 archive_prefix="${archive_prefix%/}"
 
 extract_dir="${work_dir}/extracted"

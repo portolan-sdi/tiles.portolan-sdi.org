@@ -112,6 +112,15 @@ the path only: no query strings, headers or cookies anywhere, except the
 normalised `Accept-Encoding` the CachingOptimized policy adds (needed for
 compression).
 
+The distribution also declares one `/__origin/{region}/*` behaviour per
+non-home `gatewayRegions` entry, appended after the three behaviours above.
+These exist only so CloudFront declares the per-region gateway origin at all
+(`cf.selectRequestOriginById()`, §11, requires the target origin to already be
+declared on the distribution, and CloudFront only declares an origin a
+behaviour actually references) -- the edge allowlist has no `/__origin/`
+route, so the viewer-request function answers 404 for these paths exactly
+like anything else outside the table, before CloudFront ever routes to them.
+
 ## 3. Gateway manifest (`manifest/gateway.json` in the site bucket)
 
 Loaded by the gateway at cold start and refreshed in the background at most

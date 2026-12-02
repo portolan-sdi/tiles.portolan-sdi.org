@@ -35,6 +35,16 @@ export interface RegionalGatewayStackProps extends StackProps {
  * IAM role names are global across AWS, so a role deployed once per region
  * must carry the region in its name -- same reasoning as
  * `RegionProbeStack`'s `RegionProbeExecutionRole`.
+ *
+ * `crossRegionReferences: true` (Task 7): `CdnStack` (in `COMPUTE_REGION`)
+ * reads this stack's `gatewayFunctionUrl` to build a per-region origin.
+ * CDK's cross-region reference machinery requires the flag on *both* the
+ * producing stack (here) and the consuming stack (`CdnStack` already sets
+ * it) -- confirmed by reading the `crossRegionReferences` doc comment on
+ * `StackProps` in the installed `aws-cdk-lib@2.278.0` ("creates a
+ * CloudFormation custom resource in *both* the producing stack and
+ * consuming stack"). See this task's report for exactly what that adds to
+ * each synthesized template.
  */
 export class RegionalGatewayStack extends Stack {
   public readonly gatewayFunction: lambda.Function;
@@ -42,7 +52,7 @@ export class RegionalGatewayStack extends Stack {
   public readonly gatewayRegion: string;
 
   constructor(scope: Construct, id: string, props: RegionalGatewayStackProps) {
-    super(scope, id, props);
+    super(scope, id, { ...props, crossRegionReferences: true });
     const { config, region } = props;
     this.gatewayRegion = region;
 

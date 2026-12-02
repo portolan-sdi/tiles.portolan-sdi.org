@@ -42,8 +42,7 @@ export function buildApp(app: App, config: AppConfig) {
 
   // One regional gateway stack per non-home gateway region, each reading
   // the gateway manifest cross-region from the home-region site bucket
-  // (D1: Task 4). CdnStack does not yet take these as props -- that is
-  // Task 7's wiring.
+  // (D1: Task 4).
   const regionalGateways = nonHomeGatewayRegions(config).map(
     (region) =>
       new RegionalGatewayStack(app, `GatewayStack-${region}`, {
@@ -63,6 +62,13 @@ export function buildApp(app: App, config: AppConfig) {
     siteBucket: data.siteBucket,
     logBucket: data.logBucket,
     gatewayFunctionUrl: compute.gatewayFunctionUrl,
+    // Task 7: one entry per non-home region, carried in via CDK's
+    // cross-region reference machinery (both this stack and each
+    // RegionalGatewayStack set crossRegionReferences: true).
+    regionalGatewayFunctionUrls: regionalGateways.map((stack) => ({
+      region: stack.gatewayRegion,
+      functionUrl: stack.gatewayFunctionUrl,
+    })),
   });
 
   const ops = new OpsStack(app, "OpsStack", {

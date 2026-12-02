@@ -1,4 +1,3 @@
-import * as path from "node:path";
 import { Duration, Stack, type StackProps } from "aws-cdk-lib";
 import type * as acm from "aws-cdk-lib/aws-certificatemanager";
 import * as cloudfront from "aws-cdk-lib/aws-cloudfront";
@@ -10,6 +9,9 @@ import * as targets from "aws-cdk-lib/aws-route53-targets";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import type { Construct } from "constructs";
 import { COMPUTE_REGION, type AppConfig } from "./config";
+import { viewerRequestCode } from "./edge-code";
+import { supportsOriginShield } from "./origin-shield-regions";
+import { SignedFunctionUrlOrigin } from "./signed-function-url-origin";
 
 export interface CdnStackProps extends StackProps {
   readonly config: AppConfig;
@@ -25,6 +27,17 @@ export interface CdnStackProps extends StackProps {
   readonly logBucket: s3.IBucket;
   /** From ComputeStack (same region): the real FunctionUrl object. See module comment on why this is safe. */
   readonly gatewayFunctionUrl: lambda.IFunctionUrl;
+  /**
+   * From each `RegionalGatewayStack` (Task 4), one entry per non-home
+   * `gatewayRegions` entry, carried in via CDK's cross-region reference
+   * machinery (both this stack and every `RegionalGatewayStack` set
+   * `crossRegionReferences: true`). Empty when `gatewayRegions` has only
+   * the home region.
+   */
+  readonly regionalGatewayFunctionUrls: ReadonlyArray<{
+    readonly region: string;
+    readonly functionUrl: lambda.IFunctionUrl;
+  }>;
 }
 
 /**
@@ -64,6 +77,15 @@ export interface CdnStackProps extends StackProps {
  */
 export class CdnStack extends Stack {
   public readonly distribution: cloudfront.Distribution;
+  /**
+   * The CloudFront KeyValueStore the viewer-request function's
+   * `cf.kvs()` call reads (tileset/build key -> AWS region, docs/contracts.md
+   * §11). Ships EMPTY -- no `importSource` -- which is what keeps this
+   * feature dark until Task 10/12 write to it; consumed by Task 10's IAM
+   * (grants to the sync job) and Task 12 (the actual writes). Its ARN and
+   * Id are this property's `.keyValueStoreArn` / `.keyValueStoreId`.
+   */
+  public readonly routingKeyValueStore: cloudfront.KeyValueStore;
 
   constructor(scope: Construct, id: string, props: CdnStackProps) {
     super(scope, id, { ...props, crossRegionReferences: true });
@@ -75,6 +97,7 @@ export class CdnStack extends Stack {
       siteBucket,
       logBucket,
       gatewayFunctionUrl,
+      regionalGatewayFunctionUrls,
     } = props;
 
     const importedSiteBucket = s3.Bucket.fromBucketAttributes(
@@ -106,6 +129,31 @@ export class CdnStack extends Stack {
       },
     );
 
+    // Ships EMPTY -- no `importSource` -- which is what keeps the multi-
+    // region routing feature dark until a later task writes to it (an
+    // empty store means every lookup in edge/viewer-request.js's
+    // applyRouting() rejects KeyNotFound, which falls through to the
+    // default/home origin). A CloudFront KeyValueStore is a global
+    // CloudFront resource, like the Distribution, Function and OAC above
+    // it in this same stack -- confirmed by reading aws-cdk-lib@2.278.0's
+    // KeyValueStore (extends the plain `Resource` base, with no
+    // region-pinning of its own) and by this stack's own pre-existing
+    // `cloudfront.Function` already deploying from COMPUTE_REGION
+    // (us-west-2), not us-east-1 -- CloudFormation routes CloudFront API
+    // calls to CloudFront's global endpoint regardless of the stack's
+    // region. It is associated with the function below via the
+    // `keyValueStore` prop, which CloudFormation projects into that
+    // function's own `FunctionConfig.KeyValueStoreAssociations`.
+    this.routingKeyValueStore = new cloudfront.KeyValueStore(
+      this,
+      "GatewayRouting",
+      {
+        keyValueStoreName: "portolan-tiles-gateway-routing",
+        comment:
+          "tileset key -> AWS region for the viewer-request function (docs/contracts.md §11)",
+      },
+    );
+
     const viewerRequestFunction = new cloudfront.Function(
       this,
       "ViewerRequestFunction",
@@ -113,15 +161,21 @@ export class CdnStack extends Stack {
         comment:
           "Route table, request validation and rewrites from docs/contracts.md §2 and §5.",
         runtime: cloudfront.FunctionRuntime.JS_2_0,
-        code: cloudfront.FunctionCode.fromFile({
-          filePath: path.join(
-            __dirname,
-            "..",
-            "..",
-            "edge",
-            "viewer-request.js",
-          ),
-        }),
+        // Generated, not the raw committed file: fills in the ROUTING
+        // marker with the full region list and gatewayRouting switch
+        // (infra/lib/edge-code.ts), then strips comments/blank lines for
+        // headroom under the 10 KB CloudFront Functions code limit (Review
+        // Focus item 2). edge/test/viewer-request.test.js and
+        // routing.test.js still guard the committed *source*; this
+        // generated code's behavioural equivalence is guarded separately
+        // in infra/test/edge-code-generated.test.ts.
+        code: cloudfront.FunctionCode.fromInline(
+          viewerRequestCode({
+            regions: config.gatewayRegions,
+            routing: config.gatewayRouting,
+          }),
+        ),
+        keyValueStore: this.routingKeyValueStore,
       },
     );
 
@@ -144,6 +198,59 @@ export class CdnStack extends Stack {
       responseHeadersPolicy:
         cloudfront.ResponseHeadersPolicy.CORS_ALLOW_ALL_ORIGINS,
     };
+
+    // One shared OAC for every regional gateway origin (spike answer A1:
+    // a single shared OAC signs correctly for multiple Function URL
+    // origins, including a second-region one). Not
+    // `FunctionUrlOrigin.withOriginAccessControl()` -- see
+    // signed-function-url-origin.ts's module comment for why that helper
+    // cannot be used for a cross-region origin.
+    const regionalGatewayOac = new cloudfront.FunctionUrlOriginAccessControl(
+      this,
+      "RegionalGatewayOac",
+      {},
+    );
+
+    // One origin per non-home gatewayRegions entry, id `gateway-<region>`
+    // -- the exact id edge/viewer-request.js's applyRouting() passes to
+    // `cf.selectRequestOriginById('gateway-' + region)`. Origin Shield only
+    // when gatewayOriginShield is "on" AND the region is in the measured
+    // support table (origin-shield-regions.ts) -- a region outside that
+    // table (e.g. af-south-1) gets no Origin Shield at all, never a synth
+    // error (controller ruling 1 on this task).
+    const regionalOrigins = regionalGatewayFunctionUrls.map(
+      ({ region, functionUrl }) =>
+        new SignedFunctionUrlOrigin(functionUrl, {
+          originId: `gateway-${region}`,
+          originAccessControlId: regionalGatewayOac.originAccessControlId,
+          readTimeout: Duration.seconds(10),
+          keepaliveTimeout: Duration.seconds(60),
+          ...(config.gatewayOriginShield === "on" &&
+          supportsOriginShield(region)
+            ? { originShieldRegion: region }
+            : {}),
+        }),
+    );
+
+    // These behaviours are unreachable: the edge allowlist
+    // (edge/viewer-request.js's route()) has no `/__origin/` route, so the
+    // viewer-request function answers 404 before CloudFront ever uses
+    // them. They exist only because cf.selectRequestOriginById() requires
+    // the origin to already be declared on the distribution, and CDK
+    // declares only the origins a behaviour actually references -- so each
+    // regional origin needs a behaviour of its own to get declared at all.
+    // Appended after the three existing keys (contracts.md §2's order for
+    // real routes): CDK binds origins in behaviour-insertion order, so
+    // appending here leaves today's Origin1/Origin2 ids untouched.
+    const originDeclarationBehaviors = Object.fromEntries(
+      regionalGatewayFunctionUrls.map(({ region }, index) => [
+        `/__origin/${region}/*`,
+        {
+          origin: regionalOrigins[index],
+          ...commonBehaviorOptions,
+        },
+      ]),
+    );
 
     this.distribution = new cloudfront.Distribution(this, "Distribution", {
       comment: `${config.domainName} - public CDN + tile service`,
@@ -168,6 +275,7 @@ export class CdnStack extends Stack {
           origin: gatewayOrigin,
           ...commonBehaviorOptions,
         },
+        ...originDeclarationBehaviors,
       },
       errorResponses: [
         // review I5 ruling: this 5s error-caching TTL applies even to the

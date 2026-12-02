@@ -54,9 +54,37 @@ export function injectRouting(
 }
 
 /**
+ * Strips full-line `//` comments and blank lines from `code`, line by
+ * line. A line is dropped only when its first non-whitespace characters
+ * are `//` (comment) or it has no non-whitespace characters at all
+ * (blank) -- nothing cleverer: no regex scanning for `//` mid-line, which
+ * could misfire inside a string or regex literal (`edge/viewer-request.js`
+ * has several, e.g. `RANGE_RE`). The committed source at
+ * `edge/viewer-request.js` is never touched by this -- only the in-memory
+ * string this generates for the deployed `FunctionCode.fromInline`.
+ *
+ * This exists for headroom under `EDGE_CODE_LIMIT_BYTES`: the generated
+ * code at `MAX_GATEWAY_REGIONS` worst-case region names was measured at
+ * 9,960 bytes (280 bytes under the 10,240-byte limit) before this
+ * compaction -- too little margin for the next small change. Comments and
+ * blank lines carry no runtime meaning, so removing them is "free" size.
+ */
+function compact(code: string): string {
+  const kept: string[] = [];
+  for (const line of code.split("\n")) {
+    const trimmed = line.trimStart();
+    if (trimmed === "" || trimmed.startsWith("//")) continue;
+    kept.push(line);
+  }
+  return kept.join("\n");
+}
+
+/**
  * Reads edge/viewer-request.js and returns it with the ROUTING marker
- * filled in via `injectRouting`, enforcing `EDGE_CODE_LIMIT_BYTES` on the
- * result (the real CloudFront Functions code-size limit).
+ * filled in via `injectRouting` and comments/blank lines stripped via
+ * `compact` (keeping `import cf from 'cloudfront';` as line 1, since it
+ * is neither blank nor a comment), enforcing `EDGE_CODE_LIMIT_BYTES` on
+ * the result (the real CloudFront Functions code-size limit).
  */
 export function viewerRequestCode(opts: {
   regions: readonly string[];
@@ -70,7 +98,7 @@ export function viewerRequestCode(opts: {
     "viewer-request.js",
   );
   const source = fs.readFileSync(sourcePath, "utf8");
-  const code = injectRouting(source, opts);
+  const code = compact(injectRouting(source, opts));
 
   const size = Buffer.byteLength(code, "utf8");
   if (size > EDGE_CODE_LIMIT_BYTES) {

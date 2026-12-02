@@ -1,5 +1,3 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { App } from "aws-cdk-lib";
 import { COMPUTE_REGION, loadConfig } from "../lib/config";
@@ -7,6 +5,13 @@ import { buildStacks } from "./helpers/build-app";
 
 const CACHING_OPTIMIZED_POLICY_ID = "658327ea-f89d-4fab-a63d-7e88639e58f6";
 const SIMPLE_CORS_POLICY_ID = "60669652-455b-4ae9-85a4-c4c02393f86c";
+
+function functionCodeOf(template: Template): string {
+  const functions = Object.values(
+    template.findResources("AWS::CloudFront::Function"),
+  ) as Array<{ Properties: { FunctionCode: string } }>;
+  return functions[0].Properties.FunctionCode;
+}
 
 describe("CdnStack", () => {
   const { compute, cdn } = buildStacks();
@@ -64,7 +69,12 @@ describe("CdnStack", () => {
     );
   });
 
-  it("orders behaviors *.json, /vector/*, /basemaps/tiles/*, with default falling through to the site bucket", () => {
+  it("keeps the first three behaviours in contracts §2 order, before any origin-declaration behaviour", () => {
+    // DEFAULT_TEST_CONTEXT's default gatewayRegions (config.ts) is
+    // [us-west-2, eu-central-1], so one /__origin/eu-central-1/* behaviour
+    // (Task 7) follows these three -- this test only pins their order and
+    // position, not the total count (see the "declares one origin per
+    // non-home region" test below for that).
     const distributions = template.findResources(
       "AWS::CloudFront::Distribution",
     );
@@ -77,7 +87,11 @@ describe("CdnStack", () => {
       distribution.Properties.DistributionConfig.CacheBehaviors.map(
         (b) => b.PathPattern,
       );
-    expect(pathPatterns).toEqual(["*.json", "/vector/*", "/basemaps/tiles/*"]);
+    expect(pathPatterns.slice(0, 3)).toEqual([
+      "*.json",
+      "/vector/*",
+      "/basemaps/tiles/*",
+    ]);
   });
 
   it("puts the managed SimpleCORS response headers policy on the two site-bucket behaviors only", () => {
@@ -211,36 +225,46 @@ describe("CdnStack", () => {
   });
 
   describe("gatewayOriginShield", () => {
-    function origins(cdnStack: ReturnType<typeof buildStacks>["cdn"]) {
+    interface OriginJson {
+      Id?: string;
+      CustomOriginConfig?: Record<string, unknown>;
+      OriginShield?: { Enabled: boolean; OriginShieldRegion: string };
+    }
+
+    function origins(
+      cdnStack: ReturnType<typeof buildStacks>["cdn"],
+    ): OriginJson[] {
       const distributions = Template.fromStack(cdnStack).findResources(
         "AWS::CloudFront::Distribution",
       );
       const [distribution] = Object.values(distributions) as Array<{
-        Properties: {
-          DistributionConfig: {
-            Origins: Array<{
-              CustomOriginConfig?: Record<string, unknown>;
-              OriginShield?: { Enabled: boolean; OriginShieldRegion: string };
-            }>;
-          };
-        };
+        Properties: { DistributionConfig: { Origins: OriginJson[] } };
       }>;
       return distribution.Properties.DistributionConfig.Origins;
     }
 
-    it("defaults to Origin Shield on, in the compute region, 60s keep-alive -- on the gateway origin only", () => {
+    // The regional gateway origins (Task 7) carry an explicit Id of
+    // `gateway-<region>` (SignedFunctionUrlOrigin's originId); the
+    // home-region gateway origin's Id is CDK-generated and never has that
+    // prefix -- this is how these tests keep telling the two apart.
+    function isRegionalGatewayOrigin(o: OriginJson): boolean {
+      return typeof o.Id === "string" && o.Id.startsWith("gateway-");
+    }
+
+    it("defaults to Origin Shield on, in the compute region, 60s keep-alive -- on the home gateway origin only", () => {
       const { cdn } = buildStacks();
       const originList = origins(cdn);
 
-      const gatewayOrigins = originList.filter(
-        (o) => o.CustomOriginConfig !== undefined,
+      const homeGatewayOrigins = originList.filter(
+        (o) =>
+          o.CustomOriginConfig !== undefined && !isRegionalGatewayOrigin(o),
       );
-      expect(gatewayOrigins).toHaveLength(1);
-      expect(gatewayOrigins[0].OriginShield).toEqual({
+      expect(homeGatewayOrigins).toHaveLength(1);
+      expect(homeGatewayOrigins[0].OriginShield).toEqual({
         Enabled: true,
         OriginShieldRegion: COMPUTE_REGION,
       });
-      expect(gatewayOrigins[0].CustomOriginConfig).toMatchObject({
+      expect(homeGatewayOrigins[0].CustomOriginConfig).toMatchObject({
         OriginKeepaliveTimeout: 60,
       });
 
@@ -258,14 +282,62 @@ describe("CdnStack", () => {
       const { cdn } = buildStacks({ gatewayOriginShield: "off" });
       const originList = origins(cdn);
 
-      const gatewayOrigins = originList.filter(
-        (o) => o.CustomOriginConfig !== undefined,
+      const homeGatewayOrigins = originList.filter(
+        (o) =>
+          o.CustomOriginConfig !== undefined && !isRegionalGatewayOrigin(o),
       );
-      expect(gatewayOrigins).toHaveLength(1);
-      expect(gatewayOrigins[0].OriginShield).toBeUndefined();
-      expect(gatewayOrigins[0].CustomOriginConfig).toMatchObject({
+      expect(homeGatewayOrigins).toHaveLength(1);
+      expect(homeGatewayOrigins[0].OriginShield).toBeUndefined();
+      expect(homeGatewayOrigins[0].CustomOriginConfig).toMatchObject({
         OriginKeepaliveTimeout: 60,
       });
+
+      // -c gatewayOriginShield=off turns it off for the regional origins too.
+      const regionalOrigins = originList.filter(isRegionalGatewayOrigin);
+      expect(regionalOrigins.length).toBeGreaterThan(0);
+      for (const regionalOrigin of regionalOrigins) {
+        expect(regionalOrigin.OriginShield).toBeUndefined();
+      }
+    });
+
+    it("declares one origin per non-home region with its own OAC and Origin Shield", () => {
+      const { cdn } = buildStacks({
+        gatewayRegions: [COMPUTE_REGION, "eu-central-1"],
+      });
+      const originList = origins(cdn);
+      const regionalOrigins = originList.filter(isRegionalGatewayOrigin);
+
+      expect(regionalOrigins).toHaveLength(1);
+      expect(regionalOrigins[0].Id).toBe("gateway-eu-central-1");
+      expect(regionalOrigins[0].OriginShield).toEqual({
+        Enabled: true,
+        OriginShieldRegion: "eu-central-1",
+      });
+      expect(regionalOrigins[0].CustomOriginConfig).toMatchObject({
+        OriginKeepaliveTimeout: 60,
+        OriginReadTimeout: 10,
+      });
+      expect(
+        (regionalOrigins[0] as { OriginAccessControlId?: unknown })
+          .OriginAccessControlId,
+      ).toBeDefined();
+    });
+
+    it("gives a gateway region outside the Origin Shield support table NO Origin Shield, never a synth error", () => {
+      // af-south-1: AWS's own Origin Shield documentation page does not
+      // list it (controller ruling 1 on this task) -- it must synthesize
+      // cleanly with no OriginShield at all, even with
+      // gatewayOriginShield=on.
+      const { cdn } = buildStacks({
+        gatewayRegions: [COMPUTE_REGION, "af-south-1"],
+        gatewayOriginShield: "on",
+      });
+      const originList = origins(cdn);
+      const regionalOrigins = originList.filter(isRegionalGatewayOrigin);
+
+      expect(regionalOrigins).toHaveLength(1);
+      expect(regionalOrigins[0].Id).toBe("gateway-af-south-1");
+      expect(regionalOrigins[0].OriginShield).toBeUndefined();
     });
 
     it("rejects a gatewayOriginShield value that is neither on nor off", () => {
@@ -336,14 +408,105 @@ describe("CdnStack", () => {
     });
   });
 
-  it("the CloudFront Function code equals edge/viewer-request.js verbatim", () => {
-    const expectedSource = fs.readFileSync(
-      path.join(__dirname, "..", "..", "edge", "viewer-request.js"),
-      "utf8",
-    );
-    template.hasResourceProperties("AWS::CloudFront::Function", {
-      FunctionCode: expectedSource,
+  it("ships the generated function code, not the raw file", () => {
+    // DEFAULT_TEST_CONTEXT's default gatewayRegions is [us-west-2,
+    // eu-central-1] and gatewayRouting defaults to "on" (config.ts), so
+    // the generated code (infra/lib/edge-code.ts) must carry both: the
+    // non-home region in the injected routing table, and enabled:true.
+    // Not a byte-for-byte match against edge/viewer-request.js -- that
+    // file's comments/blank lines are stripped by the generator (Review
+    // Focus item 2); infra/test/edge-code-generated.test.ts guards
+    // behavioural equivalence of the generated form.
+    const functionCode = functionCodeOf(template);
+    expect(functionCode).toContain('"eu-central-1":1');
+    expect(functionCode).toContain('"enabled":true');
+  });
+
+  it("ships a disabled routing table when gatewayRouting=off, but still creates the store", () => {
+    const { cdn } = buildStacks({ gatewayRouting: "off" });
+    const offTemplate = Template.fromStack(cdn);
+    expect(functionCodeOf(offTemplate)).toContain('"enabled":false');
+    offTemplate.resourceCountIs("AWS::CloudFront::KeyValueStore", 1);
+  });
+
+  it("creates the routing key value store, empty, and associates it with the function", () => {
+    template.hasResourceProperties("AWS::CloudFront::KeyValueStore", {
+      Name: "portolan-tiles-gateway-routing",
     });
+    const stores = Object.values(
+      template.findResources("AWS::CloudFront::KeyValueStore"),
+    ) as Array<{ Properties: Record<string, unknown> }>;
+    expect(stores).toHaveLength(1);
+    expect(stores[0].Properties.ImportSource).toBeUndefined();
+
+    const functions = Object.values(
+      template.findResources("AWS::CloudFront::Function"),
+    ) as Array<{
+      Properties: {
+        FunctionConfig: {
+          Runtime: string;
+          KeyValueStoreAssociations: unknown[];
+        };
+      };
+    }>;
+    expect(functions).toHaveLength(1);
+    expect(functions[0].Properties.FunctionConfig.Runtime).toBe(
+      "cloudfront-js-2.0",
+    );
+    expect(
+      functions[0].Properties.FunctionConfig.KeyValueStoreAssociations,
+    ).toHaveLength(1);
+  });
+
+  it("attaches each regional origin to its own /__origin/<region>/* behaviour so CloudFront declares it", () => {
+    const distributions = template.findResources(
+      "AWS::CloudFront::Distribution",
+    );
+    const [distribution] = Object.values(distributions) as Array<{
+      Properties: {
+        DistributionConfig: { CacheBehaviors: Array<{ PathPattern: string }> };
+      };
+    }>;
+    const pathPatterns =
+      distribution.Properties.DistributionConfig.CacheBehaviors.map(
+        (b) => b.PathPattern,
+      );
+    // DEFAULT_TEST_CONTEXT's default gatewayRegions is [us-west-2,
+    // eu-central-1] -- exactly one non-home region.
+    expect(pathPatterns).toContain("/__origin/eu-central-1/*");
+  });
+
+  it("creates no Lambda permission for a regional origin in this stack", () => {
+    // Exactly the two permissions that exist today, both for the
+    // home-region function (ComputeStack's FunctionUrlOrigin.
+    // withOriginAccessControl() creates these here, unaffected by this
+    // task -- see this file's first test and SignedFunctionUrlOrigin's
+    // module comment on why the regional origins add none of their own).
+    template.resourceCountIs("AWS::Lambda::Permission", 2);
+  });
+
+  it("creates no regional origin and no extra behaviour with only the home region", () => {
+    const { cdn } = buildStacks({ gatewayRegions: [COMPUTE_REGION] });
+    const onlyHomeTemplate = Template.fromStack(cdn);
+    const distributions = onlyHomeTemplate.findResources(
+      "AWS::CloudFront::Distribution",
+    );
+    const [distribution] = Object.values(distributions) as Array<{
+      Properties: {
+        DistributionConfig: {
+          Origins: Array<{ Id?: string }>;
+          CacheBehaviors: Array<{ PathPattern: string }>;
+        };
+      };
+    }>;
+    const { Origins, CacheBehaviors } =
+      distribution.Properties.DistributionConfig;
+    expect(Origins.some((o) => o.Id?.startsWith("gateway-"))).toBe(false);
+    expect(CacheBehaviors.map((b) => b.PathPattern)).toEqual([
+      "*.json",
+      "/vector/*",
+      "/basemaps/tiles/*",
+    ]);
   });
 
   it("creates the A and AAAA alias records here (not in DnsStack)", () => {
@@ -407,5 +570,179 @@ describe("CdnStack", () => {
     // bucket policy per bucket, so a second one in another stack would
     // silently replace this one (or vice versa) on whichever deploys last.
     template.resourceCountIs("AWS::S3::BucketPolicy", 1);
+  });
+
+  describe("regression pin: nothing the viewer sees changes (Task 7)", () => {
+    // Synthesized on the commit immediately before Task 7's changes
+    // (0359201, DEFAULT_TEST_CONTEXT's gatewayRegions default
+    // [us-west-2, eu-central-1]) and pinned verbatim below -- the style of
+    // ComputeStack's "keeps the existing logical IDs" test. If any of
+    // these three assertions fails, Task 7's changes would replace or
+    // reorder something a live viewer already depends on; stop and
+    // report, do not change this test to make it pass.
+    const EXPECTED_ORIGIN_IDS = [
+      "CdnStackDistributionOrigin1486778D3",
+      "CdnStackDistributionOrigin29874163D",
+    ];
+
+    const EXPECTED_ORIGINS = [
+      {
+        DomainName: {
+          "Fn::Join": [
+            "",
+            [
+              {
+                "Fn::ImportValue":
+                  "DataStack:ExportsOutputRefSiteBucket397A1860ADBF1315",
+              },
+              ".s3.us-west-2.amazonaws.com",
+            ],
+          ],
+        },
+        Id: "CdnStackDistributionOrigin1486778D3",
+        OriginAccessControlId: {
+          "Fn::GetAtt": [
+            "DistributionOrigin1S3OriginAccessControlEB606076",
+            "Id",
+          ],
+        },
+        S3OriginConfig: { OriginAccessIdentity: "" },
+      },
+      {
+        CustomOriginConfig: {
+          OriginKeepaliveTimeout: 60,
+          OriginProtocolPolicy: "https-only",
+          OriginReadTimeout: 10,
+          OriginSSLProtocols: ["TLSv1.2"],
+        },
+        DomainName: {
+          "Fn::Select": [
+            2,
+            {
+              "Fn::Split": [
+                "/",
+                {
+                  "Fn::ImportValue":
+                    "ComputeStack:ExportsOutputFnGetAttGatewayFunctionFunctionUrl0AEBD54AFunctionUrlDC00C4E7",
+                },
+              ],
+            },
+          ],
+        },
+        Id: "CdnStackDistributionOrigin29874163D",
+        OriginAccessControlId: {
+          "Fn::GetAtt": [
+            "DistributionOrigin2FunctionUrlOriginAccessControlAC8EE0B1",
+            "Id",
+          ],
+        },
+        OriginShield: { Enabled: true, OriginShieldRegion: "us-west-2" },
+      },
+    ];
+
+    const EXPECTED_DEFAULT_BEHAVIOR = {
+      AllowedMethods: ["GET", "HEAD", "OPTIONS"],
+      CachePolicyId: CACHING_OPTIMIZED_POLICY_ID,
+      CachedMethods: ["GET", "HEAD", "OPTIONS"],
+      Compress: true,
+      FunctionAssociations: [
+        {
+          EventType: "viewer-request",
+          FunctionARN: {
+            "Fn::GetAtt": ["ViewerRequestFunction48E73F66", "FunctionARN"],
+          },
+        },
+      ],
+      ResponseHeadersPolicyId: SIMPLE_CORS_POLICY_ID,
+      TargetOriginId: "CdnStackDistributionOrigin1486778D3",
+      ViewerProtocolPolicy: "redirect-to-https",
+    };
+
+    const EXPECTED_FIRST_THREE_CACHE_BEHAVIORS = [
+      {
+        AllowedMethods: ["GET", "HEAD", "OPTIONS"],
+        CachePolicyId: CACHING_OPTIMIZED_POLICY_ID,
+        CachedMethods: ["GET", "HEAD", "OPTIONS"],
+        Compress: true,
+        FunctionAssociations: [
+          {
+            EventType: "viewer-request",
+            FunctionARN: {
+              "Fn::GetAtt": ["ViewerRequestFunction48E73F66", "FunctionARN"],
+            },
+          },
+        ],
+        PathPattern: "*.json",
+        ResponseHeadersPolicyId: SIMPLE_CORS_POLICY_ID,
+        TargetOriginId: "CdnStackDistributionOrigin1486778D3",
+        ViewerProtocolPolicy: "redirect-to-https",
+      },
+      {
+        AllowedMethods: ["GET", "HEAD", "OPTIONS"],
+        CachePolicyId: CACHING_OPTIMIZED_POLICY_ID,
+        CachedMethods: ["GET", "HEAD", "OPTIONS"],
+        Compress: true,
+        FunctionAssociations: [
+          {
+            EventType: "viewer-request",
+            FunctionARN: {
+              "Fn::GetAtt": ["ViewerRequestFunction48E73F66", "FunctionARN"],
+            },
+          },
+        ],
+        PathPattern: "/vector/*",
+        TargetOriginId: "CdnStackDistributionOrigin29874163D",
+        ViewerProtocolPolicy: "redirect-to-https",
+      },
+      {
+        AllowedMethods: ["GET", "HEAD", "OPTIONS"],
+        CachePolicyId: CACHING_OPTIMIZED_POLICY_ID,
+        CachedMethods: ["GET", "HEAD", "OPTIONS"],
+        Compress: true,
+        FunctionAssociations: [
+          {
+            EventType: "viewer-request",
+            FunctionARN: {
+              "Fn::GetAtt": ["ViewerRequestFunction48E73F66", "FunctionARN"],
+            },
+          },
+        ],
+        PathPattern: "/basemaps/tiles/*",
+        TargetOriginId: "CdnStackDistributionOrigin29874163D",
+        ViewerProtocolPolicy: "redirect-to-https",
+      },
+    ];
+
+    function distributionConfig() {
+      const distributions = template.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            Origins: unknown[];
+            DefaultCacheBehavior: unknown;
+            CacheBehaviors: unknown[];
+          };
+        };
+      }>;
+      return distribution.Properties.DistributionConfig;
+    }
+
+    it("keeps the two existing origin ids and their full definitions unchanged", () => {
+      const { Origins } = distributionConfig();
+      expect(
+        (Origins as Array<{ Id?: string }>).slice(0, 2).map((o) => o.Id),
+      ).toEqual(EXPECTED_ORIGIN_IDS);
+      expect(Origins.slice(0, 2)).toEqual(EXPECTED_ORIGINS);
+    });
+
+    it("keeps the default behaviour and the first three additional behaviours unchanged", () => {
+      const { DefaultCacheBehavior, CacheBehaviors } = distributionConfig();
+      expect(DefaultCacheBehavior).toEqual(EXPECTED_DEFAULT_BEHAVIOR);
+      expect((CacheBehaviors as unknown[]).slice(0, 3)).toEqual(
+        EXPECTED_FIRST_THREE_CACHE_BEHAVIORS,
+      );
+    });
   });
 });

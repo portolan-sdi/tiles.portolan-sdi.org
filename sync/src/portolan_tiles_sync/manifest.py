@@ -1093,6 +1093,11 @@ class PrepareResult:
     empty/``None`` by default so existing callers that build a
     ``PrepareResult`` directly (tests, ``assemble_manifests`` call sites) are
     unaffected.
+
+    ``freshness`` (stale-archive brief) is the run's freshness-check counts;
+    it defaults to an all-zero ``FreshnessSummary`` for the same reason --
+    ``assemble_manifests`` itself never probes anything, so only
+    ``prepare_manifests`` ever has a real one to report.
     """
 
     full: dict[str, Any]
@@ -1102,6 +1107,7 @@ class PrepareResult:
     warnings: list[str]
     collections: Sequence[Collection] = ()
     previous_full: Mapping[str, Any] | None = None
+    freshness: probe_mod.FreshnessSummary = probe_mod.FreshnessSummary()
 
 
 def _add_tileset_record(
@@ -1458,6 +1464,7 @@ async def prepare_manifests(
     now: datetime,
     client: httpx.AsyncClient | None = None,
     sources_dir: Path | None = None,
+    no_freshness_check: bool = False,
 ) -> PrepareResult:
     """Crawl the registry, merge the admin allowlist, probe what needs
     probing, and assemble both manifests.
@@ -1469,6 +1476,12 @@ async def prepare_manifests(
     ``sources/deny.yaml``, ``sources/overrides.yaml`` and
     ``sources/extra/*.yaml``; when ``None`` (the default) ``sources/`` is
     never touched and behaviour is unchanged from before task 7.
+
+    ``no_freshness_check`` (stale-archive brief, point 4) restores exactly
+    the previous behaviour: every archive the 7-day rule would skip is
+    simply carried forward, with no ``HEAD`` ever sent for it. Ignored
+    when ``full_probe`` is set -- that already probes everything, so there
+    is nothing left to freshness-check.
     """
     # review I2: fetch catalogs.json once and share it with crawl.crawl,
     # instead of crawl.load_catalog_links and read_registry_generated each
@@ -1524,7 +1537,17 @@ async def prepare_manifests(
         candidates = [tileset for collection in run_collections for tileset in collection.tilesets]
 
         assigned, _ = ids.assign_tileset_ids(candidates, previous_map)
-        hrefs_to_probe: set[str] = set()
+        # stale-archive brief: every candidate is either in must_probe (the
+        # unchanged 7-day rule: never probed, previous status not `ok`,
+        # probed 7+ days ago, or --full-probe) or, when it would otherwise
+        # just be skipped, a freshness-check candidate -- one HEAD compared
+        # against its previous record's stored validators, cheaper than a
+        # full probe, so a replaced archive is still noticed this run.
+        # Deduplicated by href (contracts.md §1: one archive URL can back
+        # several collections' tilesets) so a shared archive gets at most
+        # one HEAD and never both a HEAD and a redundant full probe.
+        must_probe_hrefs: set[str] = set()
+        freshness_records: dict[str, Mapping[str, Any]] = {}
         for candidate in candidates:
             previous_record = previous_tilesets.get(assigned[ids.natural_key(candidate)])
             if previous_record is None or probe_mod.needs_probe(
@@ -1533,11 +1556,25 @@ async def prepare_manifests(
                 now=now,
                 full_probe=full_probe,
             ):
-                hrefs_to_probe.add(candidate.href)
+                must_probe_hrefs.add(candidate.href)
+            elif not no_freshness_check:
+                freshness_records.setdefault(candidate.href, previous_record)
 
-        outcomes = await probe_mod.probe_many(
+        freshness_candidates = [
+            probe_mod.FreshnessItem(
+                href=href,
+                stored_etag=previous_record.get("etag"),
+                stored_last_modified=previous_record.get("last_modified"),
+                stored_size=previous_record.get("size"),
+            )
+            for href, previous_record in freshness_records.items()
+            if href not in must_probe_hrefs
+        ]
+
+        outcomes, freshness = await probe_mod.probe_with_freshness_checks(
             active_client,
-            sorted(hrefs_to_probe),
+            must_probe=sorted(must_probe_hrefs),
+            freshness_candidates=freshness_candidates,
             limiter=limiter,
             deadline_seconds=probe_deadline_seconds,
         )
@@ -1558,6 +1595,7 @@ async def prepare_manifests(
             # ~9,800 styles and write their records into full.json.
             collections=run_collections,
         )
+        result = replace(result, freshness=freshness)
 
         if sources_overrides.tilesets:
             new_full, new_gateway, override_warnings = await sources_mod.apply_overrides(

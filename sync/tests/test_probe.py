@@ -10,11 +10,25 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 from _pmtiles_fixtures import build_archive
 from pmtiles.tile import TileType
 
 from portolan_tiles_sync import probe
-from portolan_tiles_sync.probe import Limiter, needs_probe, probe_archive, probe_many, probe_tileset
+from portolan_tiles_sync.probe import (
+    FRESHNESS_CHANGED,
+    FRESHNESS_INCONCLUSIVE,
+    FRESHNESS_UNCHANGED,
+    FreshnessItem,
+    Limiter,
+    check_freshness,
+    compare_freshness,
+    needs_probe,
+    probe_archive,
+    probe_many,
+    probe_tileset,
+    probe_with_freshness_checks,
+)
 
 ARCHIVE_URL = "https://example.com/a.pmtiles"
 
@@ -751,6 +765,610 @@ def test_needs_probe_true_when_previous_status_not_ok():
 def test_needs_probe_true_when_there_is_no_previous_record():
     now = datetime(2026, 11, 25, tzinfo=UTC)
     assert needs_probe(previous_status=None, previous_last_probed=None, now=now, full_probe=False)
+
+
+# --- freshness checks (stale-archive brief): compare_freshness, a pure table --
+
+_LM1 = "Mon, 01 Jan 2026 00:00:00 GMT"
+_LM2 = "Tue, 02 Jan 2026 00:00:00 GMT"
+
+#: (stored_etag, stored_last_modified, stored_size,
+#:  head_etag, head_last_modified, head_size, expected)
+_FRESHNESS_TABLE = [
+    # Each validator alone, equal.
+    ('"a"', None, None, '"a"', None, None, FRESHNESS_UNCHANGED),
+    (None, _LM1, None, None, _LM1, None, FRESHNESS_UNCHANGED),
+    (None, None, 100, None, None, 100, FRESHNESS_UNCHANGED),
+    # Each validator alone, different.
+    ('"a"', None, None, '"b"', None, None, FRESHNESS_CHANGED),
+    (None, _LM1, None, None, _LM2, None, FRESHNESS_CHANGED),
+    (None, None, 100, None, None, 200, FRESHNESS_CHANGED),
+    # Mixed: ETag equal but size different -> changed (any differing
+    # comparable pair wins, even with another pair still agreeing).
+    ('"a"', None, 100, '"a"', None, 200, FRESHNESS_CHANGED),
+    # All three equal -> unchanged.
+    ('"a"', _LM1, 100, '"a"', _LM1, 100, FRESHNESS_UNCHANGED),
+    # No validator comparable at all (nothing stored, nothing read).
+    (None, None, None, None, None, None, FRESHNESS_INCONCLUSIVE),
+    # Stored record missing fields, but the HEAD had validators: still
+    # nothing comparable.
+    (None, None, None, '"a"', _LM1, 100, FRESHNESS_INCONCLUSIVE),
+    # The reverse: stored had validators, the HEAD had none.
+    ('"a"', _LM1, 100, None, None, None, FRESHNESS_INCONCLUSIVE),
+    # Weak vs strong ETag: exact string comparison, no normalization --
+    # a flip between them reads as changed.
+    ('"a"', None, None, 'W/"a"', None, None, FRESHNESS_CHANGED),
+]
+
+
+@pytest.mark.parametrize(
+    (
+        "stored_etag",
+        "stored_last_modified",
+        "stored_size",
+        "head_etag",
+        "head_last_modified",
+        "head_size",
+        "expected",
+    ),
+    _FRESHNESS_TABLE,
+)
+def test_compare_freshness_table(
+    stored_etag,
+    stored_last_modified,
+    stored_size,
+    head_etag,
+    head_last_modified,
+    head_size,
+    expected,
+):
+    assert (
+        compare_freshness(
+            stored_etag=stored_etag,
+            stored_last_modified=stored_last_modified,
+            stored_size=stored_size,
+            head_etag=head_etag,
+            head_last_modified=head_last_modified,
+            head_size=head_size,
+        )
+        == expected
+    )
+
+
+# --- freshness checks: header bounding helpers ------------------------------
+
+
+def test_bounded_validator_header_passes_through_an_ordinary_value():
+    assert probe._bounded_validator_header('"etag-1"') == '"etag-1"'
+
+
+def test_bounded_validator_header_is_none_for_an_absurdly_long_value():
+    huge = "x" * (probe.MAX_VALIDATOR_HEADER_LENGTH + 1)
+    assert probe._bounded_validator_header(huge) is None
+
+
+def test_bounded_validator_header_is_none_for_missing_value():
+    assert probe._bounded_validator_header(None) is None
+
+
+def test_head_content_length_parses_a_non_negative_integer():
+    response = probe._RangeResponse(
+        status_code=200, headers=httpx.Headers({"Content-Length": "1234"}), content=b""
+    )
+    assert probe._head_content_length(response) == 1234
+
+
+@pytest.mark.parametrize("value", ["-1", "1.5", "abc", "", "1e3"])
+def test_head_content_length_is_none_for_anything_not_a_non_negative_integer(value):
+    response = probe._RangeResponse(
+        status_code=200, headers=httpx.Headers({"Content-Length": value}), content=b""
+    )
+    assert probe._head_content_length(response) is None
+
+
+def test_head_content_length_is_none_when_absent():
+    response = probe._RangeResponse(status_code=200, headers=httpx.Headers({}), content=b"")
+    assert probe._head_content_length(response) is None
+
+
+# --- freshness checks: check_freshness (one HEAD, end to end) ---------------
+
+
+def make_head_server(
+    *,
+    status_code: int = 200,
+    etag: str | None = '"etag-1"',
+    last_modified: str | None = "Mon, 01 Jan 2026 00:00:00 GMT",
+    content_length: str | None = None,
+):
+    """A transport handler for a bare ``HEAD`` -- no Range, no body."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers: dict[str, str] = {}
+        if etag is not None:
+            headers["ETag"] = etag
+        if last_modified is not None:
+            headers["Last-Modified"] = last_modified
+        if content_length is not None:
+            headers["Content-Length"] = content_length
+        return httpx.Response(status_code, headers=headers)
+
+    return handler
+
+
+def test_check_freshness_unchanged_when_head_validators_match_stored():
+    client = make_client(make_head_server(etag='"same"'))
+
+    async def run():
+        async with client:
+            return await check_freshness(
+                client,
+                ARCHIVE_URL,
+                stored_etag='"same"',
+                stored_last_modified="Mon, 01 Jan 2026 00:00:00 GMT",
+                stored_size=None,
+                limiter=Limiter(),
+            )
+
+    assert asyncio.run(run()) == FRESHNESS_UNCHANGED
+
+
+def test_check_freshness_changed_when_head_etag_differs():
+    client = make_client(make_head_server(etag='"new-etag"'))
+
+    async def run():
+        async with client:
+            return await check_freshness(
+                client,
+                ARCHIVE_URL,
+                stored_etag='"old-etag"',
+                stored_last_modified=None,
+                stored_size=None,
+                limiter=Limiter(),
+            )
+
+    assert asyncio.run(run()) == FRESHNESS_CHANGED
+
+
+def test_check_freshness_inconclusive_when_host_sends_no_validators():
+    client = make_client(make_head_server(etag=None, last_modified=None, content_length=None))
+
+    async def run():
+        async with client:
+            return await check_freshness(
+                client,
+                ARCHIVE_URL,
+                stored_etag='"old-etag"',
+                stored_last_modified="Mon, 01 Jan 2026 00:00:00 GMT",
+                stored_size=123,
+                limiter=Limiter(),
+            )
+
+    assert asyncio.run(run()) == FRESHNESS_INCONCLUSIVE
+
+
+def test_check_freshness_inconclusive_on_405():
+    client = make_client(make_head_server(status_code=405))
+
+    async def run():
+        async with client:
+            return await check_freshness(
+                client,
+                ARCHIVE_URL,
+                stored_etag='"old-etag"',
+                stored_last_modified=None,
+                stored_size=None,
+                limiter=Limiter(),
+            )
+
+    assert asyncio.run(run()) == FRESHNESS_INCONCLUSIVE
+
+
+def test_check_freshness_inconclusive_on_403():
+    client = make_client(make_head_server(status_code=403))
+
+    async def run():
+        async with client:
+            return await check_freshness(
+                client,
+                ARCHIVE_URL,
+                stored_etag='"old-etag"',
+                stored_last_modified=None,
+                stored_size=None,
+                limiter=Limiter(),
+            )
+
+    assert asyncio.run(run()) == FRESHNESS_INCONCLUSIVE
+
+
+def test_check_freshness_inconclusive_on_redirect_even_if_the_client_allows_them():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://example.com/elsewhere"})
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    )
+
+    async def run():
+        async with client:
+            return await check_freshness(
+                client,
+                ARCHIVE_URL,
+                stored_etag='"old-etag"',
+                stored_last_modified=None,
+                stored_size=None,
+                limiter=Limiter(),
+            )
+
+    assert asyncio.run(run()) == FRESHNESS_INCONCLUSIVE
+
+
+def test_check_freshness_inconclusive_on_request_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("boom")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with client:
+            return await check_freshness(
+                client,
+                ARCHIVE_URL,
+                stored_etag='"old-etag"',
+                stored_last_modified=None,
+                stored_size=None,
+                limiter=Limiter(),
+            )
+
+    assert asyncio.run(run()) == FRESHNESS_INCONCLUSIVE
+
+
+def test_check_freshness_inconclusive_on_an_unsafe_url_without_ever_requesting_it():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with client:
+            return await check_freshness(
+                client,
+                "https://127.0.0.1/a.pmtiles",
+                stored_etag='"old-etag"',
+                stored_last_modified=None,
+                stored_size=None,
+                limiter=Limiter(),
+            )
+
+    assert asyncio.run(run()) == FRESHNESS_INCONCLUSIVE
+    assert calls == []
+
+
+def test_check_freshness_retries_a_503_then_succeeds():
+    attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(503, headers={"Retry-After": "0"})
+        return httpx.Response(200, headers={"ETag": '"same"'})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with client:
+            return await check_freshness(
+                client,
+                ARCHIVE_URL,
+                stored_etag='"same"',
+                stored_last_modified=None,
+                stored_size=None,
+                limiter=Limiter(),
+            )
+
+    assert asyncio.run(run()) == FRESHNESS_UNCHANGED
+    assert attempts["n"] == 2
+
+
+# --- freshness checks: probe_with_freshness_checks (scheduling, deadline) --
+
+
+def test_probe_with_freshness_checks_unchanged_archive_gets_no_full_probe():
+    archive = build_archive()
+    range_server = make_range_server(archive, etag='"same"')
+    must_url = "https://example.com/must.pmtiles"
+    fresh_url = "https://example.com/fresh.pmtiles"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            assert request.url == fresh_url  # never HEADs the must-probe url
+            return httpx.Response(
+                200, headers={"ETag": '"same"', "Last-Modified": "Mon, 01 Jan 2026 00:00:00 GMT"}
+            )
+        assert request.url == must_url  # never a ranged GET for the fresh url
+        return range_server(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with client:
+            return await probe_with_freshness_checks(
+                client,
+                must_probe=[must_url],
+                freshness_candidates=[
+                    FreshnessItem(
+                        href=fresh_url,
+                        stored_etag='"same"',
+                        stored_last_modified="Mon, 01 Jan 2026 00:00:00 GMT",
+                        stored_size=None,
+                    )
+                ],
+                deadline_seconds=5.0,
+            )
+
+    outcomes, summary = asyncio.run(run())
+    assert outcomes[must_url].ok is True
+    assert fresh_url not in outcomes  # carried forward, never probed
+    assert summary.unchanged == 1
+    assert summary.changed == 0
+    assert summary.inconclusive_or_failed == 0
+    assert summary.not_completed == 0
+
+
+def test_probe_with_freshness_checks_changed_archive_gets_a_full_probe():
+    archive = build_archive()
+    range_server = make_range_server(archive, etag='"new"')
+    must_url = "https://example.com/must.pmtiles"
+    fresh_url = "https://example.com/fresh.pmtiles"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"ETag": '"new"'})
+        return range_server(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with client:
+            return await probe_with_freshness_checks(
+                client,
+                must_probe=[must_url],
+                freshness_candidates=[
+                    FreshnessItem(
+                        href=fresh_url,
+                        stored_etag='"old"',
+                        stored_last_modified=None,
+                        stored_size=None,
+                    )
+                ],
+                deadline_seconds=5.0,
+            )
+
+    outcomes, summary = asyncio.run(run())
+    assert outcomes[fresh_url].ok is True
+    assert outcomes[fresh_url].etag == '"new"'
+    assert summary.changed == 1
+
+
+def test_probe_with_freshness_checks_runs_must_probe_phase_fully_before_any_check():
+    archive = build_archive()
+    range_server = make_range_server(archive, etag='"same"')
+    call_order: list[str] = []
+    must_url = "https://example.com/must.pmtiles"
+    fresh_url = "https://example.com/fresh.pmtiles"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            call_order.append("HEAD")
+            return httpx.Response(
+                200, headers={"ETag": '"same"', "Last-Modified": "Mon, 01 Jan 2026 00:00:00 GMT"}
+            )
+        call_order.append("GET")
+        return range_server(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with client:
+            return await probe_with_freshness_checks(
+                client,
+                must_probe=[must_url],
+                freshness_candidates=[
+                    FreshnessItem(
+                        href=fresh_url,
+                        stored_etag='"same"',
+                        stored_last_modified="Mon, 01 Jan 2026 00:00:00 GMT",
+                        stored_size=None,
+                    )
+                ],
+                deadline_seconds=5.0,
+            )
+
+    asyncio.run(run())
+    # Every GET (the must-probe archive's header, then its metadata read)
+    # happens before the one HEAD -- the must-probe phase is fully awaited
+    # before the freshness-check phase ever starts, so a check can never
+    # take a concurrency slot or wall-clock time away from an archive that
+    # has to be probed regardless.
+    assert "HEAD" in call_order
+    assert call_order.index("HEAD") > call_order.index("GET")
+
+
+def test_probe_with_freshness_checks_counts_not_run_when_must_probe_exhausts_the_deadline():
+    async def slow_handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(1.0)
+        return httpx.Response(200, content=b"irrelevant")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(slow_handler))
+    must_url = "https://example.com/must.pmtiles"
+    fresh_url = "https://example.com/fresh.pmtiles"
+
+    async def run():
+        async with client:
+            return await probe_with_freshness_checks(
+                client,
+                must_probe=[must_url],
+                freshness_candidates=[
+                    FreshnessItem(
+                        href=fresh_url,
+                        stored_etag='"x"',
+                        stored_last_modified=None,
+                        stored_size=None,
+                    )
+                ],
+                deadline_seconds=0.05,
+            )
+
+    outcomes, summary = asyncio.run(run())
+    assert outcomes[must_url].ok is False
+    assert outcomes[must_url].fail_reason == "probe deadline exceeded"
+    assert fresh_url not in outcomes
+    assert summary.not_completed == 1
+    assert summary.unchanged == 0
+    assert summary.changed == 0
+    assert summary.inconclusive_or_failed == 0
+
+
+def test_probe_with_freshness_checks_counts_not_run_when_the_check_itself_outlives_the_deadline():
+    archive = build_archive()
+    range_server = make_range_server(archive)
+    must_url = "https://example.com/must.pmtiles"
+    fresh_url = "https://example.com/fresh.pmtiles"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            await asyncio.sleep(1.0)
+            return httpx.Response(200, headers={"ETag": '"same"'})
+        return range_server(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with client:
+            return await probe_with_freshness_checks(
+                client,
+                must_probe=[must_url],
+                freshness_candidates=[
+                    FreshnessItem(
+                        href=fresh_url,
+                        stored_etag='"same"',
+                        stored_last_modified=None,
+                        stored_size=None,
+                    )
+                ],
+                deadline_seconds=0.05,
+            )
+
+    outcomes, summary = asyncio.run(run())
+    assert outcomes[must_url].ok is True
+    assert fresh_url not in outcomes
+    assert summary.not_completed == 1
+
+
+def test_probe_with_freshness_checks_second_phase_deadline_drops_the_outcome():
+    """Review fix round 1, I3: a CHANGED (or INCONCLUSIVE) archive's
+    triggered re-probe can itself be cut off by the same shared deadline.
+    That is scheduling pressure, not a probe result -- the outcome is
+    dropped entirely (never ``ok=False`` in the returned mapping) and
+    counted in ``not_completed``, never in ``changed``/
+    ``inconclusive_or_failed``."""
+    fresh_url = "https://example.com/fresh.pmtiles"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"ETag": '"new"'})  # differs -> CHANGED
+        await asyncio.sleep(1.0)  # the reprobe GET: far longer than the deadline
+        return httpx.Response(200, content=b"irrelevant")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with client:
+            return await probe_with_freshness_checks(
+                client,
+                must_probe=[],
+                freshness_candidates=[
+                    FreshnessItem(
+                        href=fresh_url,
+                        stored_etag='"old"',
+                        stored_last_modified=None,
+                        stored_size=None,
+                    )
+                ],
+                deadline_seconds=0.3,
+            )
+
+    outcomes, summary = asyncio.run(run())
+    assert fresh_url not in outcomes
+    assert summary.changed == 0
+    assert summary.inconclusive_or_failed == 0
+    assert summary.not_completed == 1
+
+
+def test_probe_with_freshness_checks_second_phase_non_deadline_failure_still_counts_as_changed():
+    """The other half of I3: a re-probe that fails for an ORDINARY reason
+    (not the deadline) is kept and counted exactly as before -- only the
+    deadline case moves into ``not_completed``."""
+    fresh_url = "https://example.com/fresh.pmtiles"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"ETag": '"new"'})  # differs -> CHANGED
+        return httpx.Response(500)  # retried, still 500: an ordinary probe failure
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with client:
+            return await probe_with_freshness_checks(
+                client,
+                must_probe=[],
+                freshness_candidates=[
+                    FreshnessItem(
+                        href=fresh_url,
+                        stored_etag='"old"',
+                        stored_last_modified=None,
+                        stored_size=None,
+                    )
+                ],
+                deadline_seconds=5.0,
+            )
+
+    outcomes, summary = asyncio.run(run())
+    assert outcomes[fresh_url].ok is False
+    assert outcomes[fresh_url].deadline_exceeded is False
+    assert summary.changed == 1
+    assert summary.not_completed == 0
+
+
+def test_compare_freshness_duplicate_etag_header_is_not_unchanged_unless_it_really_matches():
+    """Minor (review fix round 1): a HEAD response with a duplicated ETag
+    header must never read as UNCHANGED unless a comparable validator
+    genuinely equals the stored one. ``httpx.Headers`` combines a
+    repeated header into one comma-joined string (RFC 9110 §5.3) --
+    ``'"first", "second"'`` here -- rather than silently picking one, so
+    it never happens to equal either individual value a well-behaved host
+    would have stored, and the mismatch surfaces as CHANGED."""
+    headers = httpx.Headers([("ETag", '"first"'), ("ETag", '"second"')])
+    response = probe._RangeResponse(status_code=200, headers=headers, content=b"")
+    head_etag = probe._bounded_validator_header(response.headers.get("ETag"))
+    assert head_etag == '"first", "second"'
+
+    for stored in ('"first"', '"second"'):
+        assert (
+            compare_freshness(
+                stored_etag=stored,
+                stored_last_modified=None,
+                stored_size=None,
+                head_etag=head_etag,
+                head_last_modified=None,
+                head_size=None,
+            )
+            == FRESHNESS_CHANGED
+        )
 
 
 # --- metadata that is a decompression bomb (review fix round 4, item 2) ----

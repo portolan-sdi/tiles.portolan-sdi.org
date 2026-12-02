@@ -5,6 +5,12 @@ does not already fit in that first read) a second ranged GET for the
 metadata range from the parsed header. Concurrency is bounded globally and
 per host; failures on 429/5xx are retried honouring ``Retry-After`` (capped);
 a wall-clock deadline bounds the whole batch (``probe_many``).
+
+An archive the 7-day incremental rule (``needs_probe``) would otherwise skip
+instead gets one cheap ``HEAD`` (``check_freshness``) compared against its
+previous record's stored validators; ``probe_with_freshness_checks`` is the
+orchestrator ``manifest.prepare_manifests`` calls, scheduling those checks
+only after everything that must be probed regardless (stale-archive brief).
 """
 
 from __future__ import annotations
@@ -53,6 +59,20 @@ INCREMENTAL_MAX_AGE = timedelta(days=7)
 #: Default wall-clock budget for one whole probing step (task brief).
 DEFAULT_PROBE_DEADLINE_SECONDS = 20 * 60.0
 
+#: Freshness check rule (stale-archive brief, point 7): a validator header
+#: longer than this is never compared -- treated the same as "absent" --
+#: rather than held in memory or echoed anywhere. A real ETag or
+#: Last-Modified is a few dozen bytes; this is generous headroom, not a
+#: realistic value.
+MAX_VALIDATOR_HEADER_LENGTH = 1024
+
+#: ``check_freshness`` outcomes (stale-archive brief). Plain strings, like
+#: every other status value in this package (``manifest.STATUSES``,
+#: ``ProbeOutcome.fail_reason``) -- no enum.
+FRESHNESS_UNCHANGED = "unchanged"
+FRESHNESS_CHANGED = "changed"
+FRESHNESS_INCONCLUSIVE = "inconclusive"
+
 #: read_url rule (task brief / contracts.md §3 `u`).
 SOURCE_COOP_PREFIX = "https://data.source.coop/"
 SOURCE_COOP_S3_PREFIX = "https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/"
@@ -83,6 +103,12 @@ class ProbeOutcome:
     #: dropped (invalid shape, no usable id, or past the 1,000-layer cap)
     #: -- review fix round 3, item 1b. 0 for a failed probe.
     vector_layers_dropped: int = 0
+    #: Review fix round 1, I3: an explicit marker for "this failure is
+    #: probe_many's own wall-clock deadline, not anything about the
+    #: archive" -- distinguished from every other failure reason without
+    #: matching the ``fail_reason`` string. Set only by ``probe_many``;
+    #: ``False`` for every other outcome, failed or not.
+    deadline_exceeded: bool = False
 
 
 class _ResponseTooLarge(Exception):
@@ -122,7 +148,13 @@ def _describe(exc: BaseException) -> str:
     return f"{name}: {message}" if message else name
 
 
-def _failed(url: str, *, fail_reason: str, status_code: int | None = None) -> ProbeOutcome:
+def _failed(
+    url: str,
+    *,
+    fail_reason: str,
+    status_code: int | None = None,
+    deadline_exceeded: bool = False,
+) -> ProbeOutcome:
     return ProbeOutcome(
         href=url,
         read_url=url,
@@ -136,6 +168,7 @@ def _failed(url: str, *, fail_reason: str, status_code: int | None = None) -> Pr
         version=None,
         vector_layers=None,
         fail_reason=fail_reason,
+        deadline_exceeded=deadline_exceeded,
     )
 
 
@@ -247,6 +280,34 @@ async def _fetch_range(
         await asyncio.sleep(_retry_delay(response))
     assert response is not None  # loop runs at least once
     return response
+
+
+async def _fetch_head(
+    client: httpx.AsyncClient, url: str, *, limiter: Limiter, resolver: Resolver | None = None
+) -> _RangeResponse:
+    """One ``HEAD`` request against ``url`` -- the freshness check's only
+    request (stale-archive brief, point 1): same client, same global/
+    per-host ``Limiter``, same per-request timeout, same retry-on-429/5xx
+    honouring ``Retry-After`` (capped), and the same URL-safety check as
+    every ranged GET in this module, run once before the request is ever
+    attempted. No body is ever read (a ``HEAD`` response has none);
+    ``content`` on the returned ``_RangeResponse`` is always empty.
+    """
+    unsafe = await ensure_safe_to_fetch(url, resolver=resolver)
+    if unsafe:
+        raise _UnsafeUrl("; ".join(unsafe))
+    headers = {"User-Agent": USER_AGENT}
+    raw: httpx.Response | None = None
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        async with limiter.acquire(url):
+            raw = await client.request(
+                "HEAD", url, headers=headers, timeout=PER_REQUEST_TIMEOUT, follow_redirects=False
+            )
+        if raw.status_code not in _RETRYABLE_STATUSES or attempt == MAX_ATTEMPTS:
+            return _RangeResponse(status_code=raw.status_code, headers=raw.headers, content=b"")
+        await asyncio.sleep(_retry_delay(raw))
+    assert raw is not None  # loop runs at least once
+    return _RangeResponse(status_code=raw.status_code, headers=raw.headers, content=b"")
 
 
 def _total_size(response: _RangeResponse) -> int | None:
@@ -480,13 +541,13 @@ async def probe_many(
     async def _bounded(url: str) -> ProbeOutcome:
         remaining = deadline_at - clock()
         if remaining <= 0:
-            return _failed(url, fail_reason="probe deadline exceeded")
+            return _failed(url, fail_reason="probe deadline exceeded", deadline_exceeded=True)
         try:
             return await asyncio.wait_for(
                 probe_tileset(client, url, limiter=limiter, resolver=resolver), timeout=remaining
             )
         except TimeoutError:
-            return _failed(url, fail_reason="probe deadline exceeded")
+            return _failed(url, fail_reason="probe deadline exceeded", deadline_exceeded=True)
         except Exception as exc:  # noqa: BLE001 - one probe's bug must not crash the batch
             return _failed(url, fail_reason=f"unexpected error: {type(exc).__name__}: {exc}")
 
@@ -526,3 +587,288 @@ def needs_probe(
         return True
     last_probed = datetime.fromisoformat(previous_last_probed)
     return now - last_probed >= INCREMENTAL_MAX_AGE
+
+
+# ---------------------------------------------------------------------------
+# Freshness checks (stale-archive brief): a cheap HEAD for every archive
+# ``needs_probe`` would otherwise skip under the 7-day rule, so a replaced
+# archive is noticed on the next run rather than up to 7 days later.
+# ---------------------------------------------------------------------------
+
+
+def _bounded_validator_header(value: str | None) -> str | None:
+    """``value``, or ``None`` when it is absent or longer than
+    ``MAX_VALIDATOR_HEADER_LENGTH`` (stale-archive brief, point 7: "an
+    absurdly long ETag is 'no validator'"). Never logged or echoed -- a
+    caller that reports on this only ever says "no validator", never the
+    value itself."""
+    if value is None or len(value) > MAX_VALIDATOR_HEADER_LENGTH:
+        return None
+    return value
+
+
+def _head_content_length(response: _RangeResponse) -> int | None:
+    """``Content-Length`` as a non-negative integer, or ``None`` (stale-
+    archive brief, point 7: "a Content-Length that is not a non-negative
+    integer is 'no validator'") -- the same ``str.isdigit()`` test
+    ``_total_size`` already uses for the ranged-GET case."""
+    content_length = response.headers.get("Content-Length")
+    if content_length is None or not content_length.isdigit():
+        return None
+    return int(content_length)
+
+
+def compare_freshness(
+    *,
+    stored_etag: str | None,
+    stored_last_modified: str | None,
+    stored_size: int | None,
+    head_etag: str | None,
+    head_last_modified: str | None,
+    head_size: int | None,
+) -> str:
+    """The freshness decision (stale-archive brief, point 2) for one
+    archive: compare the three validators stored on its previous record
+    against the same three read from a fresh ``HEAD``.
+
+    Returns ``FRESHNESS_CHANGED`` when a validator present on BOTH sides
+    differs (checked first -- a single differing pair settles it, even if
+    another pair happens to still agree); ``FRESHNESS_UNCHANGED`` when at
+    least one pair is comparable and every comparable pair agrees;
+    ``FRESHNESS_INCONCLUSIVE`` when no pair is comparable at all (neither
+    side had a usable ETag, Last-Modified or Content-Length) -- "cannot
+    tell" is treated the same as "changed" by every caller (full probe),
+    but counted separately in the run summary.
+
+    A pair counts as comparable only when BOTH the stored value and the
+    freshly-read value are not ``None``. ``head_etag``/``head_last_modified``
+    are expected already bounded (``_bounded_validator_header``) and
+    ``head_size`` already parsed (``_head_content_length``) -- this
+    function does no further validation of its inputs, only the
+    comparison.
+
+    ETag and Last-Modified are compared as plain strings, exactly as
+    stored and exactly as the ``HEAD`` response sent them: no
+    normalisation of a weak (``W/"..."``) ETag to a strong one. A host
+    that flips a tag's weak/strong form for byte-identical content will
+    therefore read as CHANGED -- one extra, harmless full probe -- rather
+    than risk the opposite mistake of calling a real change UNCHANGED.
+    """
+    pairs = (
+        (stored_etag, head_etag),
+        (stored_last_modified, head_last_modified),
+        (stored_size, head_size),
+    )
+    comparable = [
+        (stored, head) for stored, head in pairs if stored is not None and head is not None
+    ]
+    if any(stored != head for stored, head in comparable):
+        return FRESHNESS_CHANGED
+    if comparable:
+        return FRESHNESS_UNCHANGED
+    return FRESHNESS_INCONCLUSIVE
+
+
+async def check_freshness(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    stored_etag: str | None,
+    stored_last_modified: str | None,
+    stored_size: int | None,
+    limiter: Limiter,
+    resolver: Resolver | None = None,
+) -> str:
+    """One archive's freshness check (stale-archive brief, points 1-2 and
+    7): a single ``HEAD`` through ``_fetch_head``, compared against the
+    validators already stored on its previous record.
+
+    The ``HEAD`` response is never trusted for anything but that
+    comparison. Every way it can go wrong -- an unsafe URL, a network
+    error or timeout, a redirect the URL-safety/redirect policy refuses
+    (returned as an ordinary 3xx since ``_fetch_head`` never follows one),
+    or any other non-2xx status including 403/405 -- comes back
+    ``FRESHNESS_INCONCLUSIVE``, the same outcome as "no validator was
+    comparable". Both mean the same thing to every caller: this is not
+    itself a probe failure, and the archive is fully probed this run
+    instead so its own outcome decides.
+    """
+    try:
+        response = await _fetch_head(client, url, limiter=limiter, resolver=resolver)
+    except (_UnsafeUrl, httpx.HTTPError):
+        return FRESHNESS_INCONCLUSIVE
+    if not 200 <= response.status_code < 300:
+        return FRESHNESS_INCONCLUSIVE
+    return compare_freshness(
+        stored_etag=stored_etag,
+        stored_last_modified=stored_last_modified,
+        stored_size=stored_size,
+        head_etag=_bounded_validator_header(response.headers.get("ETag")),
+        head_last_modified=_bounded_validator_header(response.headers.get("Last-Modified")),
+        head_size=_head_content_length(response),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class FreshnessItem:
+    """One archive the 7-day rule would skip this run, and the validators
+    its previous record stored -- everything ``check_freshness`` needs for
+    it (stale-archive brief)."""
+
+    href: str
+    stored_etag: str | None
+    stored_last_modified: str | None
+    stored_size: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class FreshnessSummary:
+    """The four counts the build summary reports (stale-archive brief,
+    point 6).
+
+    ``not_completed`` (review fix round 1, I3 ruling) is TWO things the
+    operator cannot tell apart from the record alone, and does not need
+    to: a freshness check that never got to run before the deadline, and
+    a freshness-triggered re-probe (a CHANGED or INCONCLUSIVE archive)
+    that started but was itself cut off by the same deadline. Either way
+    the archive's record is carried forward completely unchanged this
+    run -- never counted in ``changed``/``inconclusive_or_failed``, and
+    never a probe failure (``fail_count`` does not move) -- so it is
+    simply retried, from scratch, on the next run.
+    """
+
+    unchanged: int = 0
+    changed: int = 0
+    inconclusive_or_failed: int = 0
+    not_completed: int = 0
+
+
+async def probe_with_freshness_checks(
+    client: httpx.AsyncClient,
+    *,
+    must_probe: Sequence[str],
+    freshness_candidates: Sequence[FreshnessItem],
+    limiter: Limiter | None = None,
+    deadline_seconds: float = DEFAULT_PROBE_DEADLINE_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    resolver: Resolver | None = None,
+) -> tuple[dict[str, ProbeOutcome], FreshnessSummary]:
+    """One probing step, with freshness checks (stale-archive brief).
+
+    ``must_probe`` (never probed, previous status not ``ok``, probed
+    7+ days ago, or ``--full-probe``) is fully probed first, through the
+    ordinary ``probe_many``, with the WHOLE deadline still ahead of it.
+    Only once that finishes do ``freshness_candidates`` -- the archives
+    the 7-day rule would otherwise skip -- get their ``HEAD`` checks,
+    against whatever of the deadline remains. This ordering (point 3:
+    "archives that MUST be probed anyway are not starved by the checks")
+    means a freshness check never has a chance to take a concurrency slot
+    or wall-clock time away from a probe that has to happen regardless;
+    in the worst case (the deadline is already exhausted by ``must_probe``)
+    every freshness check is simply not run and the archive is carried
+    forward unchanged, exactly like a skipped archive is today.
+
+    An archive whose check comes back ``FRESHNESS_CHANGED`` or
+    ``FRESHNESS_INCONCLUSIVE`` is fully probed too, in a second
+    ``probe_many`` call against whatever deadline remains after the
+    checks. Returns the merged probe outcomes (``must_probe`` plus any
+    archive the checks decided to re-probe) and the run's
+    ``FreshnessSummary``.
+
+    Review fix round 1, I3: a re-probe this second ``probe_many`` call
+    itself cuts off on the deadline (``ProbeOutcome.deadline_exceeded``)
+    is NOT a probe failure -- scheduling pressure, not anything about the
+    archive -- so that outcome is dropped from the returned mapping
+    entirely (the caller then carries the record forward exactly as a
+    never-run check would) and counted in ``not_completed`` instead of
+    ``changed``/``inconclusive_or_failed``. A re-probe that fails for any
+    other reason is an ordinary probe failure, kept and counted as usual.
+    """
+    limiter = limiter or Limiter()
+    deadline_at = clock() + deadline_seconds
+
+    primary_outcomes = await probe_many(
+        client,
+        must_probe,
+        limiter=limiter,
+        deadline_seconds=max(deadline_at - clock(), 0.0),
+        clock=clock,
+        resolver=resolver,
+    )
+
+    async def _checked(item: FreshnessItem) -> tuple[str, str | None]:
+        remaining = deadline_at - clock()
+        if remaining <= 0:
+            return item.href, None
+        try:
+            outcome = await asyncio.wait_for(
+                check_freshness(
+                    client,
+                    item.href,
+                    stored_etag=item.stored_etag,
+                    stored_last_modified=item.stored_last_modified,
+                    stored_size=item.stored_size,
+                    limiter=limiter,
+                    resolver=resolver,
+                ),
+                timeout=remaining,
+            )
+        except TimeoutError:
+            return item.href, None
+        except Exception:  # noqa: BLE001 - one check's bug must not crash the batch
+            return item.href, FRESHNESS_INCONCLUSIVE
+        return item.href, outcome
+
+    raw_checks = await asyncio.gather(
+        *(_checked(item) for item in freshness_candidates), return_exceptions=True
+    )
+
+    unchanged = changed = inconclusive_or_failed = not_completed = 0
+    #: href -> whether its check said CHANGED (vs. INCONCLUSIVE) -- needed
+    #: after the second probe_many call decides whether each one is a
+    #: genuine probe result or itself cut off by the deadline (I3).
+    reprobe_was_changed: dict[str, bool] = {}
+    for item, result in zip(freshness_candidates, raw_checks, strict=True):
+        if isinstance(result, BaseException):
+            href, outcome = item.href, FRESHNESS_INCONCLUSIVE
+        else:
+            href, outcome = result
+        if outcome is None:
+            not_completed += 1
+        elif outcome == FRESHNESS_UNCHANGED:
+            unchanged += 1
+        elif outcome == FRESHNESS_CHANGED:
+            reprobe_was_changed[href] = True
+        else:
+            reprobe_was_changed[href] = False
+
+    secondary_outcomes: dict[str, ProbeOutcome] = {}
+    if reprobe_was_changed:
+        raw_secondary = await probe_many(
+            client,
+            sorted(reprobe_was_changed),
+            limiter=limiter,
+            deadline_seconds=max(deadline_at - clock(), 0.0),
+            clock=clock,
+            resolver=resolver,
+        )
+        for href, outcome in raw_secondary.items():
+            if outcome.deadline_exceeded:
+                # Scheduling pressure, not a probe result: dropped entirely
+                # so the caller carries the record forward unchanged, same
+                # as a check that never ran at all.
+                not_completed += 1
+                continue
+            secondary_outcomes[href] = outcome
+            if reprobe_was_changed[href]:
+                changed += 1
+            else:
+                inconclusive_or_failed += 1
+
+    summary = FreshnessSummary(
+        unchanged=unchanged,
+        changed=changed,
+        inconclusive_or_failed=inconclusive_or_failed,
+        not_completed=not_completed,
+    )
+    return {**primary_outcomes, **secondary_outcomes}, summary

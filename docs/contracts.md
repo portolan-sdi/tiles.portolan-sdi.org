@@ -389,6 +389,32 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   tilesets (minimum 20) would change status or be removed, or more than 200
   would be removed, the run fails and writes nothing — no manifest, document,
   page, style or basemap file. `--force` overrides.
+- **Freshness check.** An archive the 7-day incremental rule would skip (its
+  previous record's status is `ok` and it was probed less than 7 days ago)
+  instead gets one `HEAD` compared against that record's stored `etag`,
+  `last_modified` and `size`. A validator present on both sides that differs
+  means the archive changed and it is fully probed this run; when every
+  comparable validator agrees it is unchanged and the record is carried
+  forward exactly as today (including `last_probed`); when nothing is
+  comparable (neither side has a usable validator) that is inconclusive and
+  it is fully probed too. The `HEAD` failing outright (network error,
+  timeout, any non-2xx status, a refused redirect) is treated the same as
+  inconclusive. A failed or inconclusive freshness check is never itself a
+  probe failure: it never changes `fail_count` or `status` on its own — the
+  full probe it triggers decides that, under the rules above. Freshness
+  checks run inside the same wall-clock deadline as probing, scheduled after
+  every archive that must be probed regardless, so they can never delay one
+  of those; one left unchecked when the deadline passes is carried forward
+  unchanged and counted in the run summary, not treated as a failure. The
+  same holds when the full probe a freshness check TRIGGERED is itself cut
+  off by that deadline before finishing: that, too, is scheduling pressure
+  rather than a probe result, so the record is carried forward unchanged
+  exactly as an unchecked archive is, and it is counted in the same fourth
+  number — "not completed before the deadline" — never in `fail_count`. A
+  probe the freshness check triggered that fails for any other reason is an
+  ordinary probe failure. `--no-freshness-check` restores the
+  pre-freshness-check behaviour (no `HEAD`s at all); `--full-probe` already
+  probes everything, so it sends none either.
 
 ## 8. Generated documents (phase 1)
 

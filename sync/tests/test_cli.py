@@ -29,6 +29,7 @@ def make_result(
     status_counts: dict | None = None,
     warnings: list | None = None,
     previous_full: dict | None = None,
+    freshness: probe.FreshnessSummary | None = None,
 ) -> PrepareResult:
     full = {
         "schema": 1,
@@ -48,6 +49,7 @@ def make_result(
         breaker=breaker,
         status_counts=status_counts or {"ok": 10, "degraded": 1},
         warnings=warnings or [],
+        freshness=freshness or probe.FreshnessSummary(),
         previous_full=previous_full,
     )
 
@@ -64,6 +66,7 @@ def test_build_parser_defaults():
     assert args.previous is None
     assert args.catalogs is None
     assert args.full_probe is False
+    assert args.no_freshness_check is False
     assert args.force is False
     assert args.skip_styles is False
     assert args.skip_pages is False
@@ -111,6 +114,7 @@ def test_build_parser_accepts_overrides():
             "--previous",
             "prev/full.json",
             "--full-probe",
+            "--no-freshness-check",
             "--force",
             "--probe-deadline",
             "30",
@@ -123,6 +127,7 @@ def test_build_parser_accepts_overrides():
     assert args.registry_catalogs == "local.json"
     assert args.previous == Path("prev/full.json")
     assert args.full_probe is True
+    assert args.no_freshness_check is True
     assert args.force is True
     assert args.probe_deadline_seconds == 30.0
     assert args.basemaps_config == Path("other/basemaps.yaml")
@@ -152,6 +157,25 @@ def test_main_build_writes_manifests_and_exits_0(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "ok: 10" in out
     assert "degraded: 1" in out
+
+
+def test_main_build_prints_the_freshness_check_summary_line(tmp_path, monkeypatch, capsys):
+    result = make_result(
+        freshness=probe.FreshnessSummary(
+            unchanged=40, changed=2, inconclusive_or_failed=1, not_completed=3
+        )
+    )
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    cli.main(["build", "--out", str(tmp_path), "--skip-basemaps"])
+
+    out = capsys.readouterr().out
+    assert "Freshness checks:" in out
+    assert "unchanged=40" in out
+    assert "changed=2" in out
+    assert "inconclusive_or_failed=1" in out
+    assert "not_completed_before_deadline=3" in out
 
 
 def test_main_build_breaker_tripped_writes_nothing_and_exits_2(tmp_path, monkeypatch, capsys):
@@ -231,12 +255,14 @@ def test_main_build_passes_parsed_args_through_to_prepare_manifests(tmp_path, mo
             "--catalog",
             "trimet",
             "--full-probe",
+            "--no-freshness-check",
             "--skip-basemaps",
         ]
     )
 
     assert captured["catalog_filter"] == {"trimet"}
     assert captured["full_probe"] is True
+    assert captured["no_freshness_check"] is True
     assert captured["previous_path"] is None
 
 

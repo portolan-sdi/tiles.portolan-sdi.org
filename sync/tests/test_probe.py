@@ -1115,7 +1115,7 @@ def test_probe_with_freshness_checks_unchanged_archive_gets_no_full_probe():
     assert summary.unchanged == 1
     assert summary.changed == 0
     assert summary.inconclusive_or_failed == 0
-    assert summary.not_run == 0
+    assert summary.not_completed == 0
 
 
 def test_probe_with_freshness_checks_changed_archive_gets_a_full_probe():
@@ -1226,7 +1226,7 @@ def test_probe_with_freshness_checks_counts_not_run_when_must_probe_exhausts_the
     assert outcomes[must_url].ok is False
     assert outcomes[must_url].fail_reason == "probe deadline exceeded"
     assert fresh_url not in outcomes
-    assert summary.not_run == 1
+    assert summary.not_completed == 1
     assert summary.unchanged == 0
     assert summary.changed == 0
     assert summary.inconclusive_or_failed == 0
@@ -1265,7 +1265,110 @@ def test_probe_with_freshness_checks_counts_not_run_when_the_check_itself_outliv
     outcomes, summary = asyncio.run(run())
     assert outcomes[must_url].ok is True
     assert fresh_url not in outcomes
-    assert summary.not_run == 1
+    assert summary.not_completed == 1
+
+
+def test_probe_with_freshness_checks_second_phase_deadline_drops_the_outcome():
+    """Review fix round 1, I3: a CHANGED (or INCONCLUSIVE) archive's
+    triggered re-probe can itself be cut off by the same shared deadline.
+    That is scheduling pressure, not a probe result -- the outcome is
+    dropped entirely (never ``ok=False`` in the returned mapping) and
+    counted in ``not_completed``, never in ``changed``/
+    ``inconclusive_or_failed``."""
+    fresh_url = "https://example.com/fresh.pmtiles"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"ETag": '"new"'})  # differs -> CHANGED
+        await asyncio.sleep(1.0)  # the reprobe GET: far longer than the deadline
+        return httpx.Response(200, content=b"irrelevant")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with client:
+            return await probe_with_freshness_checks(
+                client,
+                must_probe=[],
+                freshness_candidates=[
+                    FreshnessItem(
+                        href=fresh_url,
+                        stored_etag='"old"',
+                        stored_last_modified=None,
+                        stored_size=None,
+                    )
+                ],
+                deadline_seconds=0.3,
+            )
+
+    outcomes, summary = asyncio.run(run())
+    assert fresh_url not in outcomes
+    assert summary.changed == 0
+    assert summary.inconclusive_or_failed == 0
+    assert summary.not_completed == 1
+
+
+def test_probe_with_freshness_checks_second_phase_non_deadline_failure_still_counts_as_changed():
+    """The other half of I3: a re-probe that fails for an ORDINARY reason
+    (not the deadline) is kept and counted exactly as before -- only the
+    deadline case moves into ``not_completed``."""
+    fresh_url = "https://example.com/fresh.pmtiles"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"ETag": '"new"'})  # differs -> CHANGED
+        return httpx.Response(500)  # retried, still 500: an ordinary probe failure
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        async with client:
+            return await probe_with_freshness_checks(
+                client,
+                must_probe=[],
+                freshness_candidates=[
+                    FreshnessItem(
+                        href=fresh_url,
+                        stored_etag='"old"',
+                        stored_last_modified=None,
+                        stored_size=None,
+                    )
+                ],
+                deadline_seconds=5.0,
+            )
+
+    outcomes, summary = asyncio.run(run())
+    assert outcomes[fresh_url].ok is False
+    assert outcomes[fresh_url].deadline_exceeded is False
+    assert summary.changed == 1
+    assert summary.not_completed == 0
+
+
+def test_compare_freshness_duplicate_etag_header_is_not_unchanged_unless_it_really_matches():
+    """Minor (review fix round 1): a HEAD response with a duplicated ETag
+    header must never read as UNCHANGED unless a comparable validator
+    genuinely equals the stored one. ``httpx.Headers`` combines a
+    repeated header into one comma-joined string (RFC 9110 §5.3) --
+    ``'"first", "second"'`` here -- rather than silently picking one, so
+    it never happens to equal either individual value a well-behaved host
+    would have stored, and the mismatch surfaces as CHANGED."""
+    headers = httpx.Headers([("ETag", '"first"'), ("ETag", '"second"')])
+    response = probe._RangeResponse(status_code=200, headers=headers, content=b"")
+    head_etag = probe._bounded_validator_header(response.headers.get("ETag"))
+    assert head_etag == '"first", "second"'
+
+    for stored in ('"first"', '"second"'):
+        assert (
+            compare_freshness(
+                stored_etag=stored,
+                stored_last_modified=None,
+                stored_size=None,
+                head_etag=head_etag,
+                head_last_modified=None,
+                head_size=None,
+            )
+            == FRESHNESS_CHANGED
+        )
 
 
 # --- metadata that is a decompression bomb (review fix round 4, item 2) ----

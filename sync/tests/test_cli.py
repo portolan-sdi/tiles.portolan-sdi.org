@@ -162,7 +162,7 @@ def test_main_build_writes_manifests_and_exits_0(tmp_path, monkeypatch, capsys):
 def test_main_build_prints_the_freshness_check_summary_line(tmp_path, monkeypatch, capsys):
     result = make_result(
         freshness=probe.FreshnessSummary(
-            unchanged=40, changed=2, inconclusive_or_failed=1, not_run=3
+            unchanged=40, changed=2, inconclusive_or_failed=1, not_completed=3
         )
     )
     _fake_prepare.result = result
@@ -175,7 +175,7 @@ def test_main_build_prints_the_freshness_check_summary_line(tmp_path, monkeypatc
     assert "unchanged=40" in out
     assert "changed=2" in out
     assert "inconclusive_or_failed=1" in out
-    assert "not_run_before_deadline=3" in out
+    assert "not_completed_before_deadline=3" in out
 
 
 def test_main_build_breaker_tripped_writes_nothing_and_exits_2(tmp_path, monkeypatch, capsys):

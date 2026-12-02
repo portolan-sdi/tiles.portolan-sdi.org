@@ -103,6 +103,12 @@ class ProbeOutcome:
     #: dropped (invalid shape, no usable id, or past the 1,000-layer cap)
     #: -- review fix round 3, item 1b. 0 for a failed probe.
     vector_layers_dropped: int = 0
+    #: Review fix round 1, I3: an explicit marker for "this failure is
+    #: probe_many's own wall-clock deadline, not anything about the
+    #: archive" -- distinguished from every other failure reason without
+    #: matching the ``fail_reason`` string. Set only by ``probe_many``;
+    #: ``False`` for every other outcome, failed or not.
+    deadline_exceeded: bool = False
 
 
 class _ResponseTooLarge(Exception):
@@ -142,7 +148,13 @@ def _describe(exc: BaseException) -> str:
     return f"{name}: {message}" if message else name
 
 
-def _failed(url: str, *, fail_reason: str, status_code: int | None = None) -> ProbeOutcome:
+def _failed(
+    url: str,
+    *,
+    fail_reason: str,
+    status_code: int | None = None,
+    deadline_exceeded: bool = False,
+) -> ProbeOutcome:
     return ProbeOutcome(
         href=url,
         read_url=url,
@@ -156,6 +168,7 @@ def _failed(url: str, *, fail_reason: str, status_code: int | None = None) -> Pr
         version=None,
         vector_layers=None,
         fail_reason=fail_reason,
+        deadline_exceeded=deadline_exceeded,
     )
 
 
@@ -528,13 +541,13 @@ async def probe_many(
     async def _bounded(url: str) -> ProbeOutcome:
         remaining = deadline_at - clock()
         if remaining <= 0:
-            return _failed(url, fail_reason="probe deadline exceeded")
+            return _failed(url, fail_reason="probe deadline exceeded", deadline_exceeded=True)
         try:
             return await asyncio.wait_for(
                 probe_tileset(client, url, limiter=limiter, resolver=resolver), timeout=remaining
             )
         except TimeoutError:
-            return _failed(url, fail_reason="probe deadline exceeded")
+            return _failed(url, fail_reason="probe deadline exceeded", deadline_exceeded=True)
         except Exception as exc:  # noqa: BLE001 - one probe's bug must not crash the batch
             return _failed(url, fail_reason=f"unexpected error: {type(exc).__name__}: {exc}")
 
@@ -711,12 +724,23 @@ class FreshnessItem:
 @dataclass(frozen=True, slots=True)
 class FreshnessSummary:
     """The four counts the build summary reports (stale-archive brief,
-    point 6)."""
+    point 6).
+
+    ``not_completed`` (review fix round 1, I3 ruling) is TWO things the
+    operator cannot tell apart from the record alone, and does not need
+    to: a freshness check that never got to run before the deadline, and
+    a freshness-triggered re-probe (a CHANGED or INCONCLUSIVE archive)
+    that started but was itself cut off by the same deadline. Either way
+    the archive's record is carried forward completely unchanged this
+    run -- never counted in ``changed``/``inconclusive_or_failed``, and
+    never a probe failure (``fail_count`` does not move) -- so it is
+    simply retried, from scratch, on the next run.
+    """
 
     unchanged: int = 0
     changed: int = 0
     inconclusive_or_failed: int = 0
-    not_run: int = 0
+    not_completed: int = 0
 
 
 async def probe_with_freshness_checks(
@@ -750,6 +774,15 @@ async def probe_with_freshness_checks(
     checks. Returns the merged probe outcomes (``must_probe`` plus any
     archive the checks decided to re-probe) and the run's
     ``FreshnessSummary``.
+
+    Review fix round 1, I3: a re-probe this second ``probe_many`` call
+    itself cuts off on the deadline (``ProbeOutcome.deadline_exceeded``)
+    is NOT a probe failure -- scheduling pressure, not anything about the
+    archive -- so that outcome is dropped from the returned mapping
+    entirely (the caller then carries the record forward exactly as a
+    never-run check would) and counted in ``not_completed`` instead of
+    ``changed``/``inconclusive_or_failed``. A re-probe that fails for any
+    other reason is an ordinary probe failure, kept and counted as usual.
     """
     limiter = limiter or Limiter()
     deadline_at = clock() + deadline_seconds
@@ -790,39 +823,52 @@ async def probe_with_freshness_checks(
         *(_checked(item) for item in freshness_candidates), return_exceptions=True
     )
 
-    unchanged = changed = inconclusive_or_failed = not_run = 0
-    reprobe_hrefs: set[str] = set()
+    unchanged = changed = inconclusive_or_failed = not_completed = 0
+    #: href -> whether its check said CHANGED (vs. INCONCLUSIVE) -- needed
+    #: after the second probe_many call decides whether each one is a
+    #: genuine probe result or itself cut off by the deadline (I3).
+    reprobe_was_changed: dict[str, bool] = {}
     for item, result in zip(freshness_candidates, raw_checks, strict=True):
         if isinstance(result, BaseException):
             href, outcome = item.href, FRESHNESS_INCONCLUSIVE
         else:
             href, outcome = result
         if outcome is None:
-            not_run += 1
+            not_completed += 1
         elif outcome == FRESHNESS_UNCHANGED:
             unchanged += 1
         elif outcome == FRESHNESS_CHANGED:
-            changed += 1
-            reprobe_hrefs.add(href)
+            reprobe_was_changed[href] = True
         else:
-            inconclusive_or_failed += 1
-            reprobe_hrefs.add(href)
+            reprobe_was_changed[href] = False
 
     secondary_outcomes: dict[str, ProbeOutcome] = {}
-    if reprobe_hrefs:
-        secondary_outcomes = await probe_many(
+    if reprobe_was_changed:
+        raw_secondary = await probe_many(
             client,
-            sorted(reprobe_hrefs),
+            sorted(reprobe_was_changed),
             limiter=limiter,
             deadline_seconds=max(deadline_at - clock(), 0.0),
             clock=clock,
             resolver=resolver,
         )
+        for href, outcome in raw_secondary.items():
+            if outcome.deadline_exceeded:
+                # Scheduling pressure, not a probe result: dropped entirely
+                # so the caller carries the record forward unchanged, same
+                # as a check that never ran at all.
+                not_completed += 1
+                continue
+            secondary_outcomes[href] = outcome
+            if reprobe_was_changed[href]:
+                changed += 1
+            else:
+                inconclusive_or_failed += 1
 
     summary = FreshnessSummary(
         unchanged=unchanged,
         changed=changed,
         inconclusive_or_failed=inconclusive_or_failed,
-        not_run=not_run,
+        not_completed=not_completed,
     )
     return {**primary_outcomes, **secondary_outcomes}, summary

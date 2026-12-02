@@ -365,10 +365,16 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   checks run inside the same wall-clock deadline as probing, scheduled after
   every archive that must be probed regardless, so they can never delay one
   of those; one left unchecked when the deadline passes is carried forward
-  unchanged and counted in the run summary, not treated as a failure.
-  `--no-freshness-check` restores the pre-freshness-check behaviour (no
-  `HEAD`s at all); `--full-probe` already probes everything, so it sends
-  none either.
+  unchanged and counted in the run summary, not treated as a failure. The
+  same holds when the full probe a freshness check TRIGGERED is itself cut
+  off by that deadline before finishing: that, too, is scheduling pressure
+  rather than a probe result, so the record is carried forward unchanged
+  exactly as an unchecked archive is, and it is counted in the same fourth
+  number — "not completed before the deadline" — never in `fail_count`. A
+  probe the freshness check triggered that fails for any other reason is an
+  ordinary probe failure. `--no-freshness-check` restores the
+  pre-freshness-check behaviour (no `HEAD`s at all); `--full-probe` already
+  probes everything, so it sends none either.
 
 ## 8. Generated documents (phase 1)
 

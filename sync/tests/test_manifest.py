@@ -1025,7 +1025,7 @@ def test_prepare_manifests_notices_a_replaced_archive_within_the_seven_day_windo
     assert second.freshness.changed == 1
     assert second.freshness.unchanged == len(first.full["tilesets"]) - 1
     assert second.freshness.inconclusive_or_failed == 0
-    assert second.freshness.not_run == 0
+    assert second.freshness.not_completed == 0
 
 
 def test_prepare_manifests_no_freshness_check_restores_pre_fix_behavior(tmp_path):
@@ -1072,7 +1072,7 @@ def test_prepare_manifests_no_freshness_check_restores_pre_fix_behavior(tmp_path
     assert second.freshness.unchanged == 0
     assert second.freshness.changed == 0
     assert second.freshness.inconclusive_or_failed == 0
-    assert second.freshness.not_run == 0
+    assert second.freshness.not_completed == 0
 
 
 def test_prepare_manifests_full_probe_sends_no_heads(tmp_path):
@@ -1119,7 +1119,297 @@ def test_prepare_manifests_full_probe_sends_no_heads(tmp_path):
     assert second.freshness.unchanged == 0
     assert second.freshness.changed == 0
     assert second.freshness.inconclusive_or_failed == 0
-    assert second.freshness.not_run == 0
+    assert second.freshness.not_completed == 0
+
+
+def test_prepare_manifests_changed_archive_whose_reprobe_fails_carries_forward_per_section_7(
+    tmp_path,
+):
+    """Review fix round 1, I1: a freshness check that correctly says
+    CHANGED does not mean the new archive is usable. When the triggered
+    full probe itself FAILS (here: the host answers every ranged GET with
+    503), contracts.md §7's ordinary failed-probe rule applies exactly as
+    it would for any other failed probe: `version`/`etag`/`last_modified`/
+    `size`/`header`/`vector_layers` stay at the OLD (good) values,
+    `last_ok` is untouched, `last_probed` moves to this run, `fail_count`
+    goes from 0 to 1 (status unchanged -- below the degraded threshold),
+    and `fail_reason` names the failure. This is a regression test: it
+    may already pass against the code as it stands (the freshness check
+    only decides WHETHER to re-probe; what happens on a failed re-probe
+    was already correct via the existing `build_tileset_record` failure
+    branch) -- it exists to keep it that way.
+    """
+    etag_v1, etag_v2 = '"e1"', '"e2"'
+    last_modified = "Mon, 01 Jan 2026 00:00:00 GMT"
+    archive_v1 = build_archive(
+        metadata={"vector_layers": [{"id": "layer1", "fields": {}, "minzoom": 0, "maxzoom": 5}]}
+    )
+
+    client1 = make_client(make_range_server(archive_v1, etag=etag_v1, last_modified=last_modified))
+    first = _run_first_build(client1)
+    first_record = first.full["tilesets"][REPLACED_TILESET_ID]
+    assert first_record["fail_count"] == 0
+    previous_path = _write_previous(tmp_path, first.full)
+
+    def build2_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "HEAD":
+            if url == REPLACED_HREF:
+                return httpx.Response(
+                    200, headers={"ETag": etag_v2, "Last-Modified": last_modified}
+                )
+            return httpx.Response(
+                200,
+                headers={
+                    "ETag": etag_v1,
+                    "Last-Modified": last_modified,
+                    "Content-Length": str(len(archive_v1)),
+                },
+            )
+        assert url == REPLACED_HREF, f"unexpected ranged GET for {url!r}"
+        # Retry-After: 0 keeps the probe's own retry loop from sleeping for
+        # real; after MAX_ATTEMPTS the probe fails with "unexpected status
+        # 503" -- not a deadline issue, an ordinary probe failure.
+        return httpx.Response(503, headers={"Retry-After": "0"})
+
+    client2 = make_client(build2_handler)
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW + timedelta(hours=6),
+                client=client2,
+            )
+
+    second = asyncio.run(run_second())
+    second_record = second.full["tilesets"][REPLACED_TILESET_ID]
+
+    # The old, good values are carried forward -- never the new etag the
+    # HEAD reported, since the probe that would have confirmed it failed.
+    assert second_record["version"] == first_record["version"]
+    assert second_record["etag"] == first_record["etag"]
+    assert second_record["last_modified"] == first_record["last_modified"]
+    assert second_record["size"] == first_record["size"]
+    assert second_record["header"] == first_record["header"]
+    assert second_record["vector_layers"] == first_record["vector_layers"]
+    assert second_record["last_ok"] == first_record["last_ok"]
+    # ...but last_probed and fail_count do move, per contracts.md §7.
+    assert second_record["last_probed"] == manifest.iso_z(NOW + timedelta(hours=6))
+    assert second_record["fail_count"] == 1
+    assert second_record["fail_reason"] == "unexpected status 503"
+    assert second_record["status"] == "ok"  # fail_count 1 < 3: not yet degraded
+
+    # A freshness-triggered re-probe that fails for a REAL reason (not the
+    # deadline) is counted as the "changed" classification that triggered
+    # it -- never moved into not_completed, which is deadline-only (I3).
+    assert second.freshness.changed == 1
+    assert second.freshness.not_completed == 0
+
+
+def test_prepare_manifests_host_with_no_head_validators_is_probed_every_run(tmp_path):
+    """Review fix round 1, I2(a): a host that answers HEAD with none of
+    ETag, Last-Modified or Content-Length gives compare_freshness nothing
+    comparable -- INCONCLUSIVE -- so the archive is fully probed this run
+    (and will be every run, since the host never changes), counted as
+    inconclusive_or_failed, never as a probe failure on the HEAD alone."""
+    no_validator_id = "catalog/imh"
+    no_validator_href = "https://utrecht.blob.core.windows.net/catalog/imh/imh.pmtiles"
+    etag_v1 = '"e1"'
+    last_modified = "Mon, 01 Jan 2026 00:00:00 GMT"
+    archive_v1 = build_archive(
+        metadata={"vector_layers": [{"id": "layer1", "fields": {}, "minzoom": 0, "maxzoom": 5}]}
+    )
+
+    client1 = make_client(make_range_server(archive_v1, etag=etag_v1, last_modified=last_modified))
+    first = _run_first_build(client1)
+    assert no_validator_id in first.full["tilesets"]
+    previous_path = _write_previous(tmp_path, first.full)
+
+    get_calls: list[str] = []
+    range_server = make_range_server(archive_v1, etag=etag_v1, last_modified=last_modified)
+
+    def build2_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "HEAD":
+            if url == no_validator_href:
+                return httpx.Response(200)  # no ETag, no Last-Modified, no Content-Length
+            return httpx.Response(
+                200,
+                headers={
+                    "ETag": etag_v1,
+                    "Last-Modified": last_modified,
+                    "Content-Length": str(len(archive_v1)),
+                },
+            )
+        get_calls.append(url)
+        assert url == no_validator_href, f"unexpected ranged GET for {url!r}"
+        return range_server(request)
+
+    client2 = make_client(build2_handler)
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW + timedelta(hours=6),
+                client=client2,
+            )
+
+    second = asyncio.run(run_second())
+
+    assert get_calls == [no_validator_href]
+    record = second.full["tilesets"][no_validator_id]
+    assert record["fail_count"] == 0  # the full probe succeeded
+    assert record["status"] == "ok"
+    assert record["last_probed"] == manifest.iso_z(NOW + timedelta(hours=6))
+    assert second.freshness.inconclusive_or_failed == 1
+    assert second.freshness.changed == 0
+    assert second.freshness.not_completed == 0
+    assert second.freshness.unchanged == len(first.full["tilesets"]) - 1
+
+
+def test_prepare_manifests_head_405_is_probed_but_never_itself_a_failure(tmp_path):
+    """Review fix round 1, I2(b): a HEAD answered 405 is INCONCLUSIVE (any
+    non-2xx status), so the archive is fully probed this run -- and that
+    405 never counts as, or causes, a probe failure by itself: when the
+    full probe it triggers succeeds, fail_count resets to 0 exactly as any
+    other successful probe, with no trace of the HEAD's own 405."""
+    target_id = "catalog/overig"
+    target_href = "https://utrecht.blob.core.windows.net/catalog/overig/overig.pmtiles"
+    etag_v1 = '"e1"'
+    last_modified = "Mon, 01 Jan 2026 00:00:00 GMT"
+    archive_v1 = build_archive(
+        metadata={"vector_layers": [{"id": "layer1", "fields": {}, "minzoom": 0, "maxzoom": 5}]}
+    )
+
+    client1 = make_client(make_range_server(archive_v1, etag=etag_v1, last_modified=last_modified))
+    first = _run_first_build(client1)
+    assert target_id in first.full["tilesets"]
+    first_record = first.full["tilesets"][target_id]
+    previous_path = _write_previous(tmp_path, first.full)
+
+    get_calls: list[str] = []
+    range_server = make_range_server(archive_v1, etag=etag_v1, last_modified=last_modified)
+
+    def build2_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "HEAD":
+            if url == target_href:
+                return httpx.Response(405)
+            return httpx.Response(
+                200,
+                headers={
+                    "ETag": etag_v1,
+                    "Last-Modified": last_modified,
+                    "Content-Length": str(len(archive_v1)),
+                },
+            )
+        get_calls.append(url)
+        assert url == target_href, f"unexpected ranged GET for {url!r}"
+        return range_server(request)
+
+    client2 = make_client(build2_handler)
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW + timedelta(hours=6),
+                client=client2,
+            )
+
+    second = asyncio.run(run_second())
+
+    assert get_calls == [target_href]
+    record = second.full["tilesets"][target_id]
+    assert record["fail_count"] == 0
+    assert record["status"] == "ok"
+    assert record["version"] == first_record["version"]
+    assert record["last_ok"] == manifest.iso_z(NOW + timedelta(hours=6))
+    assert second.freshness.inconclusive_or_failed == 1
+    assert second.freshness.changed == 0
+    assert second.freshness.not_completed == 0
+
+
+def test_prepare_manifests_second_phase_deadline_carries_forward_unchanged_and_is_not_a_failure(
+    tmp_path,
+):
+    """Review fix round 1, I3 ruling: a CHANGED archive whose triggered
+    re-probe is itself cut off by the shared wall-clock deadline is NOT a
+    probe failure -- the record is carried forward byte-for-byte (fail_count
+    included), never touched, and counted in the renamed fourth summary
+    number (not_completed) rather than in `changed`."""
+    etag_v1, etag_v2 = '"e1"', '"e2"'
+    last_modified = "Mon, 01 Jan 2026 00:00:00 GMT"
+    archive_v1 = build_archive(
+        metadata={"vector_layers": [{"id": "layer1", "fields": {}, "minzoom": 0, "maxzoom": 5}]}
+    )
+
+    client1 = make_client(make_range_server(archive_v1, etag=etag_v1, last_modified=last_modified))
+    first = _run_first_build(client1)
+    first_record = first.full["tilesets"][REPLACED_TILESET_ID]
+    previous_path = _write_previous(tmp_path, first.full)
+
+    async def build2_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "HEAD":
+            if url == REPLACED_HREF:
+                return httpx.Response(
+                    200, headers={"ETag": etag_v2, "Last-Modified": last_modified}
+                )
+            return httpx.Response(
+                200,
+                headers={
+                    "ETag": etag_v1,
+                    "Last-Modified": last_modified,
+                    "Content-Length": str(len(archive_v1)),
+                },
+            )
+        assert url == REPLACED_HREF
+        await asyncio.sleep(1.0)  # far longer than the tiny deadline below
+        return httpx.Response(200, content=b"irrelevant")
+
+    client2 = httpx.AsyncClient(transport=httpx.MockTransport(build2_handler))
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=False,
+                # Generous enough for every HEAD (all instant mock
+                # responses) but far too little for the one GET that
+                # sleeps a full second.
+                probe_deadline_seconds=0.3,
+                now=NOW + timedelta(hours=6),
+                client=client2,
+            )
+
+    second = asyncio.run(run_second())
+    second_record = second.full["tilesets"][REPLACED_TILESET_ID]
+
+    assert second_record == first_record  # untouched, including fail_count and last_probed
+    assert second.freshness.changed == 0
+    assert second.freshness.inconclusive_or_failed == 0
+    assert second.freshness.not_completed >= 1
 
 
 # --- assemble_manifests: retirement / scoping / warnings (pure, no I/O) --------

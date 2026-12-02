@@ -164,7 +164,7 @@ def _summarize(result: manifest.PrepareResult) -> str:
     lines.append(
         f"Freshness checks: unchanged={freshness.unchanged} changed={freshness.changed} "
         f"inconclusive_or_failed={freshness.inconclusive_or_failed} "
-        f"not_run_before_deadline={freshness.not_run}"
+        f"not_completed_before_deadline={freshness.not_completed}"
     )
     if result.warnings:
         lines.append(f"Warnings ({len(result.warnings)}):")

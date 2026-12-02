@@ -46,21 +46,29 @@ behind anything already in flight rather than racing or cancelling it.
 
 ## Freshness checks
 
-A build's summary line `Freshness checks: unchanged=… changed=… inconclusive_or_failed=… not_run_before_deadline=…`
+A build's summary line `Freshness checks: unchanged=… changed=… inconclusive_or_failed=… not_completed_before_deadline=…`
 reports what happened to every archive the 7-day incremental rule would
 otherwise have skipped outright. `unchanged` needed no full probe this run
 (its `HEAD` validators still matched); `changed` and `inconclusive_or_failed`
 both got a full probe anyway — the first because the archive genuinely
 changed, the second because nothing about it was comparable (see
-`docs/contracts.md` §7); `not_run_before_deadline` ran out of wall-clock
-budget and was carried forward untouched, same as any other skipped archive.
-None of these four counts are probe failures on their own.
+`docs/contracts.md` §7); `not_completed_before_deadline` ran out of
+wall-clock budget — either the `HEAD` check itself never ran, or it ran,
+decided CHANGED/inconclusive, and the full probe it then triggered was cut
+off before finishing — and in both cases the archive is simply carried
+forward untouched and retried from scratch on the next run. None of these
+four counts are probe failures on their own.
 
 A publisher whose host returns an unstable validator on every `HEAD` (a
 `Last-Modified` that changes on every request, or no validator at all) will
 simply show up in `changed` or `inconclusive_or_failed` on every run — this
 service treats that the same as "needs a fresh probe," which costs one
-extra probe per run for that archive but is otherwise harmless.
+extra probe per run for that archive but is otherwise harmless. The reverse
+is also possible: a host that only ever sends a `Last-Modified` (no `ETag`)
+with a one-second resolution, serving a replacement whose size happens not
+to change, could hide a replacement made within the same wall-clock second
+as the one it's compared against — rare, and not detectable from a `HEAD`
+alone.
 `--no-freshness-check` on a manual `build` invocation turns this off
 entirely (no `HEAD`s at all, today's pre-freshness-check behaviour) if a
 host's behaviour under it ever needs investigating; it is not currently a

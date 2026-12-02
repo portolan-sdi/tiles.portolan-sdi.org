@@ -13,14 +13,16 @@
 
 pub mod archive;
 pub mod dircache;
+pub mod headercache;
 pub mod manifest;
 pub mod refresh;
 pub mod respond;
 pub mod route;
+pub mod timing;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::{Method, Request, Response, StatusCode};
 use pmtiles::{AsyncPmTilesReader, HttpBackend, PmtError, TileCoord};
@@ -29,11 +31,13 @@ use archive::{
     DecompressError, LimitedBackend, MAX_DECOMPRESSED_TILE_BYTES, MAX_UPSTREAM_READ_BYTES,
 };
 use dircache::{DirCaches, SharedDirCache};
+use headercache::{CachedHeader, HeaderCaches, HeaderCachingBackend};
 use manifest::{Entry, ManifestSource, ManifestStore};
 use respond::{
     CachePolicy, apply_common_headers, error_response, if_none_match_matches, tile_etag,
 };
 use route::{Namespace, TileKind, TileRequest};
+use timing::{SLOW_REQUEST_MS, Timings};
 
 /// Per-request upstream work above this is refused (contracts §4): two
 /// sequential reads (header+root, then tile data) must fit inside the
@@ -45,6 +49,9 @@ const TOTAL_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(8);
 pub struct State {
     pub manifest: ManifestStore,
     dir_caches: DirCaches,
+    /// A1 (issue #4): the initial-read (header + root directory) cache. See
+    /// `headercache`'s module docs for the correctness rule it must uphold.
+    header_caches: HeaderCaches,
     http_client: reqwest::Client,
     /// Whether a manifest entry's `u` may be `http://` rather than `https://`.
     /// Always `false` in production; `handle()` never reads this from request
@@ -57,11 +64,13 @@ impl State {
     pub fn new(
         source: ManifestSource,
         directory_cache_mb: u64,
+        header_cache_entries: u64,
         http_client: reqwest::Client,
     ) -> Self {
         Self {
             manifest: ManifestStore::new(source),
             dir_caches: DirCaches::new(directory_cache_mb * 1024 * 1024),
+            header_caches: HeaderCaches::new(header_cache_entries),
             http_client,
             allow_insecure_archive_urls: false,
         }
@@ -88,9 +97,10 @@ impl State {
         self.dir_caches.for_archive(u, v).0
     }
 
-    /// Discard directory-cache handles for archive versions no longer present
-    /// in the current manifest. Call this after each manifest refresh.
-    pub async fn prune_dir_caches(&self) {
+    /// Discard directory-cache and header-cache handles for archive versions
+    /// no longer present in the current manifest. Call this after each
+    /// manifest refresh.
+    pub async fn prune_caches(&self) {
         let Some(manifest) = self.manifest.current().await else {
             return;
         };
@@ -101,6 +111,13 @@ impl State {
             .map(|e| (e.u.clone(), e.v.clone()))
             .collect();
         self.dir_caches.retain(&live);
+        self.header_caches.retain(&live);
+    }
+
+    /// Test-only: whether `(u, v)`'s initial read is currently cached.
+    #[doc(hidden)]
+    pub fn header_cache_has_entry_for_test(&self, u: &str, v: &str) -> bool {
+        self.header_caches.get(u, v).is_some()
     }
 }
 
@@ -259,6 +276,10 @@ async fn serve_tile<B>(
     req: &Request<B>,
     generated: Option<&str>,
 ) -> Response<Vec<u8>> {
+    // A2 (issue #4): the handler-time entry of `Server-Timing`, and the
+    // threshold for the one slow-request `tracing` line (brief A2.3).
+    let total_start = Instant::now();
+
     // `route::parse` already enforced contracts §2's `0 <= z <= 30` and
     // `0 <= x, y < 2^z`, which is strictly inside what `TileCoord` itself
     // accepts (it allows z up to 31), so this cannot fail.
@@ -305,24 +326,28 @@ async fn serve_tile<B>(
     )
     .await;
 
-    let tile = match outcome {
-        Err(_elapsed) => {
-            tracing::error!(
-                event = "archive_read_failed",
-                archive = %entry.u,
-                version = %entry.v,
-                "upstream work exceeded the 8s per-request budget"
-            );
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                "no-store",
-                "archive unreadable",
-                generated,
-            );
-        }
-        Ok(Ok(TileOutcome::Absent)) => None,
-        Ok(Ok(TileOutcome::Tile(bytes))) => Some(bytes),
-        Ok(Err(ArchiveFailure::VersionDrift)) => {
+    // A timed-out attempt never finishes building a `Timings`: its future
+    // was dropped mid-flight, so there is nothing trustworthy to report
+    // (brief A2.1: "tile responses ... where timings exist").
+    let Ok((timings, result)) = outcome else {
+        tracing::error!(
+            event = "archive_read_failed",
+            archive = %entry.u,
+            version = %entry.v,
+            "upstream work exceeded the 8s per-request budget"
+        );
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "no-store",
+            "archive unreadable",
+            generated,
+        );
+    };
+
+    let tile = match result {
+        Ok(TileOutcome::Absent) => None,
+        Ok(TileOutcome::Tile(bytes)) => Some(bytes),
+        Err(ArchiveFailure::VersionDrift) => {
             tracing::error!(
                 event = "archive_read_failed",
                 archive = %entry.u,
@@ -330,29 +355,35 @@ async fn serve_tile<B>(
                 "archive header no longer matches the manifest"
             );
             state.dir_caches.drop_entry(&entry.u, &entry.v);
-            return error_response(
+            let mut resp = error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no-store",
                 "archive changed underneath the manifest",
                 generated,
             );
+            apply_timing(&mut resp, &timings, total_start, tile_req.key);
+            return resp;
         }
-        Ok(Err(ArchiveFailure::TooLarge)) => {
+        Err(ArchiveFailure::TooLarge) => {
             tracing::error!(
                 event = "archive_read_failed",
                 archive = %entry.u,
                 version = %entry.v,
                 "tile exceeds the decompressed size limit"
             );
-            return error_response(
+            let mut resp = error_response(
                 StatusCode::BAD_GATEWAY,
                 "no-store",
                 "tile exceeds the size limit",
                 generated,
             );
+            apply_timing(&mut resp, &timings, total_start, tile_req.key);
+            return resp;
         }
-        Ok(Err(ArchiveFailure::Upstream(err))) => {
-            return map_pmt_error(state, entry, err, generated);
+        Err(ArchiveFailure::Upstream(err)) => {
+            let mut resp = map_pmt_error(state, entry, err, generated);
+            apply_timing(&mut resp, &timings, total_start, tile_req.key);
+            return resp;
         }
     };
 
@@ -365,6 +396,7 @@ async fn serve_tile<B>(
             .body(Vec::new())
             .expect("a static header set is always valid");
         apply_common_headers(&mut resp, generated);
+        apply_timing(&mut resp, &timings, total_start, tile_req.key);
         return resp;
     };
 
@@ -394,7 +426,39 @@ async fn serve_tile<B>(
         .body(body)
         .expect("a static header set is always valid");
     apply_common_headers(&mut resp, generated);
+    apply_timing(&mut resp, &timings, total_start, tile_req.key);
     resp
+}
+
+/// A2 (issue #4): set `Server-Timing` (contracts §4 amendment) and, only for
+/// a slow request, one structured `tracing` line naming the tileset ID —
+/// which never goes in the header itself (brief A2.1: fixed tokens and
+/// numbers only).
+fn apply_timing(
+    resp: &mut Response<Vec<u8>>,
+    timings: &Timings,
+    total_start: Instant,
+    tileset: &str,
+) {
+    let total = total_start.elapsed();
+    let value = timings.header_value(total);
+    if let Ok(v) = http::HeaderValue::from_str(&value) {
+        resp.headers_mut().insert("server-timing", v);
+    }
+    if total.as_millis() as u64 >= SLOW_REQUEST_MS {
+        tracing::warn!(
+            event = "slow_request",
+            tileset,
+            hdr_ms = timings.hdr_dur.as_secs_f64() * 1000.0,
+            hdr_hit = timings.hdr_hit,
+            leaf_ms = timings.leaf_dur.as_secs_f64() * 1000.0,
+            leaf_count = timings.leaf_count,
+            tile_ms = timings.tile_dur.map(|d| d.as_secs_f64() * 1000.0),
+            dec_ms = timings.dec_dur.map(|d| d.as_secs_f64() * 1000.0),
+            total_ms = total.as_secs_f64() * 1000.0,
+            "request exceeded the slow-request threshold"
+        );
+    }
 }
 
 /// Open `entry`'s archive, verify it still matches the manifest, and read
@@ -402,59 +466,148 @@ async fn serve_tile<B>(
 /// single upstream read above [`MAX_UPSTREAM_READ_BYTES`] is refused before
 /// it is made, and a decompressed tile above [`MAX_DECOMPRESSED_TILE_BYTES`]
 /// is refused as soon as decompression would cross that line.
+///
+/// A1 (issue #4): serves the initial (header + root directory) read from
+/// `state.header_caches` when this archive version's is already cached,
+/// instead of letting `AsyncPmTilesReader::try_from_source_and_cache` read it
+/// from the publisher again. Stores a fresh read for next time only after
+/// both checks below (the header hash against `entry.v`, the tile type
+/// against `requested_kind`) have passed — see `headercache`'s module docs
+/// for why a cache hit still lets `pmtiles` detect the archive changing.
+///
+/// Also returns the per-read [`Timings`] gathered along the way (brief A2),
+/// regardless of whether the read itself succeeded — the caller attaches
+/// them to the response it builds either way.
 async fn read_tile(
     state: &State,
     entry: &Entry,
     cache: SharedDirCache,
     coord: TileCoord,
     requested_kind: TileKind,
-) -> Result<TileOutcome, ArchiveFailure> {
-    let inner = HttpBackend::try_from(state.http_client.clone(), entry.u.as_str())
-        .map_err(ArchiveFailure::Upstream)?;
-    let captured_header: Arc<Mutex<Option<bytes::Bytes>>> = Arc::new(Mutex::new(None));
-    let backend = LimitedBackend::new(inner, MAX_UPSTREAM_READ_BYTES, captured_header.clone());
+) -> (Timings, Result<TileOutcome, ArchiveFailure>) {
+    let inner = match HttpBackend::try_from(state.http_client.clone(), entry.u.as_str()) {
+        Ok(inner) => inner,
+        Err(err) => return (Timings::default(), Err(ArchiveFailure::Upstream(err))),
+    };
 
-    let reader = AsyncPmTilesReader::try_from_source_and_cache(backend, cache)
-        .await
-        .map_err(ArchiveFailure::Upstream)?;
+    let cached = state.header_caches.get(&entry.u, &entry.v);
+    let hdr_hit = cached.is_some();
+    let captured: headercache::CapturedInitialRead = Arc::new(Mutex::new(None));
+    let hdr_dur = Arc::new(Mutex::new(Duration::ZERO));
+    let other_reads = Arc::new(Mutex::new(Vec::new()));
+    let timed = HeaderCachingBackend::new(
+        inner,
+        cached,
+        captured.clone(),
+        hdr_dur.clone(),
+        other_reads.clone(),
+    );
+    // `LimitedBackend`'s own size-limit check and header-byte capture
+    // (for the header-hash check below) apply unchanged, whether the
+    // offset-0 read came from the network or from `HeaderCachingBackend`'s
+    // cache — see its module docs.
+    let captured_header: Arc<Mutex<Option<bytes::Bytes>>> = Arc::new(Mutex::new(None));
+    let backend = LimitedBackend::new(timed, MAX_UPSTREAM_READ_BYTES, captured_header.clone());
+
+    let finish = |timings: Timings, result: Result<TileOutcome, ArchiveFailure>| (timings, result);
+    let read_timings = || {
+        Timings::from_reads(
+            *hdr_dur.lock().unwrap_or_else(|e| e.into_inner()),
+            hdr_hit,
+            other_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            false,
+        )
+    };
+
+    let reader = match AsyncPmTilesReader::try_from_source_and_cache(backend, cache).await {
+        Ok(reader) => reader,
+        Err(err) => return finish(read_timings(), Err(ArchiveFailure::Upstream(err))),
+    };
 
     let header_bytes = captured_header
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if let Some(header_bytes) = header_bytes
-        && let Some(actual_v) = archive::header_hash(&header_bytes)
+    if let Some(header_bytes) = &header_bytes
+        && let Some(actual_v) = archive::header_hash(header_bytes)
         && actual_v != entry.v
     {
-        return Err(ArchiveFailure::VersionDrift);
+        return finish(read_timings(), Err(ArchiveFailure::VersionDrift));
     }
 
     let header = reader.get_header();
     if header.tile_type != requested_kind.to_pmtiles_type() {
-        return Err(ArchiveFailure::VersionDrift);
+        return finish(read_timings(), Err(ArchiveFailure::VersionDrift));
     }
     let compression = header.tile_compression;
 
-    let Some(compressed) = reader
-        .get_tile(coord)
-        .await
-        .map_err(ArchiveFailure::Upstream)?
-    else {
-        return Ok(TileOutcome::Absent);
+    // Both checks above passed: this archive version's initial read is safe
+    // to reuse on a later request. Store it only on a genuine miss this
+    // request (a hit has nothing new to store) and only when the upstream
+    // gave a validator to compare later reads against — without one,
+    // `pmtiles` cannot detect the archive changing, so caching it would
+    // silently defeat that check (brief A1.4).
+    if !hdr_hit
+        && let Some((bytes, Some(validator))) =
+            captured.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        state.header_caches.store(
+            &entry.u,
+            &entry.v,
+            CachedHeader {
+                bytes,
+                data_version_string: validator,
+            },
+        );
+    }
+
+    let tile_result = reader.get_tile(coord).await;
+    let other_reads_snapshot = other_reads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let hdr_dur_snapshot = *hdr_dur.lock().unwrap_or_else(|e| e.into_inner());
+
+    let compressed = match tile_result {
+        Ok(Some(compressed)) => compressed,
+        Ok(None) => {
+            let timings =
+                Timings::from_reads(hdr_dur_snapshot, hdr_hit, other_reads_snapshot, false);
+            return finish(timings, Ok(TileOutcome::Absent));
+        }
+        Err(err) => {
+            let timings =
+                Timings::from_reads(hdr_dur_snapshot, hdr_hit, other_reads_snapshot, false);
+            return finish(timings, Err(ArchiveFailure::Upstream(err)));
+        }
     };
 
-    match archive::decompress_bounded(compression, &compressed, MAX_DECOMPRESSED_TILE_BYTES) {
-        Ok(bytes) => Ok(TileOutcome::Tile(bytes)),
-        Err(DecompressError::TooLarge) => Err(ArchiveFailure::TooLarge),
-        Err(DecompressError::Failed) => Err(ArchiveFailure::Upstream(
-            PmtError::UnsupportedCompression(compression),
-        )),
+    let dec_start = Instant::now();
+    let decompressed =
+        archive::decompress_bounded(compression, &compressed, MAX_DECOMPRESSED_TILE_BYTES);
+    let dec_dur = dec_start.elapsed();
+    let timings = Timings::from_reads(hdr_dur_snapshot, hdr_hit, other_reads_snapshot, true)
+        .with_dec_dur(dec_dur);
+
+    match decompressed {
+        Ok(bytes) => finish(timings, Ok(TileOutcome::Tile(bytes))),
+        Err(DecompressError::TooLarge) => finish(timings, Err(ArchiveFailure::TooLarge)),
+        Err(DecompressError::Failed) => finish(
+            timings,
+            Err(ArchiveFailure::Upstream(PmtError::UnsupportedCompression(
+                compression,
+            ))),
+        ),
     }
 }
 
 /// Map a [`PmtError`] from opening/reading an archive onto the right
-/// response, and drop the cached directory on a detected mid-request
-/// modification (contracts §4).
+/// response, and drop the cached directory (and, for a detected archive
+/// change, the A1 header cache too) on a detected mid-request modification
+/// (contracts §4 / brief A1.4).
 fn map_pmt_error(
     state: &State,
     entry: &Entry,
@@ -469,11 +622,13 @@ fn map_pmt_error(
         "failed to read archive"
     );
     match err {
-        // The archive changed underneath a cached directory: drop it, so the
-        // next request for this version starts over rather than risk
-        // replaying a leaf directory against content that moved under it.
+        // The archive changed underneath a cached directory: drop both
+        // caches' entries for it, so the next request starts over rather
+        // than risk replaying a leaf directory, or an initial read, against
+        // content that moved under it.
         PmtError::SourceModified => {
             state.dir_caches.drop_entry(&entry.u, &entry.v);
+            state.header_caches.drop_entry(&entry.u, &entry.v);
             error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no-store",

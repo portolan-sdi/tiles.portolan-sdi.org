@@ -76,6 +76,10 @@ pub struct TestArchiveServer {
     addr: std::net::SocketAddr,
     state: Arc<Mutex<ServerState>>,
     _thread: std::thread::JoinHandle<()>,
+    /// Every request's range start, in the order served (A1's integration
+    /// tests count how many of these are `0` — the initial header + root
+    /// directory read).
+    requests: Arc<Mutex<Vec<u64>>>,
 }
 
 impl TestArchiveServer {
@@ -93,11 +97,13 @@ impl TestArchiveServer {
         let addr = server.server_addr().to_ip().expect("ip address");
         let state = Arc::new(Mutex::new(ServerState { bytes, etags }));
         let requests_served = Arc::new(AtomicU64::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
 
         let thread_state = state.clone();
+        let thread_requests = requests.clone();
         let thread = std::thread::spawn(move || {
             for request in server.incoming_requests() {
-                serve_one(request, &thread_state, &requests_served);
+                serve_one(request, &thread_state, &requests_served, &thread_requests);
             }
         });
 
@@ -105,6 +111,7 @@ impl TestArchiveServer {
             addr,
             state,
             _thread: thread,
+            requests,
         }
     }
 
@@ -115,9 +122,39 @@ impl TestArchiveServer {
     pub fn replace_bytes(&self, bytes: Vec<u8>) {
         self.state.lock().unwrap().bytes = bytes;
     }
+
+    /// Answer every request from now on with `etag` — simulating the
+    /// archive being replaced upstream (a new validator) without its header
+    /// bytes changing (same content hash, so the same manifest `v`).
+    pub fn set_etag(&self, etag: &str) {
+        self.state.lock().unwrap().etags = vec![Some(etag.to_string())];
+    }
+
+    /// How many requests have asked for a range starting at byte `0` — the
+    /// initial header + root directory read (A1's integration tests: "two
+    /// different tiles of one archive -> exactly ONE request for bytes
+    /// 0..16383 in total").
+    pub fn initial_read_count(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&s| s == 0)
+            .count()
+    }
+
+    /// Every request's range start, in the order served.
+    pub fn request_starts(&self) -> Vec<u64> {
+        self.requests.lock().unwrap().clone()
+    }
 }
 
-fn serve_one(request: tiny_http::Request, state: &Arc<Mutex<ServerState>>, count: &Arc<AtomicU64>) {
+fn serve_one(
+    request: tiny_http::Request,
+    state: &Arc<Mutex<ServerState>>,
+    count: &Arc<AtomicU64>,
+    requests: &Arc<Mutex<Vec<u64>>>,
+) {
     let range_header = request
         .headers()
         .iter()
@@ -139,6 +176,7 @@ fn serve_one(request: tiny_http::Request, state: &Arc<Mutex<ServerState>>, count
         return;
     };
     let (start, end) = range;
+    requests.lock().unwrap().push(start as u64);
     let slice = bytes[start..=end].to_vec();
     let total = bytes.len();
     drop(guard);
@@ -309,13 +347,25 @@ pub fn archive_version(bytes: &[u8]) -> String {
 }
 
 /// A `State` backed by a manifest file, with its manifest already loaded.
+/// `HEADER_CACHE_ENTRIES` default (512) applies; see
+/// [`state_from_manifest_with_header_cache`] to control it.
 pub async fn state_from_manifest(
     json: &serde_json::Value,
+) -> (pmtiles_gateway::State, std::path::PathBuf) {
+    state_from_manifest_with_header_cache(json, 512).await
+}
+
+/// Like [`state_from_manifest`], with the A1 header-cache entry bound set
+/// explicitly (`0` disables it — today's behaviour).
+pub async fn state_from_manifest_with_header_cache(
+    json: &serde_json::Value,
+    header_cache_entries: u64,
 ) -> (pmtiles_gateway::State, std::path::PathBuf) {
     let path = write_manifest(json);
     let state = pmtiles_gateway::State::new(
         pmtiles_gateway::manifest::ManifestSource::File(path.clone()),
         1,
+        header_cache_entries,
         pmtiles_gateway::build_http_client(),
     )
     // Every fixture server in these tests is a plain-http localhost server;
@@ -334,6 +384,7 @@ pub fn state_without_a_manifest() -> pmtiles_gateway::State {
     pmtiles_gateway::State::new(
         pmtiles_gateway::manifest::ManifestSource::File(path),
         1,
+        512,
         pmtiles_gateway::build_http_client(),
     )
 }

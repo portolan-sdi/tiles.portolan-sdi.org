@@ -13,6 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::Full;
 use lambda_http::{Error, Request, run, service_fn};
+use pmtiles_gateway::headercache::header_cache_entries_from_env;
 use pmtiles_gateway::{
     State, build_http_client, directory_cache_mb_from_env, manifest_source_from_env,
 };
@@ -37,6 +38,7 @@ async fn main() -> Result<(), Error> {
     let state = Arc::new(State::new(
         source,
         directory_cache_mb_from_env(),
+        header_cache_entries_from_env(),
         build_http_client(),
     ));
 
@@ -44,7 +46,7 @@ async fn main() -> Result<(), Error> {
     // leaves `state` with no manifest, so every request answers 503
     // (contracts §3) until a background refresh succeeds.
     state.manifest.refresh().await;
-    state.prune_dir_caches().await;
+    state.prune_caches().await;
 
     // Background refresh, off the request path (contracts §3).
     {
@@ -55,7 +57,7 @@ async fn main() -> Result<(), Error> {
             loop {
                 interval.tick().await;
                 state.manifest.refresh().await;
-                state.prune_dir_caches().await;
+                state.prune_caches().await;
             }
         });
     }

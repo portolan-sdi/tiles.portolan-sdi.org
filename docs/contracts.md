@@ -311,9 +311,41 @@ Authority for generated documents; never read by a Lambda.
                            "previous_version": "…", "previous_header": {},
                            "previous_since": "…", "previous_vector_layers": [] } },
   "partial": false,
-  "warnings": []
+  "warnings": [],
+  "gateway_routing": {
+    "schema": 1,
+    "measured": "…",
+    "regions": ["us-west-2", "eu-central-1"],
+    "groups": {
+      "<storage group key>": {
+        "region": "eu-central-1",
+        "pending_region": null,
+        "pending_runs": 0,
+        "medians_ms": { "us-west-2": 398.0, "eu-central-1": 41.0 },
+        "samples": 2,
+        "tilesets": 7,
+        "reason": "new group"
+      }
+    }
+  }
 }
 ```
+
+`gateway_routing` (spec D4) is not required, so a manifest written before this
+field existed still validates. A "storage group" is `scheme://host`, plus `/`
++ the first path segment for a multi-tenant host (`storage.googleapis.com`,
+`*.blob.core.windows.net`, `*.r2.cloudflarestorage.com`, path-style S3); all
+tilesets and basemap builds sharing a group's archives share its region. A
+group changes region only when another region's median is better by at least
+25% and at least 20 ms on two consecutive runs; a new group with no history
+goes to the best region immediately when that margin is met, otherwise it
+stays in the home region; a group whose measurement fails, or whose CURRENT
+region did not report, keeps its existing assignment. `medians_ms` holds only
+the regions that reported a measurement this run; `samples` is how many of
+those there were; `tilesets` is how many gateway-manifest keys (tileset IDs
+and `<set>/<build>` basemap keys together) share the group. `reason` is a
+short operator-facing sentence naming which branch of the rule decided this
+run's assignment.
 
 The `previous_*` members of a basemap entry are present only while the set's
 previous build is still served (it stays in `gateway.json` next to the current
@@ -563,3 +595,34 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 | `.css`, `.js` | `text/css`, `text/javascript` | `public, max-age=86400` |
 
 `manifest/*` objects are private (the edge never routes to them).
+
+## 11. `manifest/routing.json`
+
+> This section is being filled in piecemeal by parallel tasks of the
+> multi-region-gateway plan (docs/superpowers/plans/2026-12-02-multi-region-gateway.md):
+> Task 6 owns the CloudFront KeyValueStore's own key/value rule; this entry
+> (Task 8) only adds the mirrored document below. Reconcile on merge.
+
+A private `manifest/` object (never routed by the edge; nothing here is added
+to any public per-catalog document) that mirrors the desired KeyValueStore
+routing table the sync job computed this run (spec D4, D5), so operators and
+`publish` can see and diff it without reading the KeyValueStore itself:
+
+```json
+{
+  "schema": 1,
+  "generated": "…",
+  "keys": {
+    "<first 32 hex chars of sha256(gateway-manifest key)>": "<AWS region>"
+  }
+}
+```
+
+- `keys`: only non-home-region assignments (contracts.md §6 `gateway_routing`
+  groups whose `region` is the home region contribute nothing); an empty
+  `keys` object means every tileset and basemap build is served from the
+  home region.
+- Each key is `hashlib.sha256(gateway_key.encode()).hexdigest()[:32]`, where
+  `gateway_key` is a `vector` tileset ID or a `basemaps` `<set>/<build>` key
+  (contracts.md §3) -- the same derivation the KeyValueStore entry for that
+  key uses, so the two stay comparable.

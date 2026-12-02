@@ -66,7 +66,7 @@ full reasoning):
 | `githubRepo`                 | `portolan-sdi@247465468/tiles.portolan-sdi.org@1480527127`      | Used in the OIDC trust conditions, in whichever form matches GitHub's `sub` claim for this repo -- see "GitHub OIDC trust uses the repository's immutable subject" below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `monthlyBudgetUsd`           | `300`                                                           | Account-wide; not filtered by cost allocation tag (those are opt-in and not retroactive, which could leave the budget silently blind to untagged spend).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `gatewayAssetPath`           | `../engines/pmtiles-gateway/target/lambda/lambda/bootstrap.zip` | Rust Lambda zip, owned by a different task. If missing, `ComputeStack` uses a placeholder package (prints a warning) so synth and tests work without a Rust build.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `gatewayReservedConcurrency` | unset                                                           | **With no value, the gateway Lambda has no concurrency ceiling of its own** (account default). It **cannot be set while the account's Lambda concurrency limit is 10** (a reservation always needs 10 unreserved, so any value here would fail every `ComputeStack` deploy). Once the quota increase is granted, this is a named pre-launch step: set it (e.g. `-c gatewayReservedConcurrency=50`, or `GATEWAY_RESERVED_CONCURRENCY=50` for `deploy.yml`, see below). `0` is a legal value and is the documented kill switch (no gateway invocations at all) — never silently reached from an empty value (`config.ts` rejects one). `infra/cdk.json` deliberately has no default for this key.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `gatewayReservedConcurrency` | unset                                                           | **With no value, the gateway Lambda has no concurrency ceiling of its own** (account default). It **cannot be set while the account's Lambda concurrency limit is 10** (a reservation always needs 10 unreserved, so any value here would fail every `ComputeStack` deploy). Once the quota increase is granted, this is a named pre-launch step: set it (e.g. `-c gatewayReservedConcurrency=50`, or `GATEWAY_RESERVED_CONCURRENCY=50` for `deploy.yml`, see below). `0` is a legal value and is the documented kill switch (no gateway invocations at all) — never silently reached from an empty value (`config.ts` rejects one). `infra/cdk.json` deliberately has no default for this key. **This one value deploys to EVERY region's gateway Lambda** (`ComputeStack` in the home region, `GatewayStack-<region>` in every other one — both read the same `config.gatewayReservedConcurrency`), and the Lambda concurrency quota it needs headroom against is set PER REGION, never account-wide — adding a new `gatewayRegions` entry while this is already set means that region's own quota must independently have enough unreserved concurrency, or its `GatewayStack-<region>` deploy fails even though every other region is fine (see `docs/runbook/operations.md`, "Adding a gateway region").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `rateLimitAction`            | `block`                                                         | What the WAF per-IP rate rule (3,000 requests/5 min, `EdgeStack`) does once hit: `block` returns a 429 with a JSON body; `count` only observes (blocks nothing). Default `block` — decided by the user on 2026-11-27, in place of the approved plan's observe-first `count` default. `-c rateLimitAction=count` (or `RATE_LIMIT_ACTION=count` for `deploy.yml`) switches to observing only. Any other value is a synth error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `gatewayOriginShield`        | `on`                                                            | Whether CloudFront Origin Shield (`CdnStack`, in `COMPUTE_REGION` i.e. `us-west-2`) sits in front of the gateway's Function URL origin. Issue #4 measured ~480ms on every cold-tile request from a distant edge that is not Lambda time, while a request over an already-open connection to the same Function URL costs one round trip; the likely cause is CloudFront opening a fresh TCP+TLS connection to that origin (its keep-alive defaults to 5s); this is paired with a 60s origin keep-alive (CloudFront's maximum without a quota increase, always on regardless of this key). Origin Shield bills per request that reaches the shield from a different region: $0.0075 per 10,000 HTTPS requests for the United States shield region, which covers `us-west-2` (see [CloudFront pricing](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/), checked 2026-12-02). `-c gatewayOriginShield=off` on a workstation deploy turns it off without a code change; `deploy.yml` does not read a repository variable for it yet (one can be added through `scripts/ci-cdk-context.sh` once that script is on `main`). Never applied to the S3 site origin. Any other value is a synth error. Applied per-region to the regional gateway origins too, but only when the region also appears in `lib/origin-shield-regions.ts`'s measured support table -- a `gatewayRegions` entry outside that table (e.g. `af-south-1`) simply gets no Origin Shield, never a synth error. |
 | `gatewayRegions`             | `["us-west-2", "eu-central-1"]`                                 | **D1 of the multi-region gateway plan: the single ordered list everything else derives from, and (review fix round 1, R1) its ONLY source -- there is no repository variable for it.** `[0]` is the home region and must equal `COMPUTE_REGION` (`us-west-2`); every other entry gets its own `GatewayStack-<region>` and a `gateway-<region>` CloudFront origin. At most 6 entries total (`MAX_GATEWAY_REGIONS` in `lib/config.ts` -- the viewer-request Function must stay under its 10 KB code-size limit). Accepts a JSON array (`cdk.json`'s own form, the only form ever used in practice -- `deploy.yml` passes no `-c gatewayRegions=...` of its own) or a comma-separated string (the `-c gatewayRegions=us-west-2,eu-central-1` CLI form, useful for an ad hoc workstation synth/diff only). `sync.yml` reads this exact committed file directly (`.context.gatewayRegions`, via `jq`) for its own `--gateway-regions` build argument, so a deploy and a sync run always read the one committed list, never two values that could drift apart. See `docs/runbook/operations.md`, "Adding a gateway region" / "Removing a gateway region".                                                                                                                                                                                                                                                                                                                                  |
@@ -230,19 +230,6 @@ ever transferred or re-created, `githubRepo` must be updated and
 `OidcStack` redeployed from a workstation (see the command above) before
 CI can assume any of its three roles again.
 
-After the first deployment, a later redeploy of everything at once (cdk
-diffs each stack and only touches what changed) can use:
-
-```bash
-scripts/cdk.sh deploy --all -c alertEmail=<ADDR>
-```
-
-(`deploy.yml` itself does not use this wrapper: CI deploys stack-by-stack
-with OIDC-vended credentials already in the job's environment, via a plain
-`pnpm exec cdk deploy <Stack>` with no `--profile` at all -- there's no
-profile-resolution problem to work around there. The wrapper is only for
-running `cdk` from a workstation.)
-
 **Every stack deploy must carry the same, complete context.** `cdk deploy
 <Stack>` also resynthesizes and redeploys that stack's own dependency
 stacks (printed in its log as "Including dependency stacks: ..."), using
@@ -253,11 +240,55 @@ hit this: only the `ComputeStack` and `EdgeStack` steps passed
 deploy silently resynthesized those two with `cdk.json`'s defaults (no
 concurrency ceiling, default `rateLimitAction`), removing a configured
 spend control within seconds of it being set. `deploy.yml` now builds the
-same context for every step from `scripts/ci-cdk-context.sh`; from a
-workstation, a `scripts/cdk.sh deploy <AnyStack>` that omits
-`-c gatewayReservedConcurrency=...` (or `-c rateLimitAction=...`) removes
-that setting too unless `--exclusively` is passed, as every example above
+same context for every step from `scripts/ci-cdk-context.sh`.
+
+**This is the one place "complete context" is spelled out; every other
+mention of it in this file and in `docs/runbook/operations.md` points back
+here.** It means every `-c` flag below whose value currently differs from
+`infra/cdk.json`'s own committed default:
+
+- `-c alertEmail=<ADDR>` -- always required (`cdk.json`'s own value is a
+  deliberately invalid placeholder).
+- `-c gatewayReservedConcurrency=<N>` -- required on every `ComputeStack`
+  deploy once the quota increase has been granted and this has first been
+  set (see the `gatewayReservedConcurrency` row above); `cdk.json` has no
+  default for it at all. Today's production value is whatever
+  `GATEWAY_RESERVED_CONCURRENCY` is currently set to for `deploy.yml`
+  (`docs/runbook/operations.md`, "Repository variables these workflows
+  read") -- omitting it from a workstation command that is NOT
+  `--exclusively` silently reverts the gateway to no concurrency ceiling
+  at all, the exact incident this section documents.
+- `-c rateLimitAction=<value>` -- only if it has been changed from
+  `cdk.json`'s own committed default (`block`).
+- `-c gatewayRouting=<value>` / `-c gatewayOriginShield=<value>` -- only
+  if toggled away from `cdk.json`'s own committed defaults (`on`, `on`).
+- `gatewayRegions` needs no override on a real deploy: it is read from
+  the committed `infra/cdk.json`, the one place that list lives (see
+  "Background" above and `docs/runbook/operations.md`, "Adding a gateway
+  region") -- never pass `-c gatewayRegions=...` here.
+- `account` is added automatically by `scripts/cdk.sh` itself (see "Why a
+  wrapper" above) -- never pass it by hand.
+
+A `scripts/cdk.sh deploy <AnyStack>` that omits one of the above (that
+currently differs from its `cdk.json` default) removes that setting too,
+unless `--exclusively` is passed, as every per-stack example above
 already does.
+
+After the first deployment, a later redeploy of everything at once (cdk
+diffs each stack and only touches what changed) can use the same complete
+context as above -- there is no `--exclusively` to fall back on here,
+since `--all` already names every stack explicitly, so this command is
+exactly as exposed to a dropped flag as the incident this section fixes:
+
+```bash
+scripts/cdk.sh deploy --all -c alertEmail=<ADDR> -c gatewayReservedConcurrency=<N>
+```
+
+(`deploy.yml` itself does not use this wrapper: CI deploys stack-by-stack
+with OIDC-vended credentials already in the job's environment, via a plain
+`pnpm exec cdk deploy <Stack>` with no `--profile` at all -- there's no
+profile-resolution problem to work around there. The wrapper is only for
+running `cdk` from a workstation.)
 
 Manual steps outside CDK:
 

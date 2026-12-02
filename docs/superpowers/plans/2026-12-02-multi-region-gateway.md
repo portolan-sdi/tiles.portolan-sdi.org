@@ -944,7 +944,7 @@ Invoke the eu-central-1 gateway directly (`aws --profile portolan-tiles --region
 
 - [ ] **Step 5: First sync writes assignments**
 
-Set the `GATEWAY_REGIONS` and `ROUTING_KVS_ARN` repository variables, run `sync.yml` manually, and read the run summary: regions reported, groups measured, groups moved. Then `aws cloudfront-keyvaluestore describe-key-value-store` for the item count. Expect **no** moves on the first run for groups with history and immediate moves for the two big EU groups only if the margin is met; a second run completes the hysteresis.
+Final design (review fix round 1, R1): there is no `GATEWAY_REGIONS` repository variable — the region list has exactly one source, the committed `infra/cdk.json` (`.context.gatewayRegions`), which `sync.yml` already reads directly. Set only the `ROUTING_KVS_ARN` repository variable — that alone switches the sync side of routing on — run `sync.yml` manually, and read the run summary: regions reported, groups measured, groups moved. Then `aws cloudfront-keyvaluestore describe-key-value-store` for the item count. Expect **no** moves on the first run for groups with history and immediate moves for the two big EU groups only if the margin is met; a second run completes the hysteresis.
 
 - [ ] **Step 6: Verify routing live**
 

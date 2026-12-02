@@ -164,7 +164,13 @@ Location is configured by `MANIFEST_BUCKET` + `MANIFEST_KEY` (S3 API, used in
 Lambda) or `MANIFEST_PATH` (local file, used in development and tests).
 `MANIFEST_REGION` names the AWS region `MANIFEST_BUCKET` itself lives in and
 defaults to `AWS_REGION`; a gateway running outside the bucket's region must
-set it explicitly, or every manifest read fails.
+set it explicitly, or every manifest read fails. `PORTOLAN_GATEWAY_REGION`
+is a separate setting (multi-region gateway plan, D1): the AWS region THIS
+gateway instance itself runs in, used only for `X-Portolan-Gateway-Region`
+(§4) -- it defaults to `AWS_REGION` too, but the two can differ (e.g. a
+regional gateway that reads the home region's manifest cross-region sets
+`MANIFEST_REGION` to the home region while `PORTOLAN_GATEWAY_REGION`, or
+its own `AWS_REGION`, names the region it is actually running in).
 
 ## 4. Gateway HTTP behaviour
 
@@ -206,8 +212,9 @@ re-fetched by each.
   `Access-Control-Expose-Headers: ETag, Content-Length, Content-Type, X-Portolan-Build, X-Portolan-Gateway-Region`,
   `Timing-Allow-Origin: *`, `X-Content-Type-Options: nosniff`,
   `X-Portolan-Build: {manifest generated}` and
-  `X-Portolan-Gateway-Region: {the region the gateway runs in, from its own
-  environment}`. CloudFront caches this header with the response under one
+  `X-Portolan-Gateway-Region: {the region the gateway runs in, read from
+  PORTOLAN_GATEWAY_REGION, falling back to AWS_REGION -- §3}`. CloudFront
+  caches this header with the response under one
   cache key shared by all regions, so on a cache hit it names the region
   that produced the cached copy, not necessarily a region that handled this
   request; it identifies the serving region only on a cache miss. A tile

@@ -169,7 +169,26 @@ workflow file ever mentions one again).
    aws account enable-region --region-name <region> --profile portolan-tiles
    ```
 
-2. **Bootstrap the region once, BEFORE merging the list change below.**
+2. **If `gatewayReservedConcurrency` is already set, check the new
+   region's OWN Lambda concurrency quota before merging.** Reserved
+   concurrency quotas are set PER REGION, never account-wide:
+   `gatewayReservedConcurrency=<N>` deploys the SAME value to every
+   region's gateway Lambda (`ComputeStack` in the home region,
+   `GatewayStack-<region>` in every other one — `infra/lib/compute-stack.ts`
+   and `regional-gateway-stack.ts` both read the one configured value), so
+   the new region needs its own account-level concurrency limit high
+   enough to leave at least `<N>` unreserved (a reservation always needs
+   some headroom left unreserved — see the `gatewayReservedConcurrency` row
+   in `infra/README.md`) — not just the home region's limit. A region whose
+   quota cannot spare it fails that region's own `GatewayStack-<region>`
+   deploy outright. Check the new region's current limit and, if it's not
+   enough, request an increase there the same way the home region's own
+   increase was requested, before merging the region addition. (If
+   `gatewayReservedConcurrency` is not set at all yet, there is nothing to
+   check here — every region deploys with no concurrency ceiling by
+   default.)
+
+3. **Bootstrap the region once, BEFORE merging the list change below.**
    Same way `us-west-2` and `us-east-1` were bootstrapped (see
    `infra/README.md`, "Bootstrap and deploy" — the only supported way to
    run `cdk` from a workstation here, and the only command below that
@@ -187,12 +206,12 @@ workflow file ever mentions one again).
    the run's own log) — nothing partial or silent, but also nothing that
    deploys until the bootstrap above is run and the workflow is re-run.
 
-3. **Add the region to `gatewayRegions` in `infra/cdk.json`** (the only
+4. **Add the region to `gatewayRegions` in `infra/cdk.json`** (the only
    place it lives — see "Background" above) and open a pull request. At
    most 6 regions total (`MAX_GATEWAY_REGIONS`, `infra/lib/config.ts` —
    the viewer-request Function must stay under its 10 KB code limit).
 
-4. **Merge.** `deploy.yml` reads every regional stack straight from the
+5. **Merge.** `deploy.yml` reads every regional stack straight from the
    app's own stack list (`pnpm exec cdk list | grep -E
    '^(RegionProbeStack|GatewayStack)-'`), so a new `GatewayStack-<region>`
    and `RegionProbeStack-<region>` appear and deploy with no workflow
@@ -204,6 +223,16 @@ workflow file ever mentions one again).
    `infra/lib/origin-shield-regions.ts`'s measured support table (e.g.
    `af-south-1`) simply gets no Origin Shield on its origin — this is not
    an error and needs no extra configuration.
+
+**Before any workstation deploy by stack name, remove `infra/cdk.out`.**
+A stale synthesized stack left over from an earlier context (a previous
+`-c` flag, an old `gatewayRegions`, a different account) is a foot-gun:
+`cdk deploy <Stack>` can reuse a cached synthesis from `infra/cdk.out`
+instead of resynthesizing from the current context, so start clean:
+
+```sh
+rm -rf infra/cdk.out
+```
 
 Every workstation `scripts/cdk.sh` command shown in this runbook and in
 `infra/README.md` either carries the stack's full required context itself
@@ -224,7 +253,28 @@ region's own `GatewayStack-<region>` (never `OidcStack`). It **does** need a
 one-time manual redeploy the first time this branch's stacks land in
 production, since this is the change that first gave `gha-sync` its
 KeyValueStore data-plane rights and `lambda:InvokeFunction` on the probe
-function:
+function.
+
+**Order matters: run this only AFTER `deploy.yml` has completed `CdnStack`
+on the merge commit that first included this branch's changes.**
+`OidcStack` now imports the routing KeyValueStore's ARN from `CdnStack`
+(`build-app.ts` passes `cdn.routingKeyValueStore.keyValueStoreArn` straight
+in as a prop, which CDK resolves as a same-region `Fn::ImportValue` since
+the two stacks are deployed independently here) — the KeyValueStore does
+not exist as a CloudFormation export until `CdnStack` itself has deployed.
+Running the command below before that happens is harmless, not something
+to recover from: CloudFormation refuses the OidcStack update outright,
+nothing is changed, and the error names the missing export, e.g.:
+
+```
+Export GatewayCdnStack:ExportsOutputFnGetAttCdnRoutingKeyValueStore...
+cannot be found.
+```
+
+(exact export name depends on CDK's own generated logical ID; the "cannot
+be found"/"No export named ..." shape is what identifies this case). If you
+see this, just wait for `deploy.yml` to finish on the merge commit and
+re-run the same command — nothing needs to be undone.
 
 ```sh
 scripts/cdk.sh deploy OidcStack --exclusively -c alertEmail=<ADDR>

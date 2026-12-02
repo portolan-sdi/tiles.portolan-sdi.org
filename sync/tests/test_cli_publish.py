@@ -161,6 +161,26 @@ def test_publish_parser_kvs_arn_defaults_to_none():
     assert args.kvs_arn is None
 
 
+def test_publish_parser_force_routing_defaults_to_false_and_is_independent_of_force():
+    # Fix round 1, I1: --force-routing is a separate flag from --force.
+    parser = cli._build_arg_parser()
+    args = parser.parse_args(["publish", "--site", "build/site", "--bucket", "my-bucket"])
+    assert args.force_routing is False
+    assert args.force is False
+
+    args = parser.parse_args(
+        ["publish", "--site", "build/site", "--bucket", "my-bucket", "--force-routing"]
+    )
+    assert args.force_routing is True
+    assert args.force is False  # unaffected by --force-routing
+
+    args = parser.parse_args(
+        ["publish", "--site", "build/site", "--bucket", "my-bucket", "--force"]
+    )
+    assert args.force is True
+    assert args.force_routing is False  # unaffected by --force
+
+
 def test_main_publish_without_kvs_arn_never_calls_routing_publish(monkeypatch, tmp_path):
     ok_result = PublishResult(dry_run=False, fallback_index=False)
     monkeypatch.setattr(publish, "run_publish", lambda **kwargs: (ok_result, 0))
@@ -195,14 +215,21 @@ def test_main_publish_with_kvs_arn_calls_routing_publish_after_success(
             "my-bucket",
             "--kvs-arn",
             "arn:aws:cloudfront::111111111111:key-value-store/abc",
+            "--force-routing",
         ]
     )
     assert code == 0
     assert captured["site_dir"] == tmp_path
     assert captured["kvs_arn"] == "arn:aws:cloudfront::111111111111:key-value-store/abc"
-    assert captured["kvs_client"] == "fake-kvs-client"
+    # fix round 1, C1: the FACTORY is passed, never called here -- a
+    # failure building the client must be handled inside
+    # publish_routing_table's own guard, not by this call site.
+    assert captured["kvs_client_factory"] is cli._kvs_client_factory
     assert captured["dry_run"] is False
-    assert captured["force"] is False
+    # fix round 1, I1: force_routing, never force (which --force-routing
+    # was not passed as, and which was not passed at all here).
+    assert captured["force_routing"] is True
+    assert "force" not in captured
     assert "a warning" in capsys.readouterr().out
 
 

@@ -88,6 +88,41 @@ such as `--catalog`) and republished the previous assignment unchanged
 instead -- never a build failure, always worth a look at the `Warnings`
 list right below it for why.
 
+### Routing table publish
+
+With `--kvs-arn` set, `publish` applies `manifest/routing.json`'s desired
+table to the CloudFront KeyValueStore as a diff, after the site publish
+itself has already succeeded -- never before, and never if the site publish
+failed. A write reaches the edge in roughly 1.5–30 seconds (measured), so an
+operator checking "did my change take effect" should allow for that window
+before concluding it did not.
+
+A failure of any kind in this step -- a missing dependency, access denied,
+throttling, a concurrent-modification conflict that persists twice in a row,
+a missing or malformed `manifest/routing.json` (or a `manifest/full.json`
+with no usable `gateway_routing.regions` state), or the blast-radius refusal
+below -- never fails the `publish` command or changes its exit code. It is
+reported in the `Gateway routing table publish:` block of the run's printed
+summary and the job's step summary; no exception message, account id, or
+resource ARN ever appears there (only an exception's class name and, for an
+AWS error, its short error code).
+
+A missing or malformed `manifest/routing.json`, or a `manifest/full.json`
+without usable routing state, does nothing: the KeyValueStore is left
+exactly as it was, with a warning naming why -- never treated as "the
+desired table is empty" (which would otherwise delete every entry).
+
+Delete breaker: the step refuses to delete more than half of the keys this
+job manages (floor 20, so a small table's ordinary churn is never blocked) in
+one run. `--force-routing` overrides it (on `sync.yml`, the `force_routing`
+`workflow_dispatch` input) -- independent of `--force`/`force_delete`, which
+only governs the site publish's own object-delete guard.
+
+An existing KeyValueStore key that does not have this job's own key shape
+(the first 32 lowercase hex characters of a SHA-256 digest) was never written
+by this job -- presumably entered manually -- and is left alone entirely,
+never deleted or overwritten; the summary reports how many such keys it saw.
+
 ## Multi-region gateway
 
 Background: `infra/lib/config.ts`'s `gatewayRegions` (D1 of the multi-region

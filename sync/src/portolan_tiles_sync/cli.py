@@ -183,6 +183,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "never changes that exit code (contracts.md §11/§12, spec D2/D5)."
         ),
     )
+    publish.add_argument(
+        "--force-routing",
+        dest="force_routing",
+        action="store_true",
+        help=(
+            "Override the routing table's refusal to delete more than half of "
+            "its entries in one run (fix round 1, I1). Independent of --force, "
+            "which only governs the site publish's own object-delete guard -- "
+            "the two guard unrelated things and never affect each other."
+        ),
+    )
 
     return parser
 
@@ -1031,14 +1042,20 @@ def _run_publish(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     # exit code is 0 -- this step's outcome is printed but never changes
     # the exit code returned below, even on failure (D2: the routing table
     # is only an optimisation; the site publish it followed already
-    # succeeded and must never be undone by this).
+    # succeeded and must never be undone by this). The client is built
+    # lazily, inside publish_routing_table's own guard (fix round 1, C1):
+    # passing the factory itself, never calling it here, means a failure
+    # building the client is reported like any other AWS failure instead
+    # of an uncaught exception from this function.
     if args.kvs_arn and exit_code == 0:
         routing_result = routing_table_mod.publish_routing_table(
             site_dir=args.site,
             kvs_arn=args.kvs_arn,
-            kvs_client=_kvs_client_factory(),
+            kvs_client_factory=_kvs_client_factory,
             dry_run=args.dry_run,
-            force=args.force,
+            # fix round 1, I1: a separate flag from --force, which only
+            # governs run_publish's own object-delete guard above.
+            force_routing=args.force_routing,
         )
         print(_summarize_routing_publish(routing_result))
 

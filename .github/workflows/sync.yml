@@ -25,6 +25,13 @@ on:
           delete more than 10% of objects in one run.
         type: boolean
         default: false
+      force_routing:
+        description: >-
+          Overrides the routing table's refusal to delete more than half
+          of its entries in one run. Independent of force_delete, which
+          only governs the site publish's own object-delete guard.
+        type: boolean
+        default: false
       first_run:
         description: >-
           Required to proceed when no previous manifest/full.json exists in
@@ -218,6 +225,14 @@ jobs:
           fi
           if [ -n "$ROUTING_KVS_ARN" ]; then
             args+=(--kvs-arn "$ROUTING_KVS_ARN")
+          fi
+          # Fix round 1, I1: a separate flag from force_delete above --
+          # --force-routing governs only the routing table's own
+          # delete-blast-radius breaker, never the site publish's. A
+          # scheduled/push/repository_dispatch run has no `inputs` at all,
+          # so this is always false there, same as force_delete.
+          if [ "${{ inputs.force_routing }}" = "true" ]; then
+            args+=(--force-routing)
           fi
           uv run --project sync portolan-tiles-sync publish "${args[@]}" | tee publish_output.txt
           if [ -n "$ROUTING_KVS_ARN" ]; then

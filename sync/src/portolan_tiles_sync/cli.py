@@ -65,6 +65,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     build.add_argument("--full-probe", dest="full_probe", action="store_true")
+    build.add_argument(
+        "--no-freshness-check",
+        dest="no_freshness_check",
+        action="store_true",
+        help=(
+            "Restore pre-freshness-check behaviour: an archive the 7-day "
+            "incremental rule would skip is carried forward with no HEAD "
+            "request at all (for emergencies and tests)."
+        ),
+    )
     build.add_argument("--force", action="store_true")
     build.add_argument(
         "--skip-styles",
@@ -149,6 +159,12 @@ def _summarize(result: manifest.PrepareResult) -> str:
     lines.append(
         f"Circuit breaker: changed_or_removed={breaker.changed_or_removed} "
         f"removed={breaker.removed} threshold={breaker.threshold:.0f} tripped={breaker.tripped}"
+    )
+    freshness = result.freshness
+    lines.append(
+        f"Freshness checks: unchanged={freshness.unchanged} changed={freshness.changed} "
+        f"inconclusive_or_failed={freshness.inconclusive_or_failed} "
+        f"not_run_before_deadline={freshness.not_run}"
     )
     if result.warnings:
         lines.append(f"Warnings ({len(result.warnings)}):")
@@ -285,6 +301,7 @@ async def _run_build(args: argparse.Namespace) -> int:
                 now=now,
                 client=client,
                 sources_dir=args.sources,
+                no_freshness_check=args.no_freshness_check,
             )
         except manifest.UnusablePreviousManifestError as exc:
             # contracts.md §6 / fix round 2, M3: a previous manifest that

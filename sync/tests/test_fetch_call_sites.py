@@ -218,6 +218,10 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "the only ranged archive read; its sole caller _fetch_range runs "
         "ensure_safe_to_fetch first and pins follow_redirects=False"
     ),
+    ("probe.py", "_fetch_head", "client.request"): (
+        "stale-archive brief: the freshness check's one HEAD per skipped "
+        "archive; runs ensure_safe_to_fetch first and pins follow_redirects=False"
+    ),
     ("styles.py", "fetch_capped", "client.stream"): (
         "runs ensure_safe_to_fetch at the top of this same function and pins "
         "follow_redirects=False on the request"

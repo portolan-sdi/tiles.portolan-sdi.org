@@ -896,6 +896,232 @@ def test_golden_build_from_task3_fixtures_validates_and_covers_statuses():
     assert len(hydro_ids) == 13
 
 
+# --- freshness checks (stale-archive brief): the live bug's regression test ---
+
+# A single-archive collection from fixtures/README.md ("geoconnex/wwdh:usbr:rise"
+# -- absolute pmtiles href) stood in for "the replaced archive".
+REPLACED_HREF = "https://storage.googleapis.com/harvest-geoconnex-us/exports/pmtiles/wwdh:usbr:rise.pmtiles"
+REPLACED_TILESET_ID = "geoconnex/wwdh:usbr:rise"
+
+
+def _run_first_build(client: httpx.AsyncClient):
+    async def run():
+        async with client:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=None,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW,
+                client=client,
+            )
+
+    return asyncio.run(run())
+
+
+def _write_previous(tmp_path: Path, full: dict) -> Path:
+    previous_path = tmp_path / "previous-full.json"
+    previous_path.write_text(json.dumps(full))
+    return previous_path
+
+
+def test_prepare_manifests_notices_a_replaced_archive_within_the_seven_day_window(tmp_path):
+    """The live bug (stale-archive-brief.md): a publisher replaces an
+    archive underneath an unchanged manifest record, and the sync run less
+    than 7 days later must still notice it -- via one HEAD, not by waiting
+    out the incremental rule -- and write the NEW version, etag and size.
+    """
+    etag_v1, etag_v2 = '"e1"', '"e2"'
+    last_modified = "Mon, 01 Jan 2026 00:00:00 GMT"
+    archive_v1 = build_archive(
+        metadata={"vector_layers": [{"id": "layer1", "fields": {}, "minzoom": 0, "maxzoom": 5}]}
+    )
+    archive_v2 = build_archive(
+        metadata={
+            "vector_layers": [{"id": "layer-replaced", "fields": {}, "minzoom": 0, "maxzoom": 5}]
+        }
+    )
+    assert len(archive_v1) != len(archive_v2)  # the bug report: 1.56 GB instead of 1.35 GB
+
+    client1 = make_client(make_range_server(archive_v1, etag=etag_v1, last_modified=last_modified))
+    first = _run_first_build(client1)
+    first_record = first.full["tilesets"][REPLACED_TILESET_ID]
+    assert first_record["href"] == REPLACED_HREF
+    assert first_record["etag"] == etag_v1
+    assert first_record["size"] == len(archive_v1)
+    previous_path = _write_previous(tmp_path, first.full)
+
+    head_calls: list[str] = []
+    get_calls: list[str] = []
+    range_server_v2 = make_range_server(archive_v2, etag=etag_v2, last_modified=last_modified)
+
+    def build2_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "HEAD":
+            head_calls.append(url)
+            if url == REPLACED_HREF:
+                return httpx.Response(
+                    200,
+                    headers={
+                        "ETag": etag_v2,
+                        "Last-Modified": last_modified,
+                        "Content-Length": str(len(archive_v2)),
+                    },
+                )
+            return httpx.Response(
+                200,
+                headers={
+                    "ETag": etag_v1,
+                    "Last-Modified": last_modified,
+                    "Content-Length": str(len(archive_v1)),
+                },
+            )
+        get_calls.append(url)
+        assert url == REPLACED_HREF, (
+            f"unexpected ranged GET for {url!r}: an unchanged archive must never get one"
+        )
+        return range_server_v2(request)
+
+    client2 = make_client(build2_handler)
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW + timedelta(hours=6),  # well inside the 7-day window
+                client=client2,
+            )
+
+    second = asyncio.run(run_second())
+
+    # Every archive got exactly one HEAD, and the replaced one additionally
+    # got exactly one ranged GET (its full probe) -- no other archive was
+    # ever read beyond that single HEAD.
+    assert len(head_calls) == len(first.full["tilesets"])
+    assert len(set(head_calls)) == len(head_calls)  # no href HEAD-checked twice
+    assert get_calls == [REPLACED_HREF]
+
+    second_record = second.full["tilesets"][REPLACED_TILESET_ID]
+    assert second_record["etag"] == etag_v2
+    assert second_record["size"] == len(archive_v2)
+    assert second_record["version"] != first_record["version"]
+    assert second_record["last_probed"] == manifest.iso_z(NOW + timedelta(hours=6))
+    assert second_record["status"] == "ok"
+
+    # Every other tileset is carried forward byte-for-byte, including its
+    # unchanged last_probed -- exactly as a skipped archive is today.
+    for tileset_id, record in first.full["tilesets"].items():
+        if tileset_id == REPLACED_TILESET_ID:
+            continue
+        assert second.full["tilesets"][tileset_id] == record
+
+    assert second.freshness.changed == 1
+    assert second.freshness.unchanged == len(first.full["tilesets"]) - 1
+    assert second.freshness.inconclusive_or_failed == 0
+    assert second.freshness.not_run == 0
+
+
+def test_prepare_manifests_no_freshness_check_restores_pre_fix_behavior(tmp_path):
+    """``--no-freshness-check`` (stale-archive brief, point 4): no HEAD is
+    ever sent, and a replaced archive within the 7-day window is carried
+    forward unchanged -- today's (buggy, by design under this flag)
+    behaviour, kept for emergencies and tests."""
+    etag_v1 = '"e1"'
+    last_modified = "Mon, 01 Jan 2026 00:00:00 GMT"
+    archive_v1 = build_archive(
+        metadata={"vector_layers": [{"id": "layer1", "fields": {}, "minzoom": 0, "maxzoom": 5}]}
+    )
+
+    client1 = make_client(make_range_server(archive_v1, etag=etag_v1, last_modified=last_modified))
+    first = _run_first_build(client1)
+    previous_path = _write_previous(tmp_path, first.full)
+
+    calls: list[str] = []
+
+    def build2_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        raise AssertionError("no request of any kind should be made when nothing needs probing")
+
+    client2 = make_client(build2_handler)
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW + timedelta(hours=6),
+                client=client2,
+                no_freshness_check=True,
+            )
+
+    second = asyncio.run(run_second())
+
+    assert calls == []
+    assert second.full["tilesets"] == first.full["tilesets"]
+    assert second.freshness.unchanged == 0
+    assert second.freshness.changed == 0
+    assert second.freshness.inconclusive_or_failed == 0
+    assert second.freshness.not_run == 0
+
+
+def test_prepare_manifests_full_probe_sends_no_heads(tmp_path):
+    """``--full-probe`` (stale-archive brief, point 4) is unchanged:
+    everything is fully probed and no HEAD is ever sent."""
+    etag_v1 = '"e1"'
+    last_modified = "Mon, 01 Jan 2026 00:00:00 GMT"
+    archive_v1 = build_archive(
+        metadata={"vector_layers": [{"id": "layer1", "fields": {}, "minzoom": 0, "maxzoom": 5}]}
+    )
+
+    client1 = make_client(make_range_server(archive_v1, etag=etag_v1, last_modified=last_modified))
+    first = _run_first_build(client1)
+    previous_path = _write_previous(tmp_path, first.full)
+
+    head_calls: list[str] = []
+    range_server = make_range_server(archive_v1, etag=etag_v1, last_modified=last_modified)
+
+    def build2_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            head_calls.append(str(request.url))
+            return httpx.Response(200)
+        return range_server(request)
+
+    client2 = make_client(build2_handler)
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=True,
+                probe_deadline_seconds=60.0,
+                now=NOW + timedelta(hours=6),
+                client=client2,
+            )
+
+    second = asyncio.run(run_second())
+
+    assert head_calls == []
+    assert all(r["status"] == "ok" for r in second.full["tilesets"].values())
+    assert second.freshness.unchanged == 0
+    assert second.freshness.changed == 0
+    assert second.freshness.inconclusive_or_failed == 0
+    assert second.freshness.not_run == 0
+
+
 # --- assemble_manifests: retirement / scoping / warnings (pure, no I/O) --------
 
 

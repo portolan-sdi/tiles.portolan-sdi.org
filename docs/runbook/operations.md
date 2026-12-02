@@ -44,6 +44,28 @@ error vs. a genuine first run" below.
 Runs are serialized (`concurrency: { group: sync }`): a forced run queues
 behind anything already in flight rather than racing or cancelling it.
 
+## Freshness checks
+
+A build's summary line `Freshness checks: unchanged=… changed=… inconclusive_or_failed=… not_run_before_deadline=…`
+reports what happened to every archive the 7-day incremental rule would
+otherwise have skipped outright. `unchanged` needed no full probe this run
+(its `HEAD` validators still matched); `changed` and `inconclusive_or_failed`
+both got a full probe anyway — the first because the archive genuinely
+changed, the second because nothing about it was comparable (see
+`docs/contracts.md` §7); `not_run_before_deadline` ran out of wall-clock
+budget and was carried forward untouched, same as any other skipped archive.
+None of these four counts are probe failures on their own.
+
+A publisher whose host returns an unstable validator on every `HEAD` (a
+`Last-Modified` that changes on every request, or no validator at all) will
+simply show up in `changed` or `inconclusive_or_failed` on every run — this
+service treats that the same as "needs a fresh probe," which costs one
+extra probe per run for that archive but is otherwise harmless.
+`--no-freshness-check` on a manual `build` invocation turns this off
+entirely (no `HEAD`s at all, today's pre-freshness-check behaviour) if a
+host's behaviour under it ever needs investigating; it is not currently a
+`sync.yml` `workflow_dispatch` input.
+
 ## A transient error vs. a genuine first run
 
 The sync job checks for a previous manifest with `aws s3api head-object`

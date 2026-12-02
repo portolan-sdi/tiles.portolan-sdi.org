@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+#
+# Builds the -c/--context arguments that EVERY `cdk deploy` in
+# .github/workflows/deploy.yml must pass. Incident this fixes: `cdk deploy
+# <Stack>` also resynthesizes and redeploys that stack's dependency stacks
+# (printed in its own log as "Including dependency stacks: ..."), using
+# whatever context THAT step passed -- so when only the ComputeStack and
+# EdgeStack steps passed `-c gatewayReservedConcurrency=...` / `-c
+# rateLimitAction=...`, every OTHER step's deploy resynthesized those two
+# stacks with infra/cdk.json's defaults instead (no reserved concurrency,
+# default rateLimitAction), silently reverting a production spend control
+# within seconds of being set. See
+# .superpowers/sdd/2026-11-25-phase-1-vector-basemaps/deploy-context-brief.md.
+#
+# Reads context values from the environment and prints the resulting `cdk
+# -c key value` arguments to stdout, ONE ARGUMENT PER LINE (an "-c" line
+# followed by its "key=value" line, for each context entry) -- so a caller
+# reads them back into a shell array with a plain `while read` loop,
+# without ever re-splitting, re-quoting, or re-interpreting a value (no
+# `eval`, anywhere). Values are never transformed: whatever came in on the
+# environment goes out on stdout byte-for-byte, so GitHub Actions' secret
+# masking (a verbatim match against the registered secret) still covers
+# ALERT_EMAIL wherever a line printed here ends up in a log.
+#
+# Required: AWS_ACCOUNT_ID, ALERT_EMAIL, GATEWAY_ASSET_PATH. A missing or
+# empty required variable is a readable error on stderr NAMING the
+# variable -- never its value, since there is none to print -- and nothing
+# is written to stdout.
+#
+# Optional (added only when set to a non-empty value; omitted entirely
+# otherwise, which keeps infra/lib/config.ts's own default for that key):
+# GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION.
+#
+# Bash 3.2 compatible: no associative arrays, no mapfile/readarray, no
+# eval. Shellcheck-clean.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/ci-cdk-context.sh
+
+Reads AWS_ACCOUNT_ID, ALERT_EMAIL, GATEWAY_ASSET_PATH (required) and
+GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION (optional, added only when
+non-empty) from the environment, and prints the `cdk -c key=value`
+arguments every `cdk deploy` step in deploy.yml must pass, one argument
+per line ("-c" then "key=value", repeated), so a caller can read them back
+into a shell array without re-splitting or evaluating anything.
+EOF
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  usage
+  exit 0
+fi
+
+# $1: variable name, used only in the error message -- never the value.
+# $2: the variable's current value.
+require_nonempty() {
+  if [ -z "$2" ]; then
+    echo "error: required variable $1 is not set (or is empty)." >&2
+    exit 1
+  fi
+}
+
+require_nonempty AWS_ACCOUNT_ID "${AWS_ACCOUNT_ID:-}"
+require_nonempty ALERT_EMAIL "${ALERT_EMAIL:-}"
+require_nonempty GATEWAY_ASSET_PATH "${GATEWAY_ASSET_PATH:-}"
+
+printf '%s\n' -c "account=${AWS_ACCOUNT_ID}"
+printf '%s\n' -c "alertEmail=${ALERT_EMAIL}"
+printf '%s\n' -c "gatewayAssetPath=${GATEWAY_ASSET_PATH}"
+
+# Optional context: added only when set AND non-empty, in the same style
+# as today's guarded EdgeStack/ComputeStack steps -- an unset repository
+# variable must still mean "use config.ts's default", never "deploy with
+# value 0" (config.ts itself rejects an empty gatewayReservedConcurrency
+# for exactly this reason: Number("") === 0 would otherwise silently become
+# the documented kill switch).
+if [ -n "${GATEWAY_RESERVED_CONCURRENCY:-}" ]; then
+  printf '%s\n' -c "gatewayReservedConcurrency=${GATEWAY_RESERVED_CONCURRENCY}"
+fi
+
+if [ -n "${RATE_LIMIT_ACTION:-}" ]; then
+  printf '%s\n' -c "rateLimitAction=${RATE_LIMIT_ACTION}"
+fi

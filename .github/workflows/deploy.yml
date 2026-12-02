@@ -33,6 +33,18 @@ jobs:
       # deploy, and so the artifact-exists check below guards the exact
       # path CDK will actually read.
       GATEWAY_ASSET_PATH: ../engines/pmtiles-gateway/target/lambda/lambda/bootstrap.zip
+      # Job-level so every deploy step below passes the SAME context (see
+      # scripts/ci-cdk-context.sh): `cdk deploy <Stack>` also resynthesizes
+      # and redeploys that stack's dependency stacks, with whatever
+      # context THAT step passed, so a step missing one of these silently
+      # reverts it to infra/cdk.json's default on every OTHER stack's
+      # deploy too (the incident this fixes -- see
+      # .superpowers/sdd/2026-11-25-phase-1-vector-basemaps/deploy-context-brief.md).
+      # Non-secret: safe at job level in this public repo (see README.md,
+      # "repository secrets"). ALERT_EMAIL stays a step-level secret below.
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      GATEWAY_RESERVED_CONCURRENCY: ${{ vars.GATEWAY_RESERVED_CONCURRENCY }}
+      RATE_LIMIT_ACTION: ${{ vars.RATE_LIMIT_ACTION }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,54 +118,79 @@ jobs:
       # Deploy order per infra/README.md ("Bootstrap and deploy"). OidcStack
       # is deliberately not deployed here: it is applied by an administrator
       # with their own credentials, never by gha-deploy itself.
+      #
+      # Every step below builds its context arguments the same way, with
+      # scripts/ci-cdk-context.sh (see the job-level `env:` above for why):
+      # it prints one `cdk -c ...` argument per line, read back here into a
+      # plain array with no re-splitting, re-quoting, or `eval` -- so a
+      # value with spaces or shell metacharacters (e.g. ALERT_EMAIL) reaches
+      # `cdk` as a single, untouched argument. `set -e` (bash's default for
+      # a GitHub Actions `run:` step) means a required-variable error from
+      # the script -- which fails before printing anything -- fails the step
+      # immediately, since its output is captured directly into a variable.
       - name: Deploy DnsStack
         working-directory: infra
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
-        run: pnpm exec cdk deploy DnsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+        run: |
+          context_args="$(../scripts/ci-cdk-context.sh)"
+          args=()
+          while IFS= read -r arg || [ -n "$arg" ]; do
+            args+=("$arg")
+          done <<< "$context_args"
+          pnpm exec cdk deploy DnsStack --require-approval never "${args[@]}"
       - name: Deploy EdgeStack
         working-directory: infra
-        # review C1b: RATE_LIMIT_ACTION is optional (default: block -- see
-        # infra/README.md) and passed through env:, never interpolated
-        # into the shell script text, with -n guarding whether the -c flag
-        # is added at all.
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
-          RATE_LIMIT_ACTION: ${{ vars.RATE_LIMIT_ACTION }}
         run: |
-          args=(-c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH")
-          if [ -n "$RATE_LIMIT_ACTION" ]; then
-            args+=(-c rateLimitAction="$RATE_LIMIT_ACTION")
-          fi
+          context_args="$(../scripts/ci-cdk-context.sh)"
+          args=()
+          while IFS= read -r arg || [ -n "$arg" ]; do
+            args+=("$arg")
+          done <<< "$context_args"
           pnpm exec cdk deploy EdgeStack --require-approval never "${args[@]}"
       - name: Deploy DataStack
         working-directory: infra
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
-        run: pnpm exec cdk deploy DataStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+        run: |
+          context_args="$(../scripts/ci-cdk-context.sh)"
+          args=()
+          while IFS= read -r arg || [ -n "$arg" ]; do
+            args+=("$arg")
+          done <<< "$context_args"
+          pnpm exec cdk deploy DataStack --require-approval never "${args[@]}"
       - name: Deploy ComputeStack
         working-directory: infra
-        # review C1a: GATEWAY_RESERVED_CONCURRENCY is optional (see
-        # infra/README.md) and passed through env:, never interpolated
-        # into the shell script text, with -n guarding whether the -c flag
-        # is added at all -- an unset/empty variable must deploy with no
-        # concurrency ceiling, not with CDK context's own Number("") === 0.
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
-          GATEWAY_RESERVED_CONCURRENCY: ${{ vars.GATEWAY_RESERVED_CONCURRENCY }}
         run: |
-          args=(-c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH")
-          if [ -n "$GATEWAY_RESERVED_CONCURRENCY" ]; then
-            args+=(-c gatewayReservedConcurrency="$GATEWAY_RESERVED_CONCURRENCY")
-          fi
+          context_args="$(../scripts/ci-cdk-context.sh)"
+          args=()
+          while IFS= read -r arg || [ -n "$arg" ]; do
+            args+=("$arg")
+          done <<< "$context_args"
           pnpm exec cdk deploy ComputeStack --require-approval never "${args[@]}"
       - name: Deploy CdnStack
         working-directory: infra
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
-        run: pnpm exec cdk deploy CdnStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+        run: |
+          context_args="$(../scripts/ci-cdk-context.sh)"
+          args=()
+          while IFS= read -r arg || [ -n "$arg" ]; do
+            args+=("$arg")
+          done <<< "$context_args"
+          pnpm exec cdk deploy CdnStack --require-approval never "${args[@]}"
       - name: Deploy OpsStack
         working-directory: infra
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
-        run: pnpm exec cdk deploy OpsStack --require-approval never -c account=${{ vars.AWS_ACCOUNT_ID }} -c alertEmail="$ALERT_EMAIL" -c gatewayAssetPath="$GATEWAY_ASSET_PATH"
+        run: |
+          context_args="$(../scripts/ci-cdk-context.sh)"
+          args=()
+          while IFS= read -r arg || [ -n "$arg" ]; do
+            args+=("$arg")
+          done <<< "$context_args"
+          pnpm exec cdk deploy OpsStack --require-approval never "${args[@]}"

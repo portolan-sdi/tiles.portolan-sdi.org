@@ -51,6 +51,9 @@ jobs:
       - name: cdk.sh wrapper tests
         run: bash scripts/tests/test-cdk-wrapper.sh
 
+      - name: ci-cdk-context.sh tests
+        run: bash scripts/tests/test-ci-cdk-context.sh
+
   edge:
     name: edge (CloudFront Function tests)
     runs-on: ubuntu-latest

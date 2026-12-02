@@ -204,6 +204,22 @@ with OIDC-vended credentials already in the job's environment, via a plain
 profile-resolution problem to work around there. The wrapper is only for
 running `cdk` from a workstation.)
 
+**Every stack deploy must carry the same, complete context.** `cdk deploy
+<Stack>` also resynthesizes and redeploys that stack's own dependency
+stacks (printed in its log as "Including dependency stacks: ..."), using
+whatever context *that* command was given -- not what an earlier command
+for a different stack passed. The first production deploy (2026-12-02)
+hit this: only the `ComputeStack` and `EdgeStack` steps passed
+`gatewayReservedConcurrency` / `rateLimitAction`, so every other stack's
+deploy silently resynthesized those two with `cdk.json`'s defaults (no
+concurrency ceiling, default `rateLimitAction`), removing a configured
+spend control within seconds of it being set. `deploy.yml` now builds the
+same context for every step from `scripts/ci-cdk-context.sh`; from a
+workstation, a `scripts/cdk.sh deploy <AnyStack>` that omits
+`-c gatewayReservedConcurrency=...` (or `-c rateLimitAction=...`) removes
+that setting too unless `--exclusively` is passed, as every example above
+already does.
+
 Manual steps outside CDK:
 
 - Create a `production` environment in the GitHub repository's settings

@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Match, Template } from "aws-cdk-lib/assertions";
+import { App } from "aws-cdk-lib";
+import { COMPUTE_REGION, loadConfig } from "../lib/config";
 import { buildStacks } from "./helpers/build-app";
 
 const CACHING_OPTIMIZED_POLICY_ID = "658327ea-f89d-4fab-a63d-7e88639e58f6";
@@ -206,6 +208,77 @@ describe("CdnStack", () => {
         }),
       }),
     );
+  });
+
+  describe("gatewayOriginShield", () => {
+    function origins(cdnStack: ReturnType<typeof buildStacks>["cdn"]) {
+      const distributions = Template.fromStack(cdnStack).findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            Origins: Array<{
+              CustomOriginConfig?: Record<string, unknown>;
+              OriginShield?: { Enabled: boolean; OriginShieldRegion: string };
+            }>;
+          };
+        };
+      }>;
+      return distribution.Properties.DistributionConfig.Origins;
+    }
+
+    it("defaults to Origin Shield on, in the compute region, 60s keep-alive -- on the gateway origin only", () => {
+      const { cdn } = buildStacks();
+      const originList = origins(cdn);
+
+      const gatewayOrigins = originList.filter(
+        (o) => o.CustomOriginConfig !== undefined,
+      );
+      expect(gatewayOrigins).toHaveLength(1);
+      expect(gatewayOrigins[0].OriginShield).toEqual({
+        Enabled: true,
+        OriginShieldRegion: COMPUTE_REGION,
+      });
+      expect(gatewayOrigins[0].CustomOriginConfig).toMatchObject({
+        OriginKeepaliveTimeout: 60,
+      });
+
+      // The S3 (site) origin never gets Origin Shield or a CustomOriginConfig.
+      const siteOrigins = originList.filter(
+        (o) => o.CustomOriginConfig === undefined,
+      );
+      expect(siteOrigins.length).toBeGreaterThan(0);
+      for (const siteOrigin of siteOrigins) {
+        expect(siteOrigin.OriginShield).toBeUndefined();
+      }
+    });
+
+    it("-c gatewayOriginShield=off synthesizes without Origin Shield but keeps the 60s keep-alive", () => {
+      const { cdn } = buildStacks({ gatewayOriginShield: "off" });
+      const originList = origins(cdn);
+
+      const gatewayOrigins = originList.filter(
+        (o) => o.CustomOriginConfig !== undefined,
+      );
+      expect(gatewayOrigins).toHaveLength(1);
+      expect(gatewayOrigins[0].OriginShield).toBeUndefined();
+      expect(gatewayOrigins[0].CustomOriginConfig).toMatchObject({
+        OriginKeepaliveTimeout: 60,
+      });
+    });
+
+    it("rejects a gatewayOriginShield value that is neither on nor off", () => {
+      const app = new App({
+        context: {
+          account: "111111111111",
+          domainName: "tiles.portolan-sdi.org",
+          alertEmail: "alerts@example.com",
+          gatewayOriginShield: "maybe",
+        },
+      });
+      expect(() => loadConfig(app)).toThrow(/gatewayOriginShield/);
+    });
   });
 
   it("logs to the log bucket", () => {

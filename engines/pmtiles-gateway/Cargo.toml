@@ -59,6 +59,14 @@ pmtiles = { version = "0.28", default-features = false, features = [
 aws-sdk-s3 = "1"
 aws-config = "1"
 
+# A1 (issue #4): in-process cache of the initial read (header + root
+# directory), bounded by entry count via moka's own TinyLFU admission and
+# eviction policy (not a strict LRU). Already in Cargo.lock as a transitive
+# dependency of `pmtiles`'s own "moka" feature (its directory cache); this
+# just depends on it directly for `moka::sync::Cache`, a plain synchronous
+# bounded map — no new crate.
+moka = { version = "0.12", default-features = false, features = ["sync"] }
+
 # `lambda_http` binary target: Lambda Function URL payloads (API Gateway HTTP
 # API v2 format), decoded into plain `http` types.
 lambda_http = "1"
@@ -86,3 +94,8 @@ zstd = ">=0.13, <0.15"
 pmtiles = { version = "0.28", default-features = false, features = ["write"] }
 tiny_http = "0.12"
 tokio = { version = "1", features = ["test-util"] }
+# Already in Cargo.lock as a transitive dependency of the AWS SDK crates
+# (no new crate): used only by one `timing` test to pin the `Server-Timing`
+# header against a strict fixed-token/number regex (A2.1's "no URL/ID
+# leaks").
+regex-lite = "0.1"

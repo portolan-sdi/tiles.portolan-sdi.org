@@ -52,10 +52,21 @@ export interface AppConfig {
    * observing only.
    */
   readonly rateLimitAction: "count" | "block";
+  /**
+   * Whether CloudFront Origin Shield (in `COMPUTE_REGION`) sits in front of
+   * the gateway's Function URL origin (CdnStack). "on" (default) avoids
+   * paying a fresh TCP+TLS connection setup to the Lambda origin on every
+   * cache miss from a distant edge; "off" turns it off without a code
+   * change. See infra/README.md.
+   */
+  readonly gatewayOriginShield: "on" | "off";
 }
 
 /** review C1b: anything else is a synth error. */
 const RATE_LIMIT_ACTIONS = ["count", "block"] as const;
+
+/** Mirrors RATE_LIMIT_ACTIONS: anything else is a synth error. */
+const GATEWAY_ORIGIN_SHIELD_VALUES = ["on", "off"] as const;
 
 /**
  * `githubRepo` is interpolated straight into an IAM `StringLike` trust
@@ -169,6 +180,15 @@ export function loadConfig(app: App): AppConfig {
     );
   }
 
+  const gatewayOriginShieldRaw = app.node.tryGetContext("gatewayOriginShield");
+  const gatewayOriginShield = gatewayOriginShieldRaw ?? "on";
+  if (!GATEWAY_ORIGIN_SHIELD_VALUES.includes(gatewayOriginShield)) {
+    throw new Error(
+      `CDK context "gatewayOriginShield" must be one of ${GATEWAY_ORIGIN_SHIELD_VALUES.join(", ")}, got: ` +
+        `${JSON.stringify(gatewayOriginShieldRaw)}`,
+    );
+  }
+
   return {
     account,
     domainName,
@@ -178,5 +198,6 @@ export function loadConfig(app: App): AppConfig {
     gatewayAssetPath,
     gatewayReservedConcurrency,
     rateLimitAction,
+    gatewayOriginShield,
   };
 }

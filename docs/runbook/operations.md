@@ -217,6 +217,11 @@ the same full context on every stack.
 - **CloudFront flat-rate billing** (Pro, $15/month once subscribed — a
   manual Billing Console step, not managed by CDK; see `infra/README.md`)
   replaces most pay-as-you-go CloudFront line items once active.
+- **CloudFront Origin Shield on the gateway origin** (`CdnStack`,
+  `gatewayOriginShield`, default `on`): bills per request that reaches the
+  shield from another region; `-c gatewayOriginShield=off` on a workstation
+  deploy turns it off (`deploy.yml` reads no repository variable for it yet) —
+  see `infra/README.md` for the measurement and current price.
 
 ## Pending manual step: registry dispatch (not done by this task)
 

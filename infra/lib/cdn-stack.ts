@@ -9,7 +9,7 @@ import * as route53 from "aws-cdk-lib/aws-route53";
 import * as targets from "aws-cdk-lib/aws-route53-targets";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import type { Construct } from "constructs";
-import type { AppConfig } from "./config";
+import { COMPUTE_REGION, type AppConfig } from "./config";
 
 export interface CdnStackProps extends StackProps {
   readonly config: AppConfig;
@@ -92,6 +92,17 @@ export class CdnStack extends Stack {
       gatewayFunctionUrl,
       {
         readTimeout: Duration.seconds(10),
+        // issue #4 finding: ~480ms of every cold-tile request from a
+        // distant edge is CloudFront opening a fresh TCP+TLS connection to
+        // this origin (keep-alive defaults to 5s, well under the gap
+        // between requests through a normal edge). 60s is CloudFront's
+        // origin keep-alive maximum without a quota increase.
+        keepaliveTimeout: Duration.seconds(60),
+        // Switchable via `-c gatewayOriginShield=off` (config.ts) without a
+        // code change; see infra/README.md for the measurement and cost.
+        ...(config.gatewayOriginShield === "on"
+          ? { originShieldRegion: COMPUTE_REGION }
+          : {}),
       },
     );
 

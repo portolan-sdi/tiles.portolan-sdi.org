@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use pmtiles_gateway::headercache::header_cache_entries_from_env;
 use pmtiles_gateway::{
     State, build_http_client, directory_cache_mb_from_env, manifest_source_from_env,
 };
@@ -29,11 +30,12 @@ async fn main() {
     let state = Arc::new(State::new(
         source,
         directory_cache_mb_from_env(),
+        header_cache_entries_from_env(),
         build_http_client(),
     ));
 
     state.manifest.refresh().await;
-    state.prune_dir_caches().await;
+    state.prune_caches().await;
     if state.manifest.current().await.is_none() {
         tracing::warn!("no manifest loaded yet; every request will answer 503 until one does");
     }
@@ -47,7 +49,7 @@ async fn main() {
             loop {
                 interval.tick().await;
                 state.manifest.refresh().await;
-                state.prune_dir_caches().await;
+                state.prune_caches().await;
             }
         });
     }

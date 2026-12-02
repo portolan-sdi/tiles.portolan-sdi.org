@@ -227,9 +227,26 @@ export function loadConfig(app: App): AppConfig {
   if (gatewayRegionsRaw === undefined) {
     gatewayRegions = [COMPUTE_REGION, "eu-central-1"];
   } else if (Array.isArray(gatewayRegionsRaw)) {
-    gatewayRegions = gatewayRegionsRaw
-      .map((entry) => String(entry).trim())
-      .filter((entry) => entry !== "");
+    // Each element must already be a string: a bare `String(entry)` coercion
+    // would silently turn a number, null, or even a single-element nested
+    // array (`String(["eu-west-1"]) === "eu-west-1"`) into something that
+    // looks like a valid region and slips through -- and these values are
+    // later interpolated into stack names, IAM role names and generated
+    // JavaScript, so a wrong type must be a loud error, not a coercion.
+    gatewayRegions = gatewayRegionsRaw.map((entry, index) => {
+      if (typeof entry !== "string") {
+        throw new Error(
+          `CDK context "gatewayRegions" entry ${index} must be a string, got: ${JSON.stringify(entry)}`,
+        );
+      }
+      const trimmed = entry.trim();
+      if (trimmed === "") {
+        throw new Error(
+          `CDK context "gatewayRegions" entry ${index} must not be empty or whitespace-only, got: ${JSON.stringify(entry)}`,
+        );
+      }
+      return trimmed;
+    });
   } else {
     gatewayRegions = String(gatewayRegionsRaw)
       .split(",")
@@ -245,7 +262,7 @@ export function loadConfig(app: App): AppConfig {
   }
   if (gatewayRegions[0] !== COMPUTE_REGION) {
     throw new Error(
-      `CDK context "gatewayRegions": first entry (${gatewayRegions[0]}) must be the home region ${COMPUTE_REGION}`,
+      `CDK context "gatewayRegions" first entry (${gatewayRegions[0]}) must be the home region ${COMPUTE_REGION}`,
     );
   }
   if (gatewayRegions.length > MAX_GATEWAY_REGIONS) {
@@ -256,7 +273,7 @@ export function loadConfig(app: App): AppConfig {
   for (const region of gatewayRegions) {
     if (!GATEWAY_REGION_RE.test(region)) {
       throw new Error(
-        `CDK context "gatewayRegions": "${region}" is not a valid AWS region name`,
+        `CDK context "gatewayRegions" entry "${region}" is not a valid AWS region name`,
       );
     }
   }

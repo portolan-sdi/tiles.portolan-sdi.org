@@ -58,6 +58,10 @@ pub struct State {
     /// data, so there is no way to reach it from a request. Exists only so
     /// tests can point at a localhost fixture server.
     allow_insecure_archive_urls: bool,
+    /// The region this process reports via `x-portolan-gateway-region`
+    /// (contracts §4). `None` (`State::new`'s default) emits no such header
+    /// at all. Set with [`State::with_gateway_region`].
+    gateway_region: Option<String>,
 }
 
 impl State {
@@ -73,7 +77,17 @@ impl State {
             header_caches: HeaderCaches::new(header_cache_entries),
             http_client,
             allow_insecure_archive_urls: false,
+            gateway_region: None,
         }
+    }
+
+    /// The region this process reports via `x-portolan-gateway-region`
+    /// (contracts §4); `None` emits no such header at all — `State::new`'s
+    /// default.
+    #[must_use]
+    pub fn with_gateway_region(mut self, region: Option<String>) -> Self {
+        self.gateway_region = region;
+        self
     }
 
     /// Test-only: allow a manifest entry's `u` to be `http://`, for a
@@ -141,8 +155,58 @@ pub fn directory_cache_mb_from_env() -> u64 {
         .unwrap_or(64)
 }
 
+/// Whether `s` is safe to use as an AWS region name: never empty, at most 32
+/// bytes (real region names are far shorter; this is just a sanity cap), and
+/// `[a-z0-9-]` only — the same set every real AWS region name uses, and
+/// narrow enough that the value is always a valid HTTP header value too.
+fn is_valid_region(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The region this gateway process runs in, for `x-portolan-gateway-region`
+/// (contracts §4): `PORTOLAN_GATEWAY_REGION`, falling back to `AWS_REGION`;
+/// trimmed; `None` if neither is set, or the trimmed value doesn't look like
+/// a region name ([`is_valid_region`]) — logged once, naming the variable,
+/// never its value.
+pub fn gateway_region_from_env() -> Option<String> {
+    let (var, raw) = std::env::var("PORTOLAN_GATEWAY_REGION")
+        .map(|v| ("PORTOLAN_GATEWAY_REGION", v))
+        .or_else(|_| std::env::var("AWS_REGION").map(|v| ("AWS_REGION", v)))
+        .ok()?;
+    let trimmed = raw.trim();
+    if is_valid_region(trimmed) {
+        Some(trimmed.to_string())
+    } else {
+        tracing::warn!(
+            event = "invalid_env_var",
+            var,
+            "value is not a valid AWS region name; reporting no gateway region"
+        );
+        None
+    }
+}
+
+/// The AWS region `MANIFEST_BUCKET` lives in (contracts §3): the explicit
+/// `manifest_region` (`MANIFEST_REGION`) if it is set and non-blank once
+/// trimmed, otherwise `aws_region` (`AWS_REGION`) under the same rule,
+/// otherwise `None`.
+pub fn manifest_region(manifest_region: Option<&str>, aws_region: Option<&str>) -> Option<String> {
+    fn cleaned(s: Option<&str>) -> Option<String> {
+        let s = s?.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }
+    cleaned(manifest_region).or_else(|| cleaned(aws_region))
+}
+
 /// Build a [`ManifestSource`] from `MANIFEST_PATH` or `MANIFEST_BUCKET` +
-/// `MANIFEST_KEY` (contracts §3).
+/// `MANIFEST_KEY` (contracts §3). The S3 client's region is `MANIFEST_REGION`
+/// (the region `MANIFEST_BUCKET` itself lives in), falling back to
+/// `AWS_REGION` — see [`manifest_region`]. A gateway running outside the
+/// bucket's region that does not set `MANIFEST_REGION` will have every
+/// manifest read fail.
 pub async fn manifest_source_from_env() -> Result<ManifestSource, String> {
     if let Ok(path) = std::env::var("MANIFEST_PATH") {
         return Ok(ManifestSource::File(path.into()));
@@ -152,8 +216,12 @@ pub async fn manifest_source_from_env() -> Result<ManifestSource, String> {
     let key = std::env::var("MANIFEST_KEY")
         .map_err(|_| "MANIFEST_BUCKET is set but MANIFEST_KEY is not".to_string())?;
 
+    let manifest_region_env = std::env::var("MANIFEST_REGION").ok();
+    let aws_region_env = std::env::var("AWS_REGION").ok();
+    let region = manifest_region(manifest_region_env.as_deref(), aws_region_env.as_deref());
+
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-    if let Ok(region) = std::env::var("AWS_REGION") {
+    if let Some(region) = region {
         loader = loader.region(aws_config::Region::new(region));
     }
     let sdk_config = loader.load().await;
@@ -174,12 +242,13 @@ pub async fn handle<B>(req: Request<B>, state: &State) -> Response<Vec<u8>> {
     // later be narrowed from `Option<Arc<Manifest>>` to `Arc<Manifest>`
     // without fighting the borrow checker over a `&str` into its old home.
     let generated: Option<String> = manifest.as_ref().map(|m| m.generated.clone());
+    let region = state.gateway_region.as_deref();
 
     if req.method() == Method::OPTIONS {
-        return options_response(generated.as_deref());
+        return options_response(generated.as_deref(), region);
     }
     if req.method() != Method::GET && req.method() != Method::HEAD {
-        return method_not_allowed(generated.as_deref());
+        return method_not_allowed(generated.as_deref(), region);
     }
     let head_only = req.method() == Method::HEAD;
 
@@ -189,6 +258,7 @@ pub async fn handle<B>(req: Request<B>, state: &State) -> Response<Vec<u8>> {
             respond::NOT_FOUND_CACHE_CONTROL,
             "not found",
             generated.as_deref(),
+            region,
         );
     };
 
@@ -199,6 +269,7 @@ pub async fn handle<B>(req: Request<B>, state: &State) -> Response<Vec<u8>> {
             "no-store",
             "manifest unavailable",
             None,
+            region,
         );
     };
 
@@ -212,6 +283,7 @@ pub async fn handle<B>(req: Request<B>, state: &State) -> Response<Vec<u8>> {
             respond::NOT_FOUND_CACHE_CONTROL,
             "unknown tileset",
             generated.as_deref(),
+            region,
         );
     };
 
@@ -221,6 +293,7 @@ pub async fn handle<B>(req: Request<B>, state: &State) -> Response<Vec<u8>> {
             respond::NOT_FOUND_CACHE_CONTROL,
             "archive tile type is not one this gateway serves",
             generated.as_deref(),
+            region,
         );
     };
     if kind != tile_req.ext {
@@ -229,6 +302,7 @@ pub async fn handle<B>(req: Request<B>, state: &State) -> Response<Vec<u8>> {
             respond::NOT_FOUND_CACHE_CONTROL,
             "extension does not match the archive's tile type",
             generated.as_deref(),
+            region,
         );
     };
 
@@ -279,6 +353,7 @@ async fn serve_tile<B>(
     // A2 (issue #4): the handler-time entry of `Server-Timing`, and the
     // threshold for the one slow-request `tracing` line (brief A2.3).
     let total_start = Instant::now();
+    let region = state.gateway_region.as_deref();
 
     // `route::parse` already enforced contracts §2's `0 <= z <= 30` and
     // `0 <= x, y < 2^z`, which is strictly inside what `TileCoord` itself
@@ -289,6 +364,7 @@ async fn serve_tile<B>(
             respond::NOT_FOUND_CACHE_CONTROL,
             "invalid coordinate",
             generated,
+            region,
         );
     };
 
@@ -303,6 +379,7 @@ async fn serve_tile<B>(
             "no-store",
             "archive unreadable",
             generated,
+            region,
         );
     }
 
@@ -341,6 +418,7 @@ async fn serve_tile<B>(
             "no-store",
             "archive unreadable",
             generated,
+            region,
         );
     };
 
@@ -361,6 +439,7 @@ async fn serve_tile<B>(
                 "no-store",
                 "archive changed underneath the manifest",
                 generated,
+                region,
             );
             apply_timing(&mut resp, &timings, total_start, tile_req.key);
             return resp;
@@ -377,6 +456,7 @@ async fn serve_tile<B>(
                 "no-store",
                 "tile exceeds the size limit",
                 generated,
+                region,
             );
             apply_timing(&mut resp, &timings, total_start, tile_req.key);
             return resp;
@@ -396,7 +476,7 @@ async fn serve_tile<B>(
             .header(http::header::CACHE_CONTROL, policy.header_value())
             .body(Vec::new())
             .expect("a static header set is always valid");
-        apply_common_headers(&mut resp, generated);
+        apply_common_headers(&mut resp, generated, region);
         apply_timing(&mut resp, &timings, total_start, tile_req.key);
         return resp;
     };
@@ -426,7 +506,7 @@ async fn serve_tile<B>(
     let mut resp = builder
         .body(body)
         .expect("a static header set is always valid");
-    apply_common_headers(&mut resp, generated);
+    apply_common_headers(&mut resp, generated, region);
     apply_timing(&mut resp, &timings, total_start, tile_req.key);
     resp
 }
@@ -776,6 +856,7 @@ fn map_pmt_error(
         error = %err,
         "failed to read archive"
     );
+    let region = state.gateway_region.as_deref();
     match err {
         // The archive changed underneath a cached directory: drop both
         // caches' entries for it, so the next request starts over rather
@@ -789,6 +870,7 @@ fn map_pmt_error(
                 "no-store",
                 "archive changed while being read",
                 generated,
+                region,
             )
         }
         // Everything else is "archive unreadable / upstream error"
@@ -800,12 +882,13 @@ fn map_pmt_error(
             "no-store",
             "archive unreadable",
             generated,
+            region,
         ),
     }
 }
 
 /// `OPTIONS` preflight response (contracts §4).
-fn options_response(generated: Option<&str>) -> Response<Vec<u8>> {
+fn options_response(generated: Option<&str>, gateway_region: Option<&str>) -> Response<Vec<u8>> {
     let mut resp = Response::builder()
         .status(StatusCode::NO_CONTENT)
         .header("access-control-allow-methods", "GET, HEAD, OPTIONS")
@@ -816,16 +899,56 @@ fn options_response(generated: Option<&str>) -> Response<Vec<u8>> {
         .header("access-control-max-age", "86400")
         .body(Vec::new())
         .expect("a static header set is always valid");
-    apply_common_headers(&mut resp, generated);
+    apply_common_headers(&mut resp, generated, gateway_region);
     resp
 }
 
 /// Any method other than `GET`, `HEAD`, `OPTIONS` (contracts §4).
-fn method_not_allowed(generated: Option<&str>) -> Response<Vec<u8>> {
+fn method_not_allowed(generated: Option<&str>, gateway_region: Option<&str>) -> Response<Vec<u8>> {
     error_response(
         StatusCode::METHOD_NOT_ALLOWED,
         "public, max-age=300",
         "method not allowed",
         generated,
+        gateway_region,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_region_prefers_the_explicit_variable() {
+        assert_eq!(
+            manifest_region(Some("us-west-2"), Some("eu-central-1")).as_deref(),
+            Some("us-west-2")
+        );
+        assert_eq!(
+            manifest_region(None, Some("eu-central-1")).as_deref(),
+            Some("eu-central-1")
+        );
+        assert_eq!(
+            manifest_region(Some("  "), Some("eu-central-1")).as_deref(),
+            Some("eu-central-1"),
+            "a blank explicit value must fall back, not win as 'set but empty'"
+        );
+        assert_eq!(manifest_region(None, None), None);
+    }
+
+    /// The pure validator `gateway_region_from_env` delegates to, so this
+    /// test needs no env mutation (and so can't race other tests' env vars).
+    #[test]
+    fn gateway_region_validator_rejects_unsafe_values() {
+        assert!(is_valid_region("eu-central-1"));
+        assert!(is_valid_region("us-west-2"));
+        assert!(is_valid_region(&"a".repeat(32)), "32 bytes is still fine");
+        assert!(!is_valid_region(""), "empty is rejected");
+        assert!(!is_valid_region("EU-Central-1"), "uppercase is rejected");
+        assert!(!is_valid_region("eu_central_1"), "underscore is rejected");
+        assert!(
+            !is_valid_region(&"a".repeat(33)),
+            "over the length cap is rejected"
+        );
+    }
 }

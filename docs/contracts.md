@@ -153,6 +153,9 @@ one refresh, not sixty).
 
 Location is configured by `MANIFEST_BUCKET` + `MANIFEST_KEY` (S3 API, used in
 Lambda) or `MANIFEST_PATH` (local file, used in development and tests).
+`MANIFEST_REGION` names the AWS region `MANIFEST_BUCKET` itself lives in and
+defaults to `AWS_REGION`; a gateway running outside the bucket's region must
+set it explicitly, or every manifest read fails.
 
 ## 4. Gateway HTTP behaviour
 
@@ -191,9 +194,11 @@ re-fetched by each.
 - Upstream timeouts: connect 3 s, 4 s per read, 8 s for all upstream work of one request.
 - `ETag`: strong, quoted, first 128 bits of SHA-256 of the response body, hex.
 - Every response carries `Access-Control-Allow-Origin: *`,
-  `Access-Control-Expose-Headers: ETag, Content-Length, Content-Type, X-Portolan-Build`,
-  `Timing-Allow-Origin: *`, `X-Content-Type-Options: nosniff` and
-  `X-Portolan-Build: {manifest generated}`. A tile response (success or a
+  `Access-Control-Expose-Headers: ETag, Content-Length, Content-Type, X-Portolan-Build, X-Portolan-Gateway-Region`,
+  `Timing-Allow-Origin: *`, `X-Content-Type-Options: nosniff`,
+  `X-Portolan-Build: {manifest generated}` and
+  `X-Portolan-Gateway-Region: {the region the gateway runs in, from its own
+  environment}`. A tile response (success or a
   gateway-generated error with timings to report) also carries
   `Server-Timing` with `hdr`, `leaf`, `tile` (when a tile-data read
   happened), `dec` (when decompression happened), `total`, and `retry`

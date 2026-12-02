@@ -1,21 +1,197 @@
 # tiles.portolan-sdi.org
 
-A public, keyless CDN and tile service for catalogs in the
-[Portolan registry](https://registry.portolan-sdi.org/).
+[![CI](https://github.com/portolan-sdi/tiles.portolan-sdi.org/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/portolan-sdi/tiles.portolan-sdi.org/actions/workflows/ci.yml)
 
-Portolan data needs no server: clients can read the published PMTiles, COG,
-GeoParquet and Zarr files directly. This service is a convenience layer over
-those same public files, for clients that want cached XYZ tiles, WMTS or OGC
-API - Tiles instead. One CloudFront distribution fronts a generated S3 "site"
-bucket and a Rust Lambda PMTiles gateway; a Python sync job rebuilds the
-manifest and every generated document nightly from the Portolan registry plus
-an admin allowlist.
+A public, keyless CDN and tile service for the [Portolan](https://www.portolan-sdi.org/)
+spatial data infrastructure. **Live** at `https://tiles.portolan-sdi.org`
+(phase 1: vector tiles and basemaps — about 5,000 vector tilesets from
+about 100 catalogs, plus 7 basemap tilesets).
 
-Status: under construction, phases 0-1 (foundation, vector tiles and
-basemaps). See `docs/plan.md` for the full design and `docs/contracts.md` for
-the binding interfaces (IDs, routes, manifest shape, HTTP behaviour).
+## What this is
 
-## URL scheme (phases 0-1)
+[Portolan](https://www.portolan-sdi.org/) publishes geospatial catalogs as
+cloud-native files — PMTiles, COG, GeoParquet, Zarr — that any modern
+client can read directly over HTTPS range requests, no server in between.
+Browse what's published in the [Portolan registry](https://registry.portolan-sdi.org/).
+
+This service adds nothing a client could not get from the publisher's own
+files; it only adds convenience, for a client that wants cached XYZ
+vector tiles, a TileJSON document, a ready-made style or a basemap
+without running its own server, holding an API key, or speaking the
+PMTiles range-request protocol itself. If your client already reads
+PMTiles natively, read the publisher's file instead — you don't need
+this service.
+
+## Using a tileset
+
+### Find one
+
+- Browse `https://tiles.portolan-sdi.org/catalogs/`, or one catalog
+  directly, e.g. [`/catalogs/trimet/`](https://tiles.portolan-sdi.org/catalogs/trimet/)
+  — each tileset section has copy-paste MapLibre and QGIS snippets.
+- [`/index.json`](https://tiles.portolan-sdi.org/index.json): every
+  catalog, title and tileset count.
+- [`/lookup.json`](https://tiles.portolan-sdi.org/lookup.json): maps a
+  publisher's archive URL, or `(catalog, collection id)`, to the tileset
+  ID(s) served here.
+- `/catalogs/{catalog}/index.json` (e.g.
+  [`trimet`](https://tiles.portolan-sdi.org/catalogs/trimet/index.json)):
+  every tileset/style in a catalog, with ready-to-use and publisher URLs.
+
+### MapLibre GL JS
+
+A map with one of the basemap styles plus a vector tileset on top
+(verified against the live service):
+
+```html
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<div id="map" style="height: 480px"></div>
+<script>
+  const map = new maplibregl.Map({
+    container: "map",
+    style: "https://tiles.portolan-sdi.org/basemaps/styles/protomaps-light.json",
+    center: [-122.68, 45.51],
+    zoom: 10,
+  });
+
+  map.on("load", () => {
+    map.addSource("trimet-rail-lines", {
+      type: "vector",
+      url: "https://tiles.portolan-sdi.org/vector/trimet/rail-lines/tilejson.json",
+    });
+    map.addLayer({
+      id: "trimet-rail-lines",
+      type: "line",
+      source: "trimet-rail-lines",
+      "source-layer": "rail-lines",
+      paint: { "line-color": "#c0392b", "line-width": 2 },
+    });
+  });
+</script>
+```
+
+Each tileset also has its own ready-made style (sanitized and rewritten
+from the publisher's, contracts.md §8) you can load as `style:` on its
+own, e.g. `/styles/trimet/rail-lines/style.json`.
+
+### QGIS
+
+QGIS's "Vector Tiles" connection (Layer → Add Layer → Add Vector Tile
+Layer → New Connection) wants the `.pbf` extension, not `.mvt`; every
+catalog page prints this block already filled in for each tileset:
+
+```
+Layer type: Vector Tiles
+URL: https://tiles.portolan-sdi.org/vector/trimet/rail-lines/{z}/{x}/{y}.pbf
+Min. Zoom Level: 0
+Max. Zoom Level: 14
+Style(s): https://tiles.portolan-sdi.org/styles/trimet/rail-lines/style.json
+```
+
+### TileJSON and basemap style URLs
+
+- TileJSON for a vector tileset:
+  `https://tiles.portolan-sdi.org/vector/{tileset ID}/tilejson.json`, e.g.
+  [`/vector/trimet/rail-lines/tilejson.json`](https://tiles.portolan-sdi.org/vector/trimet/rail-lines/tilejson.json).
+- A basemap style:
+  `https://tiles.portolan-sdi.org/basemaps/styles/{name}.json`, e.g.
+  [`/basemaps/styles/protomaps-light.json`](https://tiles.portolan-sdi.org/basemaps/styles/protomaps-light.json).
+  Current basemap style names: `protomaps-{light,dark,white,grayscale,black}`
+  and `overture-{default,dark,positron}`.
+
+### Usage terms
+
+- **Keyless.** No account, API key or auth header.
+- **CORS open.** Every gateway response carries
+  `Access-Control-Allow-Origin: *` (`docs/contracts.md` §4).
+- **Rate limited per IP.** A WAF rule at the edge returns HTTP 429 above
+  3,000 requests per 5 minutes from one IP (`infra/README.md`,
+  `rateLimitAction`, default `block`).
+- **Attribution.** Attribution text comes from the original publisher
+  (shown in every TileJSON, style and catalog page) and must be displayed
+  per that data's own license, same as reading the publisher's file
+  directly. This service adds no attribution requirement of its own.
+- **No SLA.** A convenience layer with no uptime guarantee; see "Known
+  limitations" below for what it does not serve.
+
+## Publishing your data here
+
+Every catalog in the [Portolan registry](https://registry.portolan-sdi.org/)
+is picked up automatically, nothing to register here specifically:
+
+1. Register (or already have) your catalog in the registry with a valid
+   STAC collection, with a PMTiles archive linked as a `rel: pmtiles` link
+   or an asset of type `application/vnd.pmtiles` (or `.pmtiles` href); a
+   style asset with role `style` gets sanitized and published too
+   (`docs/contracts.md` §1, §8).
+2. The nightly sync job (`sync.yml`, cron `23 5 * * *` UTC, plus
+   `repository_dispatch` and any push touching `sources/**`/`sync/**`)
+   crawls the registry and republishes. A change is live here by the next
+   nightly run at the latest — sooner once the registry's own
+   `repository_dispatch` to this repo is wired up (see
+   `docs/runbook/operations.md`, "Pending manual step").
+
+Not in the registry at all? An admin can add it via the allowlist in
+`sources/` (see `sources/README.md`) as `sources/extra/{name}.yaml`,
+through a pull request merged by a repository owner (`.github/CODEOWNERS`).
+
+### What gets an archive refused
+
+- **Unsupported metadata compression.** Only uncompressed or gzip
+  PMTiles metadata is read; brotli or zstd fails the probe.
+- **A leaf directory or tile too large for one read.** The root directory
+  may not name a single read over 8 MiB — see "Known limitations" below.
+- **A schema or ID problem.** A bad registry catalog ID, or an admin
+  `sources/extra/*.yaml` file that fails validation, is left out with a
+  report rather than crashing the run (`docs/contracts.md` §1).
+- **The circuit breaker.** A run that would change or remove more than 5%
+  of tilesets (minimum 20), or remove more than 200, publishes nothing at
+  all (`docs/contracts.md` §7).
+
+Only archives listed on the collection document itself are indexed. A
+PMTiles archive attached to a STAC item (for example one archive per
+partition) is not picked up yet.
+
+None of these are fixed by editing STAC metadata alone — see "Known
+limitations" for the two needing a different archive.
+
+## How it works
+
+```
+clients (MapLibre, QGIS, curl, ...)
+            |
+            v
+  CloudFront + WAF (one distribution)
+  CloudFront Function: routing, 404s
+     |                        |
+     v                        v
+S3 "site" bucket       pmtiles-gateway (Rust Lambda)
+(pages, JSON,                 |
+ styles, fonts)                v
+                     publisher's PMTiles archive
+                     (HTTPS range requests)
+
+sync job (nightly, GitHub Actions): Portolan registry + sources/
+allowlist -> manifest + every generated document -> site bucket
+```
+
+### Repository layout
+
+| Directory | Contents |
+|---|---|
+| `.github/` | CI/CD workflows (`ci.yml`, `validate-sources.yml`, `sync.yml`, `deploy.yml`) and `CODEOWNERS` |
+| `basemaps/` | Builds and vendors the Protomaps/Overture basemap styles, fonts and sprites served under `/basemaps` |
+| `docs/` | `plan.md` (design), `contracts.md` (binding interfaces) and `runbook/` (operations) |
+| `edge/` | The CloudFront Function (`viewer-request.js`) that routes every request, plus its tests |
+| `engines/pmtiles-gateway/` | The Rust Lambda that serves vector (and some raster) tiles out of remote PMTiles archives |
+| `infra/` | The AWS CDK (TypeScript) app defining every stack |
+| `schema/` | JSON Schemas for the `sources/` allowlist files and the two manifests |
+| `scripts/` | Account bootstrap, the `cdk` wrapper, and local end-to-end test scripts |
+| `sources/` | The git-backed admin allowlist: added sources, denials, overrides, basemap config |
+| `sync/` | The Python package that crawls the registry and `sources/`, builds the manifest and every generated document, and publishes to S3 |
+
+### URL scheme (phases 0-1)
 
 `{catalog}` is the registry ID (`x-{stem}` for admin-added sources).
 `{collection path}` is the STAC collection ID with its slashes kept.
@@ -41,7 +217,7 @@ assigned and kept stable across runs.
 | `/basemaps/sprites/{path}` | site bucket | |
 | anything else | 404 generated at the edge | includes `/manifest/*` |
 
-## Running each component locally
+### Running each component locally
 
 | Component | Tests | Local run |
 |---|---|---|
@@ -163,6 +339,13 @@ catalog metadata, so re-publishing the metadata will not change them.
 - `docs/runbook/operations.md` — day-to-day operation: adding or denying a
   source, forcing a sync, reading a circuit-breaker failure, rolling back a
   bad publish, the kill switch, and where costs show up.
+
+## Roadmap
+
+Phase 1 (this release) covers vector tiles and basemaps only. Raster
+tiles (COG, Zarr), a rasterized/rendered endpoint, WMTS and OGC API -
+Tiles are planned for later phases but not implemented yet — see
+`docs/plan.md`, "Phases", for the full sequence.
 
 ## License
 

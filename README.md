@@ -311,9 +311,13 @@ stored:
 | `DISTRIBUTION_ID` | `sync.yml` | the CloudFront distribution ID, from `CdnStack` |
 | `GATEWAY_RESERVED_CONCURRENCY` | `deploy.yml` | optional; CDK context `gatewayReservedConcurrency` on the `ComputeStack` deploy, only passed when this variable is non-empty. With no value, the gateway Lambda has no concurrency ceiling of its own, and it **cannot be set at all while the account's Lambda concurrency limit is 10** (any reservation needs 10 unreserved). Set to `50` as a named pre-launch step once a quota increase is granted (see `infra/README.md`). `0` is the documented kill switch. |
 | `RATE_LIMIT_ACTION` | `deploy.yml` | optional; CDK context `rateLimitAction` on the `EdgeStack` deploy, only passed when this variable is non-empty. Default (when unset, same as the CDK default) is `block`: the WAF per-IP rate rule (3,000 requests/5 min) returns a 429. Set to `count` to switch to observing only (blocks nothing). |
-| `GATEWAY_REGIONS` | `deploy.yml`, `sync.yml` | optional; CDK context `gatewayRegions` on every `deploy.yml` stack deploy (comma-separated, e.g. `us-west-2,eu-central-1`; home region first) and `sync.yml`'s `--gateway-regions` build argument — the **same** variable, read by both workflows, so a deploy and a sync run never disagree on which regions exist. Unset keeps `infra/cdk.json`'s default. See `docs/runbook/operations.md`, "Adding a gateway region". |
 | `GATEWAY_ROUTING` | `deploy.yml` | optional; CDK context `gatewayRouting` (`on`/`off`) on every stack deploy — the routing kill switch. Unset keeps the default (`on`). See `docs/runbook/operations.md`, "Routing kill switch". |
-| `ROUTING_KVS_ARN` | `sync.yml` | the routing KeyValueStore's ARN (`CdnStack`'s `routingKeyValueStore`), passed as `--kvs-arn` so the sync job can publish the measured routing table. Unset leaves the routing-table publish step off. See `docs/runbook/operations.md`, "Adding a gateway region". |
+| `ROUTING_KVS_ARN` | `sync.yml` | the routing KeyValueStore's ARN (`CdnStack`'s `routingKeyValueStore`), passed as `--kvs-arn` so the sync job can publish the measured routing table, and the gate on whether it reads `infra/cdk.json`'s `gatewayRegions` and measures at all. Unset means exactly today's behaviour: the sync job still runs, it just never measures or publishes the routing table. See `docs/runbook/operations.md`, "Adding a gateway region". |
+
+There is no `GATEWAY_REGIONS` repository variable. `gatewayRegions` has
+exactly one source, the committed `infra/cdk.json` — both `deploy.yml`
+(CDK context) and `sync.yml` (`--gateway-regions`, read from that same
+file) read the identical, single list.
 
 > `GHA_PLAN_ROLE_ARN` (`arn:aws:iam::<account>:role/gha-plan`) is not in the
 > table above because no workflow in this repository consumes it yet — see

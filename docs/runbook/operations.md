@@ -125,9 +125,11 @@ never deleted or overwritten; the summary reports how many such keys it saw.
 
 ## Multi-region gateway
 
-Background: `infra/lib/config.ts`'s `gatewayRegions` (D1 of the multi-region
-gateway plan) is the one ordered list everything else derives from — `[0]`
-is the home region (`us-west-2`, fixed); every other entry gets its own
+Background: `infra/cdk.json`'s `gatewayRegions` context key (D1 of the
+multi-region gateway plan) is the one ordered list everything else derives
+from, and — since review fix round 1 (R1) — its **only** source: there is
+no repository variable for it, only the committed file. `[0]` is the home
+region (`us-west-2`, fixed); every other entry gets its own
 `GatewayStack-<region>` and CloudFront origin. `gatewayRouting` (`on`/
 `off`) is a build-time kill switch baked into the generated viewer-request
 Function code; the CloudFront KeyValueStore (`portolan-tiles-gateway-routing`)
@@ -139,9 +141,14 @@ only slower.
 
 | Variable | Read by | Value |
 |---|---|---|
-| `GATEWAY_REGIONS` | `deploy.yml` (CDK context `gatewayRegions`) **and** `sync.yml` (`--gateway-regions`) | Comma-separated, home region first, e.g. `us-west-2,eu-central-1`. **The same variable backs both workflows** — a deploy and a sync run never disagree about which regions exist. Unset keeps `infra/cdk.json`'s default. |
-| `GATEWAY_ROUTING` | `deploy.yml` (CDK context `gatewayRouting`) | `on` (default) or `off`. See "Routing kill switch" below. |
-| `ROUTING_KVS_ARN` | `sync.yml` (`--kvs-arn`) | The routing KeyValueStore's ARN. See "Obtaining the KeyValueStore ARN" below. Unset leaves the routing-table publish step off (the sync job still runs; it just never writes the table). |
+| `GATEWAY_ROUTING` | `deploy.yml` (CDK context `gatewayRouting`) | `on` (default) or `off`. An edge kill switch, needing a `CdnStack` redeploy to take effect — see "Routing kill switch" below. |
+| `ROUTING_KVS_ARN` | `sync.yml` (`--kvs-arn`, and — only when this is non-empty — as the gate on whether the build step reads `infra/cdk.json`'s `gatewayRegions` and passes it as `--gateway-regions` at all) | The routing KeyValueStore's ARN. See "Obtaining the KeyValueStore ARN" below. Unset means exactly today's behaviour: the sync job still runs, but it neither measures nor publishes the routing table. **This is the one switch that turns the sync side of routing on**, not a region list. |
+
+There is deliberately no `GATEWAY_REGIONS` repository variable: both
+workflows read the region list from the one committed
+`infra/cdk.json`, never from two independently-settable places that could
+disagree (`scripts/tests/test-ci-cdk-context.sh` fails the suite if either
+workflow file ever mentions one again).
 
 ### Adding a gateway region
 
@@ -162,29 +169,51 @@ only slower.
    aws account enable-region --region-name <region> --profile portolan-tiles
    ```
 
-2. **Bootstrap the region once**, the same way `us-west-2` and `us-east-1`
-   were bootstrapped (see `infra/README.md`, "Bootstrap and deploy" — this
-   is the only supported way to run `cdk` from a workstation here):
+2. **Bootstrap the region once, BEFORE merging the list change below.**
+   Same way `us-west-2` and `us-east-1` were bootstrapped (see
+   `infra/README.md`, "Bootstrap and deploy" — the only supported way to
+   run `cdk` from a workstation here, and the only command below that
+   needs no `-c gatewayReservedConcurrency=...`/other stack-specific
+   context, since `bootstrap` does not read `infra/lib/config.ts` at all):
 
    ```sh
    scripts/cdk.sh bootstrap aws://<ACCOUNT_ID>/<region> -c alertEmail=<ADDR>
    ```
 
-3. **Add the region to `gatewayRegions`**: append it to the `GATEWAY_REGIONS`
-   repository variable (Settings → Secrets and variables → Actions →
-   Variables; comma-separated, home region first — this is the same variable
-   `sync.yml` reads, so adding it here also starts probing the region for
-   routing), and/or to `infra/cdk.json`'s array for a workstation default.
-   At most 6 regions total (`MAX_GATEWAY_REGIONS`, `infra/lib/config.ts` —
+   If a region is added to `gatewayRegions` and merged **before** this
+   step, `deploy.yml`'s new "Deploy regional gateway and probe stacks" step
+   fails outright (an unbootstrapped-environment `SSM parameter
+   /cdk-bootstrap/.../version not found` error from that region, visible in
+   the run's own log) — nothing partial or silent, but also nothing that
+   deploys until the bootstrap above is run and the workflow is re-run.
+
+3. **Add the region to `gatewayRegions` in `infra/cdk.json`** (the only
+   place it lives — see "Background" above) and open a pull request. At
+   most 6 regions total (`MAX_GATEWAY_REGIONS`, `infra/lib/config.ts` —
    the viewer-request Function must stay under its 10 KB code limit).
 
 4. **Merge.** `deploy.yml` reads every regional stack straight from the
    app's own stack list (`pnpm exec cdk list | grep -E
    '^(RegionProbeStack|GatewayStack)-'`), so a new `GatewayStack-<region>`
    and `RegionProbeStack-<region>` appear and deploy with no workflow
-   change. A region outside `infra/lib/origin-shield-regions.ts`'s measured
-   support table (e.g. `af-south-1`) simply gets no Origin Shield on its
-   origin — this is not an error and needs no extra configuration.
+   change (that step now also fails loudly, rather than silently deploying
+   nothing, if `cdk list` itself fails or the filtered list comes up
+   empty — review fix round 1, I1). `sync.yml` reads the same, now-updated
+   `infra/cdk.json` directly, so the next sync run after this merge starts
+   probing the new region too, with no separate step. A region outside
+   `infra/lib/origin-shield-regions.ts`'s measured support table (e.g.
+   `af-south-1`) simply gets no Origin Shield on its origin — this is not
+   an error and needs no extra configuration.
+
+Every workstation `scripts/cdk.sh` command shown in this runbook and in
+`infra/README.md` either carries the stack's full required context itself
+or uses `--exclusively` (which deploys only the named stack, no
+dependents) — see `infra/README.md`, "Every stack deploy must carry the
+same, complete context" for the one place that spells this out in full.
+In particular, omitting `-c gatewayReservedConcurrency=...` on a
+workstation `ComputeStack` deploy that is NOT `--exclusively` removes the
+gateway's own concurrency ceiling, the same way an incomplete `deploy.yml`
+step once did (see that section).
 
 No other code change. `OidcStack` does **not** need redeploying for a new
 region: `gha-sync`'s `InvokeRegionProbes` statement already wildcards the
@@ -254,13 +283,28 @@ in the same pass, and `cdk deploy` does not destroy a stack dropped from the
 app at all — it is only ever created or updated, never torn down, by
 `deploy.yml`.
 
+**A stale routing-table entry naming a region that is no longer configured
+is harmless, not a safety issue.** The edge function only ever selects a
+stored region that is one of `gatewayRegions`' current entries
+(`docs/contracts.md` §5/§11 — an unrecognized value is treated exactly
+like a missing key: the default/home origin is used); and once the region
+is out of `infra/cdk.json`, the sync job's own routing step (reading that
+same file) no longer assigns anything to it and deletes any of its own
+previously-written keys that still name the removed region on its next
+run (`gateway_routing`'s "a removed current region is treated as no
+history at all" rule, `docs/contracts.md` §6). So step 1 below is tidy-up
+and a faster, certain cutover — not something that must happen before the
+region is safe to remove.
+
 Safe order:
 
 1. **Stop new traffic from landing on the leaving region.** Either wait for
    the sync job's own hysteresis to move every group off it naturally (slow,
-   and not guaranteed if no other region reads it faster), or clear its keys
-   from the KeyValueStore by hand: look up which keys currently map to the
-   region in `manifest/routing.json` (§12), then delete exactly those keys:
+   and not guaranteed if no other region reads it faster — and it only
+   starts once the region is actually removed from `infra/cdk.json`, per
+   the note above), or clear its keys from the KeyValueStore by hand right
+   away: look up which keys currently map to the region in
+   `manifest/routing.json` (§12), then delete exactly those keys:
 
    ```sh
    aws cloudfront-keyvaluestore describe-key-value-store \
@@ -281,8 +325,8 @@ Safe order:
    confirms the stack set is healthy and gives time to verify step 1 before
    touching CloudFormation.
 
-3. **Remove the region from `gatewayRegions`** (the `GATEWAY_REGIONS`
-   repository variable and/or `infra/cdk.json`) and merge. `CdnStack`
+3. **Remove the region from `gatewayRegions` in `infra/cdk.json`** and
+   merge. `CdnStack`
    redeploys without that region's origin, behavior, and cross-region
    reference to its function URL — this is what releases `CdnStack`'s side
    of the custom resource. `GatewayStack-<region>` and

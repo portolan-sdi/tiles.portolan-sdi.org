@@ -308,33 +308,24 @@ run_script \
 assert_eq "clean optional value still exits 0" "0" "$LAST_EXIT_CODE"
 
 # =========================================================================
-# 7b. New optional context (D1, multi-region gateway plan): GATEWAY_REGIONS
-#     / GATEWAY_ROUTING, added only when set and non-empty -- same pattern
-#     as GATEWAY_RESERVED_CONCURRENCY / RATE_LIMIT_ACTION above.
+# 7b. New optional context (D4, multi-region gateway plan): GATEWAY_ROUTING,
+#     added only when set and non-empty -- same pattern as
+#     GATEWAY_RESERVED_CONCURRENCY / RATE_LIMIT_ACTION above.
+#
+#     Review fix round 1, R1 (controller ruling): gatewayRegions has
+#     exactly one source, the committed infra/cdk.json -- this script
+#     deliberately does NOT read a GATEWAY_REGIONS variable. Section 8
+#     below asserts neither workflow file mentions GATEWAY_REGIONS again.
 # =========================================================================
 
-# Unset: neither argument appears (cdk.json's own defaults win).
+# Unset: the argument does not appear (cdk.json's own default wins).
 run_script \
   AWS_ACCOUNT_ID=123456789012 \
   ALERT_EMAIL="ops@example.org" \
   GATEWAY_ASSET_PATH=y
-assert_eq "gatewayRegions/gatewayRouting unset: exits 0" "0" "$LAST_EXIT_CODE"
-assert_not_contains "gatewayRegions/gatewayRouting unset: no gatewayRegions" "$LAST_STDOUT" "gatewayRegions"
-assert_not_contains "gatewayRegions/gatewayRouting unset: no gatewayRouting" "$LAST_STDOUT" "gatewayRouting"
-
-# GATEWAY_REGIONS="us-west-2,eu-central-1" -> "-c" then
-# "gatewayRegions=us-west-2,eu-central-1".
-run_script \
-  AWS_ACCOUNT_ID=123456789012 \
-  ALERT_EMAIL="ops@example.org" \
-  GATEWAY_ASSET_PATH=y \
-  GATEWAY_REGIONS="us-west-2,eu-central-1"
-assert_eq "GATEWAY_REGIONS set: exits 0" "0" "$LAST_EXIT_CODE"
-split_into_args "$LAST_STDOUT"
-assert_eq "GATEWAY_REGIONS set: exactly 8 arguments" "8" "${#RESULT_ARGS[@]}"
-assert_eq "GATEWAY_REGIONS set: -c flag at index 6" "-c" "${RESULT_ARGS[6]:-}"
-assert_eq "GATEWAY_REGIONS set: gatewayRegions=... at index 7" \
-  "gatewayRegions=us-west-2,eu-central-1" "${RESULT_ARGS[7]:-}"
+assert_eq "gatewayRouting unset: exits 0" "0" "$LAST_EXIT_CODE"
+assert_not_contains "gatewayRouting unset: no gatewayRouting" "$LAST_STDOUT" "gatewayRouting"
+assert_not_contains "gatewayRouting unset: no gatewayRegions ever" "$LAST_STDOUT" "gatewayRegions"
 
 # GATEWAY_ROUTING="off" -> "-c" then "gatewayRouting=off".
 run_script \
@@ -349,34 +340,9 @@ assert_eq "GATEWAY_ROUTING set: -c flag at index 6" "-c" "${RESULT_ARGS[6]:-}"
 assert_eq "GATEWAY_ROUTING set: gatewayRouting=off at index 7" \
   "gatewayRouting=off" "${RESULT_ARGS[7]:-}"
 
-# Both set together: each gets its own -c pair, after the three required
-# ones, in declaration order.
-run_script \
-  AWS_ACCOUNT_ID=123456789012 \
-  ALERT_EMAIL="ops@example.org" \
-  GATEWAY_ASSET_PATH=y \
-  GATEWAY_REGIONS="us-west-2,eu-central-1" \
-  GATEWAY_ROUTING="off"
-assert_eq "GATEWAY_REGIONS+GATEWAY_ROUTING set: exits 0" "0" "$LAST_EXIT_CODE"
-split_into_args "$LAST_STDOUT"
-assert_eq "GATEWAY_REGIONS+GATEWAY_ROUTING set: exactly 10 arguments" "10" "${#RESULT_ARGS[@]}"
-assert_eq "GATEWAY_REGIONS+GATEWAY_ROUTING set: gatewayRegions=... at index 7" \
-  "gatewayRegions=us-west-2,eu-central-1" "${RESULT_ARGS[7]:-}"
-assert_eq "GATEWAY_REGIONS+GATEWAY_ROUTING set: gatewayRouting=off at index 9" \
-  "gatewayRouting=off" "${RESULT_ARGS[9]:-}"
-
 # A value containing a newline is refused the same way as every other
 # variable: non-zero exit, stderr names only the VARIABLE, stdout stays
 # empty.
-run_script \
-  AWS_ACCOUNT_ID=123456789012 \
-  ALERT_EMAIL="ops@example.org" \
-  GATEWAY_ASSET_PATH=y \
-  GATEWAY_REGIONS="us-west-2"$'\n'"eu-central-1"
-assert_eq "GATEWAY_REGIONS newline: exits non-zero" "1" "$LAST_EXIT_CODE"
-assert_eq "GATEWAY_REGIONS newline: stdout is empty" "" "$LAST_STDOUT"
-assert_contains "GATEWAY_REGIONS newline: stderr names GATEWAY_REGIONS" "$LAST_STDERR" "GATEWAY_REGIONS"
-
 run_script \
   AWS_ACCOUNT_ID=123456789012 \
   ALERT_EMAIL="ops@example.org" \
@@ -385,6 +351,17 @@ run_script \
 assert_eq "GATEWAY_ROUTING newline: exits non-zero" "1" "$LAST_EXIT_CODE"
 assert_eq "GATEWAY_ROUTING newline: stdout is empty" "" "$LAST_STDOUT"
 assert_contains "GATEWAY_ROUTING newline: stderr names GATEWAY_ROUTING" "$LAST_STDERR" "GATEWAY_ROUTING"
+
+# A stray GATEWAY_REGIONS in the environment (e.g. left over from an
+# operator's shell) must be silently ignored -- this script has no code
+# path that reads it at all.
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org" \
+  GATEWAY_ASSET_PATH=y \
+  GATEWAY_REGIONS="us-west-2,eu-central-1"
+assert_eq "stray GATEWAY_REGIONS: exits 0" "0" "$LAST_EXIT_CODE"
+assert_not_contains "stray GATEWAY_REGIONS: never emitted as context" "$LAST_STDOUT" "gatewayRegions"
 
 # =========================================================================
 # 8. Every `cdk deploy` invocation in EVERY workflow under
@@ -628,6 +605,29 @@ if [ "$real_bad" -eq 0 ]; then
   ok "every real workflow file under .github/workflows/ passes the guard"
 else
   fail "every real workflow file under .github/workflows/ passes the guard: $(cat "$real_err")"
+fi
+
+# =========================================================================
+# 9. Review fix round 1, R1 (controller ruling): gatewayRegions has
+#    exactly ONE source, the committed infra/cdk.json. Neither
+#    deploy.yml nor sync.yml may mention GATEWAY_REGIONS again (it is not
+#    a repository variable any more), and sync.yml's own region source
+#    must visibly be infra/cdk.json, so a future change can't silently
+#    reintroduce a second, divergent source for the region list.
+# =========================================================================
+DEPLOY_YML="$REPO_ROOT/.github/workflows/deploy.yml"
+SYNC_YML="$REPO_ROOT/.github/workflows/sync.yml"
+
+if grep -q "GATEWAY_REGIONS" "$DEPLOY_YML" "$SYNC_YML" 2>/dev/null; then
+  fail "neither deploy.yml nor sync.yml mentions GATEWAY_REGIONS: $(grep -n "GATEWAY_REGIONS" "$DEPLOY_YML" "$SYNC_YML" 2>/dev/null)"
+else
+  ok "neither deploy.yml nor sync.yml mentions GATEWAY_REGIONS"
+fi
+
+if grep -q "infra/cdk\.json" "$SYNC_YML"; then
+  ok "sync.yml's region source is visibly infra/cdk.json"
+else
+  fail "sync.yml's region source is visibly infra/cdk.json (no mention of infra/cdk.json found)"
 fi
 
 # =========================================================================

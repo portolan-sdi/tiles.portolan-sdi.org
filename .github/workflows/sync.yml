@@ -114,32 +114,75 @@ jobs:
           aws s3 cp "s3://${{ vars.SITE_BUCKET_NAME }}/manifest/full.json" previous/full.json
 
       - name: Require an explicit first_run opt-in
+        env:
+          # Review fix round 1 (a prior reviewer's finding): every
+          # workflow_dispatch input used inside a run: block goes through
+          # env: and is compared as an environment variable, never
+          # interpolated straight into the shell text as
+          # `${{ inputs.* }}`.
+          FIRST_RUN: ${{ inputs.first_run }}
         run: |
-          if [ "${{ steps.previous.outputs.found }}" = "false" ] && [ "${{ inputs.first_run }}" != "true" ]; then
+          if [ "${{ steps.previous.outputs.found }}" = "false" ] && [ "$FIRST_RUN" != "true" ]; then
             echo "::error::No previous manifest/full.json exists in the site bucket, and this run was not started with first_run set. If this is genuinely the first-ever sync, re-run via workflow_dispatch with first_run: true. See docs/runbook/operations.md."
             exit 1
           fi
 
+      # R1 (review fix round 1, controller ruling): gatewayRegions has
+      # exactly one source, the committed infra/cdk.json -- there is no
+      # repository variable for the region list. Read and validate it
+      # here (jq, already on every GitHub-hosted runner image, so this
+      # needs no new dependency); only when the routing table is actually
+      # configured (ROUTING_KVS_ARN non-empty) does the Build site step
+      # below pass it to `build --gateway-regions` at all -- an unset
+      # ROUTING_KVS_ARN skips this step entirely and leaves the routing
+      # step off, exactly as before this change existed.
+      - name: Read gatewayRegions from infra/cdk.json
+        id: gateway_regions
+        if: vars.ROUTING_KVS_ARN != ''
+        run: |
+          regions="$(jq -r '
+            if (.context.gatewayRegions // null) == null then
+              "__ERROR__infra/cdk.json has no .context.gatewayRegions"
+            elif (.context.gatewayRegions | type) != "array" then
+              "__ERROR__infra/cdk.json .context.gatewayRegions is not a JSON array"
+            elif any(.context.gatewayRegions[]; type != "string") then
+              "__ERROR__infra/cdk.json .context.gatewayRegions has a non-string entry"
+            elif (.context.gatewayRegions | length) == 0 then
+              "__ERROR__infra/cdk.json .context.gatewayRegions is empty"
+            else
+              (.context.gatewayRegions | join(","))
+            end
+          ' infra/cdk.json)"
+          case "$regions" in
+            __ERROR__*)
+              echo "::error::${regions#__ERROR__}"
+              exit 1
+              ;;
+          esac
+          echo "regions=$regions" >> "$GITHUB_OUTPUT"
+
       - name: Build site
         id: build
         env:
-          # Multi-region gateway plan, Task 10 (contracts.md §6/§11/§12):
-          # the GATEWAY_REGIONS repository variable, read through env: (never
-          # interpolated into shell text -- this is a public repo) and
-          # guard-appended exactly like --force above, so an unset variable
-          # leaves the routing step off, exactly as today.
-          GATEWAY_REGIONS: ${{ vars.GATEWAY_REGIONS }}
+          FORCE: ${{ inputs.force }}
+          # Multi-region gateway plan (R1, review fix round 1): the
+          # region list itself has exactly one source, infra/cdk.json,
+          # read and validated by the step just above; this is just that
+          # step's own output, carried through env: like everything else
+          # here. Empty whenever that step did not run (ROUTING_KVS_ARN
+          # unset), which leaves the routing step off, exactly as before.
+          GATEWAY_REGION_LIST: ${{ steps.gateway_regions.outputs.regions }}
         run: |
           set +e
           args=(--out build/site)
           if [ "${{ steps.previous.outputs.found }}" = "true" ]; then
             args+=(--previous previous/full.json)
           fi
-          if [ "${{ inputs.force }}" = "true" ]; then
+          if [ "$FORCE" = "true" ]; then
             args+=(--force)
           fi
-          if [ -n "$GATEWAY_REGIONS" ]; then
-            args+=(--gateway-regions "$GATEWAY_REGIONS")
+          if [ -n "$GATEWAY_REGION_LIST" ]; then
+            args+=(--gateway-regions "$GATEWAY_REGION_LIST")
           fi
           uv run --project sync portolan-tiles-sync build "${args[@]}"
           code=$?
@@ -218,9 +261,11 @@ jobs:
           # code -- see cli.py); an unset variable skips the step entirely,
           # exactly as today.
           ROUTING_KVS_ARN: ${{ vars.ROUTING_KVS_ARN }}
+          FORCE_DELETE: ${{ inputs.force_delete }}
+          FORCE_ROUTING: ${{ inputs.force_routing }}
         run: |
           args=(--site build/site --bucket "${{ vars.SITE_BUCKET_NAME }}" --distribution "${{ vars.DISTRIBUTION_ID }}" --delete)
-          if [ "${{ inputs.force_delete }}" = "true" ]; then
+          if [ "$FORCE_DELETE" = "true" ]; then
             args+=(--force)
           fi
           if [ -n "$ROUTING_KVS_ARN" ]; then
@@ -231,7 +276,7 @@ jobs:
           # delete-blast-radius breaker, never the site publish's. A
           # scheduled/push/repository_dispatch run has no `inputs` at all,
           # so this is always false there, same as force_delete.
-          if [ "${{ inputs.force_routing }}" = "true" ]; then
+          if [ "$FORCE_ROUTING" = "true" ]; then
             args+=(--force-routing)
           fi
           uv run --project sync portolan-tiles-sync publish "${args[@]}" | tee publish_output.txt

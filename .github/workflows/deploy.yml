@@ -45,14 +45,14 @@ jobs:
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       GATEWAY_RESERVED_CONCURRENCY: ${{ vars.GATEWAY_RESERVED_CONCURRENCY }}
       RATE_LIMIT_ACTION: ${{ vars.RATE_LIMIT_ACTION }}
-      # D1 (multi-region gateway plan): the same GATEWAY_REGIONS repository
-      # variable sync.yml already reads for its own --gateway-regions build
-      # argument, reused here as CDK context gatewayRegions so a deploy and
-      # a sync run never disagree on which regions exist. GATEWAY_ROUTING
-      # is the routing kill switch (CDK context gatewayRouting; see
-      # docs/runbook/operations.md, "Routing kill switch"). Both unset
-      # means cdk.json's own defaults win (see scripts/ci-cdk-context.sh).
-      GATEWAY_REGIONS: ${{ vars.GATEWAY_REGIONS }}
+      # R1 (review fix round 1): gatewayRegions has exactly one source,
+      # the committed infra/cdk.json -- no repository variable for it
+      # exists or is read here (see scripts/tests/test-ci-cdk-context.sh,
+      # section 9, which fails this suite if one reappears).
+      # GATEWAY_ROUTING is the routing kill switch (CDK context
+      # gatewayRouting; see docs/runbook/operations.md, "Routing kill
+      # switch"). Unset means cdk.json's own default ("on") wins (see
+      # scripts/ci-cdk-context.sh).
       GATEWAY_ROUTING: ${{ vars.GATEWAY_ROUTING }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -186,10 +186,26 @@ jobs:
       # non-home gatewayRegions entry, plus one RegionProbeStack-<region>
       # per entry including the home region -- read from the app's own
       # stack list (same context as every other step), never hand-listed,
-      # so adding a region to gatewayRegions/GATEWAY_REGIONS needs no
+      # so adding a region to gatewayRegions (infra/cdk.json) needs no
       # workflow change (infra/README.md, "Adding a gateway region"). Must
       # run before CdnStack: CdnStack reads each GatewayStack-<region>'s
       # function URL via CDK's cross-region reference machinery.
+      #
+      # Review fix round 1, I1: `cdk list` is its own command, on its own
+      # line, with no pipe -- under this shell's default `-e` (GitHub
+      # Actions' own default for a `run:` step with no `shell:` override),
+      # a failing command substitution assigned to a plain variable fails
+      # the step immediately, the same way every other step's
+      # `context_args="$(../scripts/ci-cdk-context.sh)"` line already
+      # relies on. Piping `cdk list` straight into `grep ... || true` (the
+      # original form) silently swallowed a `cdk list` failure AND an
+      # empty filtered result alike, deploying zero regional stacks
+      # without failing the job. At least one `RegionProbeStack-` line
+      # must survive the filter (one always exists, for the home region);
+      # its absence is now a hard, clearly-labelled failure, never silent.
+      # scripts/tests/test-deploy-regional-stacks.sh exercises this exact
+      # script text (extracted verbatim from this file) against a fake
+      # `pnpm` for both failure shapes and the normal case.
       - name: Deploy regional gateway and probe stacks
         working-directory: infra
         env:
@@ -200,10 +216,17 @@ jobs:
           while IFS= read -r arg || [ -n "$arg" ]; do
             args+=("$arg")
           done <<< "$context_args"
-          stacks="$(pnpm exec cdk list "${args[@]}" | grep -E '^(RegionProbeStack|GatewayStack)-' || true)"
-          for stack in $stacks; do
+          all_stacks="$(pnpm exec cdk list "${args[@]}")"
+          stacks="$(printf '%s\n' "$all_stacks" | grep -E '^(RegionProbeStack|GatewayStack)-' || true)"
+          if ! printf '%s\n' "$stacks" | grep -q '^RegionProbeStack-'; then
+            echo "::error::cdk list produced no RegionProbeStack-* stack (one always exists, for the home region); refusing to deploy zero regional stacks. Full cdk list output:"
+            printf '%s\n' "$all_stacks"
+            exit 1
+          fi
+          while IFS= read -r stack; do
+            [ -n "$stack" ] || continue
             pnpm exec cdk deploy "$stack" --require-approval never "${args[@]}"
-          done
+          done <<< "$stacks"
       - name: Deploy CdnStack
         working-directory: infra
         env:

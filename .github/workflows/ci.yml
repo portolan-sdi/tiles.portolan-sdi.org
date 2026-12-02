@@ -54,6 +54,9 @@ jobs:
       - name: ci-cdk-context.sh tests
         run: bash scripts/tests/test-ci-cdk-context.sh
 
+      - name: deploy.yml regional-stacks step tests
+        run: bash scripts/tests/test-deploy-regional-stacks.sh
+
   edge:
     name: edge (CloudFront Function tests)
     runs-on: ubuntu-latest

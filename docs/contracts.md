@@ -375,10 +375,19 @@ assignment (a removed pending region is simply cleared; a removed current
 region is treated as no history at all, so the new-group rule decides it
 fresh). A measurement that is not a finite, non-negative number (`NaN`,
 infinite, negative, or any non-numeric value) counts as that region not
-having reported. `medians_ms` holds milliseconds, one entry per region that
-reported a usable measurement AND is still in `regions` this run; `samples`
-is how many archive URLs were range-read for the group this run (not how
-many regions reported); `tilesets` is how many gateway-manifest keys (tileset
+having reported. A per-URL reading from the region probe (§10) only counts
+as usable when its `status` is exactly `206` (the range was honoured);
+any other status -- including a plain `200`, a redirect, or an error entry
+-- is dropped, never treated as a zero-millisecond read, since a host
+answering 403/404/416 quickly would otherwise look like the fastest region.
+Beyond that, a region counts as having reported *for a given group* only
+when it produced a usable reading for at least half (rounded up) of that
+group's sampled URLs this run -- a region whose reads mostly fail can never
+win a group on one lucky fast read. `medians_ms` holds milliseconds, one
+entry per region that cleared both bars AND is still in `regions` this run;
+`samples` is how many archive URLs were sampled (sent to every region) for
+the group this run -- not how many of them answered usably, and not how
+many regions reported; `tilesets` is how many gateway-manifest keys (tileset
 IDs and `<set>/<build>` basemap keys together) share the group. `reason` is a
 short operator-facing sentence naming which branch of the rule decided this
 run's assignment.

@@ -12,19 +12,46 @@ a region that raises, throttles, times out, returns ``FunctionError``,
 returns unparseable JSON, or answers for a different region than the one
 invoked costs only that region's measurement -- excluded with a warning,
 never a raised exception (Review Focus 5: "A probe invocation failing in
-one region must not silently move every group somewhere else"). A single
-URL's per-result ``"error"`` entry is simply dropped from that region's
-readings, never counted as a zero-millisecond read.
+one region must not silently move every group somewhere else").
+
+**Review fix round 1, C1: a usable sample, and per-group coverage.** The
+probe returns a status for every URL "whatever status code it got" --
+untrusted all the same, since a host answering 403/404/416 (or any
+redirect) quickly would otherwise contribute a fast, meaningless reading
+that could win a group outright. A single result entry counts as a usable
+sample only when its ``status`` is exactly ``206`` (the range was
+honoured) AND its ``ms`` is a finite, non-negative real number
+(``_usable_sample``); an ``"error"`` entry, any other status (including a
+plain ``200``), and a non-numeric/boolean ``status`` or ``ms`` are all
+simply dropped, never counted as a zero-millisecond read. Beyond that, a
+region counts as having *reported for a given group* only when it
+produced usable samples for at least half (rounded up) of that group's
+sampled URLs this run -- a region whose reads mostly fail can never win a
+group on one lucky fast read. The median for a region that clears this bar
+is taken over its usable samples only. A region dropped from one or more
+groups this way gets one bounded warning naming it, how many groups it
+was dropped from, and how many non-usable answers it gave this run --
+never one line per URL.
 
 ``client_factory`` is the same dependency-injection seam every AWS call in
 this package uses (``publish.py``'s ``s3_client``/``cloudfront_client``):
 tests pass a fake with no boto3 calls and no network; ``cli.py`` passes
 one that builds a real, region-scoped ``boto3.client("lambda", ...)``.
+
+**Review fix round 1, I1: an overall wall-clock budget.** Regions are
+invoked sequentially (contracts.md §10's own Lambda deadline covers one
+invocation, not the whole step), so ``probe_regions`` also takes a
+``budget_seconds``/``clock`` pair: once the budget is spent, every region
+(or mid-region, every chunk) not yet invoked is treated exactly like any
+other "did not report" region -- excluded with a warning, never a raised
+exception and never a reason to fail the whole step on its own.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -43,26 +70,55 @@ DEFAULT_SAMPLE_PER_GROUP = 4
 #: invocation; a larger sampled set is chunked into several invokes.
 MAX_URLS_PER_INVOKE = 64
 
+#: Review fix round 1, I1: regions are invoked one after another (never in
+#: parallel -- the plan's own constraint), so the whole measuring phase
+#: gets one overall wall-clock budget rather than relying solely on each
+#: invocation's own client-side timeout. Comfortably above a handful of
+#: regions' worth of the probe Lambda's own 30 s timeout, comfortably below
+#: making a hung region stall the build for many minutes.
+ROUTING_STEP_BUDGET_SECONDS = 180.0
+
 
 @dataclass(frozen=True, slots=True)
 class RegionProbeResult:
     """One run's measurements, ready for ``routing.assign_group``/
     ``routing.routing_state``.
 
-    ``medians_by_group`` holds only regions that reported AND had at least
-    one usable (non-error) timing for that group's sample -- a group with
-    no successful read anywhere is simply absent, not an empty dict.
+    ``medians_by_group`` holds only the (group, region) pairs where the
+    region both reported at the transport level AND cleared the per-group
+    coverage bar (``_usable_sample``/``_coverage_required``) -- a group
+    with no region clearing that bar is simply absent, not an empty dict.
     ``regions_reported`` is every region whose invokes all came back
-    parseable and self-consistent this run, in the order probed.
+    parseable and self-consistent this run (a transport-level notion,
+    independent of per-group coverage), in the order probed.
     ``samples_by_group`` is how many archive URLs were sampled for each
     group this run (``routing_state``'s own ``samples`` field), regardless
-    of how many of them any region managed to read.
+    of how many of them any region managed to read usably.
     """
 
     medians_by_group: dict[str, dict[str, float]]
     regions_reported: list[str]
     samples_by_group: dict[str, int]
     warnings: list[str]
+
+
+def _usable_sample(entry: Mapping[str, Any]) -> float | None:
+    """``entry``'s ``ms``, or ``None`` when it is not a usable sample
+    (Review fix round 1, C1): usable means ``status`` is exactly the
+    integer ``206`` (the range was honoured -- an ``"error"`` entry has no
+    ``status`` at all, and any other status, including a plain ``200``, is
+    not a range read) AND ``ms`` is a finite, non-negative real number
+    (``bool`` excluded, same rule as ``routing._usable_medians``)."""
+    status = entry.get("status")
+    if isinstance(status, bool) or not isinstance(status, int) or status != 206:
+        return None
+    ms = entry.get("ms")
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+        return None
+    ms = float(ms)
+    if not math.isfinite(ms) or ms < 0:
+        return None
+    return ms
 
 
 def _chunks(items: Sequence[str], size: int) -> list[list[str]]:
@@ -132,41 +188,67 @@ def _ordered_samples(
 
 
 def _probe_one_region(
-    client: Any, region: str, chunks: Sequence[Sequence[str]]
-) -> tuple[dict[str, float] | None, str | None]:
-    """Every chunk's invoke for one region. Returns ``(url -> ms, None)``
-    when every chunk's invoke reported cleanly, or ``(None, reason)`` for
-    the first chunk that did not -- the whole region is excluded then, per
-    contracts.md §10's "a region is 'reported' only if every one of its
-    invokes returned a parseable payload whose region equals the region
-    asked"."""
+    client: Any,
+    region: str,
+    chunks: Sequence[Sequence[str]],
+    *,
+    deadline_at: float,
+    clock: Callable[[], float],
+) -> tuple[dict[str, float] | None, int, str | None]:
+    """Every chunk's invoke for one region. Returns ``(url -> ms,
+    non_usable_count, None)`` when every chunk's invoke reported cleanly,
+    or ``(None, 0, reason)`` for the first chunk that did not -- the whole
+    region is excluded then, per contracts.md §10's "a region is
+    'reported' only if every one of its invokes returned a parseable
+    payload whose region equals the region asked" -- including, per
+    Review fix round 1 I1, a chunk the ``ROUTING_STEP_BUDGET_SECONDS``
+    budget ran out before this region could reach.
+
+    ``url_ms`` holds only *usable* samples (``_usable_sample``, C1);
+    ``non_usable_count`` is how many result entries this region returned
+    that were not (an error, a non-206 status, a non-numeric ``ms``, or a
+    malformed entry), for the one bounded, per-region coverage warning the
+    caller may add -- never one line per URL.
+    """
     url_ms: dict[str, float] = {}
+    non_usable_count = 0
     for chunk in chunks:
+        if clock() >= deadline_at:
+            return None, 0, (
+                f"region {region!r} was not probed: the "
+                f"{ROUTING_STEP_BUDGET_SECONDS:g}s routing-step budget was already spent"
+            )
         try:
             response = client.invoke(
                 FunctionName=PROBE_FUNCTION_NAME,
                 Payload=json.dumps({"urls": list(chunk)}).encode("utf-8"),
             )
         except Exception as exc:  # noqa: BLE001 - a region's own failure, never the build's
-            return None, f"region {region!r} invoke raised {type(exc).__name__}: {exc}"
+            return None, 0, f"region {region!r} invoke raised {type(exc).__name__}: {exc}"
         results, reason = _parse_invoke_response(response, region=region)
         if results is None:
-            return None, reason
+            return None, 0, reason
         for entry in results:
             if not isinstance(entry, Mapping):
+                non_usable_count += 1
                 continue
             url = entry.get("url")
+            ms = _usable_sample(entry)
+            if ms is None:
+                non_usable_count += 1
+                continue
             if not isinstance(url, str):
+                non_usable_count += 1
                 continue
-            if "error" in entry:
-                # contracts.md §10 / fix round, item 7: dropped, never a
-                # zero-millisecond reading.
-                continue
-            ms = entry.get("ms")
-            if isinstance(ms, bool) or not isinstance(ms, (int, float)):
-                continue
-            url_ms[url] = float(ms)
-    return url_ms, None
+            url_ms[url] = ms
+    return url_ms, non_usable_count, None
+
+
+def _coverage_required(sampled_count: int) -> int:
+    """Review fix round 1, C1(b): a region must produce usable samples for
+    at least half of a group's sampled URLs this run, rounded UP (so one
+    sampled URL still requires one usable reading, not zero)."""
+    return -(-sampled_count // 2)  # ceil division without importing math.ceil for ints
 
 
 def probe_regions(
@@ -175,17 +257,28 @@ def probe_regions(
     regions: Sequence[str],
     client_factory: Callable[[str], Any],
     sample_limit: int = DEFAULT_SAMPLE_PER_GROUP,
+    budget_seconds: float = ROUTING_STEP_BUDGET_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
 ) -> RegionProbeResult:
     """Time a bounded sample of each storage group's archives from every
     region (contracts.md §10), one synchronous ``invoke`` per region per
-    chunk of at most ``MAX_URLS_PER_INVOKE`` sampled URLs.
+    chunk of at most ``MAX_URLS_PER_INVOKE`` sampled URLs, within one
+    overall ``budget_seconds`` wall-clock budget for the whole call
+    (Review fix round 1, I1; ``clock`` is injectable for tests).
 
     ``client_factory(region)`` builds (or fakes) the Lambda client for one
     region; it is called at most once per region. A region whose
-    ``client_factory`` call itself raises, whose ``invoke`` raises, or
-    whose response fails ``_parse_invoke_response`` for any reason is
-    excluded from ``regions_reported`` with a warning naming the region and
-    the reason -- never a raised exception (Review Focus 5).
+    ``client_factory`` call itself raises, whose ``invoke`` raises, whose
+    response fails ``_parse_invoke_response`` for any reason, or that the
+    budget ran out before reaching, is excluded from ``regions_reported``
+    with a warning naming the region and the reason -- never a raised
+    exception (Review Focus 5).
+
+    Within a region that DID report at the transport level, a group's
+    median only includes that region when it cleared the per-group
+    coverage bar (``_coverage_required``, C1(b)); a region dropped from
+    one or more groups this way gets one bounded warning (counts, not
+    URLs).
     """
     samples_by_group, _url_to_group, all_urls = _ordered_samples(
         members_by_group, sample_limit=sample_limit
@@ -198,11 +291,19 @@ def probe_regions(
         )
 
     chunks = _chunks(all_urls, MAX_URLS_PER_INVOKE)
+    deadline_at = clock() + budget_seconds
 
     warnings: list[str] = []
     regions_reported: list[str] = []
     per_region_url_ms: dict[str, dict[str, float]] = {}
+    per_region_non_usable: dict[str, int] = {}
     for region in regions:
+        if clock() >= deadline_at:
+            warnings.append(
+                f"gateway_routing: region {region!r} excluded: the "
+                f"{budget_seconds:g}s routing-step budget was already spent"
+            )
+            continue
         try:
             client = client_factory(region)
         except Exception as exc:  # noqa: BLE001 - one region's client must not fail the run
@@ -211,23 +312,42 @@ def probe_regions(
                 f"({type(exc).__name__}: {exc})"
             )
             continue
-        url_ms, reason = _probe_one_region(client, region, chunks)
+        url_ms, non_usable_count, reason = _probe_one_region(
+            client, region, chunks, deadline_at=deadline_at, clock=clock
+        )
         if url_ms is None:
             warnings.append(f"gateway_routing: region {region!r} excluded: {reason}")
             continue
         regions_reported.append(region)
         per_region_url_ms[region] = url_ms
+        per_region_non_usable[region] = non_usable_count
 
     medians_by_group: dict[str, dict[str, float]] = {}
+    #: Review fix round 1, C1(d): per region, how many groups it was
+    #: dropped from for insufficient coverage -- one bounded warning per
+    #: region after the loop below, never one line per URL or per group.
+    dropped_groups_by_region: dict[str, int] = {}
     for group, urls in samples_by_group.items():
+        required = _coverage_required(len(urls))
         group_medians: dict[str, float] = {}
         for region, url_ms in per_region_url_ms.items():
             values = [url_ms[url] for url in urls if url in url_ms]
+            if len(values) < required:
+                if required > 0:
+                    dropped_groups_by_region[region] = dropped_groups_by_region.get(region, 0) + 1
+                continue
             median = routing.median_ms(values)
             if median is not None:
                 group_medians[region] = median
         if group_medians:
             medians_by_group[group] = group_medians
+
+    for region, dropped_count in dropped_groups_by_region.items():
+        warnings.append(
+            f"gateway_routing: region {region!r} did not meet the coverage "
+            f"threshold for {dropped_count} group(s) this run "
+            f"({per_region_non_usable.get(region, 0)} non-usable answers)"
+        )
 
     return RegionProbeResult(
         medians_by_group=medians_by_group,

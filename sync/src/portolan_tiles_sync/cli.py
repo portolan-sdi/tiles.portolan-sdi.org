@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from typing import Any
 
 import boto3
 import httpx
+from botocore.config import Config as BotoConfig
 
 from . import basemaps as basemaps_mod
 from . import documents as documents_mod
@@ -30,6 +32,8 @@ from . import regionprobe as regionprobe_mod
 from . import routing as routing_mod
 from . import sources as sources_mod
 from . import styles as styles_mod
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SOURCES_DIR = Path("sources")
 
@@ -170,7 +174,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _summarize(result: manifest.PrepareResult) -> str:
+def _summarize(result: manifest.PrepareResult, *, routing_line: str | None = None) -> str:
     lines = ["Tileset status counts:"]
     for status in manifest.STATUSES:
         count = result.status_counts.get(status, 0)
@@ -187,6 +191,10 @@ def _summarize(result: manifest.PrepareResult) -> str:
         f"inconclusive_or_failed={freshness.inconclusive_or_failed} "
         f"not_completed_before_deadline={freshness.not_completed}"
     )
+    # Review fix round 1, minor 2: the routing step's own summary line,
+    # right after Freshness checks -- same spot, same key=value style.
+    if routing_line is not None:
+        lines.append(routing_line)
     if result.warnings:
         lines.append(f"Warnings ({len(result.warnings)}):")
         lines.extend(f"  - {warning}" for warning in result.warnings)
@@ -298,13 +306,28 @@ def _parse_gateway_regions(value: str | None) -> list[str]:
     return [region.strip() for region in value.split(",") if region.strip()]
 
 
+#: Review fix round 1, I1: regions are invoked sequentially (never in
+#: parallel, the plan's own constraint), so a hung region must not be able
+#: to stall the build for minutes on the SDK's own defaults. The probe
+#: Lambda's own timeout is 30s (contracts.md §10's ``deadline_ms`` default
+#: plus Lambda's own ceiling); ``read_timeout=40`` stays comfortably above
+#: that so a slow-but-answering invocation is not cut off client-side
+#: before the Lambda itself would give up, while ``connect_timeout=5`` and
+#: a bounded retry count still bound a hung TCP/TLS handshake.
+_LAMBDA_CLIENT_CONFIG = BotoConfig(
+    connect_timeout=5,
+    read_timeout=40,
+    retries={"max_attempts": 2, "mode": "standard"},
+)
+
+
 def _lambda_client_factory(region: str) -> Any:
     """Build the region-scoped Lambda client ``regionprobe.probe_regions``
     invokes (contracts.md §10) -- the one AWS call the routing step makes,
     following the same pattern as ``publish``'s ``boto3.client("s3")``/
     ``boto3.client("cloudfront")``. Tests monkeypatch this function
     directly (the CLI's injection seam) instead of touching AWS."""
-    return boto3.client("lambda", region_name=region)
+    return boto3.client("lambda", region_name=region, config=_LAMBDA_CLIENT_CONFIG)
 
 
 class _RoutingStepFailed(Exception):
@@ -314,6 +337,42 @@ class _RoutingStepFailed(Exception):
     function's own carry-forward path -- the same path any other exception
     raised during the step takes (Review Focus 5 / plan Global Constraints:
     a probe failure never fails the build and never loses an assignment)."""
+
+
+#: Review fix round 1, minor 2: a fixed, greppable marker logged
+#: alongside the exception's own class whenever the routing step's
+#: catch-all fires, so an operator (or an alert on this string) can tell a
+#: genuinely expected operational failure (``_RoutingStepFailed`` -- no
+#: region reported, or an AccessDenied) apart from an unexpected one (any
+#: other exception class, almost certainly a bug) without either one ever
+#: failing the build.
+_ROUTING_STEP_FAILURE_MARKER = "GATEWAY_ROUTING_STEP_FAILED"
+
+
+def _routing_summary_line(
+    *,
+    regions_reported: int,
+    regions_total: int,
+    groups: int,
+    moved: int,
+    pending: int,
+    carried_forward: bool,
+) -> str:
+    """The one-line build summary for the routing step (Review fix round 1,
+    minor 2), in the same ``key=value`` style as the existing ``Freshness
+    checks: …`` line: ``carried_forward=yes`` means this run could not
+    measure at all (a failure, an AccessDenied, or a partial build) and
+    republished the previous assignment unchanged instead."""
+    return (
+        f"Gateway routing: regions_reported={regions_reported}/{regions_total} "
+        f"groups={groups} moved={moved} pending={pending} "
+        f"carried_forward={'yes' if carried_forward else 'no'}"
+    )
+
+
+def _pending_count(groups: Mapping[str, Mapping[str, Any]]) -> int:
+    """How many carried-forward groups have a ``pending_region`` set."""
+    return sum(1 for record in groups.values() if record.get("pending_region") is not None)
 
 
 def _carried_forward_routing(
@@ -410,6 +469,12 @@ def _apply_gateway_routing(
     home_region = regions[0]
     previous_groups, previous_warnings = routing_mod.previous_routing_groups(result.previous_full)
     warnings.extend(previous_warnings)
+    #: Captured as soon as the probe actually runs, so the summary line in
+    #: the except branch below still reflects real transport-level
+    #: reporting even when the step ultimately fails for a different
+    #: reason (e.g. every group under-covered) -- 0 when probing never
+    #: got that far at all.
+    regions_reported_count = 0
 
     try:
         members_by_group = routing_mod.group_members(result.gateway)
@@ -420,6 +485,7 @@ def _apply_gateway_routing(
             regions=regions,
             client_factory=client_factory,
         )
+        regions_reported_count = len(probe_result.regions_reported)
         warnings.extend(probe_result.warnings)
 
         # A catalog with nothing to route yet is a trivial success, not a
@@ -466,12 +532,24 @@ def _apply_gateway_routing(
             for group, assignment in assignments.items()
             if group in previous_groups and previous_groups[group]["region"] != assignment.region
         )
-        return (
-            f"Gateway routing: regions reported {len(probe_result.regions_reported)}/"
-            f"{len(regions)}, groups measured {len(probe_result.medians_by_group)}/"
-            f"{len(members_by_group)}, groups moved {moved}, keys in table {len(desired)}"
+        pending = sum(
+            1 for assignment in assignments.values() if assignment.pending_region is not None
+        )
+        return _routing_summary_line(
+            regions_reported=regions_reported_count,
+            regions_total=len(regions),
+            groups=len(assignments),
+            moved=moved,
+            pending=pending,
+            carried_forward=False,
         )
     except Exception as exc:  # noqa: BLE001 - a routing failure must never fail the build
+        # Review fix round 1, minor 2: a fixed marker plus the exception's
+        # own class, so an operator (or an alert on this string) can tell
+        # an expected operational failure (_RoutingStepFailed) apart from
+        # an unexpected one (anything else, almost certainly a bug) --
+        # without either one ever failing the build.
+        logger.exception("%s exc_type=%s", _ROUTING_STEP_FAILURE_MARKER, type(exc).__name__)
         warnings.append(
             "gateway_routing: routing step failed this run "
             f"({type(exc).__name__}: {exc}); carrying the previous assignment "
@@ -480,9 +558,13 @@ def _apply_gateway_routing(
         carried_state, desired = _write_carried_forward_routing(
             result=result, out=out, now_iso=now_iso, regions=regions, warnings=warnings
         )
-        return (
-            "Gateway routing: FAILED this run, carried the previous state forward "
-            f"(groups {len(carried_state['groups'])}, keys in table {len(desired)})"
+        return _routing_summary_line(
+            regions_reported=regions_reported_count,
+            regions_total=len(regions),
+            groups=len(carried_state["groups"]),
+            moved=0,
+            pending=_pending_count(carried_state["groups"]),
+            carried_forward=True,
         )
 
 
@@ -738,17 +820,20 @@ async def _run_build(args: argparse.Namespace) -> int:
                 # never move a group that simply wasn't processed. The
                 # previous assignment is carried forward untouched, same
                 # as a measuring run whose step failed outright.
-                carried_state, desired = _write_carried_forward_routing(
+                carried_state, _desired = _write_carried_forward_routing(
                     result=result,
                     out=args.out,
                     now_iso=now_iso,
                     regions=gateway_regions,
                     warnings=result.warnings,
                 )
-                routing_summary = (
-                    "Gateway routing: skipped this run (partial build); carried "
-                    f"the previous state forward (groups {len(carried_state['groups'])}, "
-                    f"keys in table {len(desired)})"
+                routing_summary = _routing_summary_line(
+                    regions_reported=0,
+                    regions_total=len(gateway_regions),
+                    groups=len(carried_state["groups"]),
+                    moved=0,
+                    pending=_pending_count(carried_state["groups"]),
+                    carried_forward=True,
                 )
             else:
                 routing_summary = _apply_gateway_routing(
@@ -780,7 +865,7 @@ async def _run_build(args: argparse.Namespace) -> int:
             if warning is not None:
                 manifest_warnings.append(warning)
 
-    print(_summarize(result))
+    print(_summarize(result, routing_line=routing_summary))
     styles_summary = _summarize_styles(result.full.get("styles", {}))
     if styles_summary is not None:
         print(styles_summary)
@@ -798,8 +883,6 @@ async def _run_build(args: argparse.Namespace) -> int:
         print(f"Manifest warnings ({len(manifest_warnings)}):")
         for warning in manifest_warnings:
             print(f"  - {warning}")
-    if routing_summary is not None:
-        print(routing_summary)
     if not can_write:
         print("Circuit breaker tripped; nothing written. Pass --force to override.")
         return 2

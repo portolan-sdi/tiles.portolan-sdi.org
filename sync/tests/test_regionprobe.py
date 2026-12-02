@@ -18,6 +18,7 @@ from portolan_tiles_sync.regionprobe import (
     DEFAULT_SAMPLE_PER_GROUP,
     MAX_URLS_PER_INVOKE,
     PROBE_FUNCTION_NAME,
+    ROUTING_STEP_BUDGET_SECONDS,
     probe_regions,
 )
 
@@ -350,3 +351,166 @@ def test_a_malformed_invoke_response_is_excluded_with_a_warning(bad_response: ob
     )
     assert result.regions_reported == []
     assert any("us-west-2" in warning for warning in result.warnings)
+
+
+# ---------------------------------------------------------------------------
+# Review fix round 1, C1: a usable sample requires status == 206, and a
+# region must clear a per-group coverage bar to count as having reported
+# for that group at all.
+# ---------------------------------------------------------------------------
+
+
+def test_a_fast_403_never_wins_a_group_over_a_slow_206() -> None:
+    # The whole point of C1: a region that answers FAST with a non-206
+    # status must never look like the best (lowest-ms) region.
+    members_by_group = {"g1": ["https://a.example.com/1.pmtiles"]}
+    responses = {
+        "us-west-2": [
+            _ok_response(
+                "us-west-2",
+                [{"url": "https://a.example.com/1.pmtiles", "ms": 300.0, "status": 206}],
+            )
+        ],
+        "eu-central-1": [
+            _ok_response(
+                "eu-central-1",
+                [{"url": "https://a.example.com/1.pmtiles", "ms": 5.0, "status": 403}],
+            )
+        ],
+    }
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group,
+        regions=["us-west-2", "eu-central-1"],
+        client_factory=factory,
+    )
+    # Both regions reported at the transport level...
+    assert set(result.regions_reported) == {"us-west-2", "eu-central-1"}
+    # ...but eu-central-1's only sample was a non-206, so it never counts
+    # as a measurement for this group at all.
+    assert result.medians_by_group["g1"] == {"us-west-2": 300.0}
+    assert any("eu-central-1" in warning for warning in result.warnings)
+
+
+def test_a_plain_200_is_not_a_usable_sample() -> None:
+    members_by_group = {"g1": ["https://a.example.com/1.pmtiles"]}
+    responses = {
+        "us-west-2": [
+            _ok_response(
+                "us-west-2", [{"url": "https://a.example.com/1.pmtiles", "ms": 1.0, "status": 200}]
+            )
+        ],
+    }
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group, regions=["us-west-2"], client_factory=factory
+    )
+    assert "g1" not in result.medians_by_group
+
+
+@pytest.mark.parametrize("bad_status", ["206", True, 206.0, None])
+def test_a_non_integer_status_is_not_a_usable_sample(bad_status: object) -> None:
+    members_by_group = {"g1": ["https://a.example.com/1.pmtiles"]}
+    responses = {
+        "us-west-2": [
+            _ok_response(
+                "us-west-2",
+                [{"url": "https://a.example.com/1.pmtiles", "ms": 1.0, "status": bad_status}],
+            )
+        ],
+    }
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group, regions=["us-west-2"], client_factory=factory
+    )
+    assert "g1" not in result.medians_by_group
+
+
+def test_coverage_below_threshold_is_not_reported_for_that_group() -> None:
+    # 4 sampled URLs, only 1 usable (206) -> required is ceil(4/2) = 2, so
+    # this region does not count as having reported for the group at all.
+    urls = [f"https://a.example.com/{i}.pmtiles" for i in range(4)]
+    members_by_group = {"g1": urls}
+    results = [{"url": urls[0], "ms": 10.0, "status": 206}] + [
+        {"url": url, "ms": 1.0, "status": 404} for url in urls[1:]
+    ]
+    responses = {"us-west-2": [_ok_response("us-west-2", results)]}
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group,
+        regions=["us-west-2"],
+        client_factory=factory,
+        sample_limit=4,
+    )
+    assert result.regions_reported == ["us-west-2"]
+    assert "g1" not in result.medians_by_group
+    assert any(
+        "us-west-2" in warning and "coverage" in warning for warning in result.warnings
+    )
+
+
+def test_coverage_at_threshold_is_reported_for_that_group() -> None:
+    # Same 4 URLs, but 2 usable this time -> meets ceil(4/2) = 2 exactly.
+    urls = [f"https://a.example.com/{i}.pmtiles" for i in range(4)]
+    members_by_group = {"g1": urls}
+    results = [
+        {"url": urls[0], "ms": 10.0, "status": 206},
+        {"url": urls[1], "ms": 20.0, "status": 206},
+    ] + [{"url": url, "ms": 1.0, "status": 404} for url in urls[2:]]
+    responses = {"us-west-2": [_ok_response("us-west-2", results)]}
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group,
+        regions=["us-west-2"],
+        client_factory=factory,
+        sample_limit=4,
+    )
+    assert result.medians_by_group["g1"] == {"us-west-2": 15.0}
+
+
+# ---------------------------------------------------------------------------
+# Review fix round 1, I1: an overall wall-clock budget for the whole
+# measuring phase, with an injectable clock.
+# ---------------------------------------------------------------------------
+
+
+def test_routing_step_budget_constant_is_180_seconds() -> None:
+    assert ROUTING_STEP_BUDGET_SECONDS == 180.0
+
+
+def test_budget_exhausted_mid_run_excludes_remaining_regions_with_a_warning() -> None:
+    members_by_group = {"g1": ["https://a.example.com/1.pmtiles"]}
+    responses = {
+        "us-west-2": [
+            _ok_response(
+                "us-west-2", [{"url": "https://a.example.com/1.pmtiles", "ms": 10.0, "status": 206}]
+            )
+        ],
+        "eu-central-1": [
+            _ok_response(
+                "eu-central-1",
+                [{"url": "https://a.example.com/1.pmtiles", "ms": 5.0, "status": 206}],
+            )
+        ],
+    }
+    factory = _client_factory(responses)
+    # A fake clock that still has budget through the whole first region
+    # (its deadline check in the main loop, and its one chunk's own
+    # deadline check), then reports the budget spent from the second
+    # region's deadline check onward.
+    calls = {"n": 0}
+
+    def clock() -> float:
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 3 else 1000.0
+
+    result = probe_regions(
+        members_by_group=members_by_group,
+        regions=["us-west-2", "eu-central-1"],
+        client_factory=factory,
+        budget_seconds=180.0,
+        clock=clock,
+    )
+    assert result.regions_reported == ["us-west-2"]
+    assert any("eu-central-1" in warning and "budget" in warning for warning in result.warnings)
+    assert result.medians_by_group["g1"] == {"us-west-2": 10.0}

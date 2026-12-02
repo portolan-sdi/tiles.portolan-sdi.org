@@ -74,6 +74,20 @@ entirely (no `HEAD`s at all, today's pre-freshness-check behaviour) if a
 host's behaviour under it ever needs investigating; it is not currently a
 `sync.yml` `workflow_dispatch` input.
 
+## Gateway routing
+
+With `--gateway-regions` set, a build's summary line
+`Gateway routing: regions_reported=<n>/<m> groups=<n> moved=<n> pending=<n> carried_forward=<yes|no>`
+reports the region-probe routing step (`docs/contracts.md` §6/§10/§11/§12):
+`regions_reported` is how many of the `<m>` configured regions produced a
+usable measurement this run, `moved`/`pending` count groups that switched
+or are mid-hysteresis. `carried_forward=yes` means the step could not
+measure at all this run (every region failing, an AccessDenied before the
+later task that grants `lambda:InvokeFunction` lands, or a partial build
+such as `--catalog`) and republished the previous assignment unchanged
+instead -- never a build failure, always worth a look at the `Warnings`
+list right below it for why.
+
 ## A transient error vs. a genuine first run
 
 The sync job checks for a previous manifest with `aws s3api head-object`

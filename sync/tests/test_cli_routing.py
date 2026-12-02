@@ -338,6 +338,140 @@ def test_build_skip_routing_flag_skips_even_with_gateway_regions(tmp_path, monke
     assert not (tmp_path / "manifest" / "routing.json").exists()
 
 
+def test_home_region_not_reporting_does_not_move_groups_currently_assigned_home(
+    tmp_path, monkeypatch
+) -> None:
+    # Review fix round 1, minor 1: the HOME region is nothing special to
+    # this step -- a group currently assigned home must stay home when
+    # home does not report, even though another region DID report and
+    # the step as a whole succeeds (it is not "no region reported").
+    previous_full = {
+        "gateway_routing": {
+            "schema": 1,
+            "measured": "2026-11-01T00:00:00Z",
+            "regions": ["us-west-2", "eu-central-1"],
+            "groups": {
+                GATEWAY_GROUP: {
+                    "region": "us-west-2",
+                    "pending_region": None,
+                    "pending_runs": 0,
+                    "medians_ms": {"us-west-2": 50.0, "eu-central-1": 45.0},
+                    "samples": 1,
+                    "tilesets": 1,
+                    "reason": "new group",
+                }
+            },
+        }
+    }
+    result = make_result(previous_full=previous_full)
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    monkeypatch.setattr(
+        cli,
+        "_lambda_client_factory",
+        _client_factory({"eu-central-1": 10.0}, failing_regions=frozenset({"us-west-2"})),
+    )
+
+    exit_code = cli.main(
+        [
+            "build",
+            "--out",
+            str(tmp_path),
+            "--gateway-regions",
+            "us-west-2,eu-central-1",
+        ]
+    )
+
+    assert exit_code == 0
+    full = _read_full(tmp_path)
+    group = full["gateway_routing"]["groups"][GATEWAY_GROUP]
+    assert group["region"] == "us-west-2"  # unchanged -- home itself didn't report
+    assert "us-west-2" in group["reason"]
+
+
+def test_lambda_client_factory_sets_connect_read_timeouts_and_retries(monkeypatch) -> None:
+    # Review fix round 1, I1: an explicit botocore Config, through the
+    # existing factory seam -- never boto3's bare defaults.
+    captured: dict = {}
+
+    def fake_boto3_client(service: str, **kwargs: object) -> str:
+        captured["service"] = service
+        captured.update(kwargs)
+        return "fake-client"
+
+    monkeypatch.setattr(cli.boto3, "client", fake_boto3_client)
+
+    client = cli._lambda_client_factory("eu-central-1")
+
+    assert client == "fake-client"
+    assert captured["service"] == "lambda"
+    assert captured["region_name"] == "eu-central-1"
+    config = captured["config"]
+    assert config.connect_timeout == 5
+    assert config.read_timeout == 40
+    assert config.retries == {"max_attempts": 2, "mode": "standard"}
+
+
+def test_routing_summary_line_format_on_success(tmp_path, monkeypatch, capsys) -> None:
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    monkeypatch.setattr(
+        cli,
+        "_lambda_client_factory",
+        _client_factory({"us-west-2": 398.0, "eu-central-1": 41.0}),
+    )
+
+    cli.main(
+        ["build", "--out", str(tmp_path), "--gateway-regions", "us-west-2,eu-central-1"]
+    )
+
+    out = capsys.readouterr().out
+    assert (
+        "Gateway routing: regions_reported=2/2 groups=1 moved=0 pending=0 carried_forward=no"
+        in out
+    )
+
+
+def test_routing_summary_line_format_on_carried_forward(tmp_path, monkeypatch, capsys) -> None:
+    previous_full = {
+        "gateway_routing": {
+            "schema": 1,
+            "measured": "2026-11-01T00:00:00Z",
+            "regions": ["us-west-2", "eu-central-1"],
+            "groups": {
+                GATEWAY_GROUP: {
+                    "region": "eu-central-1",
+                    "pending_region": None,
+                    "pending_runs": 0,
+                    "medians_ms": {"us-west-2": 398.0, "eu-central-1": 41.0},
+                    "samples": 1,
+                    "tilesets": 1,
+                    "reason": "new group",
+                }
+            },
+        }
+    }
+    result = make_result(previous_full=previous_full)
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    monkeypatch.setattr(
+        cli,
+        "_lambda_client_factory",
+        _client_factory({}, failing_regions=frozenset({"us-west-2", "eu-central-1"})),
+    )
+
+    cli.main(
+        ["build", "--out", str(tmp_path), "--gateway-regions", "us-west-2,eu-central-1"]
+    )
+
+    out = capsys.readouterr().out
+    assert (
+        "Gateway routing: regions_reported=0/2 groups=1 moved=0 pending=0 carried_forward=yes"
+        in out
+    )
+
+
 def test_full_json_validates_against_the_schema_with_gateway_routing(tmp_path, monkeypatch) -> None:
     import jsonschema
 

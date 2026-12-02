@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import sanitize, urlsafety
+from . import guard, sanitize, urlsafety
 
 #: Stability rule (spec D4): a group changes region only when another
 #: region's median is better by at least this fraction AND at least
@@ -243,6 +243,19 @@ def _usable_medians(medians: Mapping[str, Any]) -> dict[str, float]:
     return usable
 
 
+def _safe_pending_runs(value: Any) -> int:
+    """``value`` as a non-negative ``int``, or ``0`` for anything else
+    (hardening, task 9, left over from task 8's review): a caller that
+    bypasses ``previous_routing_groups``'s own shape check -- which already
+    enforces this -- could otherwise hand ``assign_group`` a non-numeric
+    ``pending_runs`` (a string, say) and ``int(value or 0)`` would raise.
+    ``bool`` is excluded (a subclass of ``int`` but never a legitimate
+    count), matching ``_usable_medians``'s own rule."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
 def _margin_met(current_ms: float, candidate_ms: float) -> bool:
     """Whether ``candidate_ms`` beats ``current_ms`` by at least
     ``MARGIN_FRACTION`` AND at least ``MARGIN_MS`` (spec D4: both, not
@@ -358,7 +371,7 @@ def assign_group(
         return GroupAssignment(
             region=current_region,
             pending_region=previous.get("pending_region"),
-            pending_runs=int(previous.get("pending_runs") or 0),
+            pending_runs=_safe_pending_runs(previous.get("pending_runs")),
             reason=(
                 f"region {current_region!r} did not report a usable measurement "
                 "this run; keeping its current assignment"
@@ -388,7 +401,7 @@ def assign_group(
         )
 
     previous_pending_region = previous.get("pending_region")
-    previous_pending_runs = int(previous.get("pending_runs") or 0)
+    previous_pending_runs = _safe_pending_runs(previous.get("pending_runs"))
     pending_runs = previous_pending_runs + 1 if previous_pending_region == best else 1
 
     if pending_runs >= CONSECUTIVE_RUNS:
@@ -467,11 +480,18 @@ def desired_routing_keys(
             other_key, other_region = first_seen[key]
             if other_region != assignment.region:
                 conflicted.add(key)
+                # Hardening (task 9, left over from task 8's review): the
+                # colliding gateway keys come straight from a publisher's
+                # tileset IDs, which have no length bound of their own --
+                # echo them through the package's existing bounded-echo
+                # helper (``guard.item_hint``) rather than raw, so a
+                # pathologically long ID can never bloat this warning.
                 warnings.append(
                     f"gateway_routing: routing key collision between gateway keys "
-                    f"{other_key!r} and {gateway_key!r} (both hash to {key}) with "
-                    f"different regions ({other_region!r} vs {assignment.region!r}); "
-                    "neither is written, both fall back to the home region"
+                    f"{guard.item_hint(other_key)!r} and {guard.item_hint(gateway_key)!r} "
+                    f"(both hash to {key}) with different regions "
+                    f"({other_region!r} vs {assignment.region!r}); neither is written, "
+                    "both fall back to the home region"
                 )
     for key in conflicted:
         desired.pop(key, None)

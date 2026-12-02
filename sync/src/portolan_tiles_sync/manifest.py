@@ -579,6 +579,17 @@ def set_gateway_basemaps(gateway: dict[str, Any], basemaps: Mapping[str, dict[st
     gateway["basemaps"] = dict(basemaps)
 
 
+def set_gateway_routing(full: dict[str, Any], state: Mapping[str, Any] | None) -> None:
+    """Replace full.json's ``gateway_routing`` section (contracts.md §6,
+    task 9), or remove it entirely when ``state`` is ``None`` -- the field
+    is optional (an older manifest, or a run with the routing step off,
+    still validates without it)."""
+    if state is None:
+        full.pop("gateway_routing", None)
+        return
+    full["gateway_routing"] = dict(state)
+
+
 # ---------------------------------------------------------------------------
 # disk I/O
 # ---------------------------------------------------------------------------

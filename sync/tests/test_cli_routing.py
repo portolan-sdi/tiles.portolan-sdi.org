@@ -1,0 +1,367 @@
+"""End-to-end ``build`` CLI tests for the region-probe routing step
+(multi-region gateway plan, Task 9; docs/contracts.md §6/§11/§12).
+
+Drives ``cli.main`` with a faked ``manifest.prepare_manifests`` (same
+pattern as ``test_cli.py``) and a fake Lambda client factory monkeypatched
+onto ``cli._lambda_client_factory`` -- the CLI's own injection seam for the
+one AWS call this step makes, network-free per global-constraints.md.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from pathlib import Path
+
+from portolan_tiles_sync import cli, manifest, probe
+from portolan_tiles_sync.manifest import BreakerResult, PrepareResult
+
+GATEWAY_URL = "https://storage.googleapis.com/carto-open-catalogs/a.pmtiles"
+GATEWAY_GROUP = "https://storage.googleapis.com/carto-open-catalogs"
+GATEWAY_KEY = "carto/boundaries"
+
+
+def _routing_key(gateway_key: str) -> str:
+    return hashlib.sha256(gateway_key.encode()).hexdigest()[:32]
+
+
+def _tileset_record(**overrides) -> dict:
+    record = {
+        "catalog": "carto",
+        "collection_id": "boundaries",
+        "collection_href": "https://example.com/collection.json",
+        "title": "Boundaries",
+        "description": "Boundaries",
+        "kind": "vector",
+        "href": GATEWAY_URL,
+        "read_url": GATEWAY_URL,
+        "version": "111111111111",
+        "size": 999,
+        "etag": '"abc"',
+        "last_modified": "Sun, 01 Jan 2025 00:00:00 GMT",
+        "header": {
+            "tile_type": "mvt",
+            "tile_compression": "none",
+            "minzoom": 0,
+            "maxzoom": 4,
+            "bounds": [-1.0, -1.0, 1.0, 1.0],
+            "center": [0.0, 0.0, 0],
+        },
+        "vector_layers": [],
+        "default_layers": [],
+        "attribution": None,
+        "license": None,
+        "status": "ok",
+        "first_seen": "2026-01-01T00:00:00+00:00",
+        "last_ok": "2026-11-18T00:00:00+00:00",
+        "last_probed": "2026-11-18T00:00:00+00:00",
+        "fail_count": 0,
+        "fail_reason": None,
+        "retired_since": None,
+        "styles": [],
+    }
+    record.update(overrides)
+    return record
+
+
+def make_result(
+    *,
+    with_gateway_entry: bool = True,
+    tripped: bool = False,
+    previous_full: dict | None = None,
+) -> PrepareResult:
+    warnings: list[str] = []
+    full = {
+        "schema": 1,
+        "generated": "2026-11-25T00:00:00+00:00",
+        "registry_generated": "2026-11-24T00:00:00+00:00",
+        "catalogs": {},
+        "tilesets": {GATEWAY_KEY: _tileset_record()} if with_gateway_entry else {},
+        "styles": {},
+        "basemaps": {},
+        "warnings": warnings,
+    }
+    gateway_vector = (
+        {GATEWAY_KEY: {"u": GATEWAY_URL, "v": "abc", "t": "mvt", "z": [0, 10]}}
+        if with_gateway_entry
+        else {}
+    )
+    gateway = {
+        "schema": 1,
+        "generated": full["generated"],
+        "vector": gateway_vector,
+        "basemaps": {},
+    }
+    breaker = BreakerResult(tripped=tripped, changed_or_removed=3, removed=0, threshold=20)
+    return PrepareResult(
+        full=full,
+        gateway=gateway,
+        breaker=breaker,
+        status_counts={"ok": 10},
+        # The same list object as full["warnings"] (matches how
+        # manifest.assemble_manifests builds a real PrepareResult) so that
+        # cli.py's result.warnings.extend(...) calls are visible on
+        # result.full["warnings"] too, exactly like the real pipeline.
+        warnings=warnings,
+        freshness=probe.FreshnessSummary(),
+        previous_full=previous_full,
+    )
+
+
+async def _fake_prepare(**kwargs):
+    return _fake_prepare.result  # set by each test
+
+
+def _payload(data: object) -> io.BytesIO:
+    return io.BytesIO(json.dumps(data).encode("utf-8"))
+
+
+class _FakeLambdaClient:
+    def __init__(self, region: str, ms: float | None, *, raises: bool = False) -> None:
+        self.region = region
+        self.ms = ms
+        self.raises = raises
+
+    def invoke(self, *, FunctionName: str, Payload: bytes) -> dict:
+        if self.raises:
+            raise RuntimeError("AccessDeniedException: not authorized")
+        urls = json.loads(Payload)["urls"]
+        results = [{"url": url, "ms": self.ms, "status": 206} for url in urls]
+        return {
+            "StatusCode": 200,
+            "Payload": _payload({"region": self.region, "results": results}),
+        }
+
+
+def _client_factory(ms_by_region: dict[str, float], *, failing_regions: frozenset = frozenset()):
+    def factory(region: str) -> _FakeLambdaClient:
+        if region in failing_regions:
+            return _FakeLambdaClient(region, None, raises=True)
+        return _FakeLambdaClient(region, ms_by_region.get(region, 1.0))
+
+    return factory
+
+
+def _read_full(tmp_path) -> dict:
+    return json.loads((tmp_path / "manifest" / "full.json").read_text())
+
+
+def test_build_writes_gateway_routing_and_manifest_routing_json(tmp_path, monkeypatch) -> None:
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    monkeypatch.setattr(
+        cli,
+        "_lambda_client_factory",
+        _client_factory({"us-west-2": 398.0, "eu-central-1": 41.0}),
+    )
+
+    exit_code = cli.main(
+        [
+            "build",
+            "--out",
+            str(tmp_path),
+            "--gateway-regions",
+            "us-west-2,eu-central-1",
+        ]
+    )
+
+    assert exit_code == 0
+    full = _read_full(tmp_path)
+    group = full["gateway_routing"]["groups"][GATEWAY_GROUP]
+    assert group["region"] == "eu-central-1"
+    assert group["reason"] == "new group"
+    routing_doc = json.loads((tmp_path / "manifest" / "routing.json").read_text())
+    assert routing_doc["keys"] == {_routing_key(GATEWAY_KEY): "eu-central-1"}
+
+
+def test_build_without_gateway_regions_writes_neither(tmp_path, monkeypatch) -> None:
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    exit_code = cli.main(["build", "--out", str(tmp_path), "--skip-basemaps"])
+
+    assert exit_code == 0
+    full = _read_full(tmp_path)
+    assert "gateway_routing" not in full
+    assert not (tmp_path / "manifest" / "routing.json").exists()
+
+
+def test_build_with_only_the_home_region_writes_an_empty_key_map(tmp_path, monkeypatch) -> None:
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    monkeypatch.setattr(cli, "_lambda_client_factory", _client_factory({"us-west-2": 10.0}))
+
+    exit_code = cli.main(
+        ["build", "--out", str(tmp_path), "--gateway-regions", "us-west-2"]
+    )
+
+    assert exit_code == 0
+    full = _read_full(tmp_path)
+    group = full["gateway_routing"]["groups"][GATEWAY_GROUP]
+    assert group["region"] == "us-west-2"
+    routing_doc = json.loads((tmp_path / "manifest" / "routing.json").read_text())
+    assert routing_doc["keys"] == {}
+
+
+def test_a_failed_routing_step_carries_the_previous_state_forward_and_warns(
+    tmp_path, monkeypatch
+) -> None:
+    previous_full = {
+        "gateway_routing": {
+            "schema": 1,
+            "measured": "2026-11-01T00:00:00Z",
+            "regions": ["us-west-2", "eu-central-1"],
+            "groups": {
+                GATEWAY_GROUP: {
+                    "region": "eu-central-1",
+                    "pending_region": None,
+                    "pending_runs": 0,
+                    "medians_ms": {"us-west-2": 398.0, "eu-central-1": 41.0},
+                    "samples": 1,
+                    "tilesets": 1,
+                    "reason": "new group",
+                }
+            },
+        }
+    }
+    result = make_result(previous_full=previous_full)
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    # Every region fails the same way an AccessDenied would (role not yet
+    # permitted to invoke the probes) -- indistinguishable from any other
+    # region failure to this step.
+    monkeypatch.setattr(
+        cli,
+        "_lambda_client_factory",
+        _client_factory({}, failing_regions=frozenset({"us-west-2", "eu-central-1"})),
+    )
+
+    exit_code = cli.main(
+        [
+            "build",
+            "--out",
+            str(tmp_path),
+            "--gateway-regions",
+            "us-west-2,eu-central-1",
+        ]
+    )
+
+    assert exit_code == 0  # Review Focus 5 / plan constraints: never affects the exit code
+    full = _read_full(tmp_path)
+    group = full["gateway_routing"]["groups"][GATEWAY_GROUP]
+    assert group["region"] == "eu-central-1"  # unchanged, carried forward verbatim
+    assert full["gateway_routing"]["measured"] == "2026-11-01T00:00:00Z"
+    routing_doc = json.loads((tmp_path / "manifest" / "routing.json").read_text())
+    assert routing_doc["keys"] == {_routing_key(GATEWAY_KEY): "eu-central-1"}
+    assert any("routing step failed" in warning for warning in full["warnings"])
+
+
+def test_a_partial_run_skips_routing_and_carries_the_previous_state(tmp_path, monkeypatch) -> None:
+    previous_full = {
+        "gateway_routing": {
+            "schema": 1,
+            "measured": "2026-11-01T00:00:00Z",
+            "regions": ["us-west-2", "eu-central-1"],
+            "groups": {
+                GATEWAY_GROUP: {
+                    "region": "eu-central-1",
+                    "pending_region": None,
+                    "pending_runs": 0,
+                    "medians_ms": {"us-west-2": 398.0, "eu-central-1": 41.0},
+                    "samples": 1,
+                    "tilesets": 1,
+                    "reason": "new group",
+                }
+            },
+        }
+    }
+    result = make_result(previous_full=previous_full)
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    class _MustNotBeCalled:
+        def invoke(self, **kwargs: object) -> dict:
+            raise AssertionError("a partial run must never probe")
+
+    monkeypatch.setattr(cli, "_lambda_client_factory", lambda region: _MustNotBeCalled())
+
+    exit_code = cli.main(
+        [
+            "build",
+            "--out",
+            str(tmp_path),
+            "--gateway-regions",
+            "us-west-2,eu-central-1",
+            "--catalog",
+            "carto",
+        ]
+    )
+
+    assert exit_code == 0
+    full = _read_full(tmp_path)
+    assert full["partial"] is True
+    group = full["gateway_routing"]["groups"][GATEWAY_GROUP]
+    assert group["region"] == "eu-central-1"
+    routing_doc = json.loads((tmp_path / "manifest" / "routing.json").read_text())
+    assert routing_doc["keys"] == {_routing_key(GATEWAY_KEY): "eu-central-1"}
+
+
+def test_build_skip_routing_flag_skips_even_with_gateway_regions(tmp_path, monkeypatch) -> None:
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    class _MustNotBeCalled:
+        def invoke(self, **kwargs: object) -> dict:
+            raise AssertionError("--skip-routing must never probe")
+
+    monkeypatch.setattr(cli, "_lambda_client_factory", lambda region: _MustNotBeCalled())
+
+    exit_code = cli.main(
+        [
+            "build",
+            "--out",
+            str(tmp_path),
+            "--gateway-regions",
+            "us-west-2,eu-central-1",
+            "--skip-routing",
+        ]
+    )
+
+    assert exit_code == 0
+    full = _read_full(tmp_path)
+    assert "gateway_routing" not in full
+    assert not (tmp_path / "manifest" / "routing.json").exists()
+
+
+def test_full_json_validates_against_the_schema_with_gateway_routing(tmp_path, monkeypatch) -> None:
+    import jsonschema
+
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+    monkeypatch.setattr(
+        cli,
+        "_lambda_client_factory",
+        _client_factory({"us-west-2": 398.0, "eu-central-1": 41.0}),
+    )
+
+    exit_code = cli.main(
+        [
+            "build",
+            "--out",
+            str(tmp_path),
+            "--gateway-regions",
+            "us-west-2,eu-central-1",
+        ]
+    )
+    assert exit_code == 0
+
+    full = _read_full(tmp_path)
+    schema_path = Path(__file__).parent.parent.parent / "schema" / "manifest-full.schema.json"
+    schema = json.loads(schema_path.read_text())
+    jsonschema.validate(full, schema)

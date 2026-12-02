@@ -1,0 +1,352 @@
+"""Unit tests for ``regionprobe.py`` (docs/contracts.md §10, spec D4).
+
+A fake Lambda client factory stands in for boto3: no network, no AWS. Each
+fake client's ``invoke(FunctionName=..., Payload=...)`` returns a canned
+response shaped like a real ``boto3`` Lambda ``invoke`` result: a dict with
+a ``Payload`` object exposing ``.read()`` (bytes), and optionally
+``FunctionError``.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+
+import pytest
+
+from portolan_tiles_sync.regionprobe import (
+    DEFAULT_SAMPLE_PER_GROUP,
+    MAX_URLS_PER_INVOKE,
+    PROBE_FUNCTION_NAME,
+    probe_regions,
+)
+
+
+def _payload(data: object) -> io.BytesIO:
+    return io.BytesIO(json.dumps(data).encode("utf-8"))
+
+
+class FakeLambdaClient:
+    """Records every ``invoke`` call and answers from a canned queue."""
+
+    def __init__(self, region: str, responses: list[object]) -> None:
+        self.region = region
+        self._responses = list(responses)
+        self.calls: list[dict] = []
+
+    def invoke(self, *, FunctionName: str, Payload: bytes) -> dict:
+        self.calls.append({"FunctionName": FunctionName, "urls": json.loads(Payload)["urls"]})
+        response = self._responses.pop(0) if self._responses else {"region": self.region}
+        return response
+
+
+def _ok_response(region: str, results: list[dict]) -> dict:
+    return {"StatusCode": 200, "Payload": _payload({"region": region, "results": results})}
+
+
+def _client_factory(responses_by_region: dict[str, list[object]]):
+    created: dict[str, FakeLambdaClient] = {}
+
+    def factory(region: str) -> FakeLambdaClient:
+        client = FakeLambdaClient(region, list(responses_by_region.get(region, [])))
+        created[region] = client
+        return client
+
+    factory.created = created  # type: ignore[attr-defined]
+    return factory
+
+
+def test_one_invoke_per_region_with_the_sampled_urls() -> None:
+    members_by_group = {
+        "g1": ["https://a.example.com/1.pmtiles", "https://a.example.com/2.pmtiles"],
+    }
+    responses = {
+        "us-west-2": [
+            _ok_response(
+                "us-west-2",
+                [
+                    {"url": "https://a.example.com/1.pmtiles", "ms": 10.0, "status": 206},
+                    {"url": "https://a.example.com/2.pmtiles", "ms": 20.0, "status": 206},
+                ],
+            )
+        ],
+        "eu-central-1": [
+            _ok_response(
+                "eu-central-1",
+                [
+                    {"url": "https://a.example.com/1.pmtiles", "ms": 5.0, "status": 206},
+                    {"url": "https://a.example.com/2.pmtiles", "ms": 6.0, "status": 206},
+                ],
+            )
+        ],
+    }
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group,
+        regions=["us-west-2", "eu-central-1"],
+        client_factory=factory,
+    )
+    assert result.regions_reported == ["us-west-2", "eu-central-1"]
+    for region in ("us-west-2", "eu-central-1"):
+        client = factory.created[region]  # type: ignore[attr-defined]
+        assert len(client.calls) == 1
+        assert client.calls[0]["FunctionName"] == PROBE_FUNCTION_NAME
+        assert set(client.calls[0]["urls"]) == {
+            "https://a.example.com/1.pmtiles",
+            "https://a.example.com/2.pmtiles",
+        }
+
+
+def test_medians_are_per_group_per_region() -> None:
+    members_by_group = {
+        "g1": ["https://a.example.com/1.pmtiles", "https://a.example.com/2.pmtiles"],
+        "g2": ["https://b.example.com/1.pmtiles"],
+    }
+    responses = {
+        "us-west-2": [
+            _ok_response(
+                "us-west-2",
+                [
+                    {"url": "https://a.example.com/1.pmtiles", "ms": 398.0, "status": 206},
+                    {"url": "https://a.example.com/2.pmtiles", "ms": 402.0, "status": 206},
+                    {"url": "https://b.example.com/1.pmtiles", "ms": 50.0, "status": 206},
+                ],
+            )
+        ],
+        "eu-central-1": [
+            _ok_response(
+                "eu-central-1",
+                [
+                    {"url": "https://a.example.com/1.pmtiles", "ms": 41.0, "status": 206},
+                    {"url": "https://a.example.com/2.pmtiles", "ms": 39.0, "status": 206},
+                    {"url": "https://b.example.com/1.pmtiles", "ms": 300.0, "status": 206},
+                ],
+            )
+        ],
+    }
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group,
+        regions=["us-west-2", "eu-central-1"],
+        client_factory=factory,
+    )
+    assert result.medians_by_group["g1"] == {"us-west-2": 400.0, "eu-central-1": 40.0}
+    assert result.medians_by_group["g2"] == {"us-west-2": 50.0, "eu-central-1": 300.0}
+    assert result.samples_by_group == {"g1": 2, "g2": 1}
+
+
+def test_chunks_more_than_64_urls_into_several_invokes() -> None:
+    # 20 groups x 4 samples (the default) = 80 sampled URLs -> 2 chunks.
+    members_by_group = {
+        f"g{i}": [f"https://host{i}.example.com/{j}.pmtiles" for j in range(4)]
+        for i in range(20)
+    }
+    all_urls = [url for urls in members_by_group.values() for url in urls]
+    results = [{"url": url, "ms": 10.0, "status": 206} for url in all_urls]
+
+    def make_response(urls: list[str]) -> dict:
+        wanted = set(urls)
+        return _ok_response(
+            "us-west-2", [entry for entry in results if entry["url"] in wanted]
+        )
+
+    class ChunkedClient:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def invoke(self, *, FunctionName: str, Payload: bytes) -> dict:
+            urls = json.loads(Payload)["urls"]
+            self.calls.append(urls)
+            return make_response(urls)
+
+    client = ChunkedClient()
+    result = probe_regions(
+        members_by_group=members_by_group,
+        regions=["us-west-2"],
+        client_factory=lambda region: client,
+    )
+    assert len(client.calls) == 2
+    assert all(len(call) <= MAX_URLS_PER_INVOKE for call in client.calls)
+    assert sum(len(call) for call in client.calls) == 80
+    assert result.regions_reported == ["us-west-2"]
+
+
+def test_a_region_whose_invoke_raises_is_excluded_with_a_warning() -> None:
+    # REVIEW FOCUS 5: a failing region never crashes the build and never
+    # drags any other region's result down with it.
+    members_by_group = {"g1": ["https://a.example.com/1.pmtiles"]}
+
+    class RaisingClient:
+        def invoke(self, **kwargs: object) -> dict:
+            raise RuntimeError("boom")
+
+    def factory(region: str):
+        if region == "eu-central-1":
+            return RaisingClient()
+        return FakeLambdaClient(
+            region,
+            [
+                _ok_response(
+                    region, [{"url": "https://a.example.com/1.pmtiles", "ms": 10.0, "status": 206}]
+                )
+            ],
+        )
+
+    result = probe_regions(
+        members_by_group=members_by_group,
+        regions=["us-west-2", "eu-central-1"],
+        client_factory=factory,
+    )
+    assert result.regions_reported == ["us-west-2"]
+    assert any("eu-central-1" in warning for warning in result.warnings)
+    assert result.medians_by_group["g1"] == {"us-west-2": 10.0}
+
+
+def test_a_region_returning_FunctionError_is_excluded_with_a_warning() -> None:
+    members_by_group = {"g1": ["https://a.example.com/1.pmtiles"]}
+    responses = {
+        "us-west-2": [
+            {
+                "StatusCode": 200,
+                "FunctionError": "Unhandled",
+                "Payload": _payload({"errorMessage": "boom"}),
+            }
+        ],
+        "eu-central-1": [
+            _ok_response(
+                "eu-central-1",
+                [{"url": "https://a.example.com/1.pmtiles", "ms": 5.0, "status": 206}],
+            )
+        ],
+    }
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group,
+        regions=["us-west-2", "eu-central-1"],
+        client_factory=factory,
+    )
+    assert result.regions_reported == ["eu-central-1"]
+    assert any("us-west-2" in warning for warning in result.warnings)
+
+
+def test_a_region_returning_unparseable_json_is_excluded_with_a_warning() -> None:
+    members_by_group = {"g1": ["https://a.example.com/1.pmtiles"]}
+    responses = {
+        "us-west-2": [{"StatusCode": 200, "Payload": io.BytesIO(b"not json")}],
+        "eu-central-1": [
+            _ok_response(
+                "eu-central-1",
+                [{"url": "https://a.example.com/1.pmtiles", "ms": 5.0, "status": 206}],
+            )
+        ],
+    }
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group,
+        regions=["us-west-2", "eu-central-1"],
+        client_factory=factory,
+    )
+    assert result.regions_reported == ["eu-central-1"]
+    assert any("us-west-2" in warning for warning in result.warnings)
+
+
+def test_a_per_url_error_entry_is_dropped_not_counted_as_zero() -> None:
+    members_by_group = {
+        "g1": ["https://a.example.com/1.pmtiles", "https://a.example.com/2.pmtiles"]
+    }
+    responses = {
+        "us-west-2": [
+            _ok_response(
+                "us-west-2",
+                [
+                    {"url": "https://a.example.com/1.pmtiles", "ms": 100.0, "status": 206},
+                    {"url": "https://a.example.com/2.pmtiles", "error": "OSError: timeout"},
+                ],
+            )
+        ],
+    }
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group, regions=["us-west-2"], client_factory=factory
+    )
+    # Only the one successful reading counts -- the error entry must never
+    # drag the median down toward zero.
+    assert result.medians_by_group["g1"] == {"us-west-2": 100.0}
+
+
+def test_a_group_with_no_successful_read_in_any_region_has_no_medians() -> None:
+    members_by_group = {"g1": ["https://a.example.com/1.pmtiles"]}
+    responses = {
+        "us-west-2": [
+            _ok_response(
+                "us-west-2", [{"url": "https://a.example.com/1.pmtiles", "error": "boom"}]
+            )
+        ],
+    }
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group, regions=["us-west-2"], client_factory=factory
+    )
+    assert result.regions_reported == ["us-west-2"]
+    assert "g1" not in result.medians_by_group
+
+
+def test_a_payload_naming_a_different_region_than_asked_is_rejected() -> None:
+    members_by_group = {"g1": ["https://a.example.com/1.pmtiles"]}
+    responses = {
+        # Invoked as us-west-2, but the payload claims eu-central-1.
+        "us-west-2": [
+            _ok_response(
+                "eu-central-1",
+                [{"url": "https://a.example.com/1.pmtiles", "ms": 5.0, "status": 206}],
+            )
+        ],
+    }
+    factory = _client_factory(responses)
+    result = probe_regions(
+        members_by_group=members_by_group, regions=["us-west-2"], client_factory=factory
+    )
+    assert result.regions_reported == []
+    assert any("us-west-2" in warning for warning in result.warnings)
+
+
+def test_default_sample_per_group_matches_routing_default() -> None:
+    assert DEFAULT_SAMPLE_PER_GROUP == 4
+
+
+def test_no_urls_at_all_reports_nothing_and_never_invokes() -> None:
+    class ShouldNotBeCalled:
+        def invoke(self, **kwargs: object) -> dict:
+            raise AssertionError("must not be invoked when there is nothing to sample")
+
+    result = probe_regions(
+        members_by_group={},
+        regions=["us-west-2"],
+        client_factory=lambda region: ShouldNotBeCalled(),
+    )
+    assert result.medians_by_group == {}
+    assert result.regions_reported == []
+    assert result.samples_by_group == {}
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    "bad_response",
+    [
+        {"StatusCode": 200},  # no Payload
+        "not a dict",
+    ],
+    ids=["no-payload", "not-a-mapping"],
+)
+def test_a_malformed_invoke_response_is_excluded_with_a_warning(bad_response: object) -> None:
+    class OneShotClient:
+        def invoke(self, **kwargs: object) -> object:
+            return bad_response
+
+    result = probe_regions(
+        members_by_group={"g1": ["https://a.example.com/1.pmtiles"]},
+        regions=["us-west-2"],
+        client_factory=lambda region: OneShotClient(),
+    )
+    assert result.regions_reported == []
+    assert any("us-west-2" in warning for warning in result.warnings)

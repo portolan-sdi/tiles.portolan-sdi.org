@@ -11,7 +11,7 @@ import hashlib
 
 import pytest
 
-from portolan_tiles_sync import routing
+from portolan_tiles_sync import guard, routing
 from portolan_tiles_sync.routing import (
     CONSECUTIVE_RUNS,
     HOME_REGION_FALLBACK_REASON,
@@ -332,6 +332,23 @@ def test_a_group_whose_current_region_did_not_report_keeps_it() -> None:
     assert "us-west-2" in result.reason
 
 
+def test_a_group_whose_current_region_median_is_nan_this_run_keeps_its_assignment() -> None:
+    # Task 9 hardening (2): the CURRENT region is still configured, but its
+    # own median this run is NaN -- treated as "did not report" (F1), so
+    # the group keeps its current assignment untouched, same as an absent
+    # measurement.
+    result = assign_group(
+        medians={"us-west-2": float("nan"), "eu-central-1": 10.0},
+        previous={"region": "us-west-2", "pending_region": "eu-central-1", "pending_runs": 1},
+        home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
+    )
+    assert result.region == "us-west-2"
+    assert result.pending_region == "eu-central-1"
+    assert result.pending_runs == 1
+    assert "us-west-2" in result.reason
+
+
 def test_a_group_whose_measurement_entirely_failed_keeps_its_assignment() -> None:
     result = assign_group(
         medians={},
@@ -442,6 +459,56 @@ def test_a_negative_median_never_wins_an_existing_groups_comparison() -> None:
 # ---------------------------------------------------------------------------
 # fix round 1, F2: configured_regions
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Task 9 hardening (3): a non-numeric previous pending_runs must not raise.
+# A caller that builds ``previous`` by hand (bypassing
+# ``previous_routing_groups``'s own shape check) could otherwise crash
+# ``assign_group`` via ``int("not a number" or 0)``.
+# ---------------------------------------------------------------------------
+
+
+def test_a_non_numeric_previous_pending_runs_does_not_raise_when_region_absent() -> None:
+    result = assign_group(
+        medians={"eu-central-1": 100.0},
+        previous={
+            "region": "us-west-2",
+            "pending_region": "eu-central-1",
+            "pending_runs": "not a number",
+        },
+        home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
+    )
+    assert result.region == "us-west-2"
+    assert result.pending_runs == 0
+
+
+def test_a_non_numeric_previous_pending_runs_does_not_raise_when_margin_met() -> None:
+    result = assign_group(
+        medians={"us-west-2": 398.0, "eu-central-1": 41.0},
+        previous={
+            "region": "us-west-2",
+            "pending_region": "eu-central-1",
+            "pending_runs": "not a number",
+        },
+        home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
+    )
+    # Treated as 0 -> this run's win starts a fresh count at 1, not a crash.
+    assert result.region == "us-west-2"
+    assert result.pending_region == "eu-central-1"
+    assert result.pending_runs == 1
+
+
+def test_a_negative_previous_pending_runs_is_treated_as_zero() -> None:
+    result = assign_group(
+        medians={"us-west-2": 398.0, "eu-central-1": 41.0},
+        previous={"region": "us-west-2", "pending_region": "eu-central-1", "pending_runs": -5},
+        home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
+    )
+    assert result.pending_runs == 1
 
 
 def test_assign_group_requires_home_region_to_be_configured_first() -> None:
@@ -659,6 +726,36 @@ def test_desired_keys_collision_with_different_regions_falls_back_to_home(
     assert len(warnings) == 1
     assert "key1" in warnings[0]
     assert "key2" in warnings[0]
+
+
+def test_desired_keys_collision_warning_truncates_long_gateway_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Task 9 hardening (1): the colliding gateway keys are publisher-
+    # controlled tileset IDs with no length bound of their own; the
+    # collision warning must echo them through the package's existing
+    # bounded-echo helper (``guard.item_hint``), not raw.
+    monkeypatch.setattr(routing, "routing_key", lambda gateway_key: "collide")
+    long_key1 = "a" * 5000
+    long_key2 = "b" * 5000
+    keys_by_group = {"group-a": [long_key1], "group-b": [long_key2]}
+    assignments = {
+        "group-a": GroupAssignment(
+            region="eu-central-1", pending_region=None, pending_runs=0, reason="x"
+        ),
+        "group-b": GroupAssignment(
+            region="eu-west-3", pending_region=None, pending_runs=0, reason="y"
+        ),
+    }
+    desired, warnings = desired_routing_keys(
+        keys_by_group=keys_by_group, assignments=assignments, home_region=HOME_REGION
+    )
+    assert desired == {}
+    assert len(warnings) == 1
+    assert long_key1 not in warnings[0]
+    assert long_key2 not in warnings[0]
+    assert guard.item_hint(long_key1) in warnings[0]
+    assert guard.item_hint(long_key2) in warnings[0]
 
 
 def test_desired_keys_collision_with_the_same_region_writes_one_entry(

@@ -62,13 +62,37 @@ require_nonempty() {
   fi
 }
 
+# $1: variable name, used only in the error message -- never the value.
+# $2: the variable's current value.
+#
+# The output protocol is one ARGUMENT per line: a value containing its own
+# newline (or bare carriage return -- some editors/CI UIs normalize CRLF
+# to LF, but not always) would silently become two or more lines on
+# stdout, which a caller's `while read` loop reads back as extra,
+# unintended `cdk` arguments (e.g. a trailing `ALERT_EMAIL=$'x\n'` turns
+# into one real argument plus a stray empty one). Refusing this up front
+# keeps the one-argument-per-line protocol honest instead of silently
+# corrupting the argument list.
+reject_newline() {
+  case "$2" in
+    *$'\n'* | *$'\r'*)
+      echo "error: variable $1 must not contain a newline or carriage return." >&2
+      exit 1
+      ;;
+  esac
+}
+
+# --- validate everything first -- nothing is printed until every value in
+# play has passed every check, so a rejection (required-but-missing,
+# required-or-optional-but-newline-containing) never leaves a partial
+# argument list on stdout for a caller to misread. ---
 require_nonempty AWS_ACCOUNT_ID "${AWS_ACCOUNT_ID:-}"
 require_nonempty ALERT_EMAIL "${ALERT_EMAIL:-}"
 require_nonempty GATEWAY_ASSET_PATH "${GATEWAY_ASSET_PATH:-}"
 
-printf '%s\n' -c "account=${AWS_ACCOUNT_ID}"
-printf '%s\n' -c "alertEmail=${ALERT_EMAIL}"
-printf '%s\n' -c "gatewayAssetPath=${GATEWAY_ASSET_PATH}"
+reject_newline AWS_ACCOUNT_ID "${AWS_ACCOUNT_ID:-}"
+reject_newline ALERT_EMAIL "${ALERT_EMAIL:-}"
+reject_newline GATEWAY_ASSET_PATH "${GATEWAY_ASSET_PATH:-}"
 
 # Optional context: added only when set AND non-empty, in the same style
 # as today's guarded EdgeStack/ComputeStack steps -- an unset repository
@@ -76,6 +100,19 @@ printf '%s\n' -c "gatewayAssetPath=${GATEWAY_ASSET_PATH}"
 # value 0" (config.ts itself rejects an empty gatewayReservedConcurrency
 # for exactly this reason: Number("") === 0 would otherwise silently become
 # the documented kill switch).
+if [ -n "${GATEWAY_RESERVED_CONCURRENCY:-}" ]; then
+  reject_newline GATEWAY_RESERVED_CONCURRENCY "${GATEWAY_RESERVED_CONCURRENCY}"
+fi
+
+if [ -n "${RATE_LIMIT_ACTION:-}" ]; then
+  reject_newline RATE_LIMIT_ACTION "${RATE_LIMIT_ACTION}"
+fi
+
+# --- everything validated: now print ---
+printf '%s\n' -c "account=${AWS_ACCOUNT_ID}"
+printf '%s\n' -c "alertEmail=${ALERT_EMAIL}"
+printf '%s\n' -c "gatewayAssetPath=${GATEWAY_ASSET_PATH}"
+
 if [ -n "${GATEWAY_RESERVED_CONCURRENCY:-}" ]; then
   printf '%s\n' -c "gatewayReservedConcurrency=${GATEWAY_RESERVED_CONCURRENCY}"
 fi

@@ -19,7 +19,6 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT="$REPO_ROOT/scripts/ci-cdk-context.sh"
-DEPLOY_YML="$REPO_ROOT/.github/workflows/deploy.yml"
 
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
@@ -62,6 +61,15 @@ assert_not_contains() {
     ok "$desc"
   else
     fail "$desc (unexpectedly found [$needle])"
+  fi
+}
+
+assert_nonempty() {
+  local desc="$1" actual="$2"
+  if [[ -n "$actual" ]]; then
+    ok "$desc"
+  else
+    fail "$desc (was empty)"
   fi
 }
 
@@ -120,6 +128,7 @@ else
   fail "all-set: argument list matches exactly (expected ${#EXPECTED_ALL_SET[@]} args, got ${#RESULT_ARGS[@]})"
 fi
 assert_eq "all-set: stderr is empty" "" "$LAST_STDERR"
+assert_nonempty "all-set: stdout is non-empty on a successful (exit 0) run" "$LAST_STDOUT"
 
 # =========================================================================
 # 2. Optional unset: only the three required -c pairs, nothing else.
@@ -134,6 +143,9 @@ split_into_args "$LAST_STDOUT"
 assert_eq "optional-unset: exactly 6 arguments (3 required pairs)" "6" "${#RESULT_ARGS[@]}"
 assert_not_contains "optional-unset: no gatewayReservedConcurrency" "$LAST_STDOUT" "gatewayReservedConcurrency"
 assert_not_contains "optional-unset: no rateLimitAction" "$LAST_STDOUT" "rateLimitAction"
+# Invariant: a successful (exit 0) run is never empty-handed -- there are
+# always at least the three required -c pairs to print.
+assert_nonempty "optional-unset: stdout is non-empty on a successful run" "$LAST_STDOUT"
 
 # =========================================================================
 # 3. Optional set but empty: same as unset -- never becomes "-c key=" with
@@ -222,50 +234,321 @@ assert_eq "-h exits 0" "0" "$h_exit"
 assert_contains "-h prints usage" "$(cat "$WORKDIR/h.txt")" "Usage:"
 
 # =========================================================================
-# 7. Every `cdk deploy` step in deploy.yml uses this script (so a future
-#    step can't forget and silently regress to the original incident).
-#    Parses the workflow by step (a line matching `- name:` at any
-#    indentation starts a new step), and fails if any step's accumulated
-#    text contains an actual `cdk deploy` invocation (matched as "exec cdk
-#    deploy", the exact command text every real invocation in this
-#    workflow uses -- not just any mention of the words "cdk deploy",
-#    which also appears in the job's own display `name:` ("build gateway,
-#    cdk deploy") and in prose ("required for every cdk deploy step
-#    below")) without also containing "ci-cdk-context.sh".
+# 7. A value containing a newline or carriage return is refused (the
+#    one-argument-per-line protocol can't represent it): non-zero exit,
+#    stderr names only the VARIABLE, stdout stays empty, and the value
+#    itself never appears in stderr. Covers a required variable
+#    (ALERT_EMAIL) and an optional one (GATEWAY_RESERVED_CONCURRENCY), in
+#    trailing-newline, embedded-newline, and bare-CR forms.
 # =========================================================================
-check_deploy_yml_steps() {
+check_newline_rejected() {
+  local desc="$1"
+  assert_eq "$desc: exits non-zero" "1" "$LAST_EXIT_CODE"
+  assert_eq "$desc: stdout is empty" "" "$LAST_STDOUT"
+  assert_not_contains "$desc: stderr does not contain the rejected value" "$LAST_STDERR" "$NEWLINE_TEST_VALUE_MARKER"
+}
+
+# --- required variable (ALERT_EMAIL) ---
+NEWLINE_TEST_VALUE_MARKER="ops@example.org"
+
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org"$'\n' \
+  GATEWAY_ASSET_PATH=y
+check_newline_rejected "required var, trailing newline"
+assert_contains "required var, trailing newline: stderr names ALERT_EMAIL" "$LAST_STDERR" "ALERT_EMAIL"
+
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org"$'\n'"EVIL" \
+  GATEWAY_ASSET_PATH=y
+check_newline_rejected "required var, embedded newline"
+assert_contains "required var, embedded newline: stderr names ALERT_EMAIL" "$LAST_STDERR" "ALERT_EMAIL"
+
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org"$'\r' \
+  GATEWAY_ASSET_PATH=y
+check_newline_rejected "required var, bare CR"
+assert_contains "required var, bare CR: stderr names ALERT_EMAIL" "$LAST_STDERR" "ALERT_EMAIL"
+
+# --- optional variable (GATEWAY_RESERVED_CONCURRENCY) ---
+NEWLINE_TEST_VALUE_MARKER="50"
+
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org" \
+  GATEWAY_ASSET_PATH=y \
+  GATEWAY_RESERVED_CONCURRENCY="50"$'\n'
+check_newline_rejected "optional var, trailing newline"
+assert_contains "optional var, trailing newline: stderr names GATEWAY_RESERVED_CONCURRENCY" "$LAST_STDERR" "GATEWAY_RESERVED_CONCURRENCY"
+
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org" \
+  GATEWAY_ASSET_PATH=y \
+  GATEWAY_RESERVED_CONCURRENCY="50"$'\n'"0"
+check_newline_rejected "optional var, embedded newline"
+assert_contains "optional var, embedded newline: stderr names GATEWAY_RESERVED_CONCURRENCY" "$LAST_STDERR" "GATEWAY_RESERVED_CONCURRENCY"
+
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org" \
+  GATEWAY_ASSET_PATH=y \
+  GATEWAY_RESERVED_CONCURRENCY="50"$'\r'
+check_newline_rejected "optional var, bare CR"
+assert_contains "optional var, bare CR: stderr names GATEWAY_RESERVED_CONCURRENCY" "$LAST_STDERR" "GATEWAY_RESERVED_CONCURRENCY"
+
+# A clean value (no newline/CR) is unaffected by this check.
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org" \
+  GATEWAY_ASSET_PATH=y \
+  GATEWAY_RESERVED_CONCURRENCY=50
+assert_eq "clean optional value still exits 0" "0" "$LAST_EXIT_CODE"
+
+# =========================================================================
+# 8. Every `cdk deploy` invocation in EVERY workflow under
+#    .github/workflows/ uses this script correctly (so a future step
+#    can't forget and silently regress to the original incident, and so a
+#    step that calls the script but ALSO hard-codes its own -c/--context
+#    flags, or a deploy line written as `npx cdk deploy ...` / split
+#    across a line continuation, can't slip past the guard either).
+#
+#    check_workflow_file() is the guard, structured as a function taking
+#    a file path precisely so the fixtures below exercise the same code
+#    that checks the real workflows.
+#
+#    Parsing: tracks YAML `run:` block scalars by indentation (so only
+#    actual shell-script text is ever considered -- not a job's own
+#    display `name:` field, e.g. "build gateway, cdk deploy", and not an
+#    `env:` block), joins backslash line-continuations within that shell
+#    text into logical lines (so `cdk \` + `  deploy Foo` is still
+#    recognized as one `cdk deploy` invocation), and skips `#` comments
+#    and `echo ...` lines (prose, not invocations -- e.g. "required for
+#    every cdk deploy step below" in an error message). Every remaining
+#    logical line matching `cdk` immediately followed by `deploy` as a
+#    word (`\bcdk[[:space:]]+deploy\b` -- matches a bare `cdk deploy`,
+#    `pnpm exec cdk deploy`, `npx cdk deploy`, or any other prefix) must,
+#    within its own step: pass `"${args[@]}"`, carry no hard-coded `-c`/
+#    `--context` flag of its own, and have that step's own script read
+#    `args` from a call to `ci-cdk-context.sh`.
+# =========================================================================
+check_workflow_file() {
   local file="$1"
   local step_name="(preamble)"
-  local block=""
+  local shell_text=""
+  local in_run=0
+  local run_indent=-1
   local bad=0
-  local line
+  local line indent trimmed
 
-  check_block() {
-    if [[ "$block" == *"exec cdk deploy"* ]] && [[ "$block" != *"ci-cdk-context.sh"* ]]; then
-      echo "deploy.yml step \"$step_name\" runs \`cdk deploy\` without using scripts/ci-cdk-context.sh" >&2
-      bad=1
-    fi
+  count_leading_spaces() {
+    local s="$1" n=0
+    while [ "${s:$n:1}" = " " ]; do
+      n=$((n + 1))
+    done
+    printf '%s' "$n"
   }
 
-  while IFS= read -r line; do
+  check_step() {
+    local name="$1" text="$2"
+    if [ -z "$text" ]; then
+      return 0
+    fi
+    local has_script=0
+    if [[ "$text" == *"ci-cdk-context.sh"* ]]; then
+      has_script=1
+    fi
+
+    # Join backslash line-continuations into logical lines.
+    local joined=() cur="" jline
+    while IFS= read -r jline || [ -n "$jline" ]; do
+      if [ -n "$cur" ]; then
+        jline="$cur $jline"
+        cur=""
+      fi
+      case "$jline" in
+        *\\) cur="${jline%\\}" ;;
+        *) joined+=("$jline") ;;
+      esac
+    done <<< "$text"
+    if [ -n "$cur" ]; then
+      joined+=("$cur")
+    fi
+
+    local l ltrim step_bad=0
+    for l in "${joined[@]}"; do
+      ltrim="${l#"${l%%[![:space:]]*}"}"
+      case "$ltrim" in
+        "#"* | "echo "* | "echo")
+          continue
+          ;;
+      esac
+      if printf '%s' "$l" | grep -qE '\bcdk[[:space:]]+deploy\b'; then
+        local has_args=0 has_flag=0
+        # shellcheck disable=SC2016 # literal text to match, not expansion
+        local args_literal='"${args[@]}"'
+        if [[ "$l" == *"$args_literal"* ]]; then
+          has_args=1
+        fi
+        if printf '%s' "$l" | grep -qE '(^|[[:space:]])(-c|--context)([[:space:]]|=|$)'; then
+          has_flag=1
+        fi
+        if [ "$has_args" -ne 1 ] || [ "$has_flag" -eq 1 ] || [ "$has_script" -ne 1 ]; then
+          echo "$file: step \"$name\" has a cdk deploy invocation not using scripts/ci-cdk-context.sh correctly: [$l]" >&2
+          step_bad=1
+        fi
+      fi
+    done
+    return "$step_bad"
+  }
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    indent="$(count_leading_spaces "$line")"
+    if [ "$in_run" -eq 1 ]; then
+      if [[ -n "${line//[[:space:]]/}" ]] && [ "$indent" -le "$run_indent" ]; then
+        in_run=0
+        # Falls through: this line belongs to whatever comes next
+        # (another step boundary, another `run:` key, or plain YAML),
+        # not to the block scalar that just ended.
+      else
+        shell_text="$shell_text"$'\n'"$line"
+        continue
+      fi
+    fi
+
     case "$line" in
       *"- name:"*)
-        check_block
+        check_step "$step_name" "$shell_text" || bad=1
         step_name="${line#*- name:}"
         step_name="${step_name# }"
-        block=""
+        shell_text=""
         ;;
     esac
-    block="$block"$'\n'"$line"
+
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    case "$trimmed" in
+      "run: |"* | "run: >"*)
+        in_run=1
+        run_indent="$indent"
+        ;;
+      "run: "*)
+        shell_text="$shell_text"$'\n'"${trimmed#run: }"
+        ;;
+    esac
   done < "$file"
-  check_block
+  check_step "$step_name" "$shell_text" || bad=1
   return "$bad"
 }
 
-if check_deploy_yml_steps "$DEPLOY_YML" 2>"$WORKDIR/deploy-yml-check.txt"; then
-  ok "every cdk deploy step in deploy.yml uses scripts/ci-cdk-context.sh"
+# --- fixtures: each must be FLAGGED (check_workflow_file exits non-zero) ---
+
+FIXTURE_BYPASS_A="$WORKDIR/fixture-bypass-a.yml"
+cat > "$FIXTURE_BYPASS_A" <<'FIXTURE_EOF'
+jobs:
+  deploy:
+    steps:
+      - name: Deploy BadStackA
+        run: |
+          context_args="$(../scripts/ci-cdk-context.sh)"
+          args=()
+          while IFS= read -r arg || [ -n "$arg" ]; do
+            args+=("$arg")
+          done <<< "$context_args"
+          pnpm exec cdk deploy BadStackA --require-approval never -c account=123456789012 "${args[@]}"
+FIXTURE_EOF
+if check_workflow_file "$FIXTURE_BYPASS_A" 2>/dev/null; then
+  fail "bypass (a) [hard-coded -c alongside args] is caught"
 else
-  fail "every cdk deploy step in deploy.yml uses scripts/ci-cdk-context.sh: $(cat "$WORKDIR/deploy-yml-check.txt")"
+  ok "bypass (a) [hard-coded -c alongside args] is caught"
+fi
+
+FIXTURE_BYPASS_B="$WORKDIR/fixture-bypass-b.yml"
+cat > "$FIXTURE_BYPASS_B" <<'FIXTURE_EOF'
+jobs:
+  deploy:
+    steps:
+      - name: Deploy BadStackB
+        run: |
+          npx cdk deploy BadStackB --require-approval never -c account=123456789012 -c alertEmail="$ALERT_EMAIL"
+FIXTURE_EOF
+if check_workflow_file "$FIXTURE_BYPASS_B" 2>/dev/null; then
+  fail "bypass (b) [npx cdk deploy, no script/args at all] is caught"
+else
+  ok "bypass (b) [npx cdk deploy, no script/args at all] is caught"
+fi
+
+FIXTURE_CONTINUATION="$WORKDIR/fixture-continuation.yml"
+cat > "$FIXTURE_CONTINUATION" <<'FIXTURE_EOF'
+jobs:
+  deploy:
+    steps:
+      - name: Deploy BadStackContinuation
+        run: |
+          npx cdk \
+            deploy BadStackContinuation --require-approval never \
+            -c account=123456789012
+FIXTURE_EOF
+if check_workflow_file "$FIXTURE_CONTINUATION" 2>/dev/null; then
+  fail "continuation-line form [cdk/deploy split across a line continuation] is caught"
+else
+  ok "continuation-line form [cdk/deploy split across a line continuation] is caught"
+fi
+
+FIXTURE_SECOND_FILE="$WORKDIR/fixture-second-workflow.yml"
+cat > "$FIXTURE_SECOND_FILE" <<'FIXTURE_EOF'
+name: Some Other Workflow
+jobs:
+  other:
+    steps:
+      - name: Unexpected deploy
+        run: |
+          cdk deploy StrayStack
+FIXTURE_EOF
+if check_workflow_file "$FIXTURE_SECOND_FILE" 2>/dev/null; then
+  fail "a stray cdk deploy in a SECOND, unrelated workflow file is caught"
+else
+  ok "a stray cdk deploy in a SECOND, unrelated workflow file is caught"
+fi
+
+# --- control: a compliant fixture must NOT be flagged ---
+FIXTURE_GOOD="$WORKDIR/fixture-good.yml"
+cat > "$FIXTURE_GOOD" <<'FIXTURE_EOF'
+jobs:
+  deploy:
+    steps:
+      - name: Deploy GoodStack
+        run: |
+          context_args="$(../scripts/ci-cdk-context.sh)"
+          args=()
+          while IFS= read -r arg || [ -n "$arg" ]; do
+            args+=("$arg")
+          done <<< "$context_args"
+          pnpm exec cdk deploy GoodStack --require-approval never "${args[@]}"
+FIXTURE_EOF
+if check_workflow_file "$FIXTURE_GOOD" 2>"$WORKDIR/fixture-good-err.txt"; then
+  ok "a compliant fixture is not flagged"
+else
+  fail "a compliant fixture is not flagged: $(cat "$WORKDIR/fixture-good-err.txt")"
+fi
+
+# --- the real workflows: every file under .github/workflows/, not just
+#     deploy.yml, must pass. ---
+WORKFLOWS_DIR="$REPO_ROOT/.github/workflows"
+real_bad=0
+real_err="$WORKDIR/real-workflows-err.txt"
+: > "$real_err"
+for real_file in "$WORKFLOWS_DIR"/*.yml "$WORKFLOWS_DIR"/*.yaml; do
+  [ -e "$real_file" ] || continue
+  if ! check_workflow_file "$real_file" 2>>"$real_err"; then
+    real_bad=1
+  fi
+done
+if [ "$real_bad" -eq 0 ]; then
+  ok "every real workflow file under .github/workflows/ passes the guard"
+else
+  fail "every real workflow file under .github/workflows/ passes the guard: $(cat "$real_err")"
 fi
 
 # =========================================================================

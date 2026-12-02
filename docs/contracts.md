@@ -370,12 +370,18 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   catalog's `catalog_url` or the tileset's `collection_href`, used by both
   the document writer and the server-rendered page; `assets/site.js` only
   ever reads the field from the catalog index document, it never builds
-  the URL itself. Present only when that source href is `https://` and
-  passes `urlsafety.unsafe_url_reasons` (empty list); otherwise the key is
-  omitted entirely (never written `null`) and no link is rendered. The
-  link form mirrors Portolan Browser's own router for an `https` URL: no
-  protocol segment, then the href's authority, then its path with no
-  leading slash, then `?` + its query when it has one; the href's own
+  the URL itself. Present only when that source href is `https://`,
+  passes `urlsafety.unsafe_url_reasons` (empty list), is at most 2,048
+  characters, and contains no backslash, ASCII control character or
+  whitespace anywhere (`browser_url`'s own extra, more conservative rule
+  — fix round 1, F4 — since the link is optional and
+  `unsafe_url_reasons` itself rejects a backslash only inside the
+  authority; this does not change `unsafe_url_reasons`'s behaviour for
+  its other callers); otherwise the key is omitted entirely (never
+  written `null`) and no link is rendered. The link form mirrors
+  Portolan Browser's own router for an `https` URL: no protocol segment,
+  then the href's authority, then its path with exactly one leading
+  slash dropped, then `?` + its query when it has one; the href's own
   fragment (if any) is never reassembled, so the result always begins
   with `https://browser.portolan-sdi.org/` and contains exactly one `#`.
 - Sanitized styles are **rebuilt from an allowlist**, never copied and patched.

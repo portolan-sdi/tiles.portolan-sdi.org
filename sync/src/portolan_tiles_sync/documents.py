@@ -14,6 +14,7 @@ otherwise quiet night.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -76,37 +77,55 @@ MAX_COLLECTION_ID_BYTES_IN_INDEX_ENTRY = sanitize.MAX_TITLE_JSON_BYTES
 #: constant the built deep-link is always anchored to.
 PORTOLAN_BROWSER_ORIGIN = "https://browser.portolan-sdi.org"
 
+#: Fix round 1, F4: the link is optional, so ``browser_url`` is
+#: conservative beyond what ``urlsafety.unsafe_url_reasons`` itself
+#: requires (that check rejects a backslash only inside the authority;
+#: an href like ``https://host/a\\evil.com/b`` otherwise passes it
+#: unchanged). This is ``browser_url``'s own extra rule, not a change to
+#: ``urlsafety``'s shared behaviour for its other callers.
+MAX_BROWSER_URL_HREF_LENGTH = 2048
+_HOSTILE_BROWSER_URL_HREF_RE = re.compile(r"[\\\x00-\x1f\x7f\s]")
+
 
 def browser_url(href: Any) -> str | None:
     """The Portolan Browser deep link for a publisher collection/catalog
-    URL, or ``None`` when ``href`` is missing or fails the package's own
-    URL-safety check (``urlsafety.unsafe_url_reasons`` -- requires
-    ``https``, no userinfo, no explicit port, an ASCII authority with no
-    ``%``/backslash/whitespace/control character, and a hostname shaped
-    like a real public domain). A caller omits the ``browser_url`` key
-    entirely when this returns ``None`` -- no link is ever rendered for
-    such an href (pages-brief part 2).
+    URL, or ``None`` when ``href`` is missing, longer than
+    ``MAX_BROWSER_URL_HREF_LENGTH`` characters, contains a backslash, an
+    ASCII control character or whitespace anywhere (fix round 1, F4), or
+    fails the package's own URL-safety check (``urlsafety.
+    unsafe_url_reasons`` -- requires ``https``, no userinfo, no explicit
+    port, an ASCII authority with no ``%``/backslash/whitespace/control
+    character, and a hostname shaped like a real public domain). A caller
+    omits the ``browser_url`` key entirely when this returns ``None`` --
+    no link is ever rendered for such an href (pages-brief part 2).
 
     Mirrors the production getter in the read-only reference
     ``~/repos/portolan-browser``, ``src/store/index.js`` lines 491-503
     (``toBrowserPath``), for the https-only case this field is gated to:
     no protocol segment (https is the router's own default), then the
-    authority, then the path with its leading slash dropped, then a
-    literal ``?`` + query when ``href`` has one. ``href``'s own fragment
-    (if any) is never reassembled -- ``urlsplit`` already separated it
-    out, the same way the production getter's ``.query()`` never sees
-    anything past a ``#`` either -- so a hostile ``#`` in ``href`` can
-    never introduce a second ``#`` into the result: the string this
-    function returns always contains exactly one, immediately after
-    ``PORTOLAN_BROWSER_ORIGIN``'s trailing slash, so it can never change
-    the origin or break out of that one fragment.
+    authority, then the path with exactly ONE leading slash dropped
+    (fix round 1, F3: mirroring line 497's ``.replace(/^\\//, '')``,
+    never every leading slash -- ``str.lstrip`` strips all of them and so
+    silently collapsed a hostile or malformed ``//evil.com`` path
+    artifact), then a literal ``?`` + query when ``href`` has one.
+    ``href``'s own fragment (if any) is never reassembled -- ``urlsplit``
+    already separated it out, the same way the production getter's
+    ``.query()`` never sees anything past a ``#`` either -- so a hostile
+    ``#`` in ``href`` can never introduce a second ``#`` into the result:
+    the string this function returns always contains exactly one,
+    immediately after ``PORTOLAN_BROWSER_ORIGIN``'s trailing slash, so it
+    can never change the origin or break out of that one fragment.
     """
     if not isinstance(href, str) or not href:
+        return None
+    if len(href) > MAX_BROWSER_URL_HREF_LENGTH:
+        return None
+    if _HOSTILE_BROWSER_URL_HREF_RE.search(href):
         return None
     if urlsafety.unsafe_url_reasons(href):
         return None
     parts = urlsplit(href)
-    path = f"/external/{parts.netloc}/{parts.path.lstrip('/')}"
+    path = f"/external/{parts.netloc}/{parts.path.removeprefix('/')}"
     if parts.query:
         path += f"?{parts.query}"
     return f"{PORTOLAN_BROWSER_ORIGIN}/#{path}"

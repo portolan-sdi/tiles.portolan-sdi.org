@@ -36,6 +36,64 @@ def _run_node(js_tail: str) -> str:
     return json.loads(result.stdout)
 
 
+# Fix round 1 (F1/F2): a fake, manually-advanced clock (never a real
+# `setTimeout` delay) plus `flush()` (one `setImmediate` tick, to let
+# already-pending microtasks/`.then()` callbacks run) -- so the grace
+# period and the fetch-abort timeout are exercised deterministically,
+# without ever sleeping for real.
+_CLOCK_HARNESS = """
+function makeClock() {
+  var timers = [];
+  var nextId = 0;
+  return {
+    setTimeoutFn: function (cb, ms) {
+      nextId += 1;
+      timers.push({ id: nextId, ms: ms, cb: cb, fired: false });
+      return nextId;
+    },
+    clearTimeoutFn: function (id) {
+      timers.forEach(function (t) {
+        if (t.id === id) {
+          t.fired = true;
+        }
+      });
+    },
+    advanceTo: function (ms) {
+      timers
+        .filter(function (t) {
+          return !t.fired && t.ms <= ms;
+        })
+        .forEach(function (t) {
+          t.fired = true;
+          t.cb();
+        });
+    },
+  };
+}
+function flush() {
+  return new Promise(function (resolve) {
+    setImmediate(resolve);
+  });
+}
+"""
+
+
+def _run_node_async(js_body: str) -> str:
+    """Like ``_run_node``, but wraps ``js_body`` in an async IIFE with the
+    fake-clock harness above already in scope, for the fix round 1 F1/F2
+    sequencing tests."""
+    script = (
+        f"const m = require({json.dumps(str(SITE_JS))});\n"
+        f"{_CLOCK_HARNESS}\n"
+        f"(async function () {{\n{js_body}\n}})();"
+    )
+    result = subprocess.run(
+        ["node", "-e", script], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert result.returncode == 0, f"node failed: {result.stderr}"
+    return json.loads(result.stdout)
+
+
 # --- isHttpsUrl: the reviewer's exact truth table ----------------------------
 
 
@@ -400,6 +458,51 @@ def test_build_combined_style_keeps_a_background_layer_with_no_source():
     assert result["layers"] == [{"id": "basemap-background", "type": "background"}]
 
 
+def test_build_combined_style_keeps_the_basemaps_sprite():
+    # fix round 1, F5: without a sprite, MapLibre cannot load the
+    # basemap's icons at all.
+    basemap = {
+        "version": 8,
+        "sources": {},
+        "layers": [],
+        "sprite": "https://x/basemaps/sprites/v4/light",
+    }
+    overlay = {"version": 8, "sources": {}, "layers": []}
+    result = _run_node(
+        "console.log(JSON.stringify(m.buildCombinedStyle("
+        f"{json.dumps(basemap)}, {json.dumps(overlay)})));"
+    )
+    assert result["sprite"] == "https://x/basemaps/sprites/v4/light"
+
+
+def test_build_combined_style_omits_sprite_when_the_basemap_has_none():
+    basemap = {"version": 8, "sources": {}, "layers": []}
+    overlay = {"version": 8, "sources": {}, "layers": []}
+    result = _run_node(
+        "console.log(JSON.stringify(m.buildCombinedStyle("
+        f"{json.dumps(basemap)}, {json.dumps(overlay)})));"
+    )
+    assert "sprite" not in result
+
+
+def test_build_combined_style_basemap_sprite_wins_over_an_overlay_sprite():
+    basemap = {"version": 8, "sources": {}, "layers": [], "sprite": "https://basemap/sprite"}
+    overlay = {"version": 8, "sources": {}, "layers": [], "sprite": "https://overlay/sprite"}
+    result = _run_node(
+        "console.log(JSON.stringify(m.buildCombinedStyle("
+        f"{json.dumps(basemap)}, {json.dumps(overlay)})));"
+    )
+    assert result["sprite"] == "https://basemap/sprite"
+
+
+def test_build_combined_style_with_no_basemap_leaves_the_overlays_own_sprite_untouched():
+    overlay = {"version": 8, "sources": {}, "layers": [], "sprite": "https://overlay/sprite"}
+    result = _run_node(
+        f"console.log(JSON.stringify(m.buildCombinedStyle(null, {json.dumps(overlay)})));"
+    )
+    assert result == overlay
+
+
 def test_build_combined_style_never_collides_same_named_sources_or_layers():
     # Both styles independently use the same source/layer ids -- the
     # namespacing must keep them distinct rather than one silently
@@ -421,3 +524,241 @@ def test_build_combined_style_never_collides_same_named_sources_or_layers():
     assert len(result["layers"]) == 2
     assert result["sources"]["basemap-preview"]["url"] == "https://basemap/x.json"
     assert result["sources"]["overlay-preview"]["url"] == "https://overlay/x.json"
+
+
+# --- fetchStyleJson: a hung fetch must resolve null, never hang forever
+# (fix round 1, F1) ----------------------------------------------------------
+
+
+def test_fetch_style_json_resolves_null_when_the_fetch_never_settles():
+    result = _run_node_async(
+        """
+        var clock = makeClock();
+        function fakeFetch(url, opts) {
+          return new Promise(function (resolve, reject) {
+            if (opts && opts.signal) {
+              opts.signal.addEventListener("abort", function () {
+                reject(new Error("aborted"));
+              });
+            }
+          });
+        }
+        var p = m.fetchStyleJson("https://x/style.json", {
+          fetchFn: fakeFetch,
+          setTimeoutFn: clock.setTimeoutFn,
+          clearTimeoutFn: function () {},
+        });
+        await flush();
+        await flush();
+        clock.advanceTo(m.STYLE_FETCH_TIMEOUT_MS);
+        var result = await p;
+        console.log(JSON.stringify(result));
+        """
+    )
+    assert result is None
+
+
+def test_fetch_style_json_returns_the_parsed_body_on_success():
+    result = _run_node_async(
+        """
+        var clock = makeClock();
+        function fakeFetch() {
+          return Promise.resolve({
+            ok: true,
+            json: function () {
+              return Promise.resolve({ version: 8, sources: {}, layers: [] });
+            },
+          });
+        }
+        var p = m.fetchStyleJson("https://x/style.json", {
+          fetchFn: fakeFetch,
+          setTimeoutFn: clock.setTimeoutFn,
+          clearTimeoutFn: function () {},
+        });
+        var result = await p;
+        console.log(JSON.stringify(result));
+        """
+    )
+    assert result == {"version": 8, "sources": {}, "layers": []}
+
+
+# --- runPreviewLoad: the basemap must never gate the preview (fix round 1,
+# F1), and a stale response must never overwrite a newer selection (F2) ------
+
+
+def test_run_preview_load_basemap_never_resolving_shows_overlay_after_grace_period():
+    result = _run_node_async(
+        """
+        var clock = makeClock();
+        var renders = [];
+        var upgrades = [];
+        var overlay = { version: 8, sources: {}, layers: [{ id: "o" }] };
+        var basemapPromise = new Promise(function () {});
+        m.runPreviewLoad({
+          basemapPromise: basemapPromise,
+          overlayPromise: Promise.resolve(overlay),
+          graceMs: 1500,
+          setTimeoutFn: clock.setTimeoutFn,
+          isCurrent: function () { return true; },
+          onRender: function (c) { renders.push(c); },
+          onUpgrade: function (c) { upgrades.push(c); },
+        });
+        await flush();
+        await flush();
+        clock.advanceTo(1500);
+        await flush();
+        await flush();
+        console.log(JSON.stringify({ renders: renders, upgrades: upgrades }));
+        """
+    )
+    assert result["renders"] == [{"version": 8, "sources": {}, "layers": [{"id": "o"}]}]
+    assert result["upgrades"] == []
+
+
+def test_run_preview_load_basemap_resolving_after_grace_period_upgrades_exactly_once():
+    result = _run_node_async(
+        """
+        var clock = makeClock();
+        var renders = [];
+        var upgrades = [];
+        var overlay = {
+          version: 8,
+          sources: { o: { type: "vector" } },
+          layers: [{ id: "o", source: "o" }],
+        };
+        var basemap = {
+          version: 8,
+          sources: { b: { type: "vector" } },
+          layers: [{ id: "b", source: "b" }],
+        };
+        var resolveBasemap;
+        var basemapPromise = new Promise(function (resolve) { resolveBasemap = resolve; });
+        m.runPreviewLoad({
+          basemapPromise: basemapPromise,
+          overlayPromise: Promise.resolve(overlay),
+          graceMs: 1500,
+          setTimeoutFn: clock.setTimeoutFn,
+          isCurrent: function () { return true; },
+          onRender: function (c) { renders.push(c); },
+          onUpgrade: function (c) { upgrades.push(c); },
+        });
+        await flush();
+        await flush();
+        clock.advanceTo(1500);
+        await flush();
+        await flush();
+        resolveBasemap(basemap);
+        await flush();
+        await flush();
+        console.log(JSON.stringify({ renders: renders, upgrades: upgrades }));
+        """
+    )
+    # overlay alone first (unchanged -- no basemap to merge with yet)...
+    assert result["renders"] == [
+        {"version": 8, "sources": {"o": {"type": "vector"}}, "layers": [{"id": "o", "source": "o"}]}
+    ]
+    # ...then exactly one upgrade, now combining both.
+    assert len(result["upgrades"]) == 1
+    assert set(result["upgrades"][0]["sources"].keys()) == {"basemap-b", "overlay-o"}
+
+
+def test_run_preview_load_basemap_resolving_null_shows_overlay_only_and_is_never_retried():
+    result = _run_node_async(
+        """
+        var clock = makeClock();
+        var renders = [];
+        var upgrades = [];
+        var overlay = { version: 8, sources: {}, layers: [{ id: "o" }] };
+        m.runPreviewLoad({
+          basemapPromise: Promise.resolve(null),
+          overlayPromise: Promise.resolve(overlay),
+          graceMs: 1500,
+          setTimeoutFn: clock.setTimeoutFn,
+          isCurrent: function () { return true; },
+          onRender: function (c) { renders.push(c); },
+          onUpgrade: function (c) { upgrades.push(c); },
+        });
+        await flush();
+        await flush();
+        await flush();
+        console.log(JSON.stringify({ renders: renders, upgrades: upgrades }));
+        """
+    )
+    assert result["renders"] == [{"version": 8, "sources": {}, "layers": [{"id": "o"}]}]
+    assert result["upgrades"] == []
+
+
+def test_run_preview_load_basemap_resolving_within_grace_period_combines_on_first_render():
+    result = _run_node_async(
+        """
+        var clock = makeClock();
+        var renders = [];
+        var upgrades = [];
+        var overlay = {
+          version: 8,
+          sources: { o: { type: "vector" } },
+          layers: [{ id: "o", source: "o" }],
+        };
+        var basemap = {
+          version: 8,
+          sources: { b: { type: "vector" } },
+          layers: [{ id: "b", source: "b" }],
+        };
+        m.runPreviewLoad({
+          basemapPromise: Promise.resolve(basemap),
+          overlayPromise: Promise.resolve(overlay),
+          graceMs: 1500,
+          setTimeoutFn: clock.setTimeoutFn,
+          isCurrent: function () { return true; },
+          onRender: function (c) { renders.push(c); },
+          onUpgrade: function (c) { upgrades.push(c); },
+        });
+        await flush();
+        await flush();
+        console.log(JSON.stringify({ renders: renders, upgrades: upgrades }));
+        """
+    )
+    assert len(result["renders"]) == 1
+    assert set(result["renders"][0]["sources"].keys()) == {"basemap-b", "overlay-o"}
+    assert result["upgrades"] == []
+
+
+def test_run_preview_load_ignores_a_stale_response_from_a_superseded_selection():
+    # Select A (a slow overlay fetch), then B (a fast one); B resolves
+    # first. A's late response must never render -- fix round 1, F2.
+    result = _run_node_async(
+        """
+        var clock = makeClock();
+        var renders = [];
+        var loadGeneration = 0;
+        function startLoad(overlayPromise) {
+          var token = ++loadGeneration;
+          m.runPreviewLoad({
+            basemapPromise: Promise.resolve(null),
+            overlayPromise: overlayPromise,
+            graceMs: 1500,
+            setTimeoutFn: clock.setTimeoutFn,
+            isCurrent: function () { return token === loadGeneration; },
+            onRender: function (c) { renders.push({ token: token, style: c }); },
+            onUpgrade: function (c) {
+              renders.push({ token: token, style: c, upgrade: true });
+            },
+          });
+        }
+        var resolveA, resolveB;
+        var overlayA = new Promise(function (r) { resolveA = r; });
+        var overlayB = new Promise(function (r) { resolveB = r; });
+        startLoad(overlayA);
+        startLoad(overlayB);
+        resolveB({ version: 8, sources: {}, layers: [{ id: "b" }] });
+        await flush();
+        await flush();
+        resolveA({ version: 8, sources: {}, layers: [{ id: "a" }] });
+        await flush();
+        await flush();
+        console.log(JSON.stringify(renders));
+        """
+    )
+    assert len(result) == 1
+    assert result[0]["token"] == 2
+    assert result[0]["style"]["layers"] == [{"id": "b"}]

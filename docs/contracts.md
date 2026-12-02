@@ -631,16 +631,19 @@ is granted `lambda:InvokeFunction` on it.
 
 Input (the Lambda event):
 
-| Field | Type | Default | Notes |
+| Field | Type | Default | Bounds |
 |---|---|---|---|
-| `urls` | array of string | required | 1-64 entries, each `https://`, default port only, no userinfo, no literal IP host, at most 2048 characters |
-| `length` | integer | `16384` | bytes requested per ranged read, and the hard cap on bytes ever read from one response |
-| `timeout_ms` | number | `5000` | per-request socket timeout; clamped to at most `10000`, never rejected |
-| `attempts` | integer | `2` | timed reads per URL, fastest kept; clamped to at most `3`, never rejected |
-| `deadline_ms` | number | `20000` | overall wall-clock budget for the invocation |
+| `urls` | array of string | required | 1-64 entries, each `https://`, default port only, no userinfo, an ASCII hostname that is neither a literal IP address nor a legacy numeric encoding of one (`2130706433`, `127.1`, `0x7f.1`, `0177.0.0.1`) nor has a trailing dot, at most 2048 characters -- any violation rejects the whole invocation |
+| `length` | integer | `16384` | clamped to 1-1,048,576; also the hard cap on bytes ever read from one response |
+| `timeout_ms` | number | `5000` | clamped to 1-10,000; the per-request socket timeout |
+| `attempts` | integer | `2` | clamped to 1-3; timed reads per URL, fastest kept |
+| `deadline_ms` | number | `20000` | clamped to 1,000-25,000 (below the function's 30s Lambda timeout); overall wall-clock budget, enforced during a read as well as between requests |
 
-Any field not listed above, or a value of the wrong shape, is a
-`ValueError` for the whole invocation, raised before any network access.
+`length`, `timeout_ms`, `attempts` and `deadline_ms` are never rejected for
+being out of bounds -- each is clamped into its range instead. Any field
+not listed above, a malformed/empty/oversized `urls`, or a wrong-shaped
+value for any field, is a `ValueError` for the whole invocation, raised
+before any network access.
 
 Output:
 
@@ -649,7 +652,7 @@ Output:
   "region": "us-west-2",
   "results": [
     {"url": "https://example.com/a.pmtiles", "ms": 41.2, "status": 206},
-    {"url": "https://unreachable.example/x", "error": "OSError: ..."}
+    {"url": "https://unreachable.example/x", "error": "connect: ConnectionRefusedError"}
   ]
 }
 ```
@@ -657,9 +660,16 @@ Output:
 `results` is in input order; each entry is either `{"url", "ms", "status"}`
 (the fastest attempt that completed, whatever status code it got) or
 `{"url", "error"}` (that URL's failure, recorded rather than raised -- it
-never aborts the rest of the batch). The probe never retries a URL beyond
-`attempts`, never follows a redirect, and never echoes anything from a
-response beyond its status code and the timing.
+never aborts the rest of the batch). An `error` value is built only from a
+fixed set of category tokens (`invalid-url`, `dns`, `refused-address`,
+`connect`, `tls`, `timeout`, `http-read`, `deadline`), optionally followed
+by `": " + <the failing exception's class name>` -- never an exception's
+message and never anything read from a response -- capped at 120
+characters. The probe never retries a URL beyond `attempts`, never follows
+a redirect, and never echoes anything from a response beyond its status
+code and the timing. Nothing about one invocation is observable in the
+next: every connection it opens is closed before it returns, on every
+path, and nothing is cached between invocations.
 
 ## 11. Routing table
 

@@ -35,22 +35,29 @@ The Lambda event:
 ```
 
 - `urls` (required): 1-64 `https://` URLs, default port only, no userinfo,
-  no literal IP address as the host, each at most 2048 characters.
-- `length` (optional, default 16384): bytes requested per ranged read
-  (`Range: bytes=0-<length-1>`) -- also the hard cap on how many response
-  bytes are ever read, regardless of what the server sends.
-- `timeout_ms` (optional, default 5000, clamped to at most 10000): the
+  each at most 2048 characters. The host must be an ASCII hostname (a
+  punycode `xn--` label is fine) that is neither a literal IP address nor
+  a legacy numeric encoding of one (`2130706433`, `127.1`, `0x7f.1`,
+  `0177.0.0.1` are all refused) and has no trailing dot.
+- `length` (optional, default 16384, clamped to 1-1,048,576): bytes
+  requested per ranged read (`Range: bytes=0-<length-1>`) -- also the hard
+  cap on how many response bytes are ever read, regardless of what the
+  server sends.
+- `timeout_ms` (optional, default 5000, clamped to 1-10,000): the
   per-request socket timeout.
-- `attempts` (optional, default 2, clamped to at most 3): how many timed
-  reads to make per URL, keeping the fastest that completes.
-- `deadline_ms` (optional, default 20000): the overall wall-clock budget
-  for the whole invocation, kept below the function's 30s Lambda timeout
-  by its default (not itself clamped -- a larger caller-supplied value is
-  simply cut short by Lambda's own timeout).
+- `attempts` (optional, default 2, clamped to 1-3): how many timed reads
+  to make per URL, keeping the fastest that completes.
+- `deadline_ms` (optional, default 20000, clamped to 1,000-25,000, below
+  the function's 30s Lambda timeout): the overall wall-clock budget for
+  the whole invocation, enforced *during* a read (a slow response is cut
+  off mid-read, not only noticed on the next request) as well as between
+  requests.
 
-Any field not listed above, or a value of the wrong shape, is a
-`ValueError` for the whole invocation, raised before any network access is
-attempted.
+`length`, `timeout_ms`, `attempts` and `deadline_ms` are never rejected for
+being out of range -- each is clamped into its bound instead. Any field
+not listed above, a malformed `urls`, or a wrong-shaped value for any
+field, is a `ValueError` for the whole invocation, raised before any
+network access is attempted.
 
 ## Output
 
@@ -59,7 +66,7 @@ attempted.
   "region": "us-west-2",
   "results": [
     {"url": "https://example.com/a.pmtiles", "ms": 41.2, "status": 206},
-    {"url": "https://unreachable.example/x", "error": "OSError: ..."}
+    {"url": "https://unreachable.example/x", "error": "connect: ConnectionRefusedError"}
   ]
 }
 ```
@@ -69,8 +76,17 @@ attempted.
 HTTP status code came back -- a probe never inspects or validates the
 response body) or an `error` entry naming why that one URL failed. A
 failing URL is recorded, never raised -- it never aborts the rest of the
-batch. Nothing from a response is ever echoed back beyond its status code
-and the timing.
+batch.
+
+An `error` value is built only from a fixed, short set of category tokens
+(`invalid-url`, `dns`, `refused-address`, `connect`, `tls`, `timeout`,
+`http-read`, `deadline`), optionally followed by `": " + <the failing
+exception's class name>` -- never an exception's message text, and never
+anything read from a response -- capped at 120 characters either way.
+Nothing from a response is ever echoed back beyond its status code and
+the timing. Nothing about one invocation is observable in the next:
+every connection the probe opens is closed before it returns, on every
+path, and nothing is cached between invocations.
 
 ## Running it locally
 

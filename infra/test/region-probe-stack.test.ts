@@ -41,10 +41,27 @@ describe("RegionProbeStack", () => {
     }
   });
 
-  it("has no inline policy with a '*' resource", () => {
+  it("has no inline policy with a '*' resource (and, in fact, no inline policy at all)", () => {
+    // Review fix round 1, minor (c): the original version of this test
+    // asserted nothing when there were zero inline policies at all (the
+    // `for` loop over an empty resource map is a vacuous pass) -- now
+    // explicit: the probe role has no `AWS::IAM::Policy` resource and
+    // exactly the one managed policy it's given, never anything inline.
     for (const stack of regionProbes) {
       const template = Template.fromStack(stack);
       const policies = template.findResources("AWS::IAM::Policy");
+      expect(Object.keys(policies)).toHaveLength(0);
+
+      const roles = Object.values(
+        template.findResources("AWS::IAM::Role"),
+      ) as Array<{
+        Properties: { ManagedPolicyArns?: unknown[] };
+      }>;
+      expect(roles).toHaveLength(1);
+      expect(roles[0].Properties.ManagedPolicyArns).toHaveLength(1);
+
+      // Belt and suspenders in case a future change ever does add an
+      // inline policy: no statement on it may use a "*" resource either.
       for (const policy of Object.values(policies)) {
         const statements = (
           policy as {

@@ -30,6 +30,9 @@ curl -i http://localhost:8080/vector/some-tileset-id/5/9/12.mvt
 Other environment variables (all optional):
 
 - `DIRECTORY_CACHE_MB` — directory cache budget in MB (default 64).
+- `HEADER_CACHE_ENTRIES` — initial-read (header + root directory) cache
+  bound, by entry count rather than bytes (default 512, clamped to at most
+  65,536); `0` disables it entirely.
 - `PORT` — local server port (default 8080).
 
 ## Building for Lambda
@@ -53,6 +56,8 @@ In Lambda, configure:
 - `AWS_REGION` — region for the S3 `GetObject` (and is already set by the
   Lambda runtime).
 - `DIRECTORY_CACHE_MB` — optional, default 64.
+- `HEADER_CACHE_ENTRIES` — optional, default 512 (clamped to at most
+  65,536), `0` disables it.
 
 Credentials come from the Lambda execution role via the default AWS
 credential chain (the official `aws-sdk-s3` client); no static keys are ever

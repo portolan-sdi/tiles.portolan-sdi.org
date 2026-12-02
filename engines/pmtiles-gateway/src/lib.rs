@@ -355,6 +355,7 @@ async fn serve_tile<B>(
                 "archive header no longer matches the manifest"
             );
             state.dir_caches.drop_entry(&entry.u, &entry.v);
+            state.header_caches.drop_entry(&entry.u, &entry.v);
             let mut resp = error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no-store",
@@ -461,23 +462,42 @@ fn apply_timing(
     }
 }
 
-/// Open `entry`'s archive, verify it still matches the manifest, and read
-/// one tile — decompressed, and bounded throughout (contracts §4): any
-/// single upstream read above [`MAX_UPSTREAM_READ_BYTES`] is refused before
-/// it is made, and a decompressed tile above [`MAX_DECOMPRESSED_TILE_BYTES`]
-/// is refused as soon as decompression would cross that line.
+/// One attempt at [`read_tile`]'s whole job (open, check, fetch, decompress),
+/// plus what `read_tile` needs to judge whether a cache-served attempt was
+/// actually validated (fix round 1's invariant).
+struct Attempt {
+    timings: Timings,
+    result: Result<TileOutcome, ArchiveFailure>,
+    /// Whether any read other than the initial one happened at all (R3: a
+    /// cache hit with none at all — e.g. an absent tile resolved entirely
+    /// from the cached root directory — validates nothing).
+    had_later_read: bool,
+    /// Whether any later read came back with no validator at all (R1): the
+    /// crate's own change-detection silently skips the comparison when
+    /// either side is absent, so this never surfaces as an error on its
+    /// own.
+    any_read_without_validator: bool,
+}
+
+/// Read and serve one tile from the archive `entry` names (contracts §4),
+/// bounded throughout: any single upstream read above
+/// [`MAX_UPSTREAM_READ_BYTES`] is refused before it is made, and a
+/// decompressed tile above [`MAX_DECOMPRESSED_TILE_BYTES`] is refused as
+/// soon as decompression would cross that line.
 ///
-/// A1 (issue #4): serves the initial (header + root directory) read from
-/// `state.header_caches` when this archive version's is already cached,
-/// instead of letting `AsyncPmTilesReader::try_from_source_and_cache` read it
-/// from the publisher again. Stores a fresh read for next time only after
-/// both checks below (the header hash against `entry.v`, the tile type
-/// against `requested_kind`) have passed — see `headercache`'s module docs
-/// for why a cache hit still lets `pmtiles` detect the archive changing.
-///
-/// Also returns the per-read [`Timings`] gathered along the way (brief A2),
-/// regardless of whether the read itself succeeded — the caller attaches
-/// them to the response it builds either way.
+/// A1 (issue #4) + fix round 1: `attempt_read` first tries `state.header_caches`
+/// for this archive version's initial (header + root directory) read. A
+/// cache-served attempt is accepted only if a *later* upstream read in the
+/// same attempt both carried a validator and the crate found it equal to
+/// the stored one (`Attempt::had_later_read` and `!any_read_without_validator`,
+/// and the result is not `PmtError::SourceModified`) — see `headercache`'s
+/// module docs for why. Otherwise the cache-served attempt is discarded and
+/// this function makes exactly ONE retry with the cache bypassed; only the
+/// retry's outcome is ever returned. Both attempts run inside the same
+/// `tokio::time::timeout` the caller (`serve_tile`) already wraps this whole
+/// call in, so a retry never gets an extended time budget — if there isn't
+/// enough left, the caller's existing timeout branch answers as it does
+/// today.
 async fn read_tile(
     state: &State,
     entry: &Entry,
@@ -485,22 +505,73 @@ async fn read_tile(
     coord: TileCoord,
     requested_kind: TileKind,
 ) -> (Timings, Result<TileOutcome, ArchiveFailure>) {
-    let inner = match HttpBackend::try_from(state.http_client.clone(), entry.u.as_str()) {
-        Ok(inner) => inner,
-        Err(err) => return (Timings::default(), Err(ArchiveFailure::Upstream(err))),
-    };
-
     let cached = state.header_caches.get(&entry.u, &entry.v);
     let hdr_hit = cached.is_some();
+    let attempt = attempt_read(state, entry, cache.clone(), coord, requested_kind, cached).await;
+
+    if !hdr_hit {
+        // No cache was involved: today's pre-existing behaviour, unchanged.
+        return (attempt.timings, attempt.result);
+    }
+
+    let source_modified = matches!(&attempt.result, Err(ArchiveFailure::Upstream(err)) if matches!(err, PmtError::SourceModified));
+    let validated =
+        !source_modified && attempt.had_later_read && !attempt.any_read_without_validator;
+    if validated {
+        return (attempt.timings, attempt.result);
+    }
+
+    if source_modified {
+        // R2: the crate itself detected a mismatch against the stored
+        // validator. Drop both caches' entries before retrying — the
+        // bytes a cached directory was built from are now suspect too.
+        state.dir_caches.drop_entry(&entry.u, &entry.v);
+        state.header_caches.drop_entry(&entry.u, &entry.v);
+    }
+    // R1 (a later read had no validator) and R3 (no later read happened at
+    // all) are NOT grounds to drop either cache pre-emptively — the
+    // retry's own success may simply refresh the header-cache entry, and
+    // nothing here says the directory cache is actually stale.
+    let retry = attempt_read(state, entry, cache, coord, requested_kind, None).await;
+    (retry.timings.with_retried(), retry.result)
+}
+
+/// One attempt at opening `entry`'s archive and reading `coord`'s tile,
+/// decompressed — the body `read_tile` may run twice (once cache-served,
+/// once as the fix-round-1 retry). `cached` is the initial-read cache's
+/// entry to try, or `None` to bypass it entirely (every retry does).
+async fn attempt_read(
+    state: &State,
+    entry: &Entry,
+    cache: SharedDirCache,
+    coord: TileCoord,
+    requested_kind: TileKind,
+    cached: Option<Arc<CachedHeader>>,
+) -> Attempt {
+    let hdr_hit = cached.is_some();
+    let inner = match HttpBackend::try_from(state.http_client.clone(), entry.u.as_str()) {
+        Ok(inner) => inner,
+        Err(err) => {
+            return Attempt {
+                timings: Timings::default(),
+                result: Err(ArchiveFailure::Upstream(err)),
+                had_later_read: false,
+                any_read_without_validator: false,
+            };
+        }
+    };
+
     let captured: headercache::CapturedInitialRead = Arc::new(Mutex::new(None));
     let hdr_dur = Arc::new(Mutex::new(Duration::ZERO));
     let other_reads = Arc::new(Mutex::new(Vec::new()));
+    let any_read_without_validator = Arc::new(Mutex::new(false));
     let timed = HeaderCachingBackend::new(
         inner,
         cached,
         captured.clone(),
         hdr_dur.clone(),
         other_reads.clone(),
+        any_read_without_validator.clone(),
     );
     // `LimitedBackend`'s own size-limit check and header-byte capture
     // (for the header-hash check below) apply unchanged, whether the
@@ -509,7 +580,17 @@ async fn read_tile(
     let captured_header: Arc<Mutex<Option<bytes::Bytes>>> = Arc::new(Mutex::new(None));
     let backend = LimitedBackend::new(timed, MAX_UPSTREAM_READ_BYTES, captured_header.clone());
 
-    let finish = |timings: Timings, result: Result<TileOutcome, ArchiveFailure>| (timings, result);
+    let finish = |timings: Timings, result: Result<TileOutcome, ArchiveFailure>| {
+        let other_reads = other_reads.lock().unwrap_or_else(|e| e.into_inner());
+        Attempt {
+            timings,
+            result,
+            had_later_read: !other_reads.is_empty(),
+            any_read_without_validator: *any_read_without_validator
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        }
+    };
     let read_timings = || {
         Timings::from_reads(
             *hdr_dur.lock().unwrap_or_else(|e| e.into_inner()),
@@ -546,10 +627,10 @@ async fn read_tile(
 
     // Both checks above passed: this archive version's initial read is safe
     // to reuse on a later request. Store it only on a genuine miss this
-    // request (a hit has nothing new to store) and only when the upstream
+    // attempt (a hit has nothing new to store) and only when the upstream
     // gave a validator to compare later reads against — without one,
     // `pmtiles` cannot detect the archive changing, so caching it would
-    // silently defeat that check (brief A1.4).
+    // silently defeat that check.
     if !hdr_hit
         && let Some((bytes, Some(validator))) =
             captured.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -570,18 +651,32 @@ async fn read_tile(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let hdr_dur_snapshot = *hdr_dur.lock().unwrap_or_else(|e| e.into_inner());
+    let any_missing_snapshot = *any_read_without_validator
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let had_later_read = !other_reads_snapshot.is_empty();
 
     let compressed = match tile_result {
         Ok(Some(compressed)) => compressed,
         Ok(None) => {
             let timings =
                 Timings::from_reads(hdr_dur_snapshot, hdr_hit, other_reads_snapshot, false);
-            return finish(timings, Ok(TileOutcome::Absent));
+            return Attempt {
+                timings,
+                result: Ok(TileOutcome::Absent),
+                had_later_read,
+                any_read_without_validator: any_missing_snapshot,
+            };
         }
         Err(err) => {
             let timings =
                 Timings::from_reads(hdr_dur_snapshot, hdr_hit, other_reads_snapshot, false);
-            return finish(timings, Err(ArchiveFailure::Upstream(err)));
+            return Attempt {
+                timings,
+                result: Err(ArchiveFailure::Upstream(err)),
+                had_later_read,
+                any_read_without_validator: any_missing_snapshot,
+            };
         }
     };
 
@@ -592,15 +687,18 @@ async fn read_tile(
     let timings = Timings::from_reads(hdr_dur_snapshot, hdr_hit, other_reads_snapshot, true)
         .with_dec_dur(dec_dur);
 
-    match decompressed {
-        Ok(bytes) => finish(timings, Ok(TileOutcome::Tile(bytes))),
-        Err(DecompressError::TooLarge) => finish(timings, Err(ArchiveFailure::TooLarge)),
-        Err(DecompressError::Failed) => finish(
-            timings,
-            Err(ArchiveFailure::Upstream(PmtError::UnsupportedCompression(
-                compression,
-            ))),
-        ),
+    let result = match decompressed {
+        Ok(bytes) => Ok(TileOutcome::Tile(bytes)),
+        Err(DecompressError::TooLarge) => Err(ArchiveFailure::TooLarge),
+        Err(DecompressError::Failed) => Err(ArchiveFailure::Upstream(
+            PmtError::UnsupportedCompression(compression),
+        )),
+    };
+    Attempt {
+        timings,
+        result,
+        had_later_read,
+        any_read_without_validator: any_missing_snapshot,
     }
 }
 

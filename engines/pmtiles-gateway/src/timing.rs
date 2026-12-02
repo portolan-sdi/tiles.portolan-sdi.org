@@ -34,6 +34,10 @@ pub struct Timings {
     pub tile_dur: Option<Duration>,
     /// Decompression, `None` when no tile was read.
     pub dec_dur: Option<Duration>,
+    /// Fix round 1: whether a cache-served initial read was discarded for
+    /// not being validated this request, and the response was decided by
+    /// one uncached retry instead — these are the retry's own timings.
+    pub retried: bool,
 }
 
 impl Timings {
@@ -58,6 +62,7 @@ impl Timings {
             leaf_dur: other_reads.into_iter().sum(),
             tile_dur,
             dec_dur: None,
+            retried: false,
         }
     }
 
@@ -67,12 +72,23 @@ impl Timings {
         self
     }
 
+    /// Mark these as a retry's timings (fix round 1): a cache-served
+    /// attempt was discarded for not being validated this request, and the
+    /// response was decided by one uncached retry instead.
+    #[must_use]
+    pub fn with_retried(mut self) -> Self {
+        self.retried = true;
+        self
+    }
+
     /// The `Server-Timing` header value (contracts §4 amendment / brief
     /// A2.1): `hdr` and `leaf` always present (`leaf`'s `desc` is the count
     /// that went upstream, even when that count is `0`); `tile` and `dec`
-    /// only when that step happened; `total` always last.
+    /// only when that step happened; `total` always present; `retry` last,
+    /// only when a cache-served attempt was discarded and retried uncached
+    /// (fix round 1).
     pub fn header_value(&self, total: Duration) -> String {
-        let mut parts = Vec::with_capacity(5);
+        let mut parts = Vec::with_capacity(6);
         if self.hdr_hit {
             parts.push("hdr;dur=0;desc=\"hit\"".to_string());
         } else {
@@ -90,6 +106,9 @@ impl Timings {
             parts.push(format!("dec;dur={}", ms(d)));
         }
         parts.push(format!("total;dur={}", ms(total)));
+        if self.retried {
+            parts.push("retry;desc=\"1\"".to_string());
+        }
         parts.join(", ")
     }
 }
@@ -157,10 +176,28 @@ mod tests {
         )
         .with_dec_dur(Duration::from_micros(400));
         let header = t.header_value(Duration::from_millis(20));
-        let re = regex_lite::Regex::new(
-            r#"^hdr;dur=\d+(\.\d)?(;desc="hit")?, leaf;dur=\d+(\.\d)?;desc="\d+", (tile;dur=\d+(\.\d)?, )?(dec;dur=\d+(\.\d)?, )?total;dur=\d+(\.\d)?$"#,
-        )
-        .unwrap();
+        let re = strict_header_regex();
         assert!(re.is_match(&header), "{header}");
+    }
+
+    #[test]
+    fn a_retry_appends_the_retry_token_last() {
+        let t = Timings::from_reads(Duration::from_millis(1), false, vec![], false).with_retried();
+        let header = t.header_value(Duration::from_millis(5));
+        assert!(header.ends_with(", retry;desc=\"1\""), "{header}");
+        assert!(strict_header_regex().is_match(&header), "{header}");
+    }
+
+    #[test]
+    fn no_retry_omits_the_retry_token() {
+        let t = Timings::from_reads(Duration::from_millis(1), false, vec![], false);
+        assert!(!t.header_value(Duration::from_millis(5)).contains("retry"));
+    }
+
+    fn strict_header_regex() -> regex_lite::Regex {
+        regex_lite::Regex::new(
+            r#"^hdr;dur=\d+(\.\d)?(;desc="hit")?, leaf;dur=\d+(\.\d)?;desc="\d+", (tile;dur=\d+(\.\d)?, )?(dec;dur=\d+(\.\d)?, )?total;dur=\d+(\.\d)?(, retry;desc="1")?$"#,
+        )
+        .unwrap()
     }
 }

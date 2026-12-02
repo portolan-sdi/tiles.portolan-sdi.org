@@ -171,6 +171,9 @@ Methods: `GET`, `HEAD`, `OPTIONS`. Anything else → 405.
 
 CloudFront may serve a gateway 5xx from its error cache for up to 5 s (its
 error-caching minimum TTL), whatever the response's own Cache-Control says.
+With Origin Shield enabled, an error response is cached at the shield for
+those 5 s too, so it can be served to several edge locations rather than
+re-fetched by each.
 
 - Mutable policy (`/vector/*`):
   `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800`
@@ -193,11 +196,13 @@ error-caching minimum TTL), whatever the response's own Cache-Control says.
   `X-Portolan-Build: {manifest generated}`. A tile response (success or a
   gateway-generated error with timings to report) also carries
   `Server-Timing` with `hdr`, `leaf`, `tile` (when a tile-data read
-  happened), `dec` (when decompression happened) and `total` entries, fixed
-  tokens and numbers only (never a URL, host name, tileset ID or error
-  text): it describes the origin fetch that produced the response, so
-  CloudFront caching it with the tile means a cache hit still shows the
-  original miss's timings.
+  happened), `dec` (when decompression happened), `total`, and `retry`
+  (only when a cache-served initial read was discarded as unvalidated and
+  the response was decided by one uncached retry instead — see below)
+  entries, fixed tokens and numbers only (never a URL, host name, tileset
+  ID or error text): it describes the origin fetch that produced the
+  response, so CloudFront caching it with the tile means a cache hit still
+  shows the original miss's timings.
 - `OPTIONS` → 204 with `Access-Control-Allow-Methods: GET, HEAD, OPTIONS`,
   `Access-Control-Allow-Headers: Range, If-None-Match, If-Modified-Since`,
   `Access-Control-Max-Age: 86400`.
@@ -206,9 +211,15 @@ error-caching minimum TTL), whatever the response's own Cache-Control says.
   (leaf directories only, bounded by bytes, default 64 MB) and the initial-
   read cache (the header + root directory bytes `AsyncPmTilesReader`'s
   constructor reads, plus the upstream validator captured with them;
-  bounded by entry count, default 512, `HEADER_CACHE_ENTRIES=0` disables
-  it). An archive change detected mid-request drops both caches' entries
-  for that archive.
+  bounded by entry count — moka's TinyLFU admission/eviction, not a strict
+  LRU — default 512, clamped to at most 65,536, `HEADER_CACHE_ENTRIES=0`
+  disables it). A response is built from a cache-served initial read only
+  if a later upstream read in the same request both carried a validator and
+  the crate found it equal to the stored one; otherwise (including a
+  detected mid-request archive change) that attempt is discarded and the
+  gateway retries once with the initial-read cache bypassed, and only the
+  retry's outcome is the response. A detected mid-request archive change
+  additionally drops both caches' entries for that archive.
 
 ## 5. Edge function (CloudFront Functions, viewer request)
 

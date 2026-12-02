@@ -60,10 +60,11 @@ aws-sdk-s3 = "1"
 aws-config = "1"
 
 # A1 (issue #4): in-process cache of the initial read (header + root
-# directory), bounded by entry count with LRU eviction. Already in Cargo.lock
-# as a transitive dependency of `pmtiles`'s own "moka" feature (its
-# directory cache); this just depends on it directly for `moka::sync::Cache`,
-# a plain synchronous bounded map — no new crate.
+# directory), bounded by entry count via moka's own TinyLFU admission and
+# eviction policy (not a strict LRU). Already in Cargo.lock as a transitive
+# dependency of `pmtiles`'s own "moka" feature (its directory cache); this
+# just depends on it directly for `moka::sync::Cache`, a plain synchronous
+# bounded map — no new crate.
 moka = { version = "0.12", default-features = false, features = ["sync"] }
 
 # `lambda_http` binary target: Lambda Function URL payloads (API Gateway HTTP

@@ -615,8 +615,11 @@ async fn a_changed_v_forces_a_fresh_initial_read() {
     );
 }
 
+// --- Fix round 1: the "cache-served attempt must be validated, or retry
+// uncached" invariant (R1, R2, R3) -------------------------------------------
+
 #[tokio::test]
-async fn archive_replaced_same_v_is_503_on_request_2_then_a_fresh_read_on_request_3() {
+async fn r2_a_validator_only_change_is_served_normally_via_an_uncached_retry() {
     let archive = build_mvt_archive();
     let version = archive_version(&archive);
     let server = TestArchiveServer::start_with_etags(archive, vec![Some("\"orig\"".to_string())]);
@@ -633,33 +636,157 @@ async fn archive_replaced_same_v_is_503_on_request_2_then_a_fresh_read_on_reques
     assert_eq!(server.initial_read_count(), 1);
     assert!(state.header_cache_has_entry_for_test(&server.url(), &version));
 
-    // The archive is replaced upstream: its header bytes (and so the
-    // manifest's content-hash `v`) are unchanged, but the validator the
-    // publisher answers with from now on is different.
+    // The publisher's validator changes (e.g. a re-upload with byte-
+    // identical content) without the archive's actual content changing.
+    server.set_etag("\"changed\"");
+
+    // Request 2: the cache-served attempt's tile-data read sees "changed"
+    // against the stored "orig" -> `SourceModified` -> both caches
+    // dropped -> the fix-round-1 invariant forces exactly ONE uncached
+    // retry, whose own fresh header read and tile read both see "changed"
+    // consistently, so it succeeds normally. A validator quirk must not
+    // fail the client (the ruling's R2) the way the pre-fix-round code did.
+    let resp2 = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(
+        resp2.status(),
+        StatusCode::OK,
+        "a validator-only change must be served normally via the retry"
+    );
+    assert_eq!(resp2.body(), &tile_bytes(1, 0, 0));
+    assert_eq!(
+        server.initial_read_count(),
+        2,
+        "the retry performs exactly one fresh initial read"
+    );
+    assert!(
+        header_str(&resp2, "server-timing").contains("retry;desc=\"1\""),
+        "{}",
+        header_str(&resp2, "server-timing")
+    );
+    assert!(
+        state.header_cache_has_entry_for_test(&server.url(), &version),
+        "the retry's successful read should be cached again"
+    );
+
+    // Request 3: the retry's fresh entry is warm; no new initial read.
+    let resp3 = handle(req(Method::GET, "/vector/cat/coll/1/1/1.mvt"), &state).await;
+    assert_eq!(resp3.status(), StatusCode::OK);
+    assert_eq!(server.initial_read_count(), 2);
+}
+
+#[tokio::test]
+async fn r2_a_real_replacement_the_manifest_has_not_caught_up_to_still_answers_503() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start_with_etags(archive, vec![Some("\"orig\"".to_string())]);
+    // The manifest's `v` is the OLD version and is never updated below,
+    // simulating a sync job that has not caught up with a genuine republish
+    // yet.
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest_with_header_cache(&manifest, 512).await;
+
+    let resp1 = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(server.initial_read_count(), 1);
+
+    // A genuine republish: different tile content (so a different real
+    // header hash too) and a new validator.
+    let replaced = replace_z100_tile(b"different-tile-content");
+    server.replace_bytes(replaced);
     server.set_etag("\"replaced\"");
 
-    // Request 2: the cached header is reused (no new request for bytes
-    // 0..16383), but the live tile-data read now reports "replaced" —
-    // `pmtiles` still detects the mismatch against the STORED validator,
-    // answering exactly as the gateway answers a mid-request change today:
-    // 503, both caches dropped.
+    // Request 2: the cache-served attempt's tile read sees the changed
+    // validator -> `SourceModified` -> both caches dropped -> one uncached
+    // retry. The retry's own fresh header read now hashes to a DIFFERENT
+    // value than the (stale) manifest `v` -> `VersionDrift` -> 503, exactly
+    // as the gateway answers a stale manifest today.
     let resp2 = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
     assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(header_str(&resp2, "cache-control"), "no-store");
+    assert!(!state.header_cache_has_entry_for_test(&server.url(), &version));
+}
+
+#[tokio::test]
+async fn r1_a_later_read_without_a_validator_forces_an_uncached_retry() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    // Request 1 (the initial read) sees "e1"; every read from the 1st
+    // onward (including request 2's later, tile-data read) sees no
+    // validator at all — a host answering inconsistently.
+    let server =
+        TestArchiveServer::start_with_etags(archive, vec![Some("\"e1\"".to_string()), None]);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest_with_header_cache(&manifest, 512).await;
+
+    let resp1 = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(server.initial_read_count(), 1);
+
+    // Request 2: the cache-served attempt's later (tile-data) read comes
+    // back with no validator at all, so the crate's own comparison is
+    // silently skipped — nothing actually validated the cached header.
+    // R1 must force an uncached retry rather than trust it.
+    let resp2 = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(
+        resp2.status(),
+        StatusCode::OK,
+        "a missing validator on a later read must not silently trust the cached header"
+    );
+    assert_eq!(resp2.body(), &tile_bytes(1, 0, 0));
     assert_eq!(
         server.initial_read_count(),
-        1,
-        "request 2's header must have come from the cache, not a new read"
+        2,
+        "R1 must force an uncached retry (a second real initial read)"
     );
-    assert!(!state.header_cache_has_entry_for_test(&server.url(), &version));
+    assert!(
+        header_str(&resp2, "server-timing").contains("retry;desc=\"1\""),
+        "{}",
+        header_str(&resp2, "server-timing")
+    );
+}
 
-    // Request 3: the header cache was dropped, so this performs a fresh
-    // initial read against the now-current (replaced) archive, and
-    // succeeds.
-    let resp3 = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
-    assert_eq!(resp3.status(), StatusCode::OK);
-    assert_eq!(resp3.body(), &tile_bytes(1, 0, 0));
-    assert_eq!(server.initial_read_count(), 2);
+#[tokio::test]
+async fn r3_zero_upstream_reads_forces_an_uncached_retry() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start_with_etags(archive, vec![Some("\"c1\"".to_string())]);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest_with_header_cache(&manifest, 512).await;
+
+    // Request 1: a present tile, to populate the header cache.
+    let resp1 = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(server.initial_read_count(), 1);
+
+    // Request 2: an absent coordinate (z3/3/3 was deliberately never
+    // added). With a cache-served header, the root directory alone (part
+    // of the cached bytes) proves absence -- zero backend reads happen
+    // this request -- so nothing validated the cached header. R3 must
+    // force an uncached retry even though the outcome is just a 204.
+    let resp2 = handle(req(Method::GET, "/vector/cat/coll/3/3/3.mvt"), &state).await;
+    assert_eq!(resp2.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        server.initial_read_count(),
+        2,
+        "R3 must force an uncached retry even for a 204"
+    );
+    assert!(
+        header_str(&resp2, "server-timing").contains("retry;desc=\"1\""),
+        "{}",
+        header_str(&resp2, "server-timing")
+    );
 }
 
 #[tokio::test]

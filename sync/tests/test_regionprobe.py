@@ -18,6 +18,7 @@ from botocore.exceptions import ClientError
 from portolan_tiles_sync.regionprobe import (
     DEFAULT_SAMPLE_PER_GROUP,
     MAX_URLS_PER_INVOKE,
+    PROBE_DEADLINE_MS,
     PROBE_FUNCTION_NAME,
     ROUTING_STEP_BUDGET_SECONDS,
     describe_exception_safely,
@@ -138,8 +139,9 @@ def test_medians_are_per_group_per_region() -> None:
     assert result.samples_by_group == {"g1": 2, "g2": 1}
 
 
-def test_chunks_more_than_64_urls_into_several_invokes() -> None:
-    # 20 groups x 4 samples (the default) = 80 sampled URLs -> 2 chunks.
+def test_chunks_more_than_12_urls_into_several_invokes() -> None:
+    # 20 groups x 4 samples (the default) = 80 sampled URLs -> ceil(80/12)
+    # = 7 chunks at the final fix wave's MAX_URLS_PER_INVOKE=12.
     members_by_group = {
         f"g{i}": [f"https://host{i}.example.com/{j}.pmtiles" for j in range(4)]
         for i in range(20)
@@ -168,10 +170,191 @@ def test_chunks_more_than_64_urls_into_several_invokes() -> None:
         regions=["us-west-2"],
         client_factory=lambda region: client,
     )
-    assert len(client.calls) == 2
+    assert len(client.calls) == 7
     assert all(len(call) <= MAX_URLS_PER_INVOKE for call in client.calls)
     assert sum(len(call) for call in client.calls) == 80
     assert result.regions_reported == ["us-west-2"]
+
+
+def test_payload_includes_deadline_ms_and_omits_attempts() -> None:
+    captured: dict = {}
+
+    class CapturingClient:
+        def invoke(self, *, FunctionName: str, Payload: bytes) -> dict:
+            captured.update(json.loads(Payload))
+            return _ok_response(
+                "us-west-2",
+                [{"url": "https://a.example.com/1.pmtiles", "ms": 1.0, "status": 206}],
+            )
+
+    probe_regions(
+        members_by_group={"g1": ["https://a.example.com/1.pmtiles"]},
+        regions=["us-west-2"],
+        client_factory=lambda region: CapturingClient(),
+    )
+    assert captured["deadline_ms"] == PROBE_DEADLINE_MS
+    assert "attempts" not in captured
+
+
+def test_urls_are_interleaved_round_robin_across_groups_deterministically() -> None:
+    # 14 groups (>= MAX_URLS_PER_INVOKE=12), 4 samples each: interleaving
+    # must spread groups across the first chunk rather than exhausting a
+    # few groups' full sample before touching the rest -- the pre-fix bug
+    # that starved alphabetically later groups on every run.
+    group_count = 14
+    members_by_group = {
+        f"g{i:02d}": [f"https://host{i:02d}.example.com/{j}.pmtiles" for j in range(4)]
+        for i in range(group_count)
+    }
+
+    def run_once() -> list[list[str]]:
+        captured_chunks: list[list[str]] = []
+
+        class RecordingClient:
+            def invoke(self, *, FunctionName: str, Payload: bytes) -> dict:
+                urls = json.loads(Payload)["urls"]
+                captured_chunks.append(list(urls))
+                return _ok_response(
+                    "us-west-2", [{"url": u, "ms": 1.0, "status": 206} for u in urls]
+                )
+
+        probe_regions(
+            members_by_group=members_by_group,
+            regions=["us-west-2"],
+            client_factory=lambda region: RecordingClient(),
+        )
+        return captured_chunks
+
+    first_run = run_once()
+    second_run = run_once()
+    assert first_run == second_run  # deterministic across runs
+
+    first_chunk = first_run[0]
+    assert len(first_chunk) == MAX_URLS_PER_INVOKE
+
+    def host_of(url: str) -> str:
+        return url.split("/")[2]
+
+    counts: dict[str, int] = {}
+    for url in first_chunk:
+        counts[host_of(url)] = counts.get(host_of(url), 0) + 1
+    # ceil(MAX_URLS_PER_INVOKE / group_count) + 1 = ceil(12/14) + 1 = 2,
+    # since group_count (14) >= MAX_URLS_PER_INVOKE (12).
+    assert max(counts.values()) <= 2
+    # Spread across most of the 14 groups, not a handful exhausted first.
+    assert len(counts) >= 12
+
+
+class _FakeClock:
+    """A fake clock driven entirely by ``advance()`` calls from a timed
+    probe client below -- models real wall-clock time elapsing exactly as
+    much as the (simulated) Lambda invoke actually took, so
+    ``probe_regions``' own ``ROUTING_STEP_BUDGET_SECONDS`` bookkeeping
+    advances the same way it would against the real service."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _TimedProbeClient:
+    """Simulates the REAL probe Lambda's own ``deadline_ms`` enforcement
+    (contracts.md §10: "enforced during a read as well as between
+    requests") and the measured per-URL read cost
+    (multiregion-measurements.md): each URL costs ``ms_per_read *
+    attempts`` of simulated wall time; a URL whose cumulative cost would
+    exceed the invoke's own ``deadline_ms`` (the payload's value, or the
+    probe's own 20000 ms default when absent -- the pre-fix behaviour,
+    since the sync side didn't used to send one) comes back as a
+    ``"deadline"`` error instead of a timed reading, exactly like the real
+    Lambda returning right at its own deadline. Advances the shared
+    ``_FakeClock`` by however much simulated wall time THIS invoke
+    actually consumed.
+    """
+
+    def __init__(
+        self, region: str, clock: _FakeClock, *, ms_per_read: float = 400.0, attempts: int = 2
+    ) -> None:
+        self.region = region
+        self._clock = clock
+        self._per_url_ms = ms_per_read * attempts
+        self.calls: list[list[str]] = []
+
+    def invoke(self, *, FunctionName: str, Payload: bytes) -> dict:
+        payload = json.loads(Payload)
+        urls: list[str] = payload["urls"]
+        deadline_ms = float(payload.get("deadline_ms", 20000))
+        self.calls.append(list(urls))
+
+        results: list[dict] = []
+        elapsed_ms = 0.0
+        for url in urls:
+            if elapsed_ms + self._per_url_ms > deadline_ms:
+                results.append({"url": url, "error": "deadline"})
+                elapsed_ms = deadline_ms
+                continue
+            elapsed_ms += self._per_url_ms
+            results.append({"url": url, "ms": self._per_url_ms / 2, "status": 206})
+        self._clock.advance(elapsed_ms / 1000.0)
+        return _ok_response(self.region, results)
+
+
+def test_thirteen_groups_fully_measured_within_budget_in_both_regions() -> None:
+    """Fix round 1 (final fix wave), I1 -- the exact scenario the ruling
+    names: 13 groups x 4 URLs at 400 ms/read and 2 attempts (800 ms/URL),
+    measured against a fake probe client that enforces ITS OWN
+    ``deadline_ms`` exactly like the real Lambda (``_TimedProbeClient``).
+
+    On the code before this fix (``MAX_URLS_PER_INVOKE=64``, no
+    ``deadline_ms`` sent -> the probe's own 20 s default, URLs flattened
+    group-by-group in sorted order): all 52 sampled URLs (13 x 4) fit in
+    ONE 64-URL chunk, whose cumulative cost (52 x 800 ms = 41.6 s) blows
+    through the Lambda's own 20 s deadline after ~25 URLs -- deadline-
+    erroring every URL after that, which (because of the old flattening)
+    means the alphabetically LATER groups never clear the coverage bar.
+    This test FAILS on that code.
+
+    On the fixed code (12 URLs/invoke, 25 s ``deadline_ms`` sent,
+    interleaved sampling): every chunk's cumulative cost (<= 12 x 800 ms =
+    9.6 s) is comfortably under the 25 s deadline, so every group is
+    measured in both regions, well inside ``ROUTING_STEP_BUDGET_SECONDS``.
+    """
+    group_count = 13
+    members_by_group = {
+        f"g{i:02d}": [f"https://host{i:02d}.example.com/{j}.pmtiles" for j in range(4)]
+        for i in range(group_count)
+    }
+
+    clock = _FakeClock()
+    clients = {
+        "us-west-2": _TimedProbeClient("us-west-2", clock),
+        "eu-central-1": _TimedProbeClient("eu-central-1", clock),
+    }
+
+    result = probe_regions(
+        members_by_group=members_by_group,
+        regions=["us-west-2", "eu-central-1"],
+        client_factory=lambda region: clients[region],
+        clock=clock,
+    )
+
+    missing_or_incomplete = [
+        group
+        for i in range(group_count)
+        for group in (f"g{i:02d}",)
+        if set(result.medians_by_group.get(group, {})) != {"us-west-2", "eu-central-1"}
+    ]
+    assert missing_or_incomplete == [], (
+        f"groups not fully measured in both regions: {missing_or_incomplete}; "
+        f"warnings: {result.warnings}"
+    )
+    assert result.regions_reported == ["us-west-2", "eu-central-1"]
+    assert not any("deadline" in w or "coverage" in w for w in result.warnings)
 
 
 def test_a_region_whose_invoke_raises_is_excluded_with_a_warning() -> None:
@@ -476,8 +659,21 @@ def test_coverage_at_threshold_is_reported_for_that_group() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_routing_step_budget_constant_is_180_seconds() -> None:
-    assert ROUTING_STEP_BUDGET_SECONDS == 180.0
+def test_routing_step_budget_constant_is_600_seconds() -> None:
+    # Fix round 1 (final fix wave), I1.
+    assert ROUTING_STEP_BUDGET_SECONDS == 600.0
+
+
+def test_max_urls_per_invoke_constant_is_12() -> None:
+    # Fix round 1 (final fix wave), I1: the probe's own limit (contracts.md
+    # §10) is unchanged at 64 -- only the sync side's own chunk size drops.
+    assert MAX_URLS_PER_INVOKE == 12
+
+
+def test_probe_deadline_ms_constant_is_25000() -> None:
+    # Fix round 1 (final fix wave), I1: the top of contracts.md §10's
+    # deadline_ms clamp range (1,000-25,000).
+    assert PROBE_DEADLINE_MS == 25000
 
 
 def test_budget_exhausted_mid_run_excludes_remaining_regions_with_a_warning() -> None:

@@ -332,12 +332,16 @@ def _parse_gateway_regions(value: str | None) -> list[str]:
 
 #: Review fix round 1, I1: regions are invoked sequentially (never in
 #: parallel, the plan's own constraint), so a hung region must not be able
-#: to stall the build for minutes on the SDK's own defaults. The probe
-#: Lambda's own timeout is 30s (contracts.md §10's ``deadline_ms`` default
-#: plus Lambda's own ceiling); ``read_timeout=40`` stays comfortably above
-#: that so a slow-but-answering invocation is not cut off client-side
-#: before the Lambda itself would give up, while ``connect_timeout=5`` and
-#: a bounded retry count still bound a hung TCP/TLS handshake.
+#: to stall the build for minutes on the SDK's own defaults. Final fix
+#: wave, I1: ``regionprobe.probe_regions`` now sends an explicit
+#: ``deadline_ms`` of 25000 on every invoke (``regionprobe.PROBE_DEADLINE_MS``,
+#: the top of contracts.md §10's clamp range); ``read_timeout=40`` stays
+#: comfortably above that (plus margin) so a slow-but-answering invocation
+#: is not cut off client-side before the Lambda itself would give up,
+#: while ``connect_timeout=5`` and a bounded retry count still bound a
+#: hung TCP/TLS handshake. The relation between the two is asserted in
+#: ``test_cli_routing.py::test_lambda_client_read_timeout_exceeds_the_probe_deadline_with_margin``
+#: so they cannot silently drift apart.
 _LAMBDA_CLIENT_CONFIG = BotoConfig(
     connect_timeout=5,
     read_timeout=40,

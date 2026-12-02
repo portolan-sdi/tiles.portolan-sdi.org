@@ -16,7 +16,7 @@ from pathlib import Path
 
 from botocore.exceptions import ClientError
 
-from portolan_tiles_sync import cli, manifest, probe
+from portolan_tiles_sync import cli, manifest, probe, regionprobe
 from portolan_tiles_sync.manifest import BreakerResult, PrepareResult
 
 GATEWAY_URL = "https://storage.googleapis.com/carto-open-catalogs/a.pmtiles"
@@ -544,3 +544,16 @@ def test_a_clienterror_during_the_routing_step_never_leaks_into_full_json_or_out
         assert leaked not in full_text
     assert "ClientError" in full_text
     assert "AccessDeniedException" in full_text
+
+
+def test_lambda_client_read_timeout_exceeds_the_probe_deadline_with_margin() -> None:
+    # Fix round 1 (final fix wave), I1: "the Lambda client's read_timeout
+    # (40 s) already exceeds the 25 s deadline + margin; leave it, but
+    # assert the relation in a test so the two cannot drift." Converted to
+    # seconds so a future change to either constant (regionprobe.py's
+    # PROBE_DEADLINE_MS, in ms, or cli.py's _LAMBDA_CLIENT_CONFIG, in
+    # seconds) that breaks the relation fails this test rather than being
+    # discovered against a real, hung invocation.
+    deadline_seconds = regionprobe.PROBE_DEADLINE_MS / 1000
+    margin_seconds = 5
+    assert cli._LAMBDA_CLIENT_CONFIG.read_timeout >= deadline_seconds + margin_seconds

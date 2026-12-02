@@ -122,17 +122,45 @@ PROBE_FUNCTION_NAME = "portolan-region-probe"
 #: never has to import both modules to know the default).
 DEFAULT_SAMPLE_PER_GROUP = 4
 
-#: contracts.md §10: the probe Lambda accepts at most 64 URLs per
-#: invocation; a larger sampled set is chunked into several invokes.
-MAX_URLS_PER_INVOKE = 64
+#: contracts.md §10 allows up to 64 URLs per invocation, but the final fix
+#: wave's I1 ruling lowers the sync side's own chunk size to 12 (the
+#: probe's own limit is unchanged -- a hostile or future caller could still
+#: send up to 64): measured read times from the far region (157-398 ms per
+#: 16 KiB read, plus connection setup per URL --
+#: .superpowers/sdd/2026-12-02-multi-region-gateway/multiregion-measurements.md)
+#: mean a 64-URL chunk can take 20-50 s, past the probe's own
+#: ``deadline_ms``. The tail of such a chunk then comes back ``"deadline"``
+#: for every URL after the cutoff -- and because URLs used to be flattened
+#: in sorted GROUP order (no interleaving), the alphabetically later groups
+#: starved on EVERY run (``moved=0`` forever, visible only as a coverage
+#: warning). 12 keeps one chunk's worst case comfortably inside
+#: ``PROBE_DEADLINE_MS`` below, and ``_ordered_samples`` no longer flattens
+#: group-by-group -- see its own docstring.
+MAX_URLS_PER_INVOKE = 12
 
-#: Review fix round 1, I1: regions are invoked one after another (never in
-#: parallel -- the plan's own constraint), so the whole measuring phase
-#: gets one overall wall-clock budget rather than relying solely on each
-#: invocation's own client-side timeout. Comfortably above a handful of
-#: regions' worth of the probe Lambda's own 30 s timeout, comfortably below
-#: making a hung region stall the build for many minutes.
-ROUTING_STEP_BUDGET_SECONDS = 180.0
+#: Review fix round 1 (final fix wave), I1: sent explicitly as every
+#: invoke's ``deadline_ms`` (contracts.md §10 clamps this field to
+#: 1,000-25,000; 25000 is the top of that range) -- comfortably above one
+#: 12-URL chunk's worst measured case. ``attempts`` is deliberately left
+#: at the probe's own default (2, unsent): the second read on the same
+#: connection is the steady-state number this assignment should use.
+PROBE_DEADLINE_MS = 25000
+
+#: Review fix round 1 (final fix wave), I1: regions are invoked one after
+#: another (never in parallel -- the plan's own constraint), so the whole
+#: measuring phase gets one overall wall-clock budget rather than relying
+#: solely on each invocation's own client-side timeout. Arithmetic: groups
+#: x samples / 12 (urls per chunk, rounded up) = chunks; chunks x regions x
+#: up to 25 s (``PROBE_DEADLINE_MS``), sequential. Today's real catalog (13
+#: storage groups x 4 samples/group = 52 sampled URLs -> ceil(52/12) = 5
+#: chunks) needs at most 5 x 25 s = 125 s PER region, so 600 s covers every
+#: region configured today (2) many times over and leaves headroom as the
+#: catalog or the region count grows (up to ``MAX_GATEWAY_REGIONS`` = 6,
+#: infra/lib/config.ts) -- a region the budget runs out before reaching is
+#: simply excluded, exactly like any other region that did not report
+#: (D2: every region can serve every tileset, so this never fails the
+#: build, only loses an optimisation for that run).
+ROUTING_STEP_BUDGET_SECONDS = 600.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,24 +256,41 @@ def _parse_invoke_response(
 
 def _ordered_samples(
     members_by_group: Mapping[str, Sequence[str]], *, sample_limit: int
-) -> tuple[dict[str, list[str]], dict[str, str], list[str]]:
-    """``(samples_by_group, url_to_group, all_urls)``: a deterministic sample
-    per group (``routing.sample_urls``), and the flat, deduplicated, ordered
-    list of every sampled URL across every group (sorted by group key, so
-    the resulting invoke chunks never depend on the caller's dict order).
+) -> tuple[dict[str, list[str]], list[str]]:
+    """``(samples_by_group, all_urls)``: a deterministic sample per group
+    (``routing.sample_urls``), and the flat, deduplicated list of every
+    sampled URL across every group.
+
+    Review fix round 1 (final fix wave), I1: ``all_urls`` is INTERLEAVED
+    round-robin across groups (in sorted group-key order; each group's own
+    samples kept in their existing deterministic order) rather than
+    flattened group-by-group -- so a chunk boundary, or the routing step's
+    overall budget running out, cuts across every group roughly evenly
+    instead of exhausting a few groups' full sample before touching the
+    rest. Before this change, URLs were flattened group-by-group in sorted
+    order, so once one invoke's chunk (or the whole run) ran out of time,
+    the alphabetically LATER groups starved on every run. Still fully
+    deterministic: the same ``members_by_group`` always interleaves the
+    same way.
     """
     samples_by_group: dict[str, list[str]] = {
         group: routing.sample_urls(urls, limit=sample_limit)
         for group, urls in members_by_group.items()
     }
-    url_to_group: dict[str, str] = {}
+    ordered_groups = sorted(samples_by_group)
+    max_samples = max((len(urls) for urls in samples_by_group.values()), default=0)
+    seen: set[str] = set()
     all_urls: list[str] = []
-    for group in sorted(samples_by_group):
-        for url in samples_by_group[group]:
-            if url not in url_to_group:
-                url_to_group[url] = group
+    for round_index in range(max_samples):
+        for group in ordered_groups:
+            urls = samples_by_group[group]
+            if round_index >= len(urls):
+                continue
+            url = urls[round_index]
+            if url not in seen:
+                seen.add(url)
                 all_urls.append(url)
-    return samples_by_group, url_to_group, all_urls
+    return samples_by_group, all_urls
 
 
 def _probe_one_region(
@@ -282,7 +327,9 @@ def _probe_one_region(
         try:
             response = client.invoke(
                 FunctionName=PROBE_FUNCTION_NAME,
-                Payload=json.dumps({"urls": list(chunk)}).encode("utf-8"),
+                Payload=json.dumps(
+                    {"urls": list(chunk), "deadline_ms": PROBE_DEADLINE_MS}
+                ).encode("utf-8"),
             )
         except Exception as exc:  # noqa: BLE001 - a region's own failure, never the build's
             return None, 0, f"region {region!r} invoke raised {describe_exception_safely(exc)}"
@@ -341,9 +388,7 @@ def probe_regions(
     one or more groups this way gets one bounded warning (counts, not
     URLs).
     """
-    samples_by_group, _url_to_group, all_urls = _ordered_samples(
-        members_by_group, sample_limit=sample_limit
-    )
+    samples_by_group, all_urls = _ordered_samples(members_by_group, sample_limit=sample_limit)
     sample_counts = {group: len(urls) for group, urls in samples_by_group.items()}
 
     if not all_urls:

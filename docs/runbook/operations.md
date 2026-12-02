@@ -205,6 +205,11 @@ aws lambda delete-function-concurrency --profile portolan-tiles --region us-west
 - **CloudFront flat-rate billing** (Pro, $15/month once subscribed — a
   manual Billing Console step, not managed by CDK; see `infra/README.md`)
   replaces most pay-as-you-go CloudFront line items once active.
+- **CloudFront Origin Shield on the gateway origin** (`CdnStack`,
+  `gatewayOriginShield`, default `on`): bills per request that reaches the
+  shield from another region; `-c gatewayOriginShield=off` (or
+  `GATEWAY_ORIGIN_SHIELD=off`) turns it off — see `infra/README.md` for the
+  measurement and current price.
 
 ## Pending manual step: registry dispatch (not done by this task)
 

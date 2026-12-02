@@ -11,6 +11,7 @@ export interface TestContext {
   readonly gatewayAssetPath?: string;
   readonly gatewayReservedConcurrency?: number;
   readonly rateLimitAction?: "count" | "block";
+  readonly gatewayOriginShield?: "on" | "off";
 }
 
 const DEFAULT_TEST_CONTEXT: TestContext = {

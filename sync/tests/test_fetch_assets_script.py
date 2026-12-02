@@ -54,12 +54,20 @@ def _add_dir(tar: tarfile.TarFile, arcname: str) -> None:
     tar.addfile(info)
 
 
-def build_fixture_archive(path: Path, *, include_escaping_symlink: bool) -> None:
+def build_fixture_archive(
+    path: Path, *, include_escaping_symlink: bool, padding_entries: int = 0
+) -> None:
     """A tiny archive shaped like the real one: a regular font file, an
     in-tree relative symlink to it (legitimate, like the real
     ``basemaps-assets`` repo's cross-variant glyph dedup), and -- when
     ``include_escaping_symlink`` -- a symlink whose target climbs outside
     the archive's own tree (what the path-escape check must refuse).
+
+    ``padding_entries``: adds that many zero-byte filler members with long
+    names, under a directory the site-member pattern never matches, so
+    ``tar -tzf``'s *listing* (not the archive's own bytes, which stay tiny)
+    can be pushed well past a pipe's buffer size -- see
+    ``test_member_listing_larger_than_a_pipe_buffer_does_not_break_the_script``.
     """
     with tarfile.open(path, "w:gz") as tar:
         # Real codeload tarballs list the top-level directory as their very
@@ -91,6 +99,16 @@ def build_fixture_archive(path: Path, *, include_escaping_symlink: bool) -> None
         # silently excluded by the narrowed member selection, not break
         # the script (and, independently, never fail a publish).
         _add_file(tar, f"{FIXTURE_PREFIX}/fonts/Noto Sans Regular/README.md", b"not a glyph")
+        for i in range(padding_entries):
+            # A long name under a directory the site-member pattern never
+            # matches ("padding", not "fonts" or "sprites"), so these never
+            # change what the script selects or copies -- only how large
+            # `tar -tzf`'s member *listing* is.
+            name = (
+                f"{FIXTURE_PREFIX}/padding/"
+                f"filler-entry-{i:05d}-" + "x" * 100 + ".bin"
+            )
+            _add_file(tar, name, b"")
 
 
 def _sha256(path: Path) -> str:
@@ -194,6 +212,54 @@ def test_every_fetched_site_key_is_a_suffix_headers_for_key_recognizes(tmp_path)
     assert site_keys, "the fixture archive produced no site files to check"
     for key in site_keys:
         publish.headers_for_key(f"basemaps/{key}")  # must not raise
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
+def test_member_listing_larger_than_a_pipe_buffer_does_not_break_the_script(tmp_path):
+    """Regression test for the Linux-only Sync workflow failure:
+
+        Downloading https://codeload.github.com/.../basemaps-assets.tar.gz
+        tar: stdout: write error
+        ##[error]Process completed with exit code 2.
+
+    The script derived ``archive_prefix`` with
+    ``tar -tzf "$archive" | head -n 1``. Under ``set -o pipefail``, `head`
+    exits (closing the pipe) as soon as it has its one line; with the real
+    archive the listing is far bigger than a pipe buffer (64 KiB on Linux),
+    so GNU tar's next write() gets SIGPIPE/EPIPE, prints
+    "tar: stdout: write error", and exits 2 -- which `pipefail` then fails
+    the whole script on. bsdtar (macOS) and the small fixtures used
+    elsewhere in this file never pushed the listing past that size, so
+    they never exercised it.
+
+    This fixture's archive stays tiny in bytes (padding members are
+    zero-length) but its ``tar -tzf`` *listing* is pushed well past 64 KiB
+    by thousands of long, otherwise-irrelevant member names.
+    """
+    archive_path = tmp_path / "fixture-large-listing.tar.gz"
+    build_fixture_archive(archive_path, include_escaping_symlink=False, padding_entries=4000)
+    dest = tmp_path / "dest"
+    licenses_dest = tmp_path / "licenses"
+
+    listing_size = len(
+        subprocess.run(
+            ["tar", "-tzf", str(archive_path)],
+            capture_output=True,
+            check=True,
+        ).stdout
+    )
+    assert listing_size > 64 * 1024, (
+        f"fixture's tar listing is only {listing_size} bytes; "
+        "it must exceed a pipe buffer to exercise the regression"
+    )
+
+    result = run_fetch_assets(archive_path, dest, licenses_dest=licenses_dest)
+
+    assert result.returncode == 0, result.stderr
+    deduped = dest / "fonts" / "Noto Sans Devanagari Regular v1" / "0-255.pbf"
+    assert deduped.is_file()
+    assert deduped.read_bytes() == GOOD_TARGET_CONTENT
+    assert (dest / "sprites" / "v4" / "light.json").is_file()
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")

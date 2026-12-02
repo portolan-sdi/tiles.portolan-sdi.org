@@ -244,6 +244,9 @@ re-fetched by each.
 
 ## 5. Edge function (CloudFront Functions, viewer request)
 
+- Line 1 of `edge/viewer-request.js` is exactly `import cf from 'cloudfront';`
+  (CloudFront requires the import on the function's first line); the
+  handler is `async function handler(event)`.
 - Method not in `GET`, `HEAD`, `OPTIONS` → 405.
 - URI longer than 1,024 characters, containing `//`, `..`, a backslash or a
   control character → 404.
@@ -261,7 +264,19 @@ re-fetched by each.
   `Noto Sans Italic`; else contains `bold`, `medium`, `semibold`, `black` or
   `heavy` → `Noto Sans Medium`; else `Noto Sans Regular`. The URI is rewritten
   to `/basemaps/fonts/{face, percent-encoded}/{range}.pbf`.
-- Source file `edge/viewer-request.js` must stay under 10,240 bytes.
+- Source file `edge/viewer-request.js` must stay under 10,240 bytes; the
+  generated code (§11's region set injected into the committed source)
+  must also stay under 10,240 bytes, checked at the maximum region count.
+- For `/vector/*` and `/basemaps/tiles/*` only, and only when routing is
+  enabled, the function looks the gateway-manifest key up in the
+  KeyValueStore (§11) and calls `cf.selectRequestOriginById("gateway-" +
+  region)` when the stored value names a non-home region the distribution
+  has an origin for. A missing key, a lookup error, an unknown or
+  non-string value, or any exception means the default (home-region)
+  origin is used instead; the routing code never turns a request into an
+  error. Every other route does no store lookup at all. The set of valid
+  regions is generated at synth time from `gatewayRegions` and never
+  hand-edited.
 
 ## 6. Full manifest (`manifest/full.json`)
 
@@ -596,12 +611,19 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 
 `manifest/*` objects are private (the edge never routes to them).
 
-## 11. `manifest/routing.json`
+## 11. Routing table
 
-> This section is being filled in piecemeal by parallel tasks of the
-> multi-region-gateway plan (docs/superpowers/plans/2026-12-02-multi-region-gateway.md):
-> Task 6 owns the CloudFront KeyValueStore's own key/value rule; this entry
-> (Task 8) only adds the mirrored document below. Reconcile on merge.
+The CloudFront KeyValueStore the edge function (§5) consults to pick a
+gateway request's origin region.
+
+- Key: the first 32 lowercase hex characters of the SHA-256 hash of the
+  gateway-manifest key -- the tileset ID for `/vector/*`, or
+  `<set>/<build>` for `/basemaps/tiles/*`. Hashed and truncated because
+  tileset IDs can exceed the store's 512-byte key limit.
+- Value: the AWS region name. Only non-home assignments are stored; an
+  empty store means everything stays in the home region.
+
+## 12. `manifest/routing.json`
 
 A private `manifest/` object (never routed by the edge; nothing here is added
 to any public per-catalog document) that mirrors the desired KeyValueStore

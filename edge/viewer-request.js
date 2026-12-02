@@ -1,7 +1,15 @@
+import cf from 'cloudfront';
+
 // CloudFront Functions (JS runtime 2.0) viewer-request handler.
-// Implements the route table and edge rules of docs/contracts.md sections 2 and 5.
-// No imports/exports, no Node APIs: this file is evaluated directly by CloudFront
-// and, in tests, loaded as source text and run under node:vm.
+// Implements docs/contracts.md sections 2, 5, 11. Evaluated directly by
+// CloudFront; in tests, loaded as source text under node:vm with the
+// import dropped and a stub cf/require (edge/test/harness.js).
+
+var crypto = require('crypto');
+
+// Synth-time injection point (infra/lib/edge-code.ts): enabled mirrors
+// gatewayRouting; regions has one key per non-home gatewayRegions entry.
+var ROUTING = {"enabled":false,"regions":{}};
 
 var SEG_RE = /^[A-Za-z0-9._~:@-]+$/;
 var FONT_RE = /^[A-Za-z0-9 ,._-]+$/;
@@ -212,7 +220,41 @@ function methodNotAllowedResponse() {
   };
 }
 
-function handler(event) {
+// contracts.md §11: key = first 32 hex chars of SHA-256 of the manifest
+// key (the tileset ID, or <set>/<build> for a basemap build).
+function gatewayLookupKey(uri) {
+  var rest;
+  if (uri.indexOf('/vector/') === 0) {
+    rest = uri.slice('/vector/'.length);
+  } else if (uri.indexOf('/basemaps/tiles/') === 0) {
+    rest = uri.slice('/basemaps/tiles/'.length);
+  } else {
+    return null;
+  }
+  var segs = rest.split('/');
+  if (segs.length <= 3) return null;
+  return segs.slice(0, segs.length - 3).join('/');
+}
+
+// Must never throw or let a rejection escape: uncaught, that is a 503 for
+// every request on the distribution (spike A2). Any failure falls through
+// to the default origin.
+async function applyRouting(uri) {
+  try {
+    var key = gatewayLookupKey(uri);
+    if (key === null) return;
+    var hash = crypto.createHash('sha256').update(key).digest('hex').slice(0, 32);
+    var kvsHandle = await cf.kvs();
+    var value = await kvsHandle.get(hash);
+    if (typeof value === 'string' && Object.prototype.hasOwnProperty.call(ROUTING.regions, value)) {
+      cf.selectRequestOriginById('gateway-' + value);
+    }
+  } catch (e) {
+    // fall through to the default origin
+  }
+}
+
+async function handler(event) {
   var request = event.request;
 
   if (request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'OPTIONS') {
@@ -227,5 +269,10 @@ function handler(event) {
 
   request.uri = newUri;
   request.querystring = {};
+
+  if (ROUTING.enabled && (newUri.indexOf('/vector/') === 0 || newUri.indexOf('/basemaps/tiles/') === 0)) {
+    await applyRouting(newUri);
+  }
+
   return request;
 }

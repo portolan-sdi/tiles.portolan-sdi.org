@@ -347,18 +347,26 @@ Authority for generated documents; never read by a Lambda.
 ```
 
 `gateway_routing` (spec D4) is not required, so a manifest written before this
-field existed still validates. A "storage group" is `scheme://host`, plus `/`
-+ the first path segment for a multi-tenant host (`storage.googleapis.com`,
+field existed still validates. `regions` is the full configured `gatewayRegions`
+list, home region first. A "storage group" is `scheme://host`, plus `/` + the
+first path segment for a multi-tenant host (`storage.googleapis.com`,
 `*.blob.core.windows.net`, `*.r2.cloudflarestorage.com`, path-style S3); all
 tilesets and basemap builds sharing a group's archives share its region. A
 group changes region only when another region's median is better by at least
 25% and at least 20 ms on two consecutive runs; a new group with no history
 goes to the best region immediately when that margin is met, otherwise it
-stays in the home region; a group whose measurement fails, or whose CURRENT
-region did not report, keeps its existing assignment. `medians_ms` holds only
-the regions that reported a measurement this run; `samples` is how many of
-those there were; `tilesets` is how many gateway-manifest keys (tileset IDs
-and `<set>/<build>` basemap keys together) share the group. `reason` is a
+stays in the home region; a group whose measurement fails, whose CURRENT
+region did not report, or whose current region or pending region has been
+removed from `gatewayRegions` since the last run, keeps its existing
+assignment (a removed pending region is simply cleared; a removed current
+region is treated as no history at all, so the new-group rule decides it
+fresh). A measurement that is not a finite, non-negative number (`NaN`,
+infinite, negative, or any non-numeric value) counts as that region not
+having reported. `medians_ms` holds milliseconds, one entry per region that
+reported a usable measurement AND is still in `regions` this run; `samples`
+is how many archive URLs were range-read for the group this run (not how
+many regions reported); `tilesets` is how many gateway-manifest keys (tileset
+IDs and `<set>/<build>` basemap keys together) share the group. `reason` is a
 short operator-facing sentence naming which branch of the rule decided this
 run's assignment.
 

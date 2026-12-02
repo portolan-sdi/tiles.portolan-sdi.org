@@ -1,5 +1,5 @@
 """Storage groups, sampling, and the measured region-assignment rule
-(docs/contracts.md §6/§11; spec D4).
+(docs/contracts.md §6, §11, §12; spec D4).
 
 Pure logic -- no network, no AWS. A later task (9) measures real 16 KiB
 range-read times per AWS region through a probe Lambda and feeds the
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import statistics
 from collections import defaultdict
@@ -222,6 +223,26 @@ class GroupAssignment:
     reason: str
 
 
+def _usable_medians(medians: Mapping[str, Any]) -> dict[str, float]:
+    """Only the entries of ``medians`` that are a real, finite, non-negative
+    number (fix round 1, F1): a region reporting ``NaN``, +/-infinity, a
+    negative value, ``None``, a string, or anything else non-numeric is
+    treated exactly as "that region did not report" -- it is never
+    compared, never picked as best, and can never "win" a margin test by
+    being smaller than everything else for the wrong reason. ``bool`` is a
+    ``int`` subclass in Python but is never a legitimate measurement, so it
+    is excluded too."""
+    usable: dict[str, float] = {}
+    for region, value in medians.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        value = float(value)
+        if not math.isfinite(value) or value < 0:
+            continue
+        usable[region] = value
+    return usable
+
+
 def _margin_met(current_ms: float, candidate_ms: float) -> bool:
     """Whether ``candidate_ms`` beats ``current_ms`` by at least
     ``MARGIN_FRACTION`` AND at least ``MARGIN_MS`` (spec D4: both, not
@@ -264,49 +285,88 @@ def _assign_new_group(*, medians: Mapping[str, float], home_region: str) -> Grou
 
 def assign_group(
     *,
-    medians: Mapping[str, float],
+    medians: Mapping[str, Any],
     previous: Mapping[str, Any] | None,
     home_region: str,
+    configured_regions: Sequence[str],
 ) -> GroupAssignment:
     """Decide this run's region for one storage group (spec D4).
 
     ``medians`` is this run's per-region median read time in ms for the
     group's sample, for every region that reported one -- a region that
     did not report (timed out, errored, or was never asked) is simply
-    absent, never a sentinel value. ``previous`` is the group's previous
-    ``gateway_routing`` entry (``{"region": ..., "pending_region": ...,
-    "pending_runs": ...}``), or ``None`` for a group with no history at
-    all.
+    absent, never a sentinel value. A value that is not a finite,
+    non-negative number (``NaN``, infinite, negative, ``None``, a string,
+    ...) is treated the same as absent (fix round 1, F1) -- it can never
+    win a comparison by being "smaller" than a real measurement for the
+    wrong reason. ``previous`` is the group's previous ``gateway_routing``
+    entry (``{"region": ..., "pending_region": ..., "pending_runs":
+    ...}``), or ``None`` for a group with no history at all.
 
-    A group whose *current* region did not report this run -- including a
-    measurement that failed for every region -- keeps its current
-    assignment untouched (region, pending region and pending run count all
-    carried forward exactly), since there is nothing new to decide from.
-    Otherwise: if the current region is already the best one, any pending
-    switch is cleared; if some other region beats it by at least
-    ``MARGIN_FRACTION`` and ``MARGIN_MS``, that candidate accrues a pending
-    run (restarting at 1 if a *different* region was pending) and the
-    group switches once it has accrued ``CONSECUTIVE_RUNS`` in a row;
-    otherwise -- a near-tie, or a margin met in only one of the two ways --
-    the group stays put and any pending switch is cleared.
+    ``configured_regions`` (fix round 1, F2) is the full, current
+    ``gatewayRegions`` list, home region first -- ``home_region`` must
+    equal ``configured_regions[0]`` (``ValueError`` otherwise: a
+    programmer error, never data). A measurement for a region no longer in
+    this list is ignored, just like a non-numeric one. A *previous*
+    ``region`` no longer in this list means the group has effectively no
+    history -- it is decided exactly as a brand-new group would be, so a
+    decommissioned assignment heals instead of being kept forever (nothing
+    can ever route there at the edge, but without this it would also never
+    change). A *previous* ``pending_region`` no longer in the list is
+    simply cleared (the run count restarts if a real candidate later
+    qualifies).
+
+    A group whose *current* region did not report a usable measurement
+    this run -- including every region failing at once -- keeps its
+    current assignment untouched (region, pending region and pending run
+    count all carried forward exactly), since there is nothing new to
+    decide from. Otherwise: if the current region is already the best
+    one, any pending switch is cleared; if some other region beats it by
+    at least ``MARGIN_FRACTION`` and ``MARGIN_MS``, that candidate accrues
+    a pending run (restarting at 1 if a *different* region was pending)
+    and the group switches once it has accrued ``CONSECUTIVE_RUNS`` in a
+    row; otherwise -- a near-tie, or a margin met in only one of the two
+    ways -- the group stays put and any pending switch is cleared.
     """
+    if not configured_regions or configured_regions[0] != home_region:
+        raise ValueError(
+            f"home_region {home_region!r} must equal configured_regions[0]; "
+            f"got configured_regions={list(configured_regions)!r}"
+        )
+    configured = set(configured_regions)
+    usable = {
+        region: value
+        for region, value in _usable_medians(medians).items()
+        if region in configured
+    }
+
+    if previous is not None and previous.get("region") not in configured:
+        # F2: a decommissioned current region is "no history" -- the
+        # new-group rule decides it fresh rather than keeping it forever.
+        previous = None
+
     if previous is None:
-        return _assign_new_group(medians=medians, home_region=home_region)
+        return _assign_new_group(medians=usable, home_region=home_region)
+
+    pending_region = previous.get("pending_region")
+    if pending_region is not None and pending_region not in configured:
+        # F2: a decommissioned pending region is cleared, not kept.
+        previous = {**previous, "pending_region": None, "pending_runs": 0}
 
     current_region = previous.get("region") or home_region
-    if current_region not in medians:
+    if current_region not in usable:
         return GroupAssignment(
             region=current_region,
             pending_region=previous.get("pending_region"),
             pending_runs=int(previous.get("pending_runs") or 0),
             reason=(
-                f"region {current_region!r} did not report a measurement this run; "
-                "keeping its current assignment"
+                f"region {current_region!r} did not report a usable measurement "
+                "this run; keeping its current assignment"
             ),
         )
 
-    current_ms = medians[current_region]
-    best = _best_region(medians)
+    current_ms = usable[current_region]
+    best = _best_region(usable)
 
     if best == current_region:
         return GroupAssignment(
@@ -316,7 +376,7 @@ def assign_group(
             reason=f"{current_region} is already the best-measured region; pending cleared",
         )
 
-    if not _margin_met(current_ms, medians[best]):
+    if not _margin_met(current_ms, usable[best]):
         return GroupAssignment(
             region=current_region,
             pending_region=None,
@@ -371,43 +431,93 @@ def desired_routing_keys(
     keys_by_group: Mapping[str, Sequence[str]],
     assignments: Mapping[str, GroupAssignment],
     home_region: str,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], list[str]]:
     """The full desired KeyValueStore table (contracts.md §11): ``routing_key``
     of every gateway key in a group assigned away from the home region,
     mapped to that region. A group assigned to the home region, or with no
     assignment at all, contributes nothing -- "only non-home assignments
-    are stored; an empty store means everything in the home region"."""
+    are stored; an empty store means everything in the home region".
+
+    Returns ``(desired, warnings)`` (fix round 1 minor: collision handling).
+    ``routing_key`` only keeps the first 32 hex characters of a SHA-256
+    digest, so two distinct gateway keys CAN collide. When they do and
+    their assigned regions agree, one entry is written (harmless -- both
+    keys wanted the same answer). When their regions disagree, the
+    collision is unresolvable: neither is written (both keys fall back to
+    the home region, the always-safe default), and a warning names both
+    gateway keys so an operator can see it.
+    """
     desired: dict[str, str] = {}
+    #: routing key -> (first gateway key seen for it, its region) -- kept
+    #: even for a key later found to collide, so every further collision
+    #: against the same routing key is detected against the same baseline.
+    first_seen: dict[str, tuple[str, str]] = {}
+    conflicted: set[str] = set()
+    warnings: list[str] = []
     for group, keys in keys_by_group.items():
         assignment = assignments.get(group)
         if assignment is None or assignment.region == home_region:
             continue
         for gateway_key in keys:
-            desired[routing_key(gateway_key)] = assignment.region
-    return desired
+            key = routing_key(gateway_key)
+            if key not in first_seen:
+                first_seen[key] = (gateway_key, assignment.region)
+                desired[key] = assignment.region
+                continue
+            other_key, other_region = first_seen[key]
+            if other_region != assignment.region:
+                conflicted.add(key)
+                warnings.append(
+                    f"gateway_routing: routing key collision between gateway keys "
+                    f"{other_key!r} and {gateway_key!r} (both hash to {key}) with "
+                    f"different regions ({other_region!r} vs {assignment.region!r}); "
+                    "neither is written, both fall back to the home region"
+                )
+    for key in conflicted:
+        desired.pop(key, None)
+    return desired, warnings
 
 
 def routing_state(
     *,
     assignments: Mapping[str, GroupAssignment],
-    medians_by_group: Mapping[str, Mapping[str, float]],
+    medians_by_group: Mapping[str, Mapping[str, Any]],
     keys_by_group: Mapping[str, Sequence[str]],
+    samples_by_group: Mapping[str, int],
     regions: Sequence[str],
     measured_iso: str,
 ) -> dict[str, Any]:
     """The ``gateway_routing`` object of ``manifest/full.json`` (contracts.md
     §6): every group's assignment, the medians that decided it, how many
-    regions reported one (``samples``), and how many gateway keys
-    (tilesets, including basemap builds) share it."""
+    archive URLs were sampled for it this run (``samples``), and how many
+    gateway keys (tilesets, including basemap builds) share it.
+
+    ``regions`` is the full configured ``gatewayRegions`` list (home
+    first) -- the same list ``assign_group``'s ``configured_regions`` is
+    built from. ``medians_ms`` is filtered to it (and to a finite,
+    non-negative number, fix round 1 F1) the same way ``assign_group``
+    filters before deciding, so the published state never shows a stray
+    median for a decommissioned region or a nonsensical value. ``samples``
+    (fix round 1, F4) comes from ``samples_by_group`` -- the number of
+    archive URLs the caller sampled for the group this run, NOT the
+    number of regions that reported a median; a group missing from
+    ``samples_by_group`` is recorded as ``0``.
+    """
+    configured = set(regions)
     groups: dict[str, Any] = {}
     for group, assignment in assignments.items():
         medians = medians_by_group.get(group, {})
+        usable = {
+            region: value
+            for region, value in _usable_medians(medians).items()
+            if region in configured
+        }
         groups[group] = {
             "region": assignment.region,
             "pending_region": assignment.pending_region,
             "pending_runs": assignment.pending_runs,
-            "medians_ms": dict(medians),
-            "samples": len(medians),
+            "medians_ms": usable,
+            "samples": int(samples_by_group.get(group, 0)),
             "tilesets": len(keys_by_group.get(group, ())),
             "reason": assignment.reason,
         }
@@ -501,7 +611,7 @@ def previous_routing_groups(
 
 
 def routing_document(keys: Mapping[str, str], *, generated_iso: str) -> dict[str, Any]:
-    """``manifest/routing.json`` (contracts.md §11): a private ``manifest/``
+    """``manifest/routing.json`` (contracts.md §12): a private ``manifest/``
     object, never routed by the edge, that mirrors the desired
     KeyValueStore table for operators -- nothing here reaches any public
     per-catalog document."""

@@ -11,6 +11,7 @@ import hashlib
 
 import pytest
 
+from portolan_tiles_sync import routing
 from portolan_tiles_sync.routing import (
     CONSECUTIVE_RUNS,
     HOME_REGION_FALLBACK_REASON,
@@ -198,6 +199,7 @@ def test_switches_a_new_group_immediately_when_the_margin_is_met() -> None:
         medians={"us-west-2": 398.0, "eu-central-1": 41.0},
         previous=None,
         home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
     )
     assert result == GroupAssignment(
         region="eu-central-1", pending_region=None, pending_runs=0, reason="new group"
@@ -209,6 +211,7 @@ def test_a_new_group_below_margin_stays_in_the_home_region() -> None:
         medians={"us-west-2": 24.0, "eu-central-1": 17.0},
         previous=None,
         home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
     )
     assert result.region == HOME_REGION
     assert result.pending_region is None
@@ -221,6 +224,7 @@ def test_a_new_group_whose_home_region_did_not_report_stays_home() -> None:
         medians={"eu-central-1": 41.0},
         previous=None,
         home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
     )
     assert result.region == HOME_REGION
     assert result.reason == HOME_REGION_FALLBACK_REASON
@@ -231,6 +235,7 @@ def test_first_of_two_runs_keeps_the_current_region_and_records_pending() -> Non
         medians={"us-west-2": 398.0, "eu-central-1": 41.0},
         previous={"region": "us-west-2"},
         home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
     )
     assert result.region == "us-west-2"
     assert result.pending_region == "eu-central-1"
@@ -242,6 +247,7 @@ def test_second_consecutive_run_switches() -> None:
         medians={"us-west-2": 398.0, "eu-central-1": 41.0},
         previous={"region": "us-west-2", "pending_region": "eu-central-1", "pending_runs": 1},
         home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
     )
     assert result.region == "eu-central-1"
     assert result.pending_region is None
@@ -254,6 +260,9 @@ def test_a_pending_region_that_changes_restarts_the_count() -> None:
         medians={"us-west-2": 398.0, "eu-central-1": 41.0},
         previous={"region": "us-west-2", "pending_region": "ap-southeast-1", "pending_runs": 1},
         home_region=HOME_REGION,
+        # ap-southeast-1 stays configured so this exercises the "a different
+        # region was pending" restart branch, not the F2 decommissioning one.
+        configured_regions=[HOME_REGION, "eu-central-1", "ap-southeast-1"],
     )
     assert result.region == "us-west-2"
     assert result.pending_region == "eu-central-1"
@@ -266,7 +275,12 @@ def test_a_near_tie_never_moves_across_three_runs() -> None:
     medians = {"eu-central-1": 41.0, "eu-west-3": 38.0}
     previous: dict | None = {"region": "eu-central-1"}
     for _ in range(3):
-        result = assign_group(medians=medians, previous=previous, home_region="eu-central-1")
+        result = assign_group(
+            medians=medians,
+            previous=previous,
+            home_region="eu-central-1",
+            configured_regions=["eu-central-1", "eu-west-3"],
+        )
         assert result.region == "eu-central-1"
         assert result.pending_region is None
         assert result.pending_runs == 0
@@ -283,6 +297,7 @@ def test_a_margin_in_percent_but_not_in_milliseconds_does_not_move() -> None:
         medians={"A": 24.0, "B": 17.0},
         previous={"region": "A"},
         home_region="A",
+        configured_regions=["A", "B"],
     )
     assert result.region == "A"
     assert result.pending_region is None
@@ -295,6 +310,7 @@ def test_a_margin_in_milliseconds_but_not_in_percent_does_not_move() -> None:
         medians={"A": 398.0, "B": 310.0},
         previous={"region": "A"},
         home_region="A",
+        configured_regions=["A", "B"],
     )
     assert result.region == "A"
     assert result.pending_region is None
@@ -308,6 +324,7 @@ def test_a_group_whose_current_region_did_not_report_keeps_it() -> None:
         medians={"eu-central-1": 100.0},
         previous={"region": "us-west-2", "pending_region": "eu-central-1", "pending_runs": 1},
         home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
     )
     assert result.region == "us-west-2"
     assert result.pending_region == "eu-central-1"
@@ -320,6 +337,7 @@ def test_a_group_whose_measurement_entirely_failed_keeps_its_assignment() -> Non
         medians={},
         previous={"region": "eu-central-1", "pending_region": None, "pending_runs": 0},
         home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
     )
     assert result.region == "eu-central-1"
     assert result.pending_region is None
@@ -331,6 +349,7 @@ def test_the_best_region_already_current_clears_pending() -> None:
         medians={"us-west-2": 41.0, "eu-central-1": 398.0},
         previous={"region": "us-west-2", "pending_region": "eu-central-1", "pending_runs": 1},
         home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
     )
     assert result.region == "us-west-2"
     assert result.pending_region is None
@@ -344,11 +363,13 @@ def test_assign_group_breaks_ties_deterministically() -> None:
         medians={"zz-region": 10.0, "aa-region": 10.0},
         previous=None,
         home_region="zz-region",
+        configured_regions=["zz-region", "aa-region"],
     )
     result_b = assign_group(
         medians={"aa-region": 10.0, "zz-region": 10.0},
         previous=None,
         home_region="zz-region",
+        configured_regions=["zz-region", "aa-region"],
     )
     assert result_a == result_b
 
@@ -357,6 +378,203 @@ def test_margin_constants_match_the_spec() -> None:
     assert MARGIN_FRACTION == 0.25
     assert MARGIN_MS == 20.0
     assert CONSECUTIVE_RUNS == 2
+
+
+# ---------------------------------------------------------------------------
+# fix round 1, F1: non-numeric / non-finite / negative medians
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [float("nan"), float("inf"), float("-inf"), -10.0, None, "17", [1, 2], True],
+    ids=["nan", "inf", "-inf", "negative", "none", "string", "list", "bool"],
+)
+def test_a_non_numeric_or_non_finite_median_is_treated_as_not_reported(bad_value: object) -> None:
+    # In both dict orders: the result must not depend on iteration order.
+    for medians in (
+        {"us-west-2": 50.0, "eu-central-1": bad_value},
+        {"eu-central-1": bad_value, "us-west-2": 50.0},
+    ):
+        result = assign_group(
+            medians=medians,
+            previous=None,
+            home_region=HOME_REGION,
+            configured_regions=[HOME_REGION, "eu-central-1"],
+        )
+        assert result.region == HOME_REGION
+        assert result.reason == HOME_REGION_FALLBACK_REASON
+
+
+def test_the_reviewers_nan_example_does_not_pick_an_arbitrary_region() -> None:
+    # {'us-west-2': nan, 'eu-central-1': 10.0}, in both dict orders.
+    for medians in (
+        {"us-west-2": float("nan"), "eu-central-1": 10.0},
+        {"eu-central-1": 10.0, "us-west-2": float("nan")},
+    ):
+        result = assign_group(
+            medians=medians,
+            previous=None,
+            home_region=HOME_REGION,
+            configured_regions=[HOME_REGION, "eu-central-1"],
+        )
+        # us-west-2 (home) did not report a usable median -> stays home.
+        assert result.region == HOME_REGION
+        assert result.reason == HOME_REGION_FALLBACK_REASON
+
+
+def test_a_negative_median_never_wins_an_existing_groups_comparison() -> None:
+    for medians in (
+        {"us-west-2": 50.0, "eu-central-1": -5.0},
+        {"eu-central-1": -5.0, "us-west-2": 50.0},
+    ):
+        result = assign_group(
+            medians=medians,
+            previous={"region": "us-west-2"},
+            home_region=HOME_REGION,
+            configured_regions=[HOME_REGION, "eu-central-1"],
+        )
+        assert result.region == "us-west-2"
+        assert result.pending_region is None
+        assert result.pending_runs == 0
+
+
+# ---------------------------------------------------------------------------
+# fix round 1, F2: configured_regions
+# ---------------------------------------------------------------------------
+
+
+def test_assign_group_requires_home_region_to_be_configured_first() -> None:
+    with pytest.raises(ValueError):
+        assign_group(
+            medians={},
+            previous=None,
+            home_region="eu-central-1",
+            configured_regions=["us-west-2", "eu-central-1"],
+        )
+
+
+def test_assign_group_rejects_empty_configured_regions() -> None:
+    with pytest.raises(ValueError):
+        assign_group(medians={}, previous=None, home_region=HOME_REGION, configured_regions=[])
+
+
+def test_a_decommissioned_current_region_is_treated_as_no_history() -> None:
+    result = assign_group(
+        medians={"us-west-2": 398.0, "eu-central-1": 41.0},
+        previous={"region": "sa-east-1", "pending_region": None, "pending_runs": 0},
+        home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
+    )
+    assert result.region == "eu-central-1"
+    assert result.reason == "new group"
+
+
+def test_a_decommissioned_pending_region_is_cleared_not_kept() -> None:
+    result = assign_group(
+        medians={"us-west-2": 398.0, "eu-central-1": 41.0},
+        previous={"region": HOME_REGION, "pending_region": "sa-east-1", "pending_runs": 1},
+        home_region=HOME_REGION,
+        configured_regions=[HOME_REGION, "eu-central-1"],
+    )
+    # The old, decommissioned pending region is cleared, so this run's real
+    # candidate (eu-central-1) restarts its own count at 1, not 2.
+    assert result.region == HOME_REGION
+    assert result.pending_region == "eu-central-1"
+    assert result.pending_runs == 1
+
+
+def test_a_stray_median_for_an_unconfigured_region_is_ignored() -> None:
+    result = assign_group(
+        medians={"us-west-2": 398.0, "eu-central-1": 41.0},
+        previous=None,
+        home_region=HOME_REGION,
+        configured_regions=[HOME_REGION],
+    )
+    assert result.region == HOME_REGION
+    assert result.reason == HOME_REGION_FALLBACK_REASON
+
+
+# ---------------------------------------------------------------------------
+# margin boundary (minors)
+# ---------------------------------------------------------------------------
+
+
+def test_margin_boundary_exactly_met_switches_immediately() -> None:
+    # 80 -> 60: exactly 25% improvement and exactly 20 ms.
+    result = assign_group(
+        medians={"A": 80.0, "B": 60.0},
+        previous=None,
+        home_region="A",
+        configured_regions=["A", "B"],
+    )
+    assert result.region == "B"
+    assert result.reason == "new group"
+
+
+def test_margin_boundary_just_under_in_ms_does_not_move() -> None:
+    # 80 -> 60.1: 19.9 ms improvement, just under the 20 ms floor.
+    result = assign_group(
+        medians={"A": 80.0, "B": 60.1},
+        previous=None,
+        home_region="A",
+        configured_regions=["A", "B"],
+    )
+    assert result.region == "A"
+    assert result.reason == HOME_REGION_FALLBACK_REASON
+
+
+def test_margin_boundary_exactly_25_percent_but_under_20ms_does_not_move() -> None:
+    # 70 -> 52.5: exactly 25% improvement but only 17.5 ms.
+    result = assign_group(
+        medians={"A": 70.0, "B": 52.5},
+        previous=None,
+        home_region="A",
+        configured_regions=["A", "B"],
+    )
+    assert result.region == "A"
+    assert result.reason == HOME_REGION_FALLBACK_REASON
+
+
+def test_a_pending_win_must_be_consecutive_not_merely_twice() -> None:
+    configured = [HOME_REGION, "eu-central-1"]
+    run1 = assign_group(
+        medians={"us-west-2": 398.0, "eu-central-1": 41.0},
+        previous={"region": HOME_REGION},
+        home_region=HOME_REGION,
+        configured_regions=configured,
+    )
+    assert run1.pending_region == "eu-central-1"
+    assert run1.pending_runs == 1
+
+    # The margin fails on the very next run -- the first win does not survive.
+    run2 = assign_group(
+        medians={"us-west-2": 398.0, "eu-central-1": 380.0},
+        previous={
+            "region": run1.region,
+            "pending_region": run1.pending_region,
+            "pending_runs": run1.pending_runs,
+        },
+        home_region=HOME_REGION,
+        configured_regions=configured,
+    )
+    assert run2.pending_region is None
+    assert run2.pending_runs == 0
+
+    # Meeting the margin again starts a fresh count, not a continuation.
+    run3 = assign_group(
+        medians={"us-west-2": 398.0, "eu-central-1": 41.0},
+        previous={
+            "region": run2.region,
+            "pending_region": run2.pending_region,
+            "pending_runs": run2.pending_runs,
+        },
+        home_region=HOME_REGION,
+        configured_regions=configured,
+    )
+    assert run3.region == HOME_REGION  # did not switch -- the wins were not consecutive
+    assert run3.pending_region == "eu-central-1"
+    assert run3.pending_runs == 1
 
 
 # ---------------------------------------------------------------------------
@@ -386,10 +604,11 @@ def test_desired_keys_omit_home_region_groups() -> None:
             reason=HOME_REGION_FALLBACK_REASON,
         ),
     }
-    desired = desired_routing_keys(
+    desired, warnings = desired_routing_keys(
         keys_by_group=keys_by_group, assignments=assignments, home_region=HOME_REGION
     )
     assert desired == {routing_key("carto/boundaries"): "eu-central-1"}
+    assert warnings == []
 
 
 def test_desired_keys_cover_basemap_builds() -> None:
@@ -404,18 +623,62 @@ def test_desired_keys_cover_basemap_builds() -> None:
             region="eu-central-1", pending_region=None, pending_runs=0, reason="new group"
         ),
     }
-    desired = desired_routing_keys(
+    desired, warnings = desired_routing_keys(
         keys_by_group=keys_by_group, assignments=assignments, home_region=HOME_REGION
     )
     assert desired[routing_key("protomaps/abc123")] == "eu-central-1"
     assert desired[routing_key("carto/boundaries")] == "eu-central-1"
+    assert warnings == []
 
 
 def test_desired_keys_skip_a_group_with_no_assignment() -> None:
-    desired = desired_routing_keys(
+    desired, warnings = desired_routing_keys(
         keys_by_group={"g": ["x"]}, assignments={}, home_region=HOME_REGION
     )
     assert desired == {}
+    assert warnings == []
+
+
+def test_desired_keys_collision_with_different_regions_falls_back_to_home(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(routing, "routing_key", lambda gateway_key: "collide")
+    keys_by_group = {"group-a": ["key1"], "group-b": ["key2"]}
+    assignments = {
+        "group-a": GroupAssignment(
+            region="eu-central-1", pending_region=None, pending_runs=0, reason="x"
+        ),
+        "group-b": GroupAssignment(
+            region="eu-west-3", pending_region=None, pending_runs=0, reason="y"
+        ),
+    }
+    desired, warnings = desired_routing_keys(
+        keys_by_group=keys_by_group, assignments=assignments, home_region=HOME_REGION
+    )
+    assert desired == {}
+    assert len(warnings) == 1
+    assert "key1" in warnings[0]
+    assert "key2" in warnings[0]
+
+
+def test_desired_keys_collision_with_the_same_region_writes_one_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(routing, "routing_key", lambda gateway_key: "collide")
+    keys_by_group = {"group-a": ["key1"], "group-b": ["key2"]}
+    assignments = {
+        "group-a": GroupAssignment(
+            region="eu-central-1", pending_region=None, pending_runs=0, reason="x"
+        ),
+        "group-b": GroupAssignment(
+            region="eu-central-1", pending_region=None, pending_runs=0, reason="y"
+        ),
+    }
+    desired, warnings = desired_routing_keys(
+        keys_by_group=keys_by_group, assignments=assignments, home_region=HOME_REGION
+    )
+    assert desired == {"collide": "eu-central-1"}
+    assert warnings == []
 
 
 # ---------------------------------------------------------------------------
@@ -447,6 +710,7 @@ def test_routing_state_records_medians_pending_and_counts() -> None:
         assignments=assignments,
         medians_by_group=medians_by_group,
         keys_by_group=keys_by_group,
+        samples_by_group={"group-a": 4},
         regions=["us-west-2", "eu-central-1", "eu-west-3"],
         measured_iso="2026-12-02T00:00:00Z",
     )
@@ -458,13 +722,41 @@ def test_routing_state_records_medians_pending_and_counts() -> None:
     assert group_a["pending_region"] is None
     assert group_a["pending_runs"] == 0
     assert group_a["medians_ms"] == {"us-west-2": 398.0, "eu-central-1": 41.0}
-    assert group_a["samples"] == 2
+    # samples (fix round 1, F4) is the sampled-URL count supplied by the
+    # caller, NOT the number of regions that reported a median.
+    assert group_a["samples"] == 4
     assert group_a["tilesets"] == 2
     assert group_a["reason"] == "new group"
     group_b = state["groups"]["group-b"]
     assert group_b["pending_region"] == "eu-west-3"
     assert group_b["pending_runs"] == 1
     assert group_b["tilesets"] == 1
+    # group-b is missing from samples_by_group -> recorded as 0.
+    assert group_b["samples"] == 0
+
+
+def test_routing_state_filters_medians_to_configured_regions_and_sane_values() -> None:
+    assignments = {
+        "group-a": GroupAssignment(
+            region=HOME_REGION, pending_region=None, pending_runs=0, reason="x"
+        )
+    }
+    medians_by_group = {
+        "group-a": {
+            "us-west-2": 50.0,
+            "sa-east-1": 10.0,  # not in `regions` below -- dropped
+            "eu-central-1": float("nan"),  # not sane -- dropped
+        }
+    }
+    state = routing_state(
+        assignments=assignments,
+        medians_by_group=medians_by_group,
+        keys_by_group={"group-a": ["x"]},
+        samples_by_group={"group-a": 2},
+        regions=["us-west-2", "eu-central-1"],
+        measured_iso="2026-12-02T00:00:00Z",
+    )
+    assert state["groups"]["group-a"]["medians_ms"] == {"us-west-2": 50.0}
 
 
 def test_previous_routing_groups_round_trips_a_well_formed_state() -> None:
@@ -476,6 +768,7 @@ def test_previous_routing_groups_round_trips_a_well_formed_state() -> None:
         },
         medians_by_group={"group-a": {"eu-central-1": 41.0}},
         keys_by_group={"group-a": ["carto/boundaries"]},
+        samples_by_group={"group-a": 1},
         regions=["eu-central-1"],
         measured_iso="2026-12-02T00:00:00Z",
     )

@@ -183,10 +183,15 @@
         "pending_region": { "type": ["string", "null"] },
         "pending_runs": { "type": "integer", "minimum": 0 },
         "medians_ms": {
+          "description": "Region -> median read time in milliseconds for this run's sample; one entry per region still in gatewayRegions that reported a finite, non-negative measurement.",
           "type": "object",
           "additionalProperties": { "type": "number" }
         },
-        "samples": { "type": "integer", "minimum": 0 },
+        "samples": {
+          "description": "How many archive URLs were range-read for this group this run (not how many regions reported).",
+          "type": "integer",
+          "minimum": 0
+        },
         "tilesets": { "type": "integer", "minimum": 0 },
         "reason": { "type": "string" }
       }

@@ -45,6 +45,15 @@ jobs:
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       GATEWAY_RESERVED_CONCURRENCY: ${{ vars.GATEWAY_RESERVED_CONCURRENCY }}
       RATE_LIMIT_ACTION: ${{ vars.RATE_LIMIT_ACTION }}
+      # D1 (multi-region gateway plan): the same GATEWAY_REGIONS repository
+      # variable sync.yml already reads for its own --gateway-regions build
+      # argument, reused here as CDK context gatewayRegions so a deploy and
+      # a sync run never disagree on which regions exist. GATEWAY_ROUTING
+      # is the routing kill switch (CDK context gatewayRouting; see
+      # docs/runbook/operations.md, "Routing kill switch"). Both unset
+      # means cdk.json's own defaults win (see scripts/ci-cdk-context.sh).
+      GATEWAY_REGIONS: ${{ vars.GATEWAY_REGIONS }}
+      GATEWAY_ROUTING: ${{ vars.GATEWAY_ROUTING }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -172,6 +181,29 @@ jobs:
             args+=("$arg")
           done <<< "$context_args"
           pnpm exec cdk deploy ComputeStack --require-approval never "${args[@]}"
+
+      # D1 (multi-region gateway plan): one GatewayStack-<region> per
+      # non-home gatewayRegions entry, plus one RegionProbeStack-<region>
+      # per entry including the home region -- read from the app's own
+      # stack list (same context as every other step), never hand-listed,
+      # so adding a region to gatewayRegions/GATEWAY_REGIONS needs no
+      # workflow change (infra/README.md, "Adding a gateway region"). Must
+      # run before CdnStack: CdnStack reads each GatewayStack-<region>'s
+      # function URL via CDK's cross-region reference machinery.
+      - name: Deploy regional gateway and probe stacks
+        working-directory: infra
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: |
+          context_args="$(../scripts/ci-cdk-context.sh)"
+          args=()
+          while IFS= read -r arg || [ -n "$arg" ]; do
+            args+=("$arg")
+          done <<< "$context_args"
+          stacks="$(pnpm exec cdk list "${args[@]}" | grep -E '^(RegionProbeStack|GatewayStack)-' || true)"
+          for stack in $stacks; do
+            pnpm exec cdk deploy "$stack" --require-approval never "${args[@]}"
+          done
       - name: Deploy CdnStack
         working-directory: infra
         env:

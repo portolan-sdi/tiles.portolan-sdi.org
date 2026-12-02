@@ -308,6 +308,85 @@ run_script \
 assert_eq "clean optional value still exits 0" "0" "$LAST_EXIT_CODE"
 
 # =========================================================================
+# 7b. New optional context (D1, multi-region gateway plan): GATEWAY_REGIONS
+#     / GATEWAY_ROUTING, added only when set and non-empty -- same pattern
+#     as GATEWAY_RESERVED_CONCURRENCY / RATE_LIMIT_ACTION above.
+# =========================================================================
+
+# Unset: neither argument appears (cdk.json's own defaults win).
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org" \
+  GATEWAY_ASSET_PATH=y
+assert_eq "gatewayRegions/gatewayRouting unset: exits 0" "0" "$LAST_EXIT_CODE"
+assert_not_contains "gatewayRegions/gatewayRouting unset: no gatewayRegions" "$LAST_STDOUT" "gatewayRegions"
+assert_not_contains "gatewayRegions/gatewayRouting unset: no gatewayRouting" "$LAST_STDOUT" "gatewayRouting"
+
+# GATEWAY_REGIONS="us-west-2,eu-central-1" -> "-c" then
+# "gatewayRegions=us-west-2,eu-central-1".
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org" \
+  GATEWAY_ASSET_PATH=y \
+  GATEWAY_REGIONS="us-west-2,eu-central-1"
+assert_eq "GATEWAY_REGIONS set: exits 0" "0" "$LAST_EXIT_CODE"
+split_into_args "$LAST_STDOUT"
+assert_eq "GATEWAY_REGIONS set: exactly 8 arguments" "8" "${#RESULT_ARGS[@]}"
+assert_eq "GATEWAY_REGIONS set: -c flag at index 6" "-c" "${RESULT_ARGS[6]:-}"
+assert_eq "GATEWAY_REGIONS set: gatewayRegions=... at index 7" \
+  "gatewayRegions=us-west-2,eu-central-1" "${RESULT_ARGS[7]:-}"
+
+# GATEWAY_ROUTING="off" -> "-c" then "gatewayRouting=off".
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org" \
+  GATEWAY_ASSET_PATH=y \
+  GATEWAY_ROUTING="off"
+assert_eq "GATEWAY_ROUTING set: exits 0" "0" "$LAST_EXIT_CODE"
+split_into_args "$LAST_STDOUT"
+assert_eq "GATEWAY_ROUTING set: exactly 8 arguments" "8" "${#RESULT_ARGS[@]}"
+assert_eq "GATEWAY_ROUTING set: -c flag at index 6" "-c" "${RESULT_ARGS[6]:-}"
+assert_eq "GATEWAY_ROUTING set: gatewayRouting=off at index 7" \
+  "gatewayRouting=off" "${RESULT_ARGS[7]:-}"
+
+# Both set together: each gets its own -c pair, after the three required
+# ones, in declaration order.
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org" \
+  GATEWAY_ASSET_PATH=y \
+  GATEWAY_REGIONS="us-west-2,eu-central-1" \
+  GATEWAY_ROUTING="off"
+assert_eq "GATEWAY_REGIONS+GATEWAY_ROUTING set: exits 0" "0" "$LAST_EXIT_CODE"
+split_into_args "$LAST_STDOUT"
+assert_eq "GATEWAY_REGIONS+GATEWAY_ROUTING set: exactly 10 arguments" "10" "${#RESULT_ARGS[@]}"
+assert_eq "GATEWAY_REGIONS+GATEWAY_ROUTING set: gatewayRegions=... at index 7" \
+  "gatewayRegions=us-west-2,eu-central-1" "${RESULT_ARGS[7]:-}"
+assert_eq "GATEWAY_REGIONS+GATEWAY_ROUTING set: gatewayRouting=off at index 9" \
+  "gatewayRouting=off" "${RESULT_ARGS[9]:-}"
+
+# A value containing a newline is refused the same way as every other
+# variable: non-zero exit, stderr names only the VARIABLE, stdout stays
+# empty.
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org" \
+  GATEWAY_ASSET_PATH=y \
+  GATEWAY_REGIONS="us-west-2"$'\n'"eu-central-1"
+assert_eq "GATEWAY_REGIONS newline: exits non-zero" "1" "$LAST_EXIT_CODE"
+assert_eq "GATEWAY_REGIONS newline: stdout is empty" "" "$LAST_STDOUT"
+assert_contains "GATEWAY_REGIONS newline: stderr names GATEWAY_REGIONS" "$LAST_STDERR" "GATEWAY_REGIONS"
+
+run_script \
+  AWS_ACCOUNT_ID=123456789012 \
+  ALERT_EMAIL="ops@example.org" \
+  GATEWAY_ASSET_PATH=y \
+  GATEWAY_ROUTING="off"$'\n'
+assert_eq "GATEWAY_ROUTING newline: exits non-zero" "1" "$LAST_EXIT_CODE"
+assert_eq "GATEWAY_ROUTING newline: stdout is empty" "" "$LAST_STDOUT"
+assert_contains "GATEWAY_ROUTING newline: stderr names GATEWAY_ROUTING" "$LAST_STDERR" "GATEWAY_ROUTING"
+
+# =========================================================================
 # 8. Every `cdk deploy` invocation in EVERY workflow under
 #    .github/workflows/ uses this script correctly (so a future step
 #    can't forget and silently regress to the original incident, and so a

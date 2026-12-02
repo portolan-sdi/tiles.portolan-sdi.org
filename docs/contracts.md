@@ -219,8 +219,10 @@ re-fetched by each.
   the response was decided by one uncached retry instead — see below)
   entries, fixed tokens and numbers only (never a URL, host name, tileset
   ID or error text): it describes the origin fetch that produced the
-  response, so CloudFront caching it with the tile means a cache hit still
-  shows the original miss's timings.
+  response, and CloudFront returns it only on a response it served from the
+  origin -- a cache hit carries no `Server-Timing` at all (measured
+  2026-12-02; corrected from an earlier, wrong claim that a cache hit still
+  showed the original miss's timings).
 - `OPTIONS` → 204 with `Access-Control-Allow-Methods: GET, HEAD, OPTIONS`,
   `Access-Control-Allow-Headers: Range, If-None-Match, If-Modified-Since`,
   `Access-Control-Max-Age: 86400`.

@@ -48,6 +48,13 @@ interface LoadedHandler {
 function loadGenerated(opts: {
   regions: readonly string[];
   routing: "on" | "off";
+  /**
+   * Stubs the KeyValueStore: given the SHA-256-derived key, returns the
+   * stored region value, or `undefined` for "no such key" (rejects
+   * KeyNotFound, same as the default below). Omit for the always-empty
+   * store every other test in this file uses.
+   */
+  store?: (key: string) => string | undefined;
 }): LoadedHandler {
   const generated = viewerRequestCode(opts);
   const code = stripImportLine(generated);
@@ -61,7 +68,9 @@ function loadGenerated(opts: {
     cf: {
       kvs() {
         return Promise.resolve({
-          get(_key: string) {
+          get(key: string) {
+            const value = opts.store ? opts.store(key) : undefined;
+            if (value !== undefined) return Promise.resolve(value);
             return Promise.reject(new Error("KeyNotFound"));
           },
         });
@@ -127,5 +136,46 @@ describe("generated (compacted) viewer-request code", () => {
     });
     const size = Buffer.byteLength(code, "utf8");
     expect(EDGE_CODE_LIMIT_BYTES - size).toBeGreaterThanOrEqual(1024);
+  });
+
+  // Deferred from the CloudFront task's review: edge-code-generated.test.ts
+  // previously only ran the route table against an always-empty store.
+  // These two cover a store that actually resolves a value for a tile
+  // request's key (docs/contracts.md §11's hash), on the GENERATED code.
+  describe("a store that resolves a value for the request's key", () => {
+    const tileUri = "/vector/usgs/elevation/5/10/20.mvt";
+    const gatewayKey = "usgs/elevation"; // GATEWAY_KEY route() derives from tileUri
+    const hash = nodeCrypto
+      .createHash("sha256")
+      .update(gatewayKey)
+      .digest("hex")
+      .slice(0, 32);
+
+    it("calls selectRequestOriginById with exactly gateway-<region> when the stored region is configured", async () => {
+      const { handler, selectCalls } = loadGenerated({
+        regions: ["us-west-2", "eu-central-1"],
+        routing: "on",
+        store: (key) => (key === hash ? "eu-central-1" : undefined),
+      });
+      const result = await handler(makeEvent("GET", tileUri));
+      expect(result.statusCode).toBeUndefined();
+      expect(result.uri).toBe(tileUri);
+      expect(selectCalls).toEqual(["gateway-eu-central-1"]);
+    });
+
+    it("selects nothing when the stored region is not in gatewayRegions", async () => {
+      const { handler, selectCalls } = loadGenerated({
+        regions: ["us-west-2", "eu-central-1"],
+        routing: "on",
+        // Valid AWS region, but not one of this distribution's declared
+        // gatewayRegions/origins -- must fall through to the default
+        // (home-region) origin, never an error (Review Focus item 1).
+        store: (key) => (key === hash ? "ap-southeast-1" : undefined),
+      });
+      const result = await handler(makeEvent("GET", tileUri));
+      expect(result.statusCode).toBeUndefined();
+      expect(result.uri).toBe(tileUri);
+      expect(selectCalls).toEqual([]);
+    });
   });
 });

@@ -29,7 +29,8 @@
 #
 # Optional (added only when set to a non-empty value; omitted entirely
 # otherwise, which keeps infra/lib/config.ts's own default for that key):
-# GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION.
+# GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION, GATEWAY_REGIONS,
+# GATEWAY_ROUTING.
 #
 # Bash 3.2 compatible: no associative arrays, no mapfile/readarray, no
 # eval. Shellcheck-clean.
@@ -40,8 +41,9 @@ usage() {
 Usage: scripts/ci-cdk-context.sh
 
 Reads AWS_ACCOUNT_ID, ALERT_EMAIL, GATEWAY_ASSET_PATH (required) and
-GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION (optional, added only when
-non-empty) from the environment, and prints the `cdk -c key=value`
+GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION, GATEWAY_REGIONS,
+GATEWAY_ROUTING (optional, added only when non-empty) from the
+environment, and prints the `cdk -c key=value`
 arguments every `cdk deploy` step in deploy.yml must pass, one argument
 per line ("-c" then "key=value", repeated), so a caller can read them back
 into a shell array without re-splitting or evaluating anything.
@@ -108,6 +110,14 @@ if [ -n "${RATE_LIMIT_ACTION:-}" ]; then
   reject_newline RATE_LIMIT_ACTION "${RATE_LIMIT_ACTION}"
 fi
 
+if [ -n "${GATEWAY_REGIONS:-}" ]; then
+  reject_newline GATEWAY_REGIONS "${GATEWAY_REGIONS}"
+fi
+
+if [ -n "${GATEWAY_ROUTING:-}" ]; then
+  reject_newline GATEWAY_ROUTING "${GATEWAY_ROUTING}"
+fi
+
 # --- everything validated: now print ---
 printf '%s\n' -c "account=${AWS_ACCOUNT_ID}"
 printf '%s\n' -c "alertEmail=${ALERT_EMAIL}"
@@ -119,4 +129,12 @@ fi
 
 if [ -n "${RATE_LIMIT_ACTION:-}" ]; then
   printf '%s\n' -c "rateLimitAction=${RATE_LIMIT_ACTION}"
+fi
+
+if [ -n "${GATEWAY_REGIONS:-}" ]; then
+  printf '%s\n' -c "gatewayRegions=${GATEWAY_REGIONS}"
+fi
+
+if [ -n "${GATEWAY_ROUTING:-}" ]; then
+  printf '%s\n' -c "gatewayRouting=${GATEWAY_ROUTING}"
 fi

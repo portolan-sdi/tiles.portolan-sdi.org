@@ -74,6 +74,17 @@ export interface CdnStackProps extends StackProps {
  *   we add the equivalent policy statement ourselves, as a plain
  *   `CfnBucketPolicy` scoped to this stack. That is the "merge the minimum
  *   number of resources into CdnStack" escape hatch the task brief allows.
+ *
+ * - Each regional gateway's origin (Task 4/7, D1) is a `SignedFunctionUrlOrigin`
+ *   (`lib/signed-function-url-origin.ts`), not `FunctionUrlOrigin`: that
+ *   helper's own OAC method would create the Lambda invoke permissions in
+ *   *this* stack, which cannot name a function in another region.
+ *   `SignedFunctionUrlOrigin` only attaches the custom-origin shape and a
+ *   caller-supplied, shared `FunctionUrlOriginAccessControl` (one OAC signs
+ *   for every regional origin, spike answer A1); each `RegionalGatewayStack`
+ *   grants the invoke permissions itself, in the function's own region (see
+ *   that file's module comment and infra/README.md, "Why each regional
+ *   gateway's invoke permission is scoped to distribution/*").
  */
 export class CdnStack extends Stack {
   public readonly distribution: cloudfront.Distribution;

@@ -88,6 +88,238 @@ such as `--catalog`) and republished the previous assignment unchanged
 instead -- never a build failure, always worth a look at the `Warnings`
 list right below it for why.
 
+## Multi-region gateway
+
+Background: `infra/lib/config.ts`'s `gatewayRegions` (D1 of the multi-region
+gateway plan) is the one ordered list everything else derives from — `[0]`
+is the home region (`us-west-2`, fixed); every other entry gets its own
+`GatewayStack-<region>` and CloudFront origin. `gatewayRouting` (`on`/
+`off`) is a build-time kill switch baked into the generated viewer-request
+Function code; the CloudFront KeyValueStore (`portolan-tiles-gateway-routing`)
+is a separate, runtime kill switch — see "Routing kill switch" below. Every
+region can serve every tileset (D2): nothing below can make a request fail,
+only slower.
+
+### Repository variables these workflows read
+
+| Variable | Read by | Value |
+|---|---|---|
+| `GATEWAY_REGIONS` | `deploy.yml` (CDK context `gatewayRegions`) **and** `sync.yml` (`--gateway-regions`) | Comma-separated, home region first, e.g. `us-west-2,eu-central-1`. **The same variable backs both workflows** — a deploy and a sync run never disagree about which regions exist. Unset keeps `infra/cdk.json`'s default. |
+| `GATEWAY_ROUTING` | `deploy.yml` (CDK context `gatewayRouting`) | `on` (default) or `off`. See "Routing kill switch" below. |
+| `ROUTING_KVS_ARN` | `sync.yml` (`--kvs-arn`) | The routing KeyValueStore's ARN. See "Obtaining the KeyValueStore ARN" below. Unset leaves the routing-table publish step off (the sync job still runs; it just never writes the table). |
+
+### Adding a gateway region
+
+1. **Check whether the region is enabled for the account** (some regions are
+   opt-in and return `AccessDenied`/`AuthFailure` for every API call until
+   enabled):
+
+   ```sh
+   aws account list-regions --profile portolan-tiles \
+     --query "Regions[?RegionName=='<region>']"
+   ```
+
+   `RegionOptStatus` is one of `ENABLED_BY_DEFAULT`, `ENABLED`, `DISABLED`,
+   `ENABLING`, `DISABLING`. If it is `DISABLED`, enable it (this can take
+   several minutes to settle):
+
+   ```sh
+   aws account enable-region --region-name <region> --profile portolan-tiles
+   ```
+
+2. **Bootstrap the region once**, the same way `us-west-2` and `us-east-1`
+   were bootstrapped (see `infra/README.md`, "Bootstrap and deploy" — this
+   is the only supported way to run `cdk` from a workstation here):
+
+   ```sh
+   scripts/cdk.sh bootstrap aws://<ACCOUNT_ID>/<region> -c alertEmail=<ADDR>
+   ```
+
+3. **Add the region to `gatewayRegions`**: append it to the `GATEWAY_REGIONS`
+   repository variable (Settings → Secrets and variables → Actions →
+   Variables; comma-separated, home region first — this is the same variable
+   `sync.yml` reads, so adding it here also starts probing the region for
+   routing), and/or to `infra/cdk.json`'s array for a workstation default.
+   At most 6 regions total (`MAX_GATEWAY_REGIONS`, `infra/lib/config.ts` —
+   the viewer-request Function must stay under its 10 KB code limit).
+
+4. **Merge.** `deploy.yml` reads every regional stack straight from the
+   app's own stack list (`pnpm exec cdk list | grep -E
+   '^(RegionProbeStack|GatewayStack)-'`), so a new `GatewayStack-<region>`
+   and `RegionProbeStack-<region>` appear and deploy with no workflow
+   change. A region outside `infra/lib/origin-shield-regions.ts`'s measured
+   support table (e.g. `af-south-1`) simply gets no Origin Shield on its
+   origin — this is not an error and needs no extra configuration.
+
+No other code change. `OidcStack` does **not** need redeploying for a new
+region: `gha-sync`'s `InvokeRegionProbes` statement already wildcards the
+region on the probe function's fixed name
+(`arn:aws:lambda:*:<ACCOUNT_ID>:function:portolan-region-probe`), and each
+region's own `cloudfront.amazonaws.com` invoke permission is granted by that
+region's own `GatewayStack-<region>` (never `OidcStack`). It **does** need a
+one-time manual redeploy the first time this branch's stacks land in
+production, since this is the change that first gave `gha-sync` its
+KeyValueStore data-plane rights and `lambda:InvokeFunction` on the probe
+function:
+
+```sh
+scripts/cdk.sh deploy OidcStack --exclusively -c alertEmail=<ADDR>
+```
+
+#### Obtaining the KeyValueStore ARN
+
+No CDK output exposes it (`CdnStack` does not export it); list it directly:
+
+```sh
+aws cloudfront list-key-value-stores --profile portolan-tiles \
+  --query "KeyValueStoreList.Items[?Name=='portolan-tiles-gateway-routing']"
+```
+
+Set the ARN from that result as the `ROUTING_KVS_ARN` repository variable so
+`sync.yml`'s routing-table publish step runs.
+
+#### Verifying a new region is serving
+
+For a tileset known to be assigned to the new region (check
+`manifest/routing.json`, or wait for a sync run after the region is probed),
+request a cache-busting tile twice:
+
+```sh
+curl -sS -D- -o /dev/null "https://tiles.portolan-sdi.org/vector/<tileset-id>/<z>/<x>/<y>.mvt?_=$(date +%s)"
+```
+
+The first (`x-cache: Miss from cloudfront`) response carries
+`x-portolan-gateway-region: <region>` naming the region that actually
+served it, and a `Server-Timing` header (`docs/contracts.md` §4 — present
+**only** on a miss, never on a cache hit). A second, identical request
+(same key, no new cache-buster) comes back `x-cache: Hit from cloudfront`
+with no `Server-Timing` at all, and `x-portolan-gateway-region` reflecting
+whichever region produced the cached copy, not necessarily the region
+closest to you.
+
+#### How long a routing change takes to appear
+
+A KeyValueStore write (the sync job's routing-table publish, or a manual
+`update-keys` call) was measured reaching the edge in **1.5–30 seconds**
+(`.superpowers/sdd/2026-12-02-multi-region-gateway/spike-result.md`, A3) —
+not a sub-second guarantee. A `gatewayRouting` context change instead needs
+a `CdnStack` redeploy (it is baked into the generated Function code at synth
+time, not read at request time), so it takes as long as that deploy step —
+typically a minute or two, same as any other CloudFront Function update.
+
+### Removing a gateway region
+
+Harder than adding one, because of the cross-region reference `CdnStack`
+holds on each `GatewayStack-<region>`'s Lambda function URL (CDK's
+`crossRegionReferences` creates a CloudFormation custom resource in *both*
+the producing stack, `GatewayStack-<region>`, and the consuming stack,
+`CdnStack`). Simply deleting the region from `gatewayRegions` and merging
+is not safe: it changes `CdnStack` and tries to delete `GatewayStack-<region>`
+in the same pass, and `cdk deploy` does not destroy a stack dropped from the
+app at all — it is only ever created or updated, never torn down, by
+`deploy.yml`.
+
+Safe order:
+
+1. **Stop new traffic from landing on the leaving region.** Either wait for
+   the sync job's own hysteresis to move every group off it naturally (slow,
+   and not guaranteed if no other region reads it faster), or clear its keys
+   from the KeyValueStore by hand: look up which keys currently map to the
+   region in `manifest/routing.json` (§12), then delete exactly those keys:
+
+   ```sh
+   aws cloudfront-keyvaluestore describe-key-value-store \
+     --kvs-arn <ROUTING_KVS_ARN> --profile portolan-tiles   # -> ETag (data-plane)
+   aws cloudfront-keyvaluestore update-keys --kvs-arn <ROUTING_KVS_ARN> \
+     --if-match <ETag> --profile portolan-tiles \
+     --deletes '[{"Key":"<hash1>"},{"Key":"<hash2>"}]'
+   ```
+
+   (This is the **data-plane** ETag — see "Routing kill switch" below for
+   why that distinction matters.) Confirm with a few cache-busting requests
+   (see "Verifying a new region is serving" above, but checking that the
+   region is *gone* from the `x-portolan-gateway-region` header on a miss)
+   that nothing routes there anymore.
+
+2. **Deploy once with the region still present** in `gatewayRegions` — this
+   is just the normal deploy that follows step 1's KeyValueStore change; it
+   confirms the stack set is healthy and gives time to verify step 1 before
+   touching CloudFormation.
+
+3. **Remove the region from `gatewayRegions`** (the `GATEWAY_REGIONS`
+   repository variable and/or `infra/cdk.json`) and merge. `CdnStack`
+   redeploys without that region's origin, behavior, and cross-region
+   reference to its function URL — this is what releases `CdnStack`'s side
+   of the custom resource. `GatewayStack-<region>` and
+   `RegionProbeStack-<region>` simply stop appearing in `cdk list`/
+   `deploy.yml`'s loop; they are **not** deleted by this deploy.
+
+4. **Manually destroy the orphaned stacks** (this step is never run by
+   `deploy.yml` — it only creates/updates stacks the app currently
+   declares):
+
+   ```sh
+   scripts/cdk.sh destroy GatewayStack-<region> RegionProbeStack-<region> \
+     --exclusively -c alertEmail=<ADDR>
+   ```
+
+   If this fails with a CloudFormation error naming the cross-region export
+   as still in use, step 3's `CdnStack` deploy has not actually completed
+   (or was skipped) — `GatewayStack-<region>`'s own stack cannot release the
+   value it exported while `CdnStack` still consumes it. Redeploy `CdnStack`
+   with the shorter `gatewayRegions` list first, confirm it succeeds, and
+   retry the destroy.
+
+### Routing kill switch
+
+Two independent switches, at different layers:
+
+- **`gatewayRouting=off`** (CDK context / `GATEWAY_ROUTING` repository
+  variable): compiled into the generated viewer-request Function at synth
+  time (`infra/lib/edge-code.ts`), so it takes a **`CdnStack` redeploy** to
+  take effect. Once deployed, the function skips the KeyValueStore lookup
+  entirely for every request — the cheapest, most certain "off".
+- **Emptying the KeyValueStore**: takes effect without any deploy, within
+  the propagation window above (1.5–30 s). List and delete every key:
+
+  ```sh
+  aws cloudfront-keyvaluestore list-keys --kvs-arn <ROUTING_KVS_ARN> \
+    --profile portolan-tiles
+  aws cloudfront-keyvaluestore describe-key-value-store \
+    --kvs-arn <ROUTING_KVS_ARN> --profile portolan-tiles   # -> ETag (data-plane)
+  aws cloudfront-keyvaluestore update-keys --kvs-arn <ROUTING_KVS_ARN> \
+    --if-match <ETag> --profile portolan-tiles \
+    --deletes '[{"Key":"<hash1>"}, ...]'
+  ```
+
+  **The KeyValueStore has two unrelated ETag namespaces** — easy to
+  confuse (`.superpowers/sdd/2026-12-02-multi-region-gateway/spike-result.md`,
+  "Other observations"): `aws cloudfront-keyvaluestore describe-key-value-store`
+  (used above, the `cloudfront-keyvaluestore` service) returns the
+  **data-plane** ETag (`KV...`), the one `update-keys` needs. `aws
+  cloudfront describe-key-value-store --name ...` (the plain `cloudfront`
+  service — a different command namespace despite the near-identical name)
+  returns a **control-plane** ETag (`E...`), needed only for
+  `update-key-value-store`/`delete-key-value-store` (renaming or deleting
+  the store itself, never needed for this kill switch). Using the wrong one
+  fails with `InvalidIfMatchVersion`.
+
+Either way, every request falls back to the home region, which serves every
+tileset correctly (D2) — just without the latency win routing provides.
+
+### Read the routing state
+
+- `manifest/full.json`'s `gateway_routing` object (`docs/contracts.md` §6):
+  the full per-storage-group assignment state (region, pending region,
+  medians, reason) the sync job computed — the authoritative, versioned
+  record.
+- `manifest/routing.json` (§12): a flat `{hash: region}` mirror of the
+  desired KeyValueStore contents the sync job applied this run, for
+  diffing without reading the KeyValueStore itself.
+- The `x-portolan-gateway-region` response header (see "Verifying a new
+  region is serving" above) — the actual region that served one specific
+  request, readable on a cache MISS only.
+
 ## A transient error vs. a genuine first run
 
 The sync job checks for a previous manifest with `aws s3api head-object`

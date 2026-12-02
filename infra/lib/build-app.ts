@@ -8,6 +8,7 @@ import { DnsStack } from "./dns-stack";
 import { EdgeStack } from "./edge-stack";
 import { OidcStack } from "./oidc-stack";
 import { OpsStack } from "./ops-stack";
+import { RegionProbeStack } from "./region-probe-stack";
 
 /**
  * Builds and wires every stack onto `app`. This is the single source of
@@ -63,7 +64,18 @@ export function buildApp(app: App, config: AppConfig) {
     distribution: cdn.distribution,
   });
 
+  // One probe stack per gateway region, home region included (D1: Task 5).
+  // No cross-region reference to OidcStack -- see region-probe-stack.ts.
+  const regionProbes = config.gatewayRegions.map(
+    (region) =>
+      new RegionProbeStack(app, `RegionProbeStack-${region}`, {
+        config,
+        region,
+        env: { account: config.account, region },
+      }),
+  );
+
   Tags.of(app).add("project", "portolan-tiles");
 
-  return { dns, edge, data, compute, cdn, ops, oidc };
+  return { dns, edge, data, compute, cdn, ops, oidc, regionProbes };
 }

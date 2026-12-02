@@ -611,6 +611,48 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 
 `manifest/*` objects are private (the edge never routes to them).
 
+## 10. Region probe function
+
+A stdlib-only Lambda (`engines/region-probe/handler.py`), deployed once per
+entry in `gatewayRegions` (including the home region) by
+`infra/lib/region-probe-stack.ts`, function name `portolan-region-probe`
+in every region. It times short HTTPS range reads of archive URLs so the
+sync job can measure which region reads a given storage group fastest.
+**Invocable only by the sync job's `gha-sync` role** -- no other principal
+is granted `lambda:InvokeFunction` on it.
+
+Input (the Lambda event):
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `urls` | array of string | required | 1-64 entries, each `https://`, default port only, no userinfo, no literal IP host, at most 2048 characters |
+| `length` | integer | `16384` | bytes requested per ranged read, and the hard cap on bytes ever read from one response |
+| `timeout_ms` | number | `5000` | per-request socket timeout; clamped to at most `10000`, never rejected |
+| `attempts` | integer | `2` | timed reads per URL, fastest kept; clamped to at most `3`, never rejected |
+| `deadline_ms` | number | `20000` | overall wall-clock budget for the invocation |
+
+Any field not listed above, or a value of the wrong shape, is a
+`ValueError` for the whole invocation, raised before any network access.
+
+Output:
+
+```json
+{
+  "region": "us-west-2",
+  "results": [
+    {"url": "https://example.com/a.pmtiles", "ms": 41.2, "status": 206},
+    {"url": "https://unreachable.example/x", "error": "OSError: ..."}
+  ]
+}
+```
+
+`results` is in input order; each entry is either `{"url", "ms", "status"}`
+(the fastest attempt that completed, whatever status code it got) or
+`{"url", "error"}` (that URL's failure, recorded rather than raised -- it
+never aborts the rest of the batch). The probe never retries a URL beyond
+`attempts`, never follows a redirect, and never echoes anything from a
+response beyond its status code and the timing.
+
 ## 11. Routing table
 
 The CloudFront KeyValueStore the edge function (§5) consults to pick a

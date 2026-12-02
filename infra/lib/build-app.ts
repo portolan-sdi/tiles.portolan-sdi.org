@@ -82,6 +82,8 @@ export function buildApp(app: App, config: AppConfig) {
     env: computeEnv,
     siteBucket: data.siteBucket,
     distribution: cdn.distribution,
+    // Task 10: CdnStack already exists above, so this is not a cycle.
+    routingKeyValueStoreArn: cdn.routingKeyValueStore.keyValueStoreArn,
   });
 
   // One probe stack per gateway region, home region included (D1: Task 5).

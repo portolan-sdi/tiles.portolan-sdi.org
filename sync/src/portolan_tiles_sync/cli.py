@@ -30,6 +30,7 @@ from . import probe as probe_mod
 from . import publish as publish_mod
 from . import regionprobe as regionprobe_mod
 from . import routing as routing_mod
+from . import routing_table as routing_table_mod
 from . import sources as sources_mod
 from . import styles as styles_mod
 
@@ -168,6 +169,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "Publish a tree whose manifest/full.json says 'partial', or that is "
             "missing one of the documents a client needs. Never combines with "
             "--delete: a partial tree must not delete what it does not contain."
+        ),
+    )
+    publish.add_argument(
+        "--kvs-arn",
+        dest="kvs_arn",
+        default=None,
+        help=(
+            "ARN of the CloudFront KeyValueStore to publish manifest/routing.json "
+            "into (multi-region gateway plan, Task 10). Unset (the default): the "
+            "routing-table publish step is skipped entirely. Run only after the "
+            "site publish above has already exited 0; this step's own failure "
+            "never changes that exit code (contracts.md §11/§12, spec D2/D5)."
         ),
     )
 
@@ -925,6 +938,29 @@ async def _run_validate_sources(args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
+def _kvs_client_factory() -> Any:
+    """Build the ``cloudfront-keyvaluestore`` client ``routing_table.
+    publish_routing_table`` calls (contracts.md §11, Task 10) -- the same
+    dependency-injection seam as ``_lambda_client_factory``/``run_publish``'s
+    own ``s3_client``/``cloudfront_client``. No region: the data-plane API
+    is addressed by the store's ARN (spike A3), matching the existing
+    unqualified ``boto3.client("cloudfront")`` above."""
+    return boto3.client("cloudfront-keyvaluestore")
+
+
+def _summarize_routing_publish(result: routing_table_mod.RoutingPublishResult) -> str:
+    lines = [f"{'Dry run' if result.dry_run else ''} Gateway routing table publish:".strip()]
+    lines.append(f"  puts: {result.applied_puts}  deletes: {result.applied_deletes}")
+    lines.append(f"  batches: {result.batches}")
+    if result.warnings:
+        lines.append(f"  Warnings ({len(result.warnings)}):")
+        lines.extend(f"    - {warning}" for warning in result.warnings)
+    if result.errors:
+        lines.append(f"  Errors ({len(result.errors)}):")
+        lines.extend(f"    - {error}" for error in result.errors)
+    return "\n".join(lines)
+
+
 def _summarize_publish(result: publish_mod.PublishResult) -> str:
     lines = [f"{'Dry run' if result.dry_run else 'Publish'} summary:"]
     if result.fallback_index:
@@ -989,6 +1025,23 @@ def _run_publish(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         now=datetime.now(UTC),
     )
     print(_summarize_publish(result))
+
+    # Multi-region gateway plan, Task 10 (contracts.md §11/§12; spec D2/D5):
+    # off unless --kvs-arn is given, and run only after run_publish's own
+    # exit code is 0 -- this step's outcome is printed but never changes
+    # the exit code returned below, even on failure (D2: the routing table
+    # is only an optimisation; the site publish it followed already
+    # succeeded and must never be undone by this).
+    if args.kvs_arn and exit_code == 0:
+        routing_result = routing_table_mod.publish_routing_table(
+            site_dir=args.site,
+            kvs_arn=args.kvs_arn,
+            kvs_client=_kvs_client_factory(),
+            dry_run=args.dry_run,
+            force=args.force,
+        )
+        print(_summarize_routing_publish(routing_result))
+
     return exit_code
 
 

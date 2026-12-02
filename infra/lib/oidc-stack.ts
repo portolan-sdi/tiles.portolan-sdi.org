@@ -4,6 +4,7 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import type * as s3 from "aws-cdk-lib/aws-s3";
 import type { Construct } from "constructs";
 import type { AppConfig } from "./config";
+import { REGION_PROBE_FUNCTION_NAME } from "./region-probe-stack";
 
 export interface OidcStackProps extends StackProps {
   readonly config: AppConfig;
@@ -11,6 +12,12 @@ export interface OidcStackProps extends StackProps {
   readonly siteBucket: s3.IBucket;
   /** From CdnStack (same region): read-only, for the gha-sync role's policy. */
   readonly distribution: cloudfront.IDistribution;
+  /**
+   * From CdnStack (same region): `cdn.routingKeyValueStore.keyValueStoreArn`
+   * (Task 7/10). CdnStack already exists before OidcStack is built
+   * (build-app.ts), so taking this ARN here is not a cycle.
+   */
+  readonly routingKeyValueStoreArn: string;
 }
 
 const GITHUB_OIDC_URL = "https://token.actions.githubusercontent.com";
@@ -27,7 +34,7 @@ const GITHUB_OIDC_AUDIENCE = "sts.amazonaws.com";
 export class OidcStack extends Stack {
   constructor(scope: Construct, id: string, props: OidcStackProps) {
     super(scope, id, props);
-    const { config, siteBucket, distribution } = props;
+    const { config, siteBucket, distribution, routingKeyValueStoreArn } = props;
 
     const provider = new iam.OpenIdConnectProvider(this, "GithubOidcProvider", {
       url: GITHUB_OIDC_URL,
@@ -103,6 +110,49 @@ export class OidcStack extends Stack {
           "cloudfront:GetInvalidation",
         ],
         resources: [distribution.distributionArn],
+      }),
+    );
+
+    // Task 10 (multi-region gateway plan): the sync job diffs
+    // manifest/routing.json against the KeyValueStore and applies the
+    // result with optimistic concurrency (contracts.md §11). Scoped to
+    // exactly this store's ARN -- never "*" -- matching the data-plane
+    // actions routing_table.py calls (describe/list to read the current
+    // table; put/delete/update to apply the diff). get/put/delete-key are
+    // granted too even though the sync job only calls update-keys today,
+    // since they're the same store and the same single-purpose role.
+    syncRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "ReadWriteRoutingKeyValueStore",
+        actions: [
+          "cloudfront-keyvaluestore:DescribeKeyValueStore",
+          "cloudfront-keyvaluestore:ListKeys",
+          "cloudfront-keyvaluestore:GetKey",
+          "cloudfront-keyvaluestore:PutKey",
+          "cloudfront-keyvaluestore:DeleteKey",
+          "cloudfront-keyvaluestore:UpdateKeys",
+        ],
+        resources: [routingKeyValueStoreArn],
+      }),
+    );
+
+    // Task 5/9/10: the region-probe Lambdas (contracts.md §10) already
+    // grant this role lambda:InvokeFunction via a resource-based permission
+    // (region-probe-stack.ts's addPermission, one per gatewayRegions
+    // stack) -- sufficient on its own within one account. This identity-
+    // policy statement is added in addition because Task 10's own brief
+    // calls for it explicitly; region is wildcarded (one probe stack per
+    // gatewayRegions entry, same fixed function name in each) rather than
+    // listing specific regions, since OidcStack has no dependency on
+    // config.gatewayRegions today and a wildcard here is already scoped
+    // down to this one function name and this one account.
+    syncRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "InvokeRegionProbes",
+        actions: ["lambda:InvokeFunction"],
+        resources: [
+          `arn:aws:lambda:*:${config.account}:function:${REGION_PROBE_FUNCTION_NAME}`,
+        ],
       }),
     );
 

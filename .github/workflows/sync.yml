@@ -115,6 +115,13 @@ jobs:
 
       - name: Build site
         id: build
+        env:
+          # Multi-region gateway plan, Task 10 (contracts.md §6/§11/§12):
+          # the GATEWAY_REGIONS repository variable, read through env: (never
+          # interpolated into shell text -- this is a public repo) and
+          # guard-appended exactly like --force above, so an unset variable
+          # leaves the routing step off, exactly as today.
+          GATEWAY_REGIONS: ${{ vars.GATEWAY_REGIONS }}
         run: |
           set +e
           args=(--out build/site)
@@ -123,6 +130,9 @@ jobs:
           fi
           if [ "${{ inputs.force }}" = "true" ]; then
             args+=(--force)
+          fi
+          if [ -n "$GATEWAY_REGIONS" ]; then
+            args+=(--gateway-regions "$GATEWAY_REGIONS")
           fi
           uv run --project sync portolan-tiles-sync build "${args[@]}"
           code=$?
@@ -192,9 +202,30 @@ jobs:
         run: bash basemaps/fetch-assets.sh
 
       - name: Publish
+        env:
+          # Multi-region gateway plan, Task 10 (contracts.md §11/§12): the
+          # ROUTING_KVS_ARN repository variable, read through env: (never
+          # interpolated into shell text -- public repo) and guard-appended
+          # exactly like --force above. Run only after `publish` itself
+          # exits (its routing-table step already never changes that exit
+          # code -- see cli.py); an unset variable skips the step entirely,
+          # exactly as today.
+          ROUTING_KVS_ARN: ${{ vars.ROUTING_KVS_ARN }}
         run: |
           args=(--site build/site --bucket "${{ vars.SITE_BUCKET_NAME }}" --distribution "${{ vars.DISTRIBUTION_ID }}" --delete)
           if [ "${{ inputs.force_delete }}" = "true" ]; then
             args+=(--force)
           fi
-          uv run --project sync portolan-tiles-sync publish "${args[@]}"
+          if [ -n "$ROUTING_KVS_ARN" ]; then
+            args+=(--kvs-arn "$ROUTING_KVS_ARN")
+          fi
+          uv run --project sync portolan-tiles-sync publish "${args[@]}" | tee publish_output.txt
+          if [ -n "$ROUTING_KVS_ARN" ]; then
+            {
+              echo "## Gateway routing table publish"
+              echo
+              echo '```'
+              sed -n '/Gateway routing table publish:/,$p' publish_output.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

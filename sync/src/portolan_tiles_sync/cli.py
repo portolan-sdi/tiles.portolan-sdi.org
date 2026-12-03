@@ -215,6 +215,14 @@ def _summarize(result: manifest.PrepareResult, *, routing_line: str | None = Non
         f"inconclusive_or_failed={freshness.inconclusive_or_failed} "
         f"not_completed_before_deadline={freshness.not_completed}"
     )
+    # Source Cooperative mirror-lookup brief, item 4: counts only -- never
+    # an exception message, response body, or anything else from the API.
+    source_coop = result.source_coop
+    lines.append(
+        f"Source Cooperative direct reads: api={source_coop.api} "
+        f"legacy_guess={source_coop.legacy_guess} proxy={source_coop.proxy} "
+        f"lookup_failures={source_coop.lookup_failures}"
+    )
     # Review fix round 1, minor 2: the routing step's own summary line,
     # right after Freshness checks -- same spot, same key=value style.
     if routing_line is not None:

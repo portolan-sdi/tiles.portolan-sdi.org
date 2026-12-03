@@ -238,6 +238,15 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "validate-sources reachability report; runs ensure_safe_to_fetch first "
         "and pins follow_redirects=False"
     ),
+    ("sourcecoop.py", "_fetch_json", "client.stream"): (
+        "Source Cooperative mirror-lookup brief: the host is always the fixed, "
+        "hardcoded 'source.coop' API -- never publisher- or registry-supplied -- "
+        "so ensure_safe_to_fetch does not apply here (it guards archive/registry "
+        "URLs assembled from untrusted input); pins follow_redirects=False and a "
+        "bounded, timed-out read regardless. The URLS THIS MODULE DERIVES from "
+        "the API response (the actual direct-S3 candidates) are fetched only "
+        "through probe.py's _fetch_range, which does run ensure_safe_to_fetch"
+    ),
     ("crawl.py", "load_collection_rows", "connection.execute"): (
         "placeholder; replaced below by the duckdb entry"
     ),

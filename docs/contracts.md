@@ -146,10 +146,16 @@ one refresh, not sixty).
 }
 ```
 
-- `u`: HTTPS URL supporting range requests. For data in a public S3 bucket in
-  us-west-2 the sync job writes the direct S3 HTTPS URL
-  (`https://s3.us-west-2.amazonaws.com/{bucket}/{key}`), otherwise the
-  publisher's URL.
+- `u`: HTTPS URL supporting range requests. For an archive published behind
+  Source Cooperative's proxy (`https://data.source.coop/{account}/{product}/...`),
+  the sync job tries, in order: (1) the direct-to-storage URL read from Source
+  Cooperative's own public API (`sourcecoop.SourceCoopLookup`) for the
+  product's primary mirror, when that mirror is a plain S3 connection in a
+  real AWS region; (2) the legacy guess that the product is mirrored in
+  `us-west-2.opendata.source.coop` (`https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/{account}/{product}/...`,
+  kept as a permanent fallback). The first of these that serves the identical
+  archive (same `v`) wins; otherwise `u` is the publisher's (proxy) URL
+  unchanged. Any other archive's `u` is simply the publisher's URL.
 - `v`: version token = first 12 lowercase hex characters of SHA-256 over bytes 0–126 of
   the PMTiles archive (its fixed header).
 - `t`: tile type from the header: 1 → `mvt`, 2 → `png`, 3 → `jpg`, 4 → `webp`,

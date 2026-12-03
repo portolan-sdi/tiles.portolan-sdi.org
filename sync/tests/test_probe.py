@@ -14,13 +14,14 @@ import pytest
 from _pmtiles_fixtures import build_archive
 from pmtiles.tile import TileType
 
-from portolan_tiles_sync import probe
+from portolan_tiles_sync import probe, sourcecoop
 from portolan_tiles_sync.probe import (
     FRESHNESS_CHANGED,
     FRESHNESS_INCONCLUSIVE,
     FRESHNESS_UNCHANGED,
     FreshnessItem,
     Limiter,
+    ProbeOutcome,
     check_freshness,
     compare_freshness,
     needs_probe,
@@ -557,10 +558,12 @@ def test_probe_many_continues_after_one_url_raises(monkeypatch):
 
     real_probe_tileset = probe.probe_tileset
 
-    async def flaky(client_arg, url, *, limiter, resolver=None):
+    async def flaky(client_arg, url, *, limiter, resolver=None, mirror_lookup=None):
         if url == "https://example.com/bad.pmtiles":
             raise RuntimeError("boom")
-        return await real_probe_tileset(client_arg, url, limiter=limiter, resolver=resolver)
+        return await real_probe_tileset(
+            client_arg, url, limiter=limiter, resolver=resolver, mirror_lookup=mirror_lookup
+        )
 
     monkeypatch.setattr(probe, "probe_tileset", flaky)
 
@@ -726,6 +729,332 @@ def test_probe_tileset_does_not_rewrite_non_source_coop_urls():
 
     outcome = asyncio.run(run())
     assert outcome.read_url == ARCHIVE_URL
+    assert outcome.source_coop_kind is None
+
+
+def test_probe_tileset_without_mirror_lookup_classifies_legacy_guess():
+    archive = build_archive()
+    href = "https://data.source.coop/someone/thing/file.pmtiles"
+
+    client = make_client(make_range_server(archive))
+
+    async def run():
+        async with client:
+            return await probe_tileset(client, href, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.read_url == probe.source_coop_rewrite(href)
+    assert outcome.source_coop_kind == "legacy_guess"
+
+
+def test_probe_tileset_without_mirror_lookup_classifies_proxy_when_nothing_matches():
+    publisher_archive = build_archive(tile_type=TileType.MVT)
+    s3_archive = build_archive(tile_type=TileType.PNG)
+    href = "https://data.source.coop/someone/thing/file.pmtiles"
+    s3_url = probe.source_coop_rewrite(href)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(s3_url):
+            return make_range_server(s3_archive)(request)
+        return make_range_server(publisher_archive)(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_tileset(client, href, limiter=Limiter())
+
+    outcome = asyncio.run(run())
+    assert outcome.read_url == href
+    assert outcome.source_coop_kind == "proxy"
+
+
+# --- read_url: mirror_lookup-driven candidates --------------------------------
+
+
+class _FakeMirrorLookup:
+    """A ``sourcecoop.SourceCoopLookup``-shaped fake: ``candidates(href)``
+    returns a fixed, caller-given list, no network at all."""
+
+    def __init__(self, mapping: dict[str, list[str]]) -> None:
+        self._mapping = mapping
+        self.calls: list[str] = []
+
+    async def candidates(self, href: str) -> list[str]:
+        self.calls.append(href)
+        return self._mapping.get(href, [])
+
+
+def test_probe_tileset_prefers_the_api_candidate_over_the_legacy_guess():
+    archive = build_archive()
+    href = "https://data.source.coop/someone/thing/file.pmtiles"
+    api_url = "https://s3.eu-central-1.amazonaws.com/eu-central-1.opendata.source.coop/thing.pmtiles"
+    legacy_url = probe.source_coop_rewrite(href)
+    mirror_lookup = _FakeMirrorLookup({href: [api_url, legacy_url]})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return make_range_server(archive)(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_tileset(
+                client, href, limiter=Limiter(), mirror_lookup=mirror_lookup
+            )
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert outcome.read_url == api_url
+    assert outcome.source_coop_kind == "api"
+    assert mirror_lookup.calls == [href]
+
+
+def test_probe_tileset_falls_through_to_legacy_guess_when_api_candidate_header_mismatches():
+    publisher_archive = build_archive(tile_type=TileType.MVT)
+    api_archive = build_archive(tile_type=TileType.PNG)  # different header bytes
+    href = "https://data.source.coop/someone/thing/file.pmtiles"
+    api_url = "https://s3.eu-central-1.amazonaws.com/eu-central-1.opendata.source.coop/thing.pmtiles"
+    legacy_url = probe.source_coop_rewrite(href)
+    mirror_lookup = _FakeMirrorLookup({href: [api_url, legacy_url]})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(api_url):
+            return make_range_server(api_archive)(request)
+        if url.startswith(legacy_url):
+            return make_range_server(publisher_archive)(request)
+        return make_range_server(publisher_archive)(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_tileset(
+                client, href, limiter=Limiter(), mirror_lookup=mirror_lookup
+            )
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert outcome.read_url == legacy_url
+    assert outcome.source_coop_kind == "legacy_guess"
+
+
+def test_probe_tileset_falls_through_every_candidate_to_the_proxy():
+    publisher_archive = build_archive(tile_type=TileType.MVT)
+    mismatching_archive = build_archive(tile_type=TileType.PNG)
+    href = "https://data.source.coop/someone/thing/file.pmtiles"
+    api_url = "https://s3.eu-central-1.amazonaws.com/eu-central-1.opendata.source.coop/thing.pmtiles"
+    legacy_url = probe.source_coop_rewrite(href)
+    mirror_lookup = _FakeMirrorLookup({href: [api_url, legacy_url]})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(api_url) or url.startswith(legacy_url):
+            return make_range_server(mismatching_archive)(request)
+        return make_range_server(publisher_archive)(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_tileset(
+                client, href, limiter=Limiter(), mirror_lookup=mirror_lookup
+            )
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert outcome.read_url == href
+    assert outcome.source_coop_kind == "proxy"
+
+
+def test_probe_tileset_falls_back_to_legacy_guess_when_candidate_request_errors():
+    archive = build_archive()
+    href = "https://data.source.coop/someone/thing/file.pmtiles"
+    api_url = "https://s3.eu-central-1.amazonaws.com/eu-central-1.opendata.source.coop/thing.pmtiles"
+    legacy_url = probe.source_coop_rewrite(href)
+    mirror_lookup = _FakeMirrorLookup({href: [api_url, legacy_url]})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(api_url):
+            return httpx.Response(404)
+        return make_range_server(archive)(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_tileset(
+                client, href, limiter=Limiter(), mirror_lookup=mirror_lookup
+            )
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert outcome.read_url == legacy_url
+    assert outcome.source_coop_kind == "legacy_guess"
+
+
+def test_probe_tileset_with_mirror_lookup_unavailable_behaves_exactly_as_without_one():
+    # Task brief: "a build with the lookup unavailable must behave exactly
+    # as today" -- passing mirror_lookup=None (the default) must be
+    # indistinguishable from never having passed the parameter at all.
+    archive = build_archive()
+    href = "https://data.source.coop/someone/thing/file.pmtiles"
+    client = make_client(make_range_server(archive))
+
+    async def run():
+        async with client:
+            return await probe_tileset(client, href, limiter=Limiter(), mirror_lookup=None)
+
+    outcome = asyncio.run(run())
+    assert outcome.read_url == probe.source_coop_rewrite(href)
+    assert outcome.source_coop_kind == "legacy_guess"
+
+
+def test_probe_tileset_skips_an_api_candidate_urlsafety_itself_refuses():
+    # Defense in depth (task brief: "every candidate must also pass the
+    # package's existing URL-safety rules before it is fetched"): a prefix
+    # containing a raw space isn't caught by sourcecoop.py's own prefix
+    # checks (only `..`, a leading `/`, backslashes, control characters,
+    # `?`/`#`), but the resulting URL has whitespace in it, which
+    # urlsafety.unsafe_url_reasons refuses outright -- _fetch_range raises
+    # _UnsafeUrl for it, and probe_tileset must fall through to the legacy
+    # guess rather than ever actually requesting it.
+    archive = build_archive()
+    href = "https://data.source.coop/fieldmaps/international/file.pmtiles"
+    legacy_url = probe.source_coop_rewrite(href)
+
+    connections = [
+        {
+            "data_connection_id": "conn-1",
+            "details": {
+                "provider": "s3",
+                "bucket": "eu-central-1.opendata.source.coop",
+                "base_prefix": "",
+                "region": "eu-central-1",
+            },
+        }
+    ]
+    product_doc = {
+        "metadata": {
+            "primary_mirror": "m1",
+            "mirrors": {
+                "m1": {
+                    "connection_id": "conn-1",
+                    "is_primary": True,
+                    "prefix": "fieldmaps international/",  # raw space
+                }
+            },
+        }
+    }
+    requested_api_candidates: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://source.coop/api/v1/data-connections":
+            return httpx.Response(200, json=connections)
+        if url == "https://source.coop/api/v1/products/fieldmaps/international":
+            return httpx.Response(200, json=product_doc)
+        if "eu-central-1.opendata.source.coop" in url:
+            requested_api_candidates.append(url)
+            raise AssertionError("must never be requested: urlsafety must refuse it first")
+        return make_range_server(archive)(request)
+
+    client = make_client(handler)
+    mirror_lookup = sourcecoop.SourceCoopLookup(client)
+
+    async def run():
+        async with client:
+            return await probe_tileset(
+                client, href, limiter=Limiter(), mirror_lookup=mirror_lookup
+            )
+
+    outcome = asyncio.run(run())
+    assert requested_api_candidates == []
+    assert outcome.ok is True
+    assert outcome.read_url == legacy_url
+    assert outcome.source_coop_kind == "legacy_guess"
+
+
+def test_probe_tileset_a_previously_direct_url_that_stops_matching_falls_back_to_a_working_url():
+    # Task brief item 3: if a direct URL chosen earlier later stops
+    # matching, the probe must still end at a working read_url (the proxy
+    # href, which always serves -- that's what probe_archive just verified).
+    publisher_archive = build_archive(tile_type=TileType.MVT)
+    stale_archive = build_archive(tile_type=TileType.PNG)
+    href = "https://data.source.coop/someone/thing/file.pmtiles"
+    previously_chosen_api_url = (
+        "https://s3.eu-central-1.amazonaws.com/eu-central-1.opendata.source.coop/thing.pmtiles"
+    )
+    legacy_url = probe.source_coop_rewrite(href)
+    mirror_lookup = _FakeMirrorLookup({href: [previously_chosen_api_url, legacy_url]})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(previously_chosen_api_url) or url.startswith(legacy_url):
+            return make_range_server(stale_archive)(request)
+        return make_range_server(publisher_archive)(request)
+
+    client = make_client(handler)
+
+    async def run():
+        async with client:
+            return await probe_tileset(
+                client, href, limiter=Limiter(), mirror_lookup=mirror_lookup
+            )
+
+    outcome = asyncio.run(run())
+    assert outcome.ok is True
+    assert outcome.read_url == href
+    assert outcome.source_coop_kind == "proxy"
+
+
+# --- source_coop build summary (task brief item 4) ---------------------------
+
+
+def _outcome(*, read_url: str, source_coop_kind: str | None, ok: bool = True) -> ProbeOutcome:
+    return ProbeOutcome(
+        href=read_url,
+        read_url=read_url,
+        ok=ok,
+        status_code=206 if ok else None,
+        accept_ranges=True,
+        etag=None,
+        last_modified=None,
+        size=None,
+        header=None,
+        version="abc",
+        vector_layers=None,
+        fail_reason=None if ok else "boom",
+        source_coop_kind=source_coop_kind,
+    )
+
+
+def test_summarize_source_coop_outcomes_counts_each_kind():
+    outcomes = {
+        "a": _outcome(read_url="https://s3.eu-central-1.amazonaws.com/x/a", source_coop_kind="api"),
+        "b": _outcome(read_url="https://s3.eu-central-1.amazonaws.com/x/b", source_coop_kind="api"),
+        "c": _outcome(
+            read_url="https://s3.us-west-2.amazonaws.com/x/c", source_coop_kind="legacy_guess"
+        ),
+        "d": _outcome(read_url="https://data.source.coop/x/d", source_coop_kind="proxy"),
+        "e": _outcome(read_url="https://example.com/e", source_coop_kind=None),
+    }
+    summary = probe.summarize_source_coop_outcomes(outcomes, lookup_failures=7)
+    assert summary == probe.SourceCoopSummary(api=2, legacy_guess=1, proxy=1, lookup_failures=7)
+
+
+def test_summarize_source_coop_outcomes_ignores_failed_probes():
+    outcomes = {
+        "a": _outcome(read_url="https://data.source.coop/x/a", source_coop_kind=None, ok=False)
+    }
+    summary = probe.summarize_source_coop_outcomes(outcomes, lookup_failures=0)
+    assert summary == probe.SourceCoopSummary()
+
+
+def test_summarize_source_coop_outcomes_empty():
+    assert probe.summarize_source_coop_outcomes({}, lookup_failures=0) == probe.SourceCoopSummary()
 
 
 # --- incremental 7-day rule ----------------------------------------------------

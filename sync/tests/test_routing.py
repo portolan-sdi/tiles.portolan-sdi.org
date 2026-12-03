@@ -61,6 +61,15 @@ HOME_REGION = "us-west-2"
             "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/x/base.pmtiles",
             "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com",
         ),
+        (
+            # Source Cooperative mirror-lookup brief, item 5: a path-style
+            # S3 URL in an arbitrary (non-us-west-2) region, with a dotted
+            # bucket name, groups by that bucket just like the us-west-2 one
+            # above -- ``_PATH_STYLE_S3_RE`` matches any region already.
+            "https://s3.eu-central-1.amazonaws.com/eu-central-1.opendata.source.coop/"
+            "fieldmaps/international/file.pmtiles",
+            "https://s3.eu-central-1.amazonaws.com/eu-central-1.opendata.source.coop",
+        ),
         ("https://parquetry.geomermaids.com/a/b.pmtiles", "https://parquetry.geomermaids.com"),
         ("https://pub-abc.r2.dev/x.pmtiles", "https://pub-abc.r2.dev"),
         ("http://insecure/x.pmtiles", ""),

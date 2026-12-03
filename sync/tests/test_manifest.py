@@ -18,7 +18,7 @@ from _pmtiles_fixtures import build_archive
 from pmtiles.tile import TileType
 from test_probe import make_client, make_range_server
 
-from portolan_tiles_sync import manifest
+from portolan_tiles_sync import manifest, probe
 from portolan_tiles_sync import pmtiles as pmtiles_mod
 from portolan_tiles_sync.manifest import (
     BreakerResult,
@@ -1026,6 +1026,259 @@ def test_prepare_manifests_notices_a_replaced_archive_within_the_seven_day_windo
     assert second.freshness.unchanged == len(first.full["tilesets"]) - 1
     assert second.freshness.inconclusive_or_failed == 0
     assert second.freshness.not_completed == 0
+
+
+# --- Source Cooperative mirror-lookup brief, item 3: forced re-evaluation ----
+
+
+def test_prepare_manifests_forces_a_full_probe_for_a_tileset_still_on_the_source_coop_proxy(
+    tmp_path,
+):
+    """A tileset whose previous manifest's read_url still starts with the
+    Source Cooperative proxy must get a full probe this run -- even well
+    inside the 7-day window -- so the ~74 affected archives can pick up a
+    direct URL on THIS run instead of waiting out the week.
+    """
+    etag = '"e1"'
+    last_modified = "Mon, 01 Jan 2026 00:00:00 GMT"
+    archive = build_archive(
+        metadata={"vector_layers": [{"id": "layer1", "fields": {}, "minzoom": 0, "maxzoom": 5}]}
+    )
+    client1 = make_client(make_range_server(archive, etag=etag, last_modified=last_modified))
+    first = _run_first_build(client1)
+    previous_full = json.loads(json.dumps(first.full))
+    # Simulate: this tileset was previously served through the Source
+    # Cooperative proxy (its read_url was never rewritten to a direct URL).
+    previous_full["tilesets"][REPLACED_TILESET_ID]["read_url"] = (
+        "https://data.source.coop/someone/thing/old.pmtiles"
+    )
+    previous_path = _write_previous(tmp_path, previous_full)
+
+    head_calls: list[str] = []
+    get_calls: list[str] = []
+
+    def build2_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "HEAD":
+            head_calls.append(url)
+            return httpx.Response(
+                200,
+                headers={
+                    "ETag": etag,
+                    "Last-Modified": last_modified,
+                    "Content-Length": str(len(archive)),
+                },
+            )
+        get_calls.append(url)
+        assert url == REPLACED_HREF, (
+            f"unexpected ranged GET for {url!r}: only the forced re-evaluation "
+            "target should ever get a full probe this run"
+        )
+        return make_range_server(archive, etag=etag, last_modified=last_modified)(request)
+
+    client2 = make_client(build2_handler)
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW + timedelta(hours=6),  # well inside the 7-day window
+                client=client2,
+            )
+
+    second = asyncio.run(run_second())
+
+    assert get_calls == [REPLACED_HREF]
+    # every OTHER archive got only the cheap HEAD freshness check -- the
+    # forced tileset is not among them (it went straight to a full probe).
+    assert REPLACED_HREF not in head_calls
+    assert len(head_calls) == len(first.full["tilesets"]) - 1
+
+    second_record = second.full["tilesets"][REPLACED_TILESET_ID]
+    # the forced full probe found no direct-URL candidate at all (no
+    # mirror_lookup wired through this test's bare client calls, and this
+    # href isn't a data.source.coop URL to begin with) -- it must still end
+    # at a working read_url: the real href, not the stale proxy guess.
+    assert second_record["read_url"] == REPLACED_HREF
+    assert second_record["status"] == "ok"
+    # a forced re-evaluation is a full probe, never counted as a freshness
+    # check (it never went through check_freshness at all).
+    assert second.freshness.unchanged == len(first.full["tilesets"]) - 1
+    assert second.freshness.changed == 0
+    assert second.freshness.inconclusive_or_failed == 0
+
+
+def test_prepare_manifests_does_not_force_a_probe_for_a_tileset_already_on_a_direct_url(
+    tmp_path,
+):
+    """A tileset already on a direct URL (an earlier run already rewrote
+    read_url away from the proxy) must not be forced into a full probe --
+    it keeps the ordinary 7-day/freshness-check cadence like any other
+    archive (task brief: "must not cause re-probes of tilesets already on
+    a direct URL").
+    """
+    etag = '"e1"'
+    last_modified = "Mon, 01 Jan 2026 00:00:00 GMT"
+    archive = build_archive(
+        metadata={"vector_layers": [{"id": "layer1", "fields": {}, "minzoom": 0, "maxzoom": 5}]}
+    )
+    client1 = make_client(make_range_server(archive, etag=etag, last_modified=last_modified))
+    first = _run_first_build(client1)
+    previous_full = json.loads(json.dumps(first.full))
+    already_direct_url = (
+        "https://s3.eu-central-1.amazonaws.com/eu-central-1.opendata.source.coop/"
+        "someone/thing/already-direct.pmtiles"
+    )
+    previous_full["tilesets"][REPLACED_TILESET_ID]["read_url"] = already_direct_url
+    previous_path = _write_previous(tmp_path, previous_full)
+
+    head_calls: list[str] = []
+
+    def build2_handler(request: httpx.Request) -> httpx.Response:
+        if request.method != "HEAD":
+            raise AssertionError(
+                f"unexpected ranged GET for {request.url!r}: already on a direct URL, "
+                "well inside the 7-day window -- must not be force-probed"
+            )
+        head_calls.append(str(request.url))
+        return httpx.Response(
+            200,
+            headers={
+                "ETag": etag,
+                "Last-Modified": last_modified,
+                "Content-Length": str(len(archive)),
+            },
+        )
+
+    client2 = make_client(build2_handler)
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW + timedelta(hours=6),
+                client=client2,
+            )
+
+    second = asyncio.run(run_second())
+
+    assert len(head_calls) == len(first.full["tilesets"])
+    second_record = second.full["tilesets"][REPLACED_TILESET_ID]
+    assert second_record["read_url"] == already_direct_url  # carried forward, untouched
+    assert second.freshness.unchanged == len(first.full["tilesets"])
+
+
+def test_still_on_source_coop_proxy_true_for_the_proxy_prefix():
+    assert manifest._still_on_source_coop_proxy(
+        {"read_url": "https://data.source.coop/someone/thing/file.pmtiles"}
+    )
+
+
+def test_still_on_source_coop_proxy_false_for_a_direct_url():
+    assert not manifest._still_on_source_coop_proxy(
+        {"read_url": "https://s3.eu-central-1.amazonaws.com/bucket/file.pmtiles"}
+    )
+
+
+def test_still_on_source_coop_proxy_false_for_a_non_string_read_url():
+    assert not manifest._still_on_source_coop_proxy({"read_url": None})
+
+
+# --- review round 1, item 3: PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP off-switch ---
+
+
+@pytest.mark.parametrize("value", ["1", "true", "TRUE", "True"])
+def test_sourcecoop_lookup_disabled_true_values(monkeypatch, value):
+    monkeypatch.setenv("PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP", value)
+    assert manifest._sourcecoop_lookup_disabled() is True
+
+
+@pytest.mark.parametrize("value", ["0", "false", "FALSE", "", "yes"])
+def test_sourcecoop_lookup_disabled_false_values(monkeypatch, value):
+    monkeypatch.setenv("PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP", value)
+    assert manifest._sourcecoop_lookup_disabled() is False
+
+
+def test_sourcecoop_lookup_disabled_false_when_unset(monkeypatch):
+    monkeypatch.delenv("PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP", raising=False)
+    assert manifest._sourcecoop_lookup_disabled() is False
+
+
+def test_prepare_manifests_env_var_disables_lookup_and_the_forced_reprobe(tmp_path, monkeypatch):
+    """With the off-switch set, a tileset still on the Source Cooperative
+    proxy must NOT be forced into a full probe (the forcing would have no
+    effect anyway, since the lookup that could move it off the proxy is
+    disabled too) -- it gets exactly the ordinary HEAD freshness check,
+    same as before this whole feature existed.
+    """
+    monkeypatch.setenv("PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP", "1")
+    etag = '"e1"'
+    last_modified = "Mon, 01 Jan 2026 00:00:00 GMT"
+    archive = build_archive(
+        metadata={"vector_layers": [{"id": "layer1", "fields": {}, "minzoom": 0, "maxzoom": 5}]}
+    )
+    client1 = make_client(make_range_server(archive, etag=etag, last_modified=last_modified))
+    first = _run_first_build(client1)
+    previous_full = json.loads(json.dumps(first.full))
+    previous_full["tilesets"][REPLACED_TILESET_ID]["read_url"] = (
+        "https://data.source.coop/someone/thing/old.pmtiles"
+    )
+    previous_path = _write_previous(tmp_path, previous_full)
+
+    head_calls: list[str] = []
+    get_calls: list[str] = []
+
+    def build2_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            head_calls.append(str(request.url))
+        else:
+            get_calls.append(str(request.url))
+        return httpx.Response(
+            200,
+            headers={
+                "ETag": etag,
+                "Last-Modified": last_modified,
+                "Content-Length": str(len(archive)),
+            },
+        )
+
+    client2 = make_client(build2_handler)
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW + timedelta(hours=6),
+                client=client2,
+            )
+
+    second = asyncio.run(run_second())
+
+    # the forced re-evaluation must not happen with the lookup disabled:
+    # every archive, including the one still on the proxy, gets only the
+    # ordinary cheap HEAD freshness check -- no ranged GET at all.
+    assert get_calls == []
+    assert len(head_calls) == len(first.full["tilesets"])
+
+    second_record = second.full["tilesets"][REPLACED_TILESET_ID]
+    assert second_record["read_url"] == "https://data.source.coop/someone/thing/old.pmtiles"
+    assert second.freshness.unchanged == len(first.full["tilesets"])
+    assert second.source_coop == probe.SourceCoopSummary()
 
 
 def test_prepare_manifests_no_freshness_check_restores_pre_fix_behavior(tmp_path):

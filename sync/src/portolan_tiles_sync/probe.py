@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from . import pmtiles, sanitize
+from . import sourcecoop as sourcecoop_mod
 from .urlsafety import Resolver, ensure_safe_to_fetch
 
 #: Required by contracts.md §4 note in the task brief (the gateway's own UA
@@ -73,9 +74,12 @@ FRESHNESS_UNCHANGED = "unchanged"
 FRESHNESS_CHANGED = "changed"
 FRESHNESS_INCONCLUSIVE = "inconclusive"
 
-#: read_url rule (task brief / contracts.md §3 `u`).
-SOURCE_COOP_PREFIX = "https://data.source.coop/"
-SOURCE_COOP_S3_PREFIX = "https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/"
+#: read_url rule (task brief / contracts.md §3 `u`). Defined in
+#: ``sourcecoop.py`` now (the Source Cooperative mirror-lookup brief);
+#: re-exported here under their original names for backward compatibility
+#: with every existing caller/test of this module.
+SOURCE_COOP_PREFIX = sourcecoop_mod.SOURCE_COOP_PREFIX
+SOURCE_COOP_S3_PREFIX = sourcecoop_mod.SOURCE_COOP_S3_PREFIX
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +113,15 @@ class ProbeOutcome:
     #: matching the ``fail_reason`` string. Set only by ``probe_many``;
     #: ``False`` for every other outcome, failed or not.
     deadline_exceeded: bool = False
+    #: Source Cooperative mirror-lookup brief: which kind of URL
+    #: ``read_url`` ended up being, for a ``href`` under
+    #: ``sourcecoop.SOURCE_COOP_PREFIX`` only -- ``"api"`` (the Source
+    #: Cooperative API-derived candidate), ``"legacy_guess"`` (the
+    #: hardcoded us-west-2 guess), or ``"proxy"`` (no candidate matched,
+    #: ``read_url`` is still the proxy ``href``). ``None`` for a non-
+    #: Source-Cooperative ``href``, or for a probe that never got as far as
+    #: picking a ``read_url`` at all (a failed probe).
+    source_coop_kind: str | None = None
 
 
 class _ResponseTooLarge(Exception):
@@ -484,41 +497,100 @@ async def probe_archive(
 
 
 def source_coop_rewrite(url: str) -> str | None:
-    """The direct-S3 URL candidate for a ``data.source.coop`` URL, or ``None``."""
-    if not url.startswith(SOURCE_COOP_PREFIX):
+    """The legacy direct-S3 URL guess for a ``data.source.coop`` URL, or
+    ``None`` (``sourcecoop.source_coop_rewrite``, re-exported here for
+    backward compatibility)."""
+    return sourcecoop_mod.source_coop_rewrite(url)
+
+
+def _legacy_only_candidates(href: str) -> list[str]:
+    """The lookup-unavailable candidate list: just the legacy guess (or
+    ``[]`` for a non-Source-Cooperative ``href``) -- today's behaviour,
+    unchanged."""
+    legacy = sourcecoop_mod.source_coop_rewrite(href)
+    return [legacy] if legacy is not None else []
+
+
+def _classify_source_coop_kind(href: str, read_url: str) -> str | None:
+    """Which bucket ``read_url`` falls into, for the build summary (task
+    brief item 4) -- ``None`` when ``href`` isn't a Source Cooperative
+    proxy URL at all, else ``"api"``, ``"legacy_guess"`` or ``"proxy"``
+    (module docstring / ``ProbeOutcome.source_coop_kind``).
+
+    Determined purely by comparing strings -- no side channel from
+    ``probe_tileset``'s own candidate loop is needed, since the legacy
+    guess is always reproducible from ``href`` alone. In the rare case
+    where the API-derived candidate happens to be byte-identical to the
+    legacy guess (e.g. a product that is, in fact, mirrored in
+    ``us-west-2.opendata.source.coop`` under its exact public path), this
+    deliberately reports ``"legacy_guess"`` -- the two are indistinguishable
+    as strings, and that's a documented, harmless simplification.
+    """
+    if not href.startswith(sourcecoop_mod.SOURCE_COOP_PREFIX):
         return None
-    rest = url[len(SOURCE_COOP_PREFIX) :]
-    return f"{SOURCE_COOP_S3_PREFIX}{rest}"
+    if read_url == href:
+        return "proxy"
+    if read_url == sourcecoop_mod.source_coop_rewrite(href):
+        return "legacy_guess"
+    return "api"
 
 
 async def probe_tileset(
-    client: httpx.AsyncClient, href: str, *, limiter: Limiter, resolver: Resolver | None = None
+    client: httpx.AsyncClient,
+    href: str,
+    *,
+    limiter: Limiter,
+    resolver: Resolver | None = None,
+    mirror_lookup: sourcecoop_mod.SourceCoopLookup | None = None,
 ) -> ProbeOutcome:
-    """Probe ``href``; prefer the Source Cooperative S3 URL when it serves the
+    """Probe ``href``; prefer a direct-to-storage URL when one serves the
     identical header (contracts.md §3 ``u``, compared via the §3 ``v`` hash).
+
+    ``mirror_lookup`` (``sourcecoop.SourceCoopLookup``) supplies the ordered
+    candidate list -- the Source Cooperative API-derived URL first, then
+    the legacy us-west-2 guess, for a ``data.source.coop`` ``href``; ``[]``
+    for anything else. The first candidate that serves the identical
+    archive wins; none matching keeps ``href`` itself (the proxy).
+
+    ``mirror_lookup=None`` (the default) is exactly today's behaviour,
+    unchanged: only the legacy guess is ever tried (task brief: "a build
+    with the lookup unavailable must behave exactly as today").
     """
     primary = await probe_archive(client, href, limiter=limiter, resolver=resolver)
     if not primary.ok:
         return primary
 
-    s3_url = source_coop_rewrite(href)
-    if s3_url is None:
-        return primary
+    if mirror_lookup is not None:
+        try:
+            candidates = await mirror_lookup.candidates(href)
+        except Exception:  # noqa: BLE001 - a lookup bug must never fail a probe;
+            # fall back to exactly the lookup-unavailable behaviour below.
+            candidates = _legacy_only_candidates(href)
+    else:
+        candidates = _legacy_only_candidates(href)
 
-    try:
-        s3_response = await _fetch_range(
-            client, s3_url, 0, pmtiles.HEADER_LENGTH, limiter=limiter, resolver=resolver
+    for candidate_url in candidates:
+        try:
+            candidate_response = await _fetch_range(
+                client, candidate_url, 0, pmtiles.HEADER_LENGTH, limiter=limiter, resolver=resolver
+            )
+        except (_ResponseTooLarge, httpx.HTTPError, _UnsafeUrl):
+            continue
+        if candidate_response.status_code != 206:
+            continue
+        candidate_bytes = candidate_response.content[: pmtiles.HEADER_LENGTH]
+        if (
+            len(candidate_bytes) < pmtiles.HEADER_LENGTH
+            or pmtiles.version_token(candidate_bytes) != primary.version
+        ):
+            continue
+        return replace(
+            primary,
+            read_url=candidate_url,
+            source_coop_kind=_classify_source_coop_kind(href, candidate_url),
         )
-    except (_ResponseTooLarge, httpx.HTTPError, _UnsafeUrl):
-        return primary
-    if s3_response.status_code != 206:
-        return primary
 
-    s3_bytes = s3_response.content[: pmtiles.HEADER_LENGTH]
-    if len(s3_bytes) < pmtiles.HEADER_LENGTH or pmtiles.version_token(s3_bytes) != primary.version:
-        return primary
-
-    return replace(primary, read_url=s3_url)
+    return replace(primary, source_coop_kind=_classify_source_coop_kind(href, primary.read_url))
 
 
 async def probe_many(
@@ -529,6 +601,7 @@ async def probe_many(
     deadline_seconds: float = DEFAULT_PROBE_DEADLINE_SECONDS,
     clock: Callable[[], float] = time.monotonic,
     resolver: Resolver | None = None,
+    mirror_lookup: sourcecoop_mod.SourceCoopLookup | None = None,
 ) -> dict[str, ProbeOutcome]:
     """Probe every URL (``probe_tileset``), bounded by a shared wall-clock deadline.
 
@@ -544,7 +617,10 @@ async def probe_many(
             return _failed(url, fail_reason="probe deadline exceeded", deadline_exceeded=True)
         try:
             return await asyncio.wait_for(
-                probe_tileset(client, url, limiter=limiter, resolver=resolver), timeout=remaining
+                probe_tileset(
+                    client, url, limiter=limiter, resolver=resolver, mirror_lookup=mirror_lookup
+                ),
+                timeout=remaining,
             )
         except TimeoutError:
             return _failed(url, fail_reason="probe deadline exceeded", deadline_exceeded=True)
@@ -743,6 +819,47 @@ class FreshnessSummary:
     not_completed: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class SourceCoopSummary:
+    """The build summary line's four counts (task brief item 4: "counts
+    only" -- never an exception message, response body, or anything else
+    from the Source Cooperative API). ``api``/``legacy_guess``/``proxy``
+    are how many of THIS run's successful probe outcomes ended up on each
+    kind of ``read_url`` (``ProbeOutcome.source_coop_kind``, counted only
+    for a ``href`` under ``sourcecoop.SOURCE_COOP_PREFIX``); a tileset
+    this run merely carried forward (a freshness check that came back
+    unchanged, so no probe ran at all) is not counted, in the same spirit
+    as ``FreshnessSummary``'s own counts being per-run, not cumulative.
+    ``lookup_failures`` is ``sourcecoop.SourceCoopLookup.lookup_failures``
+    for this run's one lookup object: how many distinct products the
+    Source Cooperative API itself could not be read for.
+    """
+
+    api: int = 0
+    legacy_guess: int = 0
+    proxy: int = 0
+    lookup_failures: int = 0
+
+
+def summarize_source_coop_outcomes(
+    outcomes: Mapping[str, ProbeOutcome], *, lookup_failures: int
+) -> SourceCoopSummary:
+    """``SourceCoopSummary`` for one run's probe ``outcomes`` (task brief
+    item 4). Only a successful outcome's ``source_coop_kind`` is counted
+    (a failed probe's ``read_url``/``source_coop_kind`` describe nothing
+    about this run's Source Cooperative activity)."""
+    counts = {"api": 0, "legacy_guess": 0, "proxy": 0}
+    for outcome in outcomes.values():
+        if outcome.ok and outcome.source_coop_kind in counts:
+            counts[outcome.source_coop_kind] += 1
+    return SourceCoopSummary(
+        api=counts["api"],
+        legacy_guess=counts["legacy_guess"],
+        proxy=counts["proxy"],
+        lookup_failures=lookup_failures,
+    )
+
+
 async def probe_with_freshness_checks(
     client: httpx.AsyncClient,
     *,
@@ -752,6 +869,7 @@ async def probe_with_freshness_checks(
     deadline_seconds: float = DEFAULT_PROBE_DEADLINE_SECONDS,
     clock: Callable[[], float] = time.monotonic,
     resolver: Resolver | None = None,
+    mirror_lookup: sourcecoop_mod.SourceCoopLookup | None = None,
 ) -> tuple[dict[str, ProbeOutcome], FreshnessSummary]:
     """One probing step, with freshness checks (stale-archive brief).
 
@@ -794,6 +912,7 @@ async def probe_with_freshness_checks(
         deadline_seconds=max(deadline_at - clock(), 0.0),
         clock=clock,
         resolver=resolver,
+        mirror_lookup=mirror_lookup,
     )
 
     async def _checked(item: FreshnessItem) -> tuple[str, str | None]:
@@ -851,6 +970,7 @@ async def probe_with_freshness_checks(
             deadline_seconds=max(deadline_at - clock(), 0.0),
             clock=clock,
             resolver=resolver,
+            mirror_lookup=mirror_lookup,
         )
         for href, outcome in raw_secondary.items():
             if outcome.deadline_exceeded:

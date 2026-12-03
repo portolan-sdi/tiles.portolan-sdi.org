@@ -93,6 +93,22 @@ entirely (no `HEAD`s at all, today's pre-freshness-check behaviour) if a
 host's behaviour under it ever needs investigating; it is not currently a
 `sync.yml` `workflow_dispatch` input.
 
+## Source Cooperative direct reads
+
+A build's summary line `Source Cooperative direct reads: api=… legacy_guess=…
+proxy=… lookup_failures=…` (`docs/contracts.md` §3 `u`) counts, for every
+archive published behind Source Cooperative's `data.source.coop` proxy,
+which direct-to-storage URL (if any) it ended up on this run, plus how many
+distinct products the Source Cooperative API itself could not be read for
+(`lookup_failures`) -- never an exception message, response body, or
+anything else from that API. Setting the environment variable
+`PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP` to `1`/`true` makes a build skip the
+API lookup entirely and restores exactly the pre-feature, legacy-guess-only
+behaviour, including not force-probing an archive still on the proxy ahead
+of the 7-day rule; it is set as a workflow/repository variable only if
+`sync.yml` is edited to pass it through to the job's environment -- it is
+not currently a `sync.yml` `workflow_dispatch` input.
+
 ## Gateway routing
 
 With `--gateway-regions` set, a build's summary line

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -29,6 +30,7 @@ import jsonschema
 
 from . import crawl, guard, ids, pmtiles, sanitize, siteio
 from . import probe as probe_mod
+from . import sourcecoop as sourcecoop_mod
 from . import sources as sources_mod
 from .ids import NaturalKey
 from .models import Catalog, Collection, TilesetCandidate
@@ -1109,6 +1111,9 @@ class PrepareResult:
     it defaults to an all-zero ``FreshnessSummary`` for the same reason --
     ``assemble_manifests`` itself never probes anything, so only
     ``prepare_manifests`` ever has a real one to report.
+
+    ``source_coop`` (Source Cooperative mirror-lookup brief) is this run's
+    direct-read counts; same default-empty reasoning as ``freshness``.
     """
 
     full: dict[str, Any]
@@ -1119,6 +1124,7 @@ class PrepareResult:
     collections: Sequence[Collection] = ()
     previous_full: Mapping[str, Any] | None = None
     freshness: probe_mod.FreshnessSummary = probe_mod.FreshnessSummary()
+    source_coop: probe_mod.SourceCoopSummary = probe_mod.SourceCoopSummary()
 
 
 def _add_tileset_record(
@@ -1459,6 +1465,40 @@ def assemble_manifests(
     )
 
 
+def _still_on_source_coop_proxy(previous_record: Mapping[str, Any]) -> bool:
+    """Source Cooperative mirror-lookup brief, item 3: ``True`` when
+    ``previous_record``'s ``read_url`` still starts with the Source
+    Cooperative proxy prefix -- this run forces a full probe for it
+    (overriding the 7-day incremental rule) so it can pick up a direct URL
+    now instead of waiting out the week.
+
+    A tileset already on a direct URL (``read_url`` rewritten to an S3
+    URL on an earlier run) has a ``read_url`` that does NOT start with the
+    proxy prefix, so this is ``False`` for it -- it is never forced, only
+    ever probed on the ordinary 7-day/freshness-check cadence like any
+    other archive (task brief: "must not cause re-probes of tilesets
+    already on a direct URL").
+    """
+    read_url = previous_record.get("read_url")
+    return isinstance(read_url, str) and read_url.startswith(sourcecoop_mod.SOURCE_COOP_PREFIX)
+
+
+#: Review round 1, item 3: an operator off-switch. Set (``1``/``true``,
+#: case-insensitively) as a workflow/repository environment variable to
+#: restore exactly the pre-feature behaviour -- not merely "don't call the
+#: API", but also "don't force a full probe ahead of the 7-day rule either"
+#: (``_still_on_source_coop_proxy`` below is skipped too), since forcing a
+#: probe whose whole point is to try the now-disabled lookup would have no
+#: effect beyond spending an extra full probe every run, forever.
+_NO_SOURCECOOP_LOOKUP_ENV = "PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP"
+
+
+def _sourcecoop_lookup_disabled() -> bool:
+    """Read fresh every call (never cached) so a test's ``monkeypatch.setenv``/
+    ``delenv`` always takes effect."""
+    return os.environ.get(_NO_SOURCECOOP_LOOKUP_ENV, "").strip().lower() in ("1", "true")
+
+
 # ---------------------------------------------------------------------------
 # async orchestration
 # ---------------------------------------------------------------------------
@@ -1523,6 +1563,15 @@ async def prepare_manifests(
         # must have exactly one Limiter, not a second one implicitly
         # constructed for the overrides' own probing.
         limiter = probe_mod.Limiter()
+        # Source Cooperative mirror-lookup brief: one lookup (one
+        # connections-list fetch, one product fetch per distinct
+        # account/product) shared across every probe this run, the same
+        # way ``limiter`` is. The operator off-switch
+        # (``_sourcecoop_lookup_disabled``) makes this ``None`` -- exactly
+        # the pre-feature behaviour, both here and in the must_probe loop
+        # below.
+        lookup_disabled = _sourcecoop_lookup_disabled()
+        mirror_lookup = None if lookup_disabled else sourcecoop_mod.SourceCoopLookup(active_client)
 
         run_catalogs = all_catalogs
         run_collections = collections
@@ -1561,11 +1610,15 @@ async def prepare_manifests(
         freshness_records: dict[str, Mapping[str, Any]] = {}
         for candidate in candidates:
             previous_record = previous_tilesets.get(assigned[ids.natural_key(candidate)])
-            if previous_record is None or probe_mod.needs_probe(
-                previous_status=previous_record["status"],
-                previous_last_probed=previous_record["last_probed"],
-                now=now,
-                full_probe=full_probe,
+            if (
+                previous_record is None
+                or probe_mod.needs_probe(
+                    previous_status=previous_record["status"],
+                    previous_last_probed=previous_record["last_probed"],
+                    now=now,
+                    full_probe=full_probe,
+                )
+                or (not lookup_disabled and _still_on_source_coop_proxy(previous_record))
             ):
                 must_probe_hrefs.add(candidate.href)
             elif not no_freshness_check:
@@ -1588,6 +1641,11 @@ async def prepare_manifests(
             freshness_candidates=freshness_candidates,
             limiter=limiter,
             deadline_seconds=probe_deadline_seconds,
+            mirror_lookup=mirror_lookup,
+        )
+        source_coop_summary = probe_mod.summarize_source_coop_outcomes(
+            outcomes,
+            lookup_failures=mirror_lookup.lookup_failures if mirror_lookup is not None else 0,
         )
         result = assemble_manifests(
             all_catalogs=run_catalogs,
@@ -1606,7 +1664,7 @@ async def prepare_manifests(
             # ~9,800 styles and write their records into full.json.
             collections=run_collections,
         )
-        result = replace(result, freshness=freshness)
+        result = replace(result, freshness=freshness, source_coop=source_coop_summary)
 
         if sources_overrides.tilesets:
             new_full, new_gateway, override_warnings = await sources_mod.apply_overrides(
@@ -1616,6 +1674,7 @@ async def prepare_manifests(
                 client=active_client,
                 limiter=limiter,
                 denied_hosts=denied_hosts,
+                mirror_lookup=mirror_lookup,
             )
             result = replace(
                 result,

@@ -30,6 +30,7 @@ def make_result(
     warnings: list | None = None,
     previous_full: dict | None = None,
     freshness: probe.FreshnessSummary | None = None,
+    source_coop: probe.SourceCoopSummary | None = None,
 ) -> PrepareResult:
     full = {
         "schema": 1,
@@ -50,6 +51,7 @@ def make_result(
         status_counts=status_counts or {"ok": 10, "degraded": 1},
         warnings=warnings or [],
         freshness=freshness or probe.FreshnessSummary(),
+        source_coop=source_coop or probe.SourceCoopSummary(),
         previous_full=previous_full,
     )
 
@@ -176,6 +178,23 @@ def test_main_build_prints_the_freshness_check_summary_line(tmp_path, monkeypatc
     assert "changed=2" in out
     assert "inconclusive_or_failed=1" in out
     assert "not_completed_before_deadline=3" in out
+
+
+def test_main_build_prints_the_source_coop_summary_line(tmp_path, monkeypatch, capsys):
+    result = make_result(
+        source_coop=probe.SourceCoopSummary(api=3, legacy_guess=2, proxy=1, lookup_failures=4)
+    )
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    cli.main(["build", "--out", str(tmp_path), "--skip-basemaps"])
+
+    out = capsys.readouterr().out
+    assert "Source Cooperative direct reads:" in out
+    assert "api=3" in out
+    assert "legacy_guess=2" in out
+    assert "proxy=1" in out
+    assert "lookup_failures=4" in out
 
 
 def test_main_build_breaker_tripped_writes_nothing_and_exits_2(tmp_path, monkeypatch, capsys):

@@ -18,7 +18,7 @@ from _pmtiles_fixtures import build_archive
 from pmtiles.tile import TileType
 from test_probe import make_client, make_range_server
 
-from portolan_tiles_sync import manifest
+from portolan_tiles_sync import manifest, probe
 from portolan_tiles_sync import pmtiles as pmtiles_mod
 from portolan_tiles_sync.manifest import (
     BreakerResult,
@@ -1192,6 +1192,93 @@ def test_still_on_source_coop_proxy_false_for_a_direct_url():
 
 def test_still_on_source_coop_proxy_false_for_a_non_string_read_url():
     assert not manifest._still_on_source_coop_proxy({"read_url": None})
+
+
+# --- review round 1, item 3: PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP off-switch ---
+
+
+@pytest.mark.parametrize("value", ["1", "true", "TRUE", "True"])
+def test_sourcecoop_lookup_disabled_true_values(monkeypatch, value):
+    monkeypatch.setenv("PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP", value)
+    assert manifest._sourcecoop_lookup_disabled() is True
+
+
+@pytest.mark.parametrize("value", ["0", "false", "FALSE", "", "yes"])
+def test_sourcecoop_lookup_disabled_false_values(monkeypatch, value):
+    monkeypatch.setenv("PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP", value)
+    assert manifest._sourcecoop_lookup_disabled() is False
+
+
+def test_sourcecoop_lookup_disabled_false_when_unset(monkeypatch):
+    monkeypatch.delenv("PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP", raising=False)
+    assert manifest._sourcecoop_lookup_disabled() is False
+
+
+def test_prepare_manifests_env_var_disables_lookup_and_the_forced_reprobe(tmp_path, monkeypatch):
+    """With the off-switch set, a tileset still on the Source Cooperative
+    proxy must NOT be forced into a full probe (the forcing would have no
+    effect anyway, since the lookup that could move it off the proxy is
+    disabled too) -- it gets exactly the ordinary HEAD freshness check,
+    same as before this whole feature existed.
+    """
+    monkeypatch.setenv("PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP", "1")
+    etag = '"e1"'
+    last_modified = "Mon, 01 Jan 2026 00:00:00 GMT"
+    archive = build_archive(
+        metadata={"vector_layers": [{"id": "layer1", "fields": {}, "minzoom": 0, "maxzoom": 5}]}
+    )
+    client1 = make_client(make_range_server(archive, etag=etag, last_modified=last_modified))
+    first = _run_first_build(client1)
+    previous_full = json.loads(json.dumps(first.full))
+    previous_full["tilesets"][REPLACED_TILESET_ID]["read_url"] = (
+        "https://data.source.coop/someone/thing/old.pmtiles"
+    )
+    previous_path = _write_previous(tmp_path, previous_full)
+
+    head_calls: list[str] = []
+    get_calls: list[str] = []
+
+    def build2_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            head_calls.append(str(request.url))
+        else:
+            get_calls.append(str(request.url))
+        return httpx.Response(
+            200,
+            headers={
+                "ETag": etag,
+                "Last-Modified": last_modified,
+                "Content-Length": str(len(archive)),
+            },
+        )
+
+    client2 = make_client(build2_handler)
+
+    async def run_second():
+        async with client2:
+            return await manifest.prepare_manifests(
+                registry_parquet=COLLECTIONS_PARQUET,
+                registry_catalogs=CATALOGS_JSON,
+                previous_path=previous_path,
+                catalog_filter=None,
+                full_probe=False,
+                probe_deadline_seconds=60.0,
+                now=NOW + timedelta(hours=6),
+                client=client2,
+            )
+
+    second = asyncio.run(run_second())
+
+    # the forced re-evaluation must not happen with the lookup disabled:
+    # every archive, including the one still on the proxy, gets only the
+    # ordinary cheap HEAD freshness check -- no ranged GET at all.
+    assert get_calls == []
+    assert len(head_calls) == len(first.full["tilesets"])
+
+    second_record = second.full["tilesets"][REPLACED_TILESET_ID]
+    assert second_record["read_url"] == "https://data.source.coop/someone/thing/old.pmtiles"
+    assert second.freshness.unchanged == len(first.full["tilesets"])
+    assert second.source_coop == probe.SourceCoopSummary()
 
 
 def test_prepare_manifests_no_freshness_check_restores_pre_fix_behavior(tmp_path):

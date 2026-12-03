@@ -1658,6 +1658,53 @@ def test_apply_overrides_applies_read_url_when_version_matches():
     assert new_gateway["vector"]["cat/col"]["u"] == "https://mirror.example.com/a.pmtiles"
 
 
+class _FakeMirrorLookup:
+    """A ``sourcecoop.SourceCoopLookup``-shaped fake: ``candidates(href)``
+    returns a fixed, caller-given list, no network at all."""
+
+    def __init__(self, mapping: dict[str, list[str]]) -> None:
+        self._mapping = mapping
+
+    async def candidates(self, href: str) -> list[str]:
+        return self._mapping.get(href, [])
+
+
+def test_apply_overrides_passes_mirror_lookup_through_to_probe_tileset():
+    # Review round 1, item 4: an overridden Source Cooperative read_url
+    # must also be able to leave the proxy via the API lookup -- otherwise
+    # it is probed through the legacy-guess-only path every build, forever,
+    # with no way to ever pick up a real direct URL.
+    archive = build_archive(metadata={"vector_layers": []})
+    version = pmtiles_mod.version_token(archive)
+    override_href = "https://data.source.coop/someone/thing/a.pmtiles"
+    api_url = "https://s3.eu-central-1.amazonaws.com/eu-central-1.opendata.source.coop/a.pmtiles"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return make_range_server(archive)(request)
+
+    client = make_client(handler)
+    mirror_lookup = _FakeMirrorLookup({override_href: [api_url]})
+
+    full = _full_with_tileset("cat/col", version=version, read_url="https://publisher.example.com/a.pmtiles")
+    gateway = _gateway_with_tileset(
+        "cat/col", version=version, read_url="https://publisher.example.com/a.pmtiles"
+    )
+    overrides = Overrides(
+        tilesets={"cat/col": OverrideEntry(read_url=override_href, title=None, attribution=None)}
+    )
+
+    async def run():
+        async with client:
+            return await apply_overrides(
+                full, gateway, overrides, client=client, mirror_lookup=mirror_lookup
+            )
+
+    new_full, new_gateway, warnings = asyncio.run(run())
+    assert warnings == []
+    assert new_full["tilesets"]["cat/col"]["read_url"] == api_url
+    assert new_gateway["vector"]["cat/col"]["u"] == api_url
+
+
 def test_apply_overrides_ignores_read_url_when_version_mismatches():
     archive = build_archive(metadata={"vector_layers": []})
     actual_version = pmtiles_mod.version_token(archive)

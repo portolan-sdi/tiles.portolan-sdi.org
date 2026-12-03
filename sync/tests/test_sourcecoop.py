@@ -254,6 +254,103 @@ def test_ineligible_connection_yields_only_the_legacy_guess(product):
 
 
 # ---------------------------------------------------------------------------
+# review round 1, item 1: only Source Cooperative's own managed buckets are
+# trusted (the header check proves shape, not content; any account holder
+# can register an s3 connection to a bucket they themselves control)
+# ---------------------------------------------------------------------------
+
+
+def test_bucket_outside_the_opendata_source_coop_convention_yields_only_the_legacy_guess():
+    connections = [
+        {
+            "data_connection_id": "conn-self-owned",
+            "details": {
+                "provider": "s3",
+                # A real, well-formed, same-region bucket -- just not one
+                # Source Cooperative itself manages.
+                "bucket": "allen-atlas-assets",
+                "base_prefix": "",
+                "region": "us-west-2",
+            },
+        }
+    ]
+    products = {
+        ("someone", "self-owned"): _product_doc(
+            primary_mirror="m1",
+            mirror_connection_id="conn-self-owned",
+            prefix="someone/self-owned/",
+        )
+    }
+    client = make_client(make_api_handler(products=products, connections=connections))
+    lookup = SourceCoopLookup(client)
+    href = "https://data.source.coop/someone/self-owned/file.pmtiles"
+
+    async def go():
+        async with client:
+            return await lookup.candidates(href)
+
+    result = run(go())
+    assert result == [sourcecoop.source_coop_rewrite(href)]
+    assert lookup.lookup_failures == 0
+
+
+def test_bucket_region_mismatch_yields_only_the_legacy_guess():
+    connections = [
+        {
+            "data_connection_id": "conn-mismatch",
+            "details": {
+                "provider": "s3",
+                # A real opendata.source.coop bucket name -- but for a
+                # DIFFERENT region than the connection itself claims.
+                "bucket": "eu-central-1.opendata.source.coop",
+                "base_prefix": "",
+                "region": "us-west-2",
+            },
+        }
+    ]
+    products = {
+        ("someone", "mismatch"): _product_doc(
+            primary_mirror="m1", mirror_connection_id="conn-mismatch", prefix="someone/mismatch/"
+        )
+    }
+    client = make_client(make_api_handler(products=products, connections=connections))
+    lookup = SourceCoopLookup(client)
+    href = "https://data.source.coop/someone/mismatch/file.pmtiles"
+
+    async def go():
+        async with client:
+            return await lookup.candidates(href)
+
+    result = run(go())
+    assert result == [sourcecoop.source_coop_rewrite(href)]
+    assert lookup.lookup_failures == 0
+
+
+def test_known_good_products_still_resolve_under_the_bucket_restriction():
+    # The three real products from fixtures above all use their own
+    # region's official opendata.source.coop bucket already -- confirming
+    # the new restriction doesn't regress them.
+    client = make_client(make_api_handler())
+    lookup = SourceCoopLookup(client)
+    hrefs = [
+        f"https://data.source.coop/{account}/{product}/file.pmtiles"
+        for account, product in [
+            ("fieldmaps", "international"),
+            ("jbants", "summerland-open-data"),
+            ("ftw", "global-data"),
+        ]
+    ]
+
+    async def go():
+        async with client:
+            return [await lookup.candidates(href) for href in hrefs]
+
+    results = run(go())
+    for href, result in zip(hrefs, results, strict=True):
+        assert len(result) == 2, href
+
+
+# ---------------------------------------------------------------------------
 # hostile / malformed API data -> no API candidate, never raises
 # ---------------------------------------------------------------------------
 
@@ -404,6 +501,29 @@ def test_http_500_yields_no_api_candidate_and_counts_as_a_failure():
     assert lookup.lookup_failures == 1
 
 
+def test_http_404_from_the_product_endpoint_is_not_a_lookup_failure():
+    # Review round 1, item 5: an unlisted or restricted product is a
+    # permanent, expected state (the product simply doesn't exist, or
+    # isn't public) -- an ordinary "no API candidate" outcome, never
+    # counted the same as the API itself being unreachable/broken.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == CONNECTIONS_URL:
+            return httpx.Response(200, json=CONNECTIONS)
+        return httpx.Response(404, json={"error": "not found"})
+
+    client = make_client(handler)
+    lookup = SourceCoopLookup(client)
+    href = "https://data.source.coop/acct/prod/file.pmtiles"
+
+    async def go():
+        async with client:
+            return await lookup.candidates(href)
+
+    result = run(go())
+    assert result == [sourcecoop.source_coop_rewrite(href)]
+    assert lookup.lookup_failures == 0
+
+
 def test_timeout_yields_no_api_candidate_and_counts_as_a_failure():
     def handler(request: httpx.Request) -> httpx.Response:
         if str(request.url) == CONNECTIONS_URL:
@@ -529,6 +649,46 @@ def test_a_failed_product_lookup_is_not_retried_within_the_same_build():
     run(go())
     assert calls.count(_product_url("acct", "prod")) == 1
     assert lookup.lookup_failures == 1
+
+
+# ---------------------------------------------------------------------------
+# review round 1, item 2: a cancelled connections fetch must not disable
+# the lookup for the rest of the build
+# ---------------------------------------------------------------------------
+
+
+def test_a_cancelled_connections_fetch_is_retried_not_cached_as_unavailable():
+    release = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == CONNECTIONS_URL:
+            await release.wait()
+            return httpx.Response(200, json=CONNECTIONS)
+        for (account, product), doc in PRODUCTS.items():
+            if str(request.url) == _product_url(account, product):
+                return httpx.Response(200, json=doc)
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    lookup = SourceCoopLookup(client)
+    href = "https://data.source.coop/fieldmaps/international/file.pmtiles"
+
+    async def go():
+        async with client:
+            task = asyncio.ensure_future(lookup.candidates(href))
+            await asyncio.sleep(0)  # let it reach, and block on, the connections fetch
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            # The cancelled call must not have marked the lookup as
+            # permanently unavailable -- a second call, now able to
+            # complete, must still get the real API candidate.
+            release.set()
+            return await lookup.candidates(href)
+
+    result = asyncio.run(go())
+    assert len(result) == 2
+    assert result[0].startswith("https://s3.eu-central-1.amazonaws.com/")
 
 
 # ---------------------------------------------------------------------------

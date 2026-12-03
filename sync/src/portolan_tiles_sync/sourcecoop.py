@@ -50,6 +50,22 @@ prefix, a network error, a timeout, an oversized body, an HTTP error status
 raises for an API/network/shape problem; the legacy guess (or, failing
 that, the proxy) is always still tried.
 
+**The archive-header check proves shape, not content.** ``probe_tileset``
+only accepts a candidate that serves the SAME VERSION TOKEN (a hash of the
+PMTiles header) as the publisher's own archive -- that proves the
+candidate serves bytes shaped like the right archive, never that Source
+Cooperative (or anyone else) actually controls where those bytes live.
+Source Cooperative's data-connections API lets ANY account holder register
+an s3 connection to a bucket THEY themselves control, and a malicious one
+could mirror a byte-identical copy of someone else's archive there just to
+get this module to point the gateway at it. That is why ``_lookup_mirror``
+additionally requires ``bucket == f"{region}.opendata.source.coop"`` --
+Source Cooperative's own fixed, managed bucket-naming convention -- after
+the region/bucket shape checks: a connection pointing anywhere else (a
+real, well-formed, same-region bucket that simply isn't one of theirs, or
+one whose bucket/region pair doesn't even match itself) gets no API
+candidate at all, not merely a candidate the header check might reject.
+
 **Caching and the lookup_failures count.** One connections-list fetch per
 ``SourceCoopLookup`` (effectively once per build), one product fetch per
 distinct ``<account>/<product>`` (successes AND failures both cached, so a
@@ -156,15 +172,26 @@ def _safe_prefix(value: Any) -> str | None:
     return value if value.endswith("/") else f"{value}/"
 
 
-async def _fetch_json(client: httpx.AsyncClient, url: str) -> Any | None:
-    """One bounded, timed-out GET, parsed as JSON -- ``None`` for any
-    failure along the way (non-2xx status, a network error, a timeout, a
-    body over ``MAX_API_RESPONSE_BYTES``, or a body that isn't valid JSON).
+async def _fetch_json(client: httpx.AsyncClient, url: str) -> tuple[int | None, Any]:
+    """One bounded, timed-out GET -- ``(status_code, data)``. ``status_code``
+    is ``None`` when the request itself never completed (a network error or
+    timeout); otherwise it is the real HTTP status, and ``data`` is the
+    parsed JSON body when the status was 200 and the body parsed cleanly,
+    else ``None`` (a non-200 status, a body over ``MAX_API_RESPONSE_BYTES``,
+    or a body that isn't valid JSON). Returning the status lets a caller
+    tell "the resource plainly doesn't exist" (404) apart from every other
+    kind of failure (``_lookup_mirror`` does, for ``lookup_failures``).
 
     Mirrors ``probe._stream_one``'s "cap while streaming" shape for a plain
     (non-ranged) GET: the body is read in chunks and the read is aborted the
     moment it would exceed the cap, rather than trusting any
     ``Content-Length`` the server claims.
+
+    These requests go directly through ``client`` -- NOT through
+    ``probe.Limiter`` (the per-host/global concurrency bound every archive
+    read goes through): the only bound on how many of these are ever made
+    is ``MAX_PRODUCT_LOOKUPS`` distinct products per build (35 today), which
+    already caps it far below a concern.
     """
     try:
         async with client.stream(
@@ -174,20 +201,21 @@ async def _fetch_json(client: httpx.AsyncClient, url: str) -> Any | None:
             timeout=API_TIMEOUT_SECONDS,
             follow_redirects=False,
         ) as response:
-            if response.status_code != 200:
-                return None
+            status = response.status_code
+            if status != 200:
+                return status, None
             chunks = bytearray()
             async for chunk in response.aiter_bytes():
                 chunks.extend(chunk)
                 if len(chunks) > MAX_API_RESPONSE_BYTES:
-                    return None
+                    return status, None
             body = bytes(chunks)
     except httpx.HTTPError:
-        return None
+        return None, None
     try:
-        return json.loads(body)
+        return 200, json.loads(body)
     except (TypeError, ValueError, UnicodeDecodeError):
-        return None
+        return 200, None
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,8 +263,16 @@ class SourceCoopLookup:
         async with self._connections_lock:
             if self._connections_tried:
                 return self._connections
+            # Review round 1, item 2: ``_connections_tried`` is set only
+            # AFTER this await returns -- a cancellation while it is still
+            # in flight (``probe_many``/``asyncio.wait_for`` cancels a probe
+            # that runs past the shared deadline) must leave this lookup
+            # retryable, never permanently stuck reporting "unavailable"
+            # for the rest of the build. A real failure (bad shape, a
+            # network error, a non-200 status) still gets cached below, as
+            # before.
+            _status, data = await _fetch_json(self._client, _CONNECTIONS_URL)
             self._connections_tried = True
-            data = await _fetch_json(self._client, _CONNECTIONS_URL)
             if not isinstance(data, list):
                 self._connections = None
                 return None
@@ -278,7 +314,13 @@ class SourceCoopLookup:
         url = _PRODUCT_URL_TEMPLATE.format(
             account=quote(account, safe=""), product=quote(product, safe="")
         )
-        data = await _fetch_json(self._client, url)
+        status, data = await _fetch_json(self._client, url)
+        if status == 404:
+            # Review round 1, item 5: an unlisted or restricted product is
+            # a permanent, expected state, not the API being unreachable
+            # or broken -- an ordinary "no API candidate", never counted
+            # in lookup_failures.
+            return None
         if not isinstance(data, Mapping):
             self.lookup_failures += 1
             return None
@@ -318,6 +360,23 @@ class SourceCoopLookup:
         if not isinstance(region, str) or not _REGION_RE.fullmatch(region):
             return None
         if not isinstance(bucket, str) or not _BUCKET_RE.fullmatch(bucket):
+            return None
+        # Review round 1, item 1: the archive-header check (probe_tileset)
+        # only proves a candidate serves bytes with the SAME SHAPE (version
+        # token) as the publisher's own archive -- it proves nothing about
+        # who controls the bucket those bytes came from. Any Source
+        # Cooperative account holder can register their own s3 data
+        # connection pointing at a bucket THEY control (21 such connections
+        # exist on the live API today), and a malicious one could mirror a
+        # byte-identical copy of someone else's archive there to get this
+        # module to redirect the gateway to it. So only Source
+        # Cooperative's OWN managed buckets -- the fixed
+        # "<region>.opendata.source.coop" naming convention -- are ever
+        # trusted as an API-derived candidate; anything else (a real,
+        # well-formed, same-region bucket that just isn't one of theirs, or
+        # a bucket/region pair that doesn't even match itself) gets no API
+        # candidate, falling back to the legacy guess.
+        if bucket != f"{region}.opendata.source.coop":
             return None
         base_prefix = _safe_prefix(connection.get("base_prefix", ""))
         prefix = _safe_prefix(mirror_entry.get("prefix", ""))

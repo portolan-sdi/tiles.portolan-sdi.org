@@ -28,6 +28,7 @@ import yaml
 
 from . import crawl, ids, pmtiles, sanitize
 from . import probe as probe_mod
+from . import sourcecoop as sourcecoop_mod
 from .ids import NaturalKey
 from .models import Catalog, Collection, StyleCandidate, TilesetCandidate
 from .urlsafety import Resolver, ensure_safe_to_fetch, unsafe_url_reasons
@@ -1129,16 +1130,21 @@ async def apply_overrides(
     client: httpx.AsyncClient,
     limiter: probe_mod.Limiter | None = None,
     denied_hosts: frozenset[str] = frozenset(),
+    mirror_lookup: sourcecoop_mod.SourceCoopLookup | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
     """Apply ``sources/overrides.yaml`` to an already-assembled pair of
     manifests (decisions: overrides are applied after probing, unlike deny).
 
     ``title``/``attribution`` always replace the full-manifest tileset's
     values. ``read_url`` is probed (``probe.probe_tileset``, so a Source
-    Cooperative mirror is itself eligible for the usual S3 rewrite) and
-    only takes effect when it yields the identical version token as the
-    tileset's own already-probed ``version``; otherwise it is ignored with
-    a warning. A ``read_url`` on a host named in ``denied_hosts``
+    Cooperative mirror is itself eligible for the usual direct-URL
+    candidates when ``mirror_lookup`` is given -- review round 1, item 4:
+    without this, an overridden Source Cooperative ``read_url`` would be
+    probed through the legacy-guess-only path every build, forever, with
+    no way to ever pick up a real direct URL) and only takes effect when it
+    yields the identical version token as the tileset's own already-probed
+    ``version``; otherwise it is ignored with a warning. A ``read_url`` on
+    a host named in ``denied_hosts``
     (``deny.yaml``'s ``hosts``, fix round 1 finding 7: a denied host is
     poison everywhere, including as an admin-trusted override mirror) is
     rejected the same way, without ever being probed. An override whose
@@ -1176,7 +1182,9 @@ async def apply_overrides(
                 "ignored"
             )
         elif override.read_url is not None:
-            outcome = await probe_mod.probe_tileset(client, override.read_url, limiter=limiter)
+            outcome = await probe_mod.probe_tileset(
+                client, override.read_url, limiter=limiter, mirror_lookup=mirror_lookup
+            )
             if outcome.ok and outcome.version == record.get("version"):
                 record["read_url"] = outcome.read_url
                 if tileset_id in new_vector:

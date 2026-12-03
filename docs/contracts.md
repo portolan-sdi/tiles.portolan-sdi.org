@@ -151,11 +151,25 @@ one refresh, not sixty).
   the sync job tries, in order: (1) the direct-to-storage URL read from Source
   Cooperative's own public API (`sourcecoop.SourceCoopLookup`) for the
   product's primary mirror, when that mirror is a plain S3 connection in a
-  real AWS region; (2) the legacy guess that the product is mirrored in
+  real AWS region **and its bucket is one of Source Cooperative's own
+  managed buckets** (`{region}.opendata.source.coop` exactly -- see below);
+  (2) the legacy guess that the product is mirrored in
   `us-west-2.opendata.source.coop` (`https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/{account}/{product}/...`,
   kept as a permanent fallback). The first of these that serves the identical
   archive (same `v`) wins; otherwise `u` is the publisher's (proxy) URL
   unchanged. Any other archive's `u` is simply the publisher's URL.
+  Serving the identical version token only proves a candidate's bytes are
+  *shaped* like the right archive, never that Source Cooperative (or
+  anyone else) actually controls where those bytes live -- any Source
+  Cooperative account holder can register a data connection to a bucket
+  they themselves control. So an API-derived candidate is only ever
+  trusted when its bucket matches Source Cooperative's own fixed
+  `{region}.opendata.source.coop` naming convention; a well-formed S3
+  connection pointing anywhere else gets no candidate at all. An operator
+  can disable the API lookup entirely with the `PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP`
+  environment variable (`1`/`true`), which restores exactly the
+  legacy-guess-only behaviour, including not force-probing an archive
+  still on the proxy ahead of the 7-day rule.
 - `v`: version token = first 12 lowercase hex characters of SHA-256 over bytes 0–126 of
   the PMTiles archive (its fixed header).
 - `t`: tile type from the header: 1 → `mvt`, 2 → `png`, 3 → `jpg`, 4 → `webp`,

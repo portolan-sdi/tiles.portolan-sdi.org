@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -1482,6 +1483,22 @@ def _still_on_source_coop_proxy(previous_record: Mapping[str, Any]) -> bool:
     return isinstance(read_url, str) and read_url.startswith(sourcecoop_mod.SOURCE_COOP_PREFIX)
 
 
+#: Review round 1, item 3: an operator off-switch. Set (``1``/``true``,
+#: case-insensitively) as a workflow/repository environment variable to
+#: restore exactly the pre-feature behaviour -- not merely "don't call the
+#: API", but also "don't force a full probe ahead of the 7-day rule either"
+#: (``_still_on_source_coop_proxy`` below is skipped too), since forcing a
+#: probe whose whole point is to try the now-disabled lookup would have no
+#: effect beyond spending an extra full probe every run, forever.
+_NO_SOURCECOOP_LOOKUP_ENV = "PORTOLAN_SYNC_NO_SOURCECOOP_LOOKUP"
+
+
+def _sourcecoop_lookup_disabled() -> bool:
+    """Read fresh every call (never cached) so a test's ``monkeypatch.setenv``/
+    ``delenv`` always takes effect."""
+    return os.environ.get(_NO_SOURCECOOP_LOOKUP_ENV, "").strip().lower() in ("1", "true")
+
+
 # ---------------------------------------------------------------------------
 # async orchestration
 # ---------------------------------------------------------------------------
@@ -1549,8 +1566,12 @@ async def prepare_manifests(
         # Source Cooperative mirror-lookup brief: one lookup (one
         # connections-list fetch, one product fetch per distinct
         # account/product) shared across every probe this run, the same
-        # way ``limiter`` is.
-        mirror_lookup = sourcecoop_mod.SourceCoopLookup(active_client)
+        # way ``limiter`` is. The operator off-switch
+        # (``_sourcecoop_lookup_disabled``) makes this ``None`` -- exactly
+        # the pre-feature behaviour, both here and in the must_probe loop
+        # below.
+        lookup_disabled = _sourcecoop_lookup_disabled()
+        mirror_lookup = None if lookup_disabled else sourcecoop_mod.SourceCoopLookup(active_client)
 
         run_catalogs = all_catalogs
         run_collections = collections
@@ -1597,7 +1618,7 @@ async def prepare_manifests(
                     now=now,
                     full_probe=full_probe,
                 )
-                or _still_on_source_coop_proxy(previous_record)
+                or (not lookup_disabled and _still_on_source_coop_proxy(previous_record))
             ):
                 must_probe_hrefs.add(candidate.href)
             elif not no_freshness_check:
@@ -1623,7 +1644,8 @@ async def prepare_manifests(
             mirror_lookup=mirror_lookup,
         )
         source_coop_summary = probe_mod.summarize_source_coop_outcomes(
-            outcomes, lookup_failures=mirror_lookup.lookup_failures
+            outcomes,
+            lookup_failures=mirror_lookup.lookup_failures if mirror_lookup is not None else 0,
         )
         result = assemble_manifests(
             all_catalogs=run_catalogs,
@@ -1652,6 +1674,7 @@ async def prepare_manifests(
                 client=active_client,
                 limiter=limiter,
                 denied_hosts=denied_hosts,
+                mirror_lookup=mirror_lookup,
             )
             result = replace(
                 result,

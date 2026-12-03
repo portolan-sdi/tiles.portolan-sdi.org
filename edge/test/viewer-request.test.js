@@ -65,6 +65,24 @@ test('404 response has the exact required body, content-type and cache-control',
   assert.equal(result.headers['cache-control'].value, 'public, max-age=300');
 });
 
+// --- CORS on function-generated responses (issue #13) ------------------------
+//
+// edge/viewer-response.js never runs on a response the viewer-request
+// function generates itself (its 404/405s), so those must carry the CORS
+// header directly.
+
+test('404 response carries access-control-allow-origin: *', async () => {
+  const result = await handler(makeEvent('GET', '/manifest/gateway.json'));
+  assert.equal(result.statusCode, 404);
+  assert.equal(result.headers['access-control-allow-origin'].value, '*');
+});
+
+test('405 response carries access-control-allow-origin: *', async () => {
+  const result = await handler(makeEvent('POST', '/index.json'));
+  assert.equal(result.statusCode, 405);
+  assert.equal(result.headers['access-control-allow-origin'].value, '*');
+});
+
 // --- Query string removal -----------------------------------------------------
 
 test('query string is removed from an otherwise-valid request', () => {

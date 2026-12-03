@@ -109,3 +109,31 @@ export function viewerRequestCode(opts: {
 
   return code;
 }
+
+/**
+ * Reads edge/viewer-response.js and returns it with comments/blank lines
+ * stripped via `compact` (same transform as `viewerRequestCode`), enforcing
+ * `EDGE_CODE_LIMIT_BYTES` on the result. Unlike `viewerRequestCode`, there is
+ * no ROUTING marker to inject -- this function carries no per-deploy state
+ * (docs/contracts.md §4/§5, issue #13).
+ */
+export function viewerResponseCode(): string {
+  const sourcePath = path.join(
+    __dirname,
+    "..",
+    "..",
+    "edge",
+    "viewer-response.js",
+  );
+  const source = fs.readFileSync(sourcePath, "utf8");
+  const code = compact(source);
+
+  const size = Buffer.byteLength(code, "utf8");
+  if (size > EDGE_CODE_LIMIT_BYTES) {
+    throw new Error(
+      `generated edge/viewer-response.js is ${size} bytes, exceeds the ${EDGE_CODE_LIMIT_BYTES}-byte CloudFront Functions code limit`,
+    );
+  }
+
+  return code;
+}

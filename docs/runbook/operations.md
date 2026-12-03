@@ -44,6 +44,25 @@ error vs. a genuine first run" below.
 Runs are serialized (`concurrency: { group: sync }`): a forced run queues
 behind anything already in flight rather than racing or cancelling it.
 
+## Verifying static-document CORS (issue #13)
+
+Every static document (a `.json` document, an HTML page, …) must carry
+`Access-Control-Allow-Origin: *` on every response, even when the request
+has no `Origin` header (`docs/contracts.md` §5, "Viewer response: CORS on
+static documents"). Verify with a plain, no-`Origin` request:
+
+```sh
+curl -sS -D- -o /dev/null https://tiles.portolan-sdi.org/lookup.json
+```
+
+The response headers must include `access-control-allow-origin: *` and
+`access-control-expose-headers: ETag, Content-Length, Content-Type,
+X-Portolan-Build`. If either is missing, check that the `*.json` and
+default distribution behaviours still have the `viewer-response` function
+association (`infra/lib/cdn-stack.ts`'s `ViewerResponseFunction`) in
+addition to `viewer-request` — a regression there is exactly what caused
+issue #13.
+
 ## Freshness checks
 
 A build's summary line `Freshness checks: unchanged=… changed=… inconclusive_or_failed=… not_completed_before_deadline=…`

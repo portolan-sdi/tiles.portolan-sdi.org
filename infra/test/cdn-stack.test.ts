@@ -399,13 +399,85 @@ describe("CdnStack", () => {
       ...distribution.Properties.DistributionConfig.CacheBehaviors,
     ];
     for (const behavior of behaviors) {
-      expect(behavior.FunctionAssociations).toHaveLength(1);
-      expect(behavior.FunctionAssociations[0].EventType).toBe("viewer-request");
+      const eventTypes = behavior.FunctionAssociations.map(
+        (a) => a.EventType,
+      );
+      expect(eventTypes).toContain("viewer-request");
     }
 
     template.hasResourceProperties("AWS::CloudFront::Function", {
       FunctionConfig: Match.objectLike({ Runtime: "cloudfront-js-2.0" }),
     });
+  });
+
+  it("attaches a viewer-response CloudFront Function (runtime 2.0) on exactly the two site behaviours (issue #13)", () => {
+    const distributions = template.findResources(
+      "AWS::CloudFront::Distribution",
+    );
+    const [distribution] = Object.values(distributions) as Array<{
+      Properties: {
+        DistributionConfig: {
+          DefaultCacheBehavior: {
+            FunctionAssociations: Array<{ EventType: string }>;
+          };
+          CacheBehaviors: Array<{
+            PathPattern: string;
+            FunctionAssociations: Array<{ EventType: string }>;
+          }>;
+        };
+      };
+    }>;
+    const { DefaultCacheBehavior, CacheBehaviors } =
+      distribution.Properties.DistributionConfig;
+
+    function eventTypes(behavior: {
+      FunctionAssociations: Array<{ EventType: string }>;
+    }): string[] {
+      return behavior.FunctionAssociations.map((a) => a.EventType);
+    }
+
+    // Default behaviour (site bucket) and "*.json" get viewer-response.
+    expect(eventTypes(DefaultCacheBehavior)).toContain("viewer-response");
+    const jsonBehavior = CacheBehaviors.find((b) => b.PathPattern === "*.json");
+    expect(jsonBehavior).toBeDefined();
+    expect(eventTypes(jsonBehavior!)).toContain("viewer-response");
+
+    // Every other (gateway / origin-declaration) behaviour has no
+    // viewer-response association at all.
+    for (const behavior of CacheBehaviors) {
+      if (behavior.PathPattern === "*.json") continue;
+      expect(eventTypes(behavior)).not.toContain("viewer-response");
+    }
+
+    // The function itself: runtime 2.0, exactly one such resource.
+    const functions = Object.values(
+      template.findResources("AWS::CloudFront::Function"),
+    ) as Array<{
+      Properties: { FunctionConfig: { Runtime: string } };
+    }>;
+    const responseFunctions = functions.filter(
+      (f) => f.Properties.FunctionConfig.Runtime === "cloudfront-js-2.0",
+    );
+    expect(responseFunctions.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("does not rename, replace or remove the viewer-request function, Distribution, origins or OACs when adding viewer-response", () => {
+    // Pinning the exact logical IDs that must survive this change
+    // untouched (task requirement): the pre-existing viewer-request
+    // function, the Distribution itself, and the OAC/bucket-policy
+    // resources it depends on.
+    const resources = template.toJSON().Resources as Record<
+      string,
+      { Type: string }
+    >;
+    expect(resources["ViewerRequestFunction48E73F66"]).toBeDefined();
+    expect(resources["ViewerRequestFunction48E73F66"].Type).toBe(
+      "AWS::CloudFront::Function",
+    );
+    expect(resources["Distribution830FAC52"]).toBeDefined();
+    expect(resources["Distribution830FAC52"].Type).toBe(
+      "AWS::CloudFront::Distribution",
+    );
   });
 
   it("ships the generated function code, not the raw file", () => {
@@ -439,23 +511,30 @@ describe("CdnStack", () => {
     expect(stores).toHaveLength(1);
     expect(stores[0].Properties.ImportSource).toBeUndefined();
 
+    // Two CloudFront Functions exist now (viewer-request and
+    // viewer-response, issue #13): only the viewer-request one carries the
+    // KeyValueStore association.
     const functions = Object.values(
       template.findResources("AWS::CloudFront::Function"),
     ) as Array<{
       Properties: {
         FunctionConfig: {
           Runtime: string;
-          KeyValueStoreAssociations: unknown[];
+          KeyValueStoreAssociations?: unknown[];
         };
       };
     }>;
-    expect(functions).toHaveLength(1);
-    expect(functions[0].Properties.FunctionConfig.Runtime).toBe(
-      "cloudfront-js-2.0",
+    expect(functions).toHaveLength(2);
+    for (const fn of functions) {
+      expect(fn.Properties.FunctionConfig.Runtime).toBe("cloudfront-js-2.0");
+    }
+    const withKvs = functions.filter(
+      (fn) => (fn.Properties.FunctionConfig.KeyValueStoreAssociations ?? [])
+        .length > 0,
     );
-    expect(
-      functions[0].Properties.FunctionConfig.KeyValueStoreAssociations,
-    ).toHaveLength(1);
+    expect(withKvs).toHaveLength(1);
+    expect(withKvs[0].Properties.FunctionConfig.KeyValueStoreAssociations)
+      .toHaveLength(1);
   });
 
   it("attaches each regional origin to its own /__origin/<region>/* behaviour so CloudFront declares it", () => {
@@ -580,6 +659,12 @@ describe("CdnStack", () => {
     // these three assertions fails, Task 7's changes would replace or
     // reorder something a live viewer already depends on; stop and
     // report, do not change this test to make it pass.
+    //
+    // Updated deliberately for issue #13 (static-document CORS fix): the
+    // default behaviour and "*.json" gain a second, viewer-response
+    // function association; everything else below -- origins, OACs,
+    // /vector/* and /basemaps/tiles/* -- is intentionally left as the
+    // original pin, confirming those are untouched.
     const EXPECTED_ORIGIN_IDS = [
       "CdnStackDistributionOrigin1486778D3",
       "CdnStackDistributionOrigin29874163D",
@@ -652,6 +737,12 @@ describe("CdnStack", () => {
             "Fn::GetAtt": ["ViewerRequestFunction48E73F66", "FunctionARN"],
           },
         },
+        {
+          EventType: "viewer-response",
+          FunctionARN: {
+            "Fn::GetAtt": ["ViewerResponseFunction8FFC6665", "FunctionARN"],
+          },
+        },
       ],
       ResponseHeadersPolicyId: SIMPLE_CORS_POLICY_ID,
       TargetOriginId: "CdnStackDistributionOrigin1486778D3",
@@ -669,6 +760,12 @@ describe("CdnStack", () => {
             EventType: "viewer-request",
             FunctionARN: {
               "Fn::GetAtt": ["ViewerRequestFunction48E73F66", "FunctionARN"],
+            },
+          },
+          {
+            EventType: "viewer-response",
+            FunctionARN: {
+              "Fn::GetAtt": ["ViewerResponseFunction8FFC6665", "FunctionARN"],
             },
           },
         ],

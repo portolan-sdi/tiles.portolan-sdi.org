@@ -9,7 +9,7 @@ import * as targets from "aws-cdk-lib/aws-route53-targets";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import type { Construct } from "constructs";
 import { COMPUTE_REGION, type AppConfig } from "./config";
-import { viewerRequestCode } from "./edge-code";
+import { viewerRequestCode, viewerResponseCode } from "./edge-code";
 import { supportsOriginShield } from "./origin-shield-regions";
 import { SignedFunctionUrlOrigin } from "./signed-function-url-origin";
 
@@ -190,6 +190,29 @@ export class CdnStack extends Stack {
       },
     );
 
+    // Issue #13: the managed SimpleCORS policy below only makes CloudFront
+    // add Access-Control-Allow-Origin when the *request* carried an Origin
+    // header (and the bucket has no CORS rule, so there is no Vary: Origin
+    // either) -- a response cached by the browser from a request without
+    // Origin is then reused for a later cross-origin fetch() and fails.
+    // This viewer-response function sets the CORS headers unconditionally
+    // on every response, overwriting whatever the policy/origin set
+    // (docs/contracts.md §4/§5). Attached only to the two site behaviours
+    // below, never to the gateway behaviours, which already set these
+    // headers themselves on every response (contracts.md §4) and where
+    // CloudFront rejects Access-Control-Allow-Origin as a response-headers-
+    // policy custom header.
+    const viewerResponseFunction = new cloudfront.Function(
+      this,
+      "ViewerResponseFunction",
+      {
+        comment:
+          "Unconditional CORS headers on static documents (docs/contracts.md §4/§5, issue #13).",
+        runtime: cloudfront.FunctionRuntime.JS_2_0,
+        code: cloudfront.FunctionCode.fromInline(viewerResponseCode()),
+      },
+    );
+
     const commonBehaviorOptions = {
       allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
       cachedMethods: cloudfront.CachedMethods.CACHE_GET_HEAD_OPTIONS,
@@ -208,6 +231,13 @@ export class CdnStack extends Stack {
       ...commonBehaviorOptions,
       responseHeadersPolicy:
         cloudfront.ResponseHeadersPolicy.CORS_ALLOW_ALL_ORIGINS,
+      functionAssociations: [
+        ...commonBehaviorOptions.functionAssociations,
+        {
+          function: viewerResponseFunction,
+          eventType: cloudfront.FunctionEventType.VIEWER_RESPONSE,
+        },
+      ],
     };
 
     // One shared OAC for every regional gateway origin (spike answer A1:

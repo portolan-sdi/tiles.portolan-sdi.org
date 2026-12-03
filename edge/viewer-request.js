@@ -210,13 +210,16 @@ function route(uri) {
   return null;
 }
 
+// CORS header set directly: viewer-response never runs on a response this
+// function generates itself (issue #13, contracts.md §5).
 function notFoundResponse() {
   return {
     statusCode: 404,
     statusDescription: 'Not Found',
     headers: {
       'content-type': { value: 'application/json' },
-      'cache-control': { value: 'public, max-age=300' }
+      'cache-control': { value: 'public, max-age=300' },
+      'access-control-allow-origin': { value: '*' }
     },
     body: '{"error":"not found"}'
   };
@@ -228,7 +231,8 @@ function methodNotAllowedResponse() {
     statusDescription: 'Method Not Allowed',
     headers: {
       allow: { value: 'GET, HEAD, OPTIONS' },
-      'content-type': { value: 'application/json' }
+      'content-type': { value: 'application/json' },
+      'access-control-allow-origin': { value: '*' }
     },
     body: '{"error":"method not allowed"}'
   };

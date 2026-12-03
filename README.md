@@ -103,8 +103,11 @@ Style(s): https://tiles.portolan-sdi.org/styles/trimet/rail-lines/style.json
 ### Usage terms
 
 - **Keyless.** No account, API key or auth header.
-- **CORS open.** Every gateway response carries
-  `Access-Control-Allow-Origin: *` (`docs/contracts.md` §4).
+- **CORS open.** Every response carries `Access-Control-Allow-Origin: *`,
+  whether it's a tile from the gateway (`docs/contracts.md` §4) or a static
+  document like `/lookup.json` or a TileJSON (§5) -- unconditionally, even
+  for a request with no `Origin` header, so a browser's HTTP cache never
+  serves a copy missing the header to a later cross-origin `fetch()`.
 - **Rate limited per IP.** A WAF rule at the edge returns HTTP 429 above
   3,000 requests per 5 minutes from one IP (`infra/README.md`,
   `rateLimitAction`, default `block`).

@@ -264,7 +264,7 @@ re-fetched by each.
   cache is touched, since the retry's own fresh initial read re-validates
   the header for real.
 
-## 5. Edge function (CloudFront Functions, viewer request)
+## 5. Edge functions (CloudFront Functions, viewer request and viewer response)
 
 - Line 1 of `edge/viewer-request.js` is exactly `import cf from 'cloudfront';`
   (CloudFront requires the import on the function's first line); the
@@ -299,6 +299,42 @@ re-fetched by each.
   error. Every other route does no store lookup at all. The set of valid
   regions is generated at synth time from `gatewayRegions` and never
   hand-edited.
+
+### Viewer response: CORS on static documents (`edge/viewer-response.js`, issue #13)
+
+Every static document the edge serves (`/index.json`, `/lookup.json`,
+`/vector/{id}/tilejson.json`, `/basemaps/{set}.json`, `/styles/...json`,
+catalog documents, the HTML pages) carries `Access-Control-Allow-Origin: *`
+and `Access-Control-Expose-Headers: ETag, Content-Length, Content-Type,
+X-Portolan-Build` on **every** response, regardless of whether the request
+carried an `Origin` header.
+
+This is enforced by a second CloudFront Function, `edge/viewer-response.js`,
+associated as `viewer-response` on exactly the two site behaviours (default
+and `*.json` -- never on `/vector/*`, `/basemaps/tiles/*` or `/__origin/*`,
+where the gateway already sets these headers on every response, §4). It sets
+both headers unconditionally and overwrites whatever is already there,
+leaving every other header (status, `Cache-Control`, `ETag`,
+`Content-Encoding`, `Vary`, body) untouched.
+
+Why this is needed in addition to the managed `CORS_ALLOW_ALL_ORIGINS`
+(SimpleCORS) response-headers policy still attached to those behaviours:
+CloudFront only has that policy add `Access-Control-Allow-Origin` when the
+*request* itself carries an `Origin` header, and the site bucket has no CORS
+rule, so the response carries no `Vary: Origin` either. A response fetched
+without `Origin` (a navigation, a same-origin read, a `<link>`/no-cors
+fetch) is therefore stored by the browser's HTTP cache *without* the header,
+and can then be reused to satisfy a later cross-origin `fetch()`, which
+fails with "No 'Access-Control-Allow-Origin' header". CloudFront also
+rejects `Access-Control-Allow-Origin` as a custom response-headers-policy
+header ("is a CORS header and cannot be set as custom header"), so the
+policy alone cannot make the header unconditional -- hence the function.
+
+A response the viewer-request function generates itself (its 404 and 405
+responses, above) never reaches `viewer-response` -- a CloudFront
+viewer-response function does not run for a response a viewer-request
+function generated -- so `notFoundResponse()` and
+`methodNotAllowedResponse()` set `access-control-allow-origin: *` directly.
 
 ## 6. Full manifest (`manifest/full.json`)
 

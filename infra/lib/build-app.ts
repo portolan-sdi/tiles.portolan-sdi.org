@@ -1,13 +1,15 @@
 import { Tags, type App } from "aws-cdk-lib";
 import { CdnStack } from "./cdn-stack";
 import type { AppConfig } from "./config";
-import { COMPUTE_REGION, EDGE_REGION } from "./config";
+import { COMPUTE_REGION, EDGE_REGION, nonHomeGatewayRegions } from "./config";
 import { ComputeStack } from "./compute-stack";
 import { DataStack } from "./data-stack";
 import { DnsStack } from "./dns-stack";
 import { EdgeStack } from "./edge-stack";
 import { OidcStack } from "./oidc-stack";
 import { OpsStack } from "./ops-stack";
+import { RegionalGatewayStack } from "./regional-gateway-stack";
+import { RegionProbeStack } from "./region-probe-stack";
 
 /**
  * Builds and wires every stack onto `app`. This is the single source of
@@ -38,6 +40,18 @@ export function buildApp(app: App, config: AppConfig) {
     manifestBucket: data.siteBucket,
   });
 
+  // One regional gateway stack per non-home gateway region, each reading
+  // the gateway manifest cross-region from the home-region site bucket
+  // (D1: Task 4).
+  const regionalGateways = nonHomeGatewayRegions(config).map(
+    (region) =>
+      new RegionalGatewayStack(app, `GatewayStack-${region}`, {
+        config,
+        region,
+        env: { account: config.account, region },
+      }),
+  );
+
   const cdn = new CdnStack(app, "CdnStack", {
     config,
     env: computeEnv,
@@ -48,6 +62,13 @@ export function buildApp(app: App, config: AppConfig) {
     siteBucket: data.siteBucket,
     logBucket: data.logBucket,
     gatewayFunctionUrl: compute.gatewayFunctionUrl,
+    // Task 7: one entry per non-home region, carried in via CDK's
+    // cross-region reference machinery (both this stack and each
+    // RegionalGatewayStack set crossRegionReferences: true).
+    regionalGatewayFunctionUrls: regionalGateways.map((stack) => ({
+      region: stack.gatewayRegion,
+      functionUrl: stack.gatewayFunctionUrl,
+    })),
   });
 
   const ops = new OpsStack(app, "OpsStack", {
@@ -61,9 +82,32 @@ export function buildApp(app: App, config: AppConfig) {
     env: computeEnv,
     siteBucket: data.siteBucket,
     distribution: cdn.distribution,
+    // Task 10: CdnStack already exists above, so this is not a cycle.
+    routingKeyValueStoreArn: cdn.routingKeyValueStore.keyValueStoreArn,
   });
+
+  // One probe stack per gateway region, home region included (D1: Task 5).
+  // No cross-region reference to OidcStack -- see region-probe-stack.ts.
+  const regionProbes = config.gatewayRegions.map(
+    (region) =>
+      new RegionProbeStack(app, `RegionProbeStack-${region}`, {
+        config,
+        region,
+        env: { account: config.account, region },
+      }),
+  );
 
   Tags.of(app).add("project", "portolan-tiles");
 
-  return { dns, edge, data, compute, cdn, ops, oidc };
+  return {
+    dns,
+    edge,
+    data,
+    compute,
+    cdn,
+    ops,
+    oidc,
+    regionProbes,
+    regionalGateways,
+  };
 }

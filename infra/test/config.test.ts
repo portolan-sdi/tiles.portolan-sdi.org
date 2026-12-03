@@ -1,5 +1,5 @@
 import { App } from "aws-cdk-lib";
-import { loadConfig } from "../lib/config";
+import { loadConfig, nonHomeGatewayRegions } from "../lib/config";
 
 describe("loadConfig", () => {
   it("throws a clear error when account context is missing entirely", () => {
@@ -235,6 +235,103 @@ describe("loadConfig", () => {
           withContext("portolan-sdi@247465468/tiles.portolan-sdi.org"),
         ),
       ).toThrow(/githubRepo/);
+    });
+  });
+
+  describe("gatewayRegions and gatewayRouting", () => {
+    function loadTestConfig(contextOverrides: Record<string, unknown> = {}) {
+      const app = new App({
+        context: {
+          account: "111111111111",
+          domainName: "tiles.portolan-sdi.org",
+          alertEmail: "alerts@example.com",
+          ...contextOverrides,
+        },
+      });
+      return loadConfig(app);
+    }
+
+    it("defaults to the home region plus eu-central-1", () => {
+      expect(loadTestConfig().gatewayRegions).toEqual([
+        "us-west-2",
+        "eu-central-1",
+      ]);
+      expect(loadTestConfig().gatewayRouting).toBe("on");
+    });
+
+    it("accepts a comma-separated -c override", () => {
+      expect(
+        loadTestConfig({ gatewayRegions: "us-west-2,eu-west-1" })
+          .gatewayRegions,
+      ).toEqual(["us-west-2", "eu-west-1"]);
+    });
+
+    it("accepts a JSON array override (cdk.json's own shape) and returns it as given", () => {
+      expect(
+        loadTestConfig({ gatewayRegions: ["us-west-2", "eu-west-1"] })
+          .gatewayRegions,
+      ).toEqual(["us-west-2", "eu-west-1"]);
+    });
+
+    it("trims surrounding whitespace around array entries", () => {
+      expect(
+        loadTestConfig({ gatewayRegions: [" us-west-2 ", " eu-west-1 "] })
+          .gatewayRegions,
+      ).toEqual(["us-west-2", "eu-west-1"]);
+    });
+
+    it.each([
+      ["", /must list at least one region/],
+      [
+        "eu-central-1,us-west-2",
+        /first entry .* must be the home region us-west-2/,
+      ],
+      ["us-west-2,eu-central-1,eu-central-1", /duplicate/],
+      ["us-west-2,EU-Central-1", /not a valid AWS region name/],
+      ["us-west-2,a,b,c,d,e,f", /at most 6/],
+    ])("rejects %p", (value, message) => {
+      expect(() => loadTestConfig({ gatewayRegions: value })).toThrow(message);
+    });
+
+    // The array branch (cdk.json's native shape for gatewayRegions) had no
+    // coverage at all before this -- every case above exercises only the
+    // comma-separated string branch. Re-run the same kinds of rejection,
+    // plus the type-safety cases that only an array can trigger, as arrays.
+    it.each<[unknown, RegExp]>([
+      [["us-west-2", "eu-central-1", "eu-central-1"], /duplicate/],
+      [["us-west-2", "   "], /must not be empty or whitespace-only/],
+      [["us-west-2", ""], /must not be empty or whitespace-only/],
+      [["us-west-2", 5], /must be a string/],
+      [["us-west-2", null], /must be a string/],
+      [["us-west-2", ["eu-west-1"]], /must be a string/],
+      [
+        ["eu-central-1", "us-west-2"],
+        /first entry .* must be the home region us-west-2/,
+      ],
+      [
+        [
+          "us-west-2",
+          "eu-west-1",
+          "eu-west-2",
+          "eu-west-3",
+          "ap-south-1",
+          "ap-southeast-1",
+          "sa-east-1",
+        ],
+        /at most 6/,
+      ],
+    ])("rejects array form %p", (value, message) => {
+      expect(() => loadTestConfig({ gatewayRegions: value })).toThrow(message);
+    });
+
+    it("rejects an unknown gatewayRouting value", () => {
+      expect(() => loadTestConfig({ gatewayRouting: "maybe" })).toThrow(
+        /must be one of on, off/,
+      );
+    });
+
+    it("nonHomeGatewayRegions drops the home region", () => {
+      expect(nonHomeGatewayRegions(loadTestConfig())).toEqual(["eu-central-1"]);
     });
   });
 });

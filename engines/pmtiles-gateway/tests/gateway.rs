@@ -38,7 +38,7 @@ fn common_headers_present(resp: &http::Response<Vec<u8>>) {
     assert_eq!(header_str(resp, "access-control-allow-origin"), "*");
     assert_eq!(
         header_str(resp, "access-control-expose-headers"),
-        "ETag, Content-Length, Content-Type, X-Portolan-Build"
+        "ETag, Content-Length, Content-Type, X-Portolan-Build, X-Portolan-Gateway-Region"
     );
     assert_eq!(header_str(resp, "timing-allow-origin"), "*");
     assert_eq!(header_str(resp, "x-content-type-options"), "nosniff");
@@ -84,6 +84,87 @@ async fn present_tile_mutable_policy() {
         "2026-01-01T00:00:00Z"
     );
     common_headers_present(&resp);
+}
+
+#[tokio::test]
+async fn gateway_region_header_is_reported_on_every_response_when_configured() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+    let state = state.with_gateway_region(Some("eu-central-1".to_string()));
+
+    // 200 tile.
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_str(&resp, "x-portolan-gateway-region"),
+        "eu-central-1"
+    );
+    assert_eq!(
+        header_str(&resp, "access-control-expose-headers"),
+        "ETag, Content-Length, Content-Type, X-Portolan-Build, X-Portolan-Gateway-Region"
+    );
+
+    // 404 unknown key.
+    let resp = handle(req(Method::GET, "/vector/nope/0/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        header_str(&resp, "x-portolan-gateway-region"),
+        "eu-central-1"
+    );
+
+    // 503 no-manifest.
+    let no_manifest_state =
+        state_without_a_manifest().with_gateway_region(Some("eu-central-1".to_string()));
+    let resp = handle(
+        req(Method::GET, "/vector/anything/0/0/0.mvt"),
+        &no_manifest_state,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        header_str(&resp, "x-portolan-gateway-region"),
+        "eu-central-1"
+    );
+
+    // OPTIONS.
+    let resp = handle(req(Method::OPTIONS, "/vector/anything/0/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        header_str(&resp, "x-portolan-gateway-region"),
+        "eu-central-1"
+    );
+}
+
+#[tokio::test]
+async fn a_state_without_a_gateway_region_emits_no_such_header() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers().get("x-portolan-gateway-region").is_none(),
+        "a State with no configured region must not emit the header at all"
+    );
+    assert_eq!(
+        header_str(&resp, "access-control-expose-headers"),
+        "ETag, Content-Length, Content-Type, X-Portolan-Build, X-Portolan-Gateway-Region",
+        "the expose-headers list names the header even when it is not sent this time"
+    );
 }
 
 #[tokio::test]
@@ -310,6 +391,30 @@ async fn method_not_allowed_for_other_methods() {
 
     let resp = handle(req(Method::POST, "/vector/anything/0/0/0.mvt"), &state).await;
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn method_not_allowed_carries_the_gateway_region_header_when_configured() {
+    let manifest = json!({"schema": 1, "generated": "g", "vector": {}, "basemaps": {}});
+    let (state, _path) = state_from_manifest(&manifest).await;
+    let state = state.with_gateway_region(Some("eu-central-1".to_string()));
+
+    let resp = handle(req(Method::POST, "/vector/anything/0/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        header_str(&resp, "x-portolan-gateway-region"),
+        "eu-central-1"
+    );
+}
+
+#[tokio::test]
+async fn method_not_allowed_omits_the_gateway_region_header_when_unconfigured() {
+    let manifest = json!({"schema": 1, "generated": "g", "vector": {}, "basemaps": {}});
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::POST, "/vector/anything/0/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(resp.headers().get("x-portolan-gateway-region").is_none());
 }
 
 #[tokio::test]

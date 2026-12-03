@@ -5,6 +5,14 @@ description = "Sync job for tiles.portolan-sdi.org: reads the Portolan registry 
 requires-python = ">=3.11"
 dependencies = [
     "boto3>=1.44.11",
+    # Task 10 (multi-region gateway plan): the CloudFront KeyValueStore data
+    # plane (cloudfront-keyvaluestore) signs with SigV4A, which plain
+    # botocore refuses (MissingDependencyException) -- only the `awscrt`
+    # extra can sign it. Shelling out to the AWS CLI (which bundles its own
+    # CRT build) was considered and rejected: `publish` is boto3
+    # throughout, and a subprocess would make the optimistic-concurrency
+    # retry in routing_table.py untestable with botocore.stub.Stubber.
+    "botocore[crt]>=1.44.11",
     "defusedxml>=0.7.1",
     "duckdb>=1.1,<2",
     "httpx>=0.28.1",

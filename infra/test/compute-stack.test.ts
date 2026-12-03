@@ -59,6 +59,18 @@ describe("ComputeStack", () => {
     });
   });
 
+  it("keeps the existing logical IDs for the function and its URL", () => {
+    // Today's synthesized IDs - verified by `cdk synth ComputeStack`. If a
+    // change makes this test fail, the live function would be *replaced*
+    // on deploy: stop and report, do not change this test to make it pass.
+    expect(
+      Object.keys(template.findResources("AWS::Lambda::Function")),
+    ).toEqual(["GatewayFunctionA7138035"]);
+    expect(Object.keys(template.findResources("AWS::Lambda::Url"))).toEqual([
+      "GatewayFunctionFunctionUrl0AEBD54A",
+    ]);
+  });
+
   it('every statement in the execution role\'s own inline policy avoids a "*" resource', () => {
     const policies = template.findResources("AWS::IAM::Policy");
     for (const policy of Object.values(policies)) {

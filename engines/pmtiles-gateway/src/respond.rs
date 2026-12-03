@@ -75,16 +75,23 @@ fn header(name: &'static str, value: &str) -> (HeaderName, HeaderValue) {
     )
 }
 
+/// `Access-Control-Expose-Headers` value (contracts §4): every header a
+/// browser script may read off a cross-origin response.
+pub const EXPOSE_HEADERS: &str =
+    "ETag, Content-Length, Content-Type, X-Portolan-Build, X-Portolan-Gateway-Region";
+
 /// Apply the headers every response carries (contracts §4), plus
-/// `X-Portolan-Build` when a manifest is currently loaded.
-pub fn apply_common_headers(resp: &mut Response<Vec<u8>>, manifest_generated: Option<&str>) {
+/// `X-Portolan-Build` when a manifest is currently loaded and
+/// `X-Portolan-Gateway-Region` when this process reports a region.
+pub fn apply_common_headers(
+    resp: &mut Response<Vec<u8>>,
+    manifest_generated: Option<&str>,
+    gateway_region: Option<&str>,
+) {
     let headers = resp.headers_mut();
     let (n, v) = header("access-control-allow-origin", "*");
     headers.insert(n, v);
-    let (n, v) = header(
-        "access-control-expose-headers",
-        "ETag, Content-Length, Content-Type, X-Portolan-Build",
-    );
+    let (n, v) = header("access-control-expose-headers", EXPOSE_HEADERS);
     headers.insert(n, v);
     let (n, v) = header("timing-allow-origin", "*");
     headers.insert(n, v);
@@ -92,6 +99,10 @@ pub fn apply_common_headers(resp: &mut Response<Vec<u8>>, manifest_generated: Op
     headers.insert(n, v);
     if let Some(generated) = manifest_generated {
         let (n, v) = header("x-portolan-build", generated);
+        headers.insert(n, v);
+    }
+    if let Some(region) = gateway_region {
+        let (n, v) = header("x-portolan-gateway-region", region);
         headers.insert(n, v);
     }
 }
@@ -110,6 +121,7 @@ pub fn error_response(
     cache_control: &str,
     message: &str,
     manifest_generated: Option<&str>,
+    gateway_region: Option<&str>,
 ) -> Response<Vec<u8>> {
     let body = error_body(message);
     let mut resp = Response::builder()
@@ -119,7 +131,7 @@ pub fn error_response(
         .header(http::header::CACHE_CONTROL, cache_control)
         .body(body)
         .expect("a static header set is always valid");
-    apply_common_headers(&mut resp, manifest_generated);
+    apply_common_headers(&mut resp, manifest_generated, gateway_region);
     resp
 }
 

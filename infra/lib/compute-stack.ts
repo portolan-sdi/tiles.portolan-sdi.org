@@ -7,7 +7,13 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import type * as s3 from "aws-cdk-lib/aws-s3";
 import type { Construct } from "constructs";
 import type { AppConfig } from "./config";
+import { COMPUTE_REGION } from "./config";
 import { resolveGatewayAssetCode } from "./gateway-asset";
+import {
+  GATEWAY_FUNCTION_NAME,
+  MANIFEST_KEY,
+  gatewayEnvironment,
+} from "./gateway-function";
 
 export interface ComputeStackProps extends StackProps {
   readonly config: AppConfig;
@@ -15,8 +21,9 @@ export interface ComputeStackProps extends StackProps {
   readonly manifestBucket: s3.IBucket;
 }
 
-export const GATEWAY_FUNCTION_NAME = "pmtiles-gateway";
-export const MANIFEST_KEY = "manifest/gateway.json";
+// Moved to gateway-function.ts (shared with RegionalGatewayStack); re-exported
+// here because other modules and tests import them from this file.
+export { GATEWAY_FUNCTION_NAME, MANIFEST_KEY };
 
 export class ComputeStack extends Stack {
   public readonly gatewayFunction: lambda.Function;
@@ -66,11 +73,10 @@ export class ComputeStack extends Stack {
       role,
       logGroup,
       reservedConcurrentExecutions: config.gatewayReservedConcurrency,
-      environment: {
-        MANIFEST_BUCKET: manifestBucket.bucketName,
-        MANIFEST_KEY,
-        DIRECTORY_CACHE_MB: "64",
-      },
+      environment: gatewayEnvironment({
+        manifestBucketName: manifestBucket.bucketName,
+        region: COMPUTE_REGION,
+      }),
     });
 
     // The function URL is defined here (not CdnStack) because aws-cdk-lib's

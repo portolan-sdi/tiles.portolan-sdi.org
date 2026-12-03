@@ -1,7 +1,24 @@
+import cf from 'cloudfront';
+
 // CloudFront Functions (JS runtime 2.0) viewer-request handler.
-// Implements the route table and edge rules of docs/contracts.md sections 2 and 5.
-// No imports/exports, no Node APIs: this file is evaluated directly by CloudFront
-// and, in tests, loaded as source text and run under node:vm.
+// Implements docs/contracts.md sections 2, 5, 11. Evaluated directly by
+// CloudFront; in tests, loaded as source text under node:vm with the
+// import dropped and a stub cf/require (edge/test/harness.js).
+
+// Synth-time injection point (infra/lib/edge-code.ts): enabled mirrors
+// gatewayRouting; regions has one key per non-home gatewayRegions entry.
+var ROUTING = {"enabled":false,"regions":{}};
+
+// Set only by routeVector/routeBasemaps, only for a confirmed gateway tile
+// match (contracts §11); every other accepted route leaves it null. route()
+// resets it before each dispatch; handler() reads it synchronously right
+// after route() returns, before any await, so no other invocation's result
+// can land here first even if the runtime interleaves requests.
+var GATEWAY_KEY = null;
+// Lazily acquired on first use inside applyRouting's try (never at module
+// load): their absence must disable routing, not the whole site.
+var CRYPTO;
+var KVS_HANDLE;
 
 var SEG_RE = /^[A-Za-z0-9._~:@-]+$/;
 var FONT_RE = /^[A-Za-z0-9 ,._-]+$/;
@@ -131,7 +148,9 @@ function routeVector(uri) {
   if (idSegs2.length === 0 || !allValid(idSegs2)) return null;
   // /vector/ also serves raster PMTiles archives through the same gateway,
   // so the raster extensions are accepted here (unlike /basemaps/tiles/).
-  return validTileSuffix(zs, xs, yext, VECTOR_TILE_EXTS) ? uri : null;
+  if (!validTileSuffix(zs, xs, yext, VECTOR_TILE_EXTS)) return null;
+  GATEWAY_KEY = idSegs2.join('/');
+  return uri;
 }
 
 function routeStyles(uri) {
@@ -154,7 +173,9 @@ function routeBasemaps(uri) {
     var set = segs[0];
     var build = segs[1];
     if (!SEG_RE.test(set) || !SEG_RE.test(build)) return null;
-    return validTileSuffix(segs[2], segs[3], segs[4], MVT_EXTS) ? uri : null;
+    if (!validTileSuffix(segs[2], segs[3], segs[4], MVT_EXTS)) return null;
+    GATEWAY_KEY = set + '/' + build;
+    return uri;
   }
   if (rest.indexOf('styles/') === 0) {
     var nameId = stripExt(rest.slice('styles/'.length), ['.json']);
@@ -178,6 +199,7 @@ function routeBasemaps(uri) {
 }
 
 function route(uri) {
+  GATEWAY_KEY = null;
   if (uri === '/') return '/index.html';
   if (SIMPLE_FILES.indexOf(uri) !== -1) return uri;
   if (uri.indexOf('/assets/') === 0) return routeAssets(uri);
@@ -212,7 +234,36 @@ function methodNotAllowedResponse() {
   };
 }
 
-function handler(event) {
+// contracts.md §11: key = first 32 hex chars of SHA-256 of the gateway
+// manifest key (set by routeVector/routeBasemaps as GATEWAY_KEY -- the
+// SAME validated classification that accepted the request as a tile
+// route, never recomputed from the URI independently).
+// Must never throw or let a rejection escape: uncaught, that is a 503 for
+// every request on the distribution (spike A2). Any failure falls through
+// to the default origin. e.message is the only thing ever logged -- never
+// the URI or key.
+async function applyRouting(key) {
+  try {
+    if (CRYPTO === undefined) CRYPTO = require('crypto');
+    var hash = CRYPTO.createHash('sha256').update(key).digest('hex').slice(0, 32);
+    if (KVS_HANDLE === undefined) {
+      try {
+        KVS_HANDLE = await cf.kvs();
+      } catch (e) {
+        KVS_HANDLE = undefined;
+        throw e;
+      }
+    }
+    var value = await KVS_HANDLE.get(hash);
+    if (typeof value === 'string' && Object.prototype.hasOwnProperty.call(ROUTING.regions, value)) {
+      cf.selectRequestOriginById('gateway-' + value);
+    }
+  } catch (e) {
+    if (e && e.message !== 'KeyNotFound') console.log('gw-route-err ' + e.message);
+  }
+}
+
+async function handler(event) {
   var request = event.request;
 
   if (request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'OPTIONS') {
@@ -225,7 +276,13 @@ function handler(event) {
   var newUri = route(uri);
   if (newUri === null) return notFoundResponse();
 
+  var gatewayKey = GATEWAY_KEY;
   request.uri = newUri;
   request.querystring = {};
+
+  if (ROUTING.enabled && gatewayKey !== null) {
+    await applyRouting(gatewayKey);
+  }
+
   return request;
 }

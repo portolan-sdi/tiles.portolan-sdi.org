@@ -62,7 +62,7 @@ describe("OidcStack", () => {
     );
   });
 
-  it("gha-sync is trusted only from main and has exactly the three statements it needs", () => {
+  it("gha-sync is trusted only from main and has exactly the five statements it needs", () => {
     template.hasResourceProperties("AWS::IAM::Role", {
       RoleName: "gha-sync",
       AssumeRolePolicyDocument: Match.objectLike({
@@ -92,7 +92,7 @@ describe("OidcStack", () => {
       };
     }>;
     const statements = policy.Properties.PolicyDocument.Statement;
-    expect(statements).toHaveLength(3);
+    expect(statements).toHaveLength(5);
 
     const objectRw = statements.find(
       (s) =>
@@ -121,6 +121,68 @@ describe("OidcStack", () => {
       Action: ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"],
       Effect: "Allow",
     });
+  });
+
+  it("lets the sync role read and write the routing key value store only", () => {
+    const [policy] = Object.values(
+      template.findResources("AWS::IAM::Policy", {
+        Properties: Match.objectLike({
+          PolicyName: Match.stringLikeRegexp("GhaSyncRole"),
+        }),
+      }),
+    ) as Array<{
+      Properties: {
+        PolicyDocument: { Statement: Array<Record<string, unknown>> };
+      };
+    }>;
+    const statements = policy.Properties.PolicyDocument.Statement;
+
+    const kvsStatement = statements.find(
+      (s) =>
+        Array.isArray(s.Action) &&
+        (s.Action as string[]).includes("cloudfront-keyvaluestore:UpdateKeys"),
+    );
+    expect(kvsStatement).toMatchObject({
+      Effect: "Allow",
+      Action: [
+        "cloudfront-keyvaluestore:DescribeKeyValueStore",
+        "cloudfront-keyvaluestore:ListKeys",
+        "cloudfront-keyvaluestore:GetKey",
+        "cloudfront-keyvaluestore:PutKey",
+        "cloudfront-keyvaluestore:DeleteKey",
+        "cloudfront-keyvaluestore:UpdateKeys",
+      ],
+    });
+    // Resolved from CdnStack.routingKeyValueStore's own ARN (Ref/Fn::GetAtt),
+    // never a wildcard.
+    expect(kvsStatement?.Resource).not.toBe("*");
+    expect(JSON.stringify(kvsStatement?.Resource)).not.toBe('"*"');
+  });
+
+  it("lets the sync role invoke the region probes in any region", () => {
+    const [policy] = Object.values(
+      template.findResources("AWS::IAM::Policy", {
+        Properties: Match.objectLike({
+          PolicyName: Match.stringLikeRegexp("GhaSyncRole"),
+        }),
+      }),
+    ) as Array<{
+      Properties: {
+        PolicyDocument: { Statement: Array<Record<string, unknown>> };
+      };
+    }>;
+    const statements = policy.Properties.PolicyDocument.Statement;
+
+    const invokeStatement = statements.find(
+      (s) => s.Action === "lambda:InvokeFunction",
+    );
+    expect(invokeStatement).toMatchObject({
+      Effect: "Allow",
+      Action: "lambda:InvokeFunction",
+    });
+    expect(invokeStatement?.Resource).toBe(
+      "arn:aws:lambda:*:111111111111:function:portolan-region-probe",
+    );
   });
 
   it("gha-plan trusts only pull_request subjects, has no managed policy, and no s3 action", () => {

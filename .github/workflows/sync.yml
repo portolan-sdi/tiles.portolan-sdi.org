@@ -25,6 +25,13 @@ on:
           delete more than 10% of objects in one run.
         type: boolean
         default: false
+      force_routing:
+        description: >-
+          Overrides the routing table's refusal to delete more than half
+          of its entries in one run. Independent of force_delete, which
+          only governs the site publish's own object-delete guard.
+        type: boolean
+        default: false
       first_run:
         description: >-
           Required to proceed when no previous manifest/full.json exists in
@@ -107,22 +114,81 @@ jobs:
           aws s3 cp "s3://${{ vars.SITE_BUCKET_NAME }}/manifest/full.json" previous/full.json
 
       - name: Require an explicit first_run opt-in
+        env:
+          # Review fix round 1 (a prior reviewer's finding): every
+          # workflow_dispatch input used inside a run: block goes through
+          # env: and is compared as an environment variable, never
+          # interpolated straight into the shell text as
+          # `${{ inputs.* }}`.
+          FIRST_RUN: ${{ inputs.first_run }}
         run: |
-          if [ "${{ steps.previous.outputs.found }}" = "false" ] && [ "${{ inputs.first_run }}" != "true" ]; then
+          if [ "${{ steps.previous.outputs.found }}" = "false" ] && [ "$FIRST_RUN" != "true" ]; then
             echo "::error::No previous manifest/full.json exists in the site bucket, and this run was not started with first_run set. If this is genuinely the first-ever sync, re-run via workflow_dispatch with first_run: true. See docs/runbook/operations.md."
             exit 1
           fi
 
+      # R1 (review fix round 1, controller ruling): gatewayRegions has
+      # exactly one source, the committed infra/cdk.json -- there is no
+      # repository variable for the region list. Read and validate it
+      # here (jq, already on every GitHub-hosted runner image, so this
+      # needs no new dependency); only when the routing table is actually
+      # configured (ROUTING_KVS_ARN non-empty) does the Build site step
+      # below pass it to `build --gateway-regions` at all -- an unset
+      # ROUTING_KVS_ARN skips this step entirely and leaves the routing
+      # step off, exactly as before this change existed.
+      - name: Read gatewayRegions from infra/cdk.json
+        id: gateway_regions
+        if: vars.ROUTING_KVS_ARN != ''
+        # Final fix wave, C1 audit: `regions="$(jq ...)"` is a command
+        # substitution assigned to a plain variable with nothing else on
+        # the line -- a failing `jq` (bad JSON, missing file) fails this
+        # simple command under the step's default `-e` and exits
+        # immediately, same as the explicit `__ERROR__*` case below for a
+        # well-formed-but-wrong value. No pipe, no swallowed exit code.
+        run: |
+          regions="$(jq -r '
+            if (.context.gatewayRegions // null) == null then
+              "__ERROR__infra/cdk.json has no .context.gatewayRegions"
+            elif (.context.gatewayRegions | type) != "array" then
+              "__ERROR__infra/cdk.json .context.gatewayRegions is not a JSON array"
+            elif any(.context.gatewayRegions[]; type != "string") then
+              "__ERROR__infra/cdk.json .context.gatewayRegions has a non-string entry"
+            elif (.context.gatewayRegions | length) == 0 then
+              "__ERROR__infra/cdk.json .context.gatewayRegions is empty"
+            else
+              (.context.gatewayRegions | join(","))
+            end
+          ' infra/cdk.json)"
+          case "$regions" in
+            __ERROR__*)
+              echo "::error::${regions#__ERROR__}"
+              exit 1
+              ;;
+          esac
+          echo "regions=$regions" >> "$GITHUB_OUTPUT"
+
       - name: Build site
         id: build
+        env:
+          FORCE: ${{ inputs.force }}
+          # Multi-region gateway plan (R1, review fix round 1): the
+          # region list itself has exactly one source, infra/cdk.json,
+          # read and validated by the step just above; this is just that
+          # step's own output, carried through env: like everything else
+          # here. Empty whenever that step did not run (ROUTING_KVS_ARN
+          # unset), which leaves the routing step off, exactly as before.
+          GATEWAY_REGION_LIST: ${{ steps.gateway_regions.outputs.regions }}
         run: |
           set +e
           args=(--out build/site)
           if [ "${{ steps.previous.outputs.found }}" = "true" ]; then
             args+=(--previous previous/full.json)
           fi
-          if [ "${{ inputs.force }}" = "true" ]; then
+          if [ "$FORCE" = "true" ]; then
             args+=(--force)
+          fi
+          if [ -n "$GATEWAY_REGION_LIST" ]; then
+            args+=(--gateway-regions "$GATEWAY_REGION_LIST")
           fi
           uv run --project sync portolan-tiles-sync build "${args[@]}"
           code=$?
@@ -192,9 +258,74 @@ jobs:
         run: bash basemaps/fetch-assets.sh
 
       - name: Publish
+        env:
+          # Multi-region gateway plan, Task 10 (contracts.md §11/§12): the
+          # ROUTING_KVS_ARN repository variable, read through env: (never
+          # interpolated into shell text -- public repo) and guard-appended
+          # exactly like --force above. Run only after `publish` itself
+          # exits (its routing-table step already never changes that exit
+          # code -- see cli.py); an unset variable skips the step entirely,
+          # exactly as today.
+          ROUTING_KVS_ARN: ${{ vars.ROUTING_KVS_ARN }}
+          FORCE_DELETE: ${{ inputs.force_delete }}
+          FORCE_ROUTING: ${{ inputs.force_routing }}
+          # Final fix wave, C1: moved from being interpolated inline as
+          # `${{ vars.* }}` straight into the shell text (every other
+          # value this step needs already goes through env: -- these two
+          # were the odd ones out) to a plain env var like everything
+          # else here. Same values, same behaviour; this also lets
+          # scripts/tests/test-sync-publish-step.sh extract and run this
+          # step's real script text verbatim against a fake `uv`.
+          SITE_BUCKET_NAME: ${{ vars.SITE_BUCKET_NAME }}
+          DISTRIBUTION_ID: ${{ vars.DISTRIBUTION_ID }}
         run: |
-          args=(--site build/site --bucket "${{ vars.SITE_BUCKET_NAME }}" --distribution "${{ vars.DISTRIBUTION_ID }}" --delete)
-          if [ "${{ inputs.force_delete }}" = "true" ]; then
+          args=(--site build/site --bucket "$SITE_BUCKET_NAME" --distribution "$DISTRIBUTION_ID" --delete)
+          if [ "$FORCE_DELETE" = "true" ]; then
             args+=(--force)
           fi
-          uv run --project sync portolan-tiles-sync publish "${args[@]}"
+          if [ -n "$ROUTING_KVS_ARN" ]; then
+            args+=(--kvs-arn "$ROUTING_KVS_ARN")
+          fi
+          # Fix round 1, I1: a separate flag from force_delete above --
+          # --force-routing governs only the routing table's own
+          # delete-blast-radius breaker, never the site publish's. A
+          # scheduled/push/repository_dispatch run has no `inputs` at all,
+          # so this is always false there, same as force_delete.
+          if [ "$FORCE_ROUTING" = "true" ]; then
+            args+=(--force-routing)
+          fi
+          # Final fix wave, C1: this step has no `shell:` key, so GitHub
+          # Actions runs it as `bash -e {0}` -- NO `pipefail`. Piping
+          # straight into `tee` (the original form) made the step's exit
+          # status `tee`'s, which is always 0: a refused or failed publish
+          # (an incomplete tree, the object-delete guard, an S3 error
+          # mid-upload) left a green run and a half-published site with no
+          # signal. The pipeline is written as the condition of an `if`
+          # here specifically so `set -e` never fires on ITS failure (one
+          # of bash's own documented -e exemptions) and `code` is always
+          # captured -- a bare `cmd | tee f; code=$?` would never reach the
+          # second statement under `-e`, since the shell exits right after
+          # the failing pipeline. `set -o pipefail` then makes the
+          # pipeline's own exit status `uv run`'s (the leftmost command),
+          # never `tee`'s, so a real publish failure is what the `if`
+          # below actually observes.
+          set -o pipefail
+          if uv run --project sync portolan-tiles-sync publish "${args[@]}" | tee publish_output.txt; then
+            code=0
+          else
+            code=$?
+          fi
+          # Written whether publish succeeded or failed (C1: "the summary
+          # block must be written on failure too") -- publish_output.txt
+          # holds whatever `uv run` printed before it exited, success or
+          # not.
+          if [ -n "$ROUTING_KVS_ARN" ]; then
+            {
+              echo "## Gateway routing table publish"
+              echo
+              echo '```'
+              sed -n '/Gateway routing table publish:/,$p' publish_output.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$code"

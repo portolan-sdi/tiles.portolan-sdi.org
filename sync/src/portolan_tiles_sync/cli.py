@@ -11,12 +11,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import sys
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import boto3
 import httpx
+from botocore.config import Config as BotoConfig
 
 from . import basemaps as basemaps_mod
 from . import documents as documents_mod
@@ -24,8 +28,13 @@ from . import guard, manifest, siteio
 from . import pages as pages_mod
 from . import probe as probe_mod
 from . import publish as publish_mod
+from . import regionprobe as regionprobe_mod
+from . import routing as routing_mod
+from . import routing_table as routing_table_mod
 from . import sources as sources_mod
 from . import styles as styles_mod
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SOURCES_DIR = Path("sources")
 
@@ -113,6 +122,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SOURCES_DIR,
         help="Admin allowlist directory (task 7); a missing directory is not an error",
     )
+    build.add_argument(
+        "--gateway-regions",
+        dest="gateway_regions",
+        default=None,
+        help=(
+            "Comma-separated gatewayRegions list, home region first "
+            "(e.g. us-west-2,eu-central-1). Unset (the default): the region-probe "
+            "routing step is skipped entirely -- no gateway_routing in full.json, "
+            "no manifest/routing.json."
+        ),
+    )
+    build.add_argument(
+        "--skip-routing",
+        dest="skip_routing",
+        action="store_true",
+        help="Skip the region-probe routing step even if --gateway-regions is set",
+    )
 
     validate_sources = subparsers.add_parser(
         "validate-sources",
@@ -145,11 +171,34 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "--delete: a partial tree must not delete what it does not contain."
         ),
     )
+    publish.add_argument(
+        "--kvs-arn",
+        dest="kvs_arn",
+        default=None,
+        help=(
+            "ARN of the CloudFront KeyValueStore to publish manifest/routing.json "
+            "into (multi-region gateway plan, Task 10). Unset (the default): the "
+            "routing-table publish step is skipped entirely. Run only after the "
+            "site publish above has already exited 0; this step's own failure "
+            "never changes that exit code (contracts.md §11/§12, spec D2/D5)."
+        ),
+    )
+    publish.add_argument(
+        "--force-routing",
+        dest="force_routing",
+        action="store_true",
+        help=(
+            "Override the routing table's refusal to delete more than half of "
+            "its entries in one run (fix round 1, I1). Independent of --force, "
+            "which only governs the site publish's own object-delete guard -- "
+            "the two guard unrelated things and never affect each other."
+        ),
+    )
 
     return parser
 
 
-def _summarize(result: manifest.PrepareResult) -> str:
+def _summarize(result: manifest.PrepareResult, *, routing_line: str | None = None) -> str:
     lines = ["Tileset status counts:"]
     for status in manifest.STATUSES:
         count = result.status_counts.get(status, 0)
@@ -166,6 +215,10 @@ def _summarize(result: manifest.PrepareResult) -> str:
         f"inconclusive_or_failed={freshness.inconclusive_or_failed} "
         f"not_completed_before_deadline={freshness.not_completed}"
     )
+    # Review fix round 1, minor 2: the routing step's own summary line,
+    # right after Freshness checks -- same spot, same key=value style.
+    if routing_line is not None:
+        lines.append(routing_line)
     if result.warnings:
         lines.append(f"Warnings ({len(result.warnings)}):")
         lines.extend(f"  - {warning}" for warning in result.warnings)
@@ -268,6 +321,286 @@ def _prepare_out_dir(out: Path, *, overwrite: bool) -> str | None:
     return None
 
 
+def _parse_gateway_regions(value: str | None) -> list[str]:
+    """``--gateway-regions us-west-2,eu-central-1`` -> ``["us-west-2",
+    "eu-central-1"]``, home region first. ``None``, empty, or all-blank ->
+    ``[]`` -- the routing step is off (default: unset)."""
+    if not value:
+        return []
+    return [region.strip() for region in value.split(",") if region.strip()]
+
+
+#: Review fix round 1, I1: regions are invoked sequentially (never in
+#: parallel, the plan's own constraint), so a hung region must not be able
+#: to stall the build for minutes on the SDK's own defaults. Final fix
+#: wave, I1: ``regionprobe.probe_regions`` now sends an explicit
+#: ``deadline_ms`` of 25000 on every invoke (``regionprobe.PROBE_DEADLINE_MS``,
+#: the top of contracts.md §10's clamp range); ``read_timeout=40`` stays
+#: comfortably above that (plus margin) so a slow-but-answering invocation
+#: is not cut off client-side before the Lambda itself would give up,
+#: while ``connect_timeout=5`` and a bounded retry count still bound a
+#: hung TCP/TLS handshake. The relation between the two is asserted in
+#: ``test_cli_routing.py::test_lambda_client_read_timeout_exceeds_the_probe_deadline_with_margin``
+#: so they cannot silently drift apart.
+_LAMBDA_CLIENT_CONFIG = BotoConfig(
+    connect_timeout=5,
+    read_timeout=40,
+    retries={"max_attempts": 2, "mode": "standard"},
+)
+
+
+def _lambda_client_factory(region: str) -> Any:
+    """Build the region-scoped Lambda client ``regionprobe.probe_regions``
+    invokes (contracts.md §10) -- the one AWS call the routing step makes,
+    following the same pattern as ``publish``'s ``boto3.client("s3")``/
+    ``boto3.client("cloudfront")``. Tests monkeypatch this function
+    directly (the CLI's injection seam) instead of touching AWS."""
+    return boto3.client("lambda", region_name=region, config=_LAMBDA_CLIENT_CONFIG)
+
+
+class _RoutingStepFailed(Exception):
+    """Raised internally within ``_apply_gateway_routing`` when there is
+    nothing this run can decide from: no region reported a usable
+    measurement, or no storage group had one anywhere. Caught by that
+    function's own carry-forward path -- the same path any other exception
+    raised during the step takes (Review Focus 5 / plan Global Constraints:
+    a probe failure never fails the build and never loses an assignment)."""
+
+
+#: Review fix round 1, minor 2: a fixed, greppable marker logged
+#: alongside the exception's own class whenever the routing step's
+#: catch-all fires, so an operator (or an alert on this string) can tell a
+#: genuinely expected operational failure (``_RoutingStepFailed`` -- no
+#: region reported, or an AccessDenied) apart from an unexpected one (any
+#: other exception class, almost certainly a bug) without either one ever
+#: failing the build.
+_ROUTING_STEP_FAILURE_MARKER = "GATEWAY_ROUTING_STEP_FAILED"
+
+
+def _routing_summary_line(
+    *,
+    regions_reported: int,
+    regions_total: int,
+    groups: int,
+    moved: int,
+    pending: int,
+    carried_forward: bool,
+) -> str:
+    """The one-line build summary for the routing step (Review fix round 1,
+    minor 2), in the same ``key=value`` style as the existing ``Freshness
+    checks: …`` line: ``carried_forward=yes`` means this run could not
+    measure at all (a failure, an AccessDenied, or a partial build) and
+    republished the previous assignment unchanged instead."""
+    return (
+        f"Gateway routing: regions_reported={regions_reported}/{regions_total} "
+        f"groups={groups} moved={moved} pending={pending} "
+        f"carried_forward={'yes' if carried_forward else 'no'}"
+    )
+
+
+def _pending_count(groups: Mapping[str, Mapping[str, Any]]) -> int:
+    """How many carried-forward groups have a ``pending_region`` set."""
+    return sum(1 for record in groups.values() if record.get("pending_region") is not None)
+
+
+def _carried_forward_routing(
+    previous_full: Mapping[str, Any] | None, *, regions: Sequence[str]
+) -> tuple[dict[str, Any], dict[str, routing_mod.GroupAssignment]]:
+    """The ``gateway_routing`` state and per-group assignments to publish
+    when this run's routing step failed outright: the previous run's
+    groups, unchanged -- never rebuilt from this run's (failed or absent)
+    measurement. ``({"schema": 1, "measured": "", "regions": [...],
+    "groups": {}}, {})`` when there is no previous state to carry at all
+    (e.g. the very first run)."""
+    previous_groups, _warnings = routing_mod.previous_routing_groups(previous_full)
+    section = (previous_full or {}).get("gateway_routing")
+    measured = ""
+    if isinstance(section, Mapping) and isinstance(section.get("measured"), str):
+        measured = section["measured"]
+    state = {
+        "schema": 1,
+        "measured": measured,
+        "regions": list(regions),
+        "groups": previous_groups,
+    }
+    assignments = {
+        group: routing_mod.GroupAssignment(
+            region=record["region"],
+            pending_region=record["pending_region"],
+            pending_runs=record["pending_runs"],
+            reason=record["reason"],
+        )
+        for group, record in previous_groups.items()
+    }
+    return state, assignments
+
+
+def _write_carried_forward_routing(
+    *,
+    result: manifest.PrepareResult,
+    out: Path,
+    now_iso: str,
+    regions: Sequence[str],
+    warnings: list[str],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Carry the previous ``gateway_routing`` forward into ``result.full``
+    unchanged, and regenerate ``manifest/routing.json`` from those carried
+    assignments against the CURRENT gateway's keys (so a tileset added or
+    removed since the carried state was measured is reflected in the
+    table, even though no new measurement happened). Shared by a partial
+    run (which never measures at all) and a measuring run whose step
+    failed outright (Review Focus 5) -- the outcome is the same either
+    way: nothing new was decided, so nothing changes. Returns
+    ``(gateway_routing state, desired routing.json keys)``.
+    """
+    home_region = regions[0]
+    carried_state, carried_assignments = _carried_forward_routing(
+        result.previous_full, regions=regions
+    )
+    manifest.set_gateway_routing(result.full, carried_state)
+    keys_by_group = routing_mod.gateway_keys_by_group(result.gateway)
+    desired, collision_warnings = routing_mod.desired_routing_keys(
+        keys_by_group=keys_by_group, assignments=carried_assignments, home_region=home_region
+    )
+    warnings.extend(collision_warnings)
+    document = routing_mod.routing_document(desired, generated_iso=now_iso)
+    with guard.item_guard("gateway routing document", "manifest/routing.json", warnings):
+        siteio.write_json(out, "manifest/routing.json", document)
+    return carried_state, desired
+
+
+def _apply_gateway_routing(
+    *,
+    result: manifest.PrepareResult,
+    out: Path,
+    now_iso: str,
+    regions: Sequence[str],
+    client_factory: Callable[[str], Any],
+    warnings: list[str],
+) -> str:
+    """Measure every configured region, decide each storage group's
+    assignment, and write ``gateway_routing`` into ``result.full`` plus
+    ``manifest/routing.json`` into the output tree (contracts.md §6/§11/
+    §12, spec D4, multi-region gateway plan Task 9).
+
+    Never raises and never affects anything else this run writes (Review
+    Focus 5 / plan Global Constraints: "the site publish is never
+    affected"). Any failure of the whole step -- an exception anywhere
+    below (including an AccessDenied from a role not yet permitted to
+    invoke the probes -- indistinguishable here from any other region
+    failure), no region reporting a usable measurement, or no storage
+    group having one -- carries the previous ``gateway_routing`` forward
+    unchanged (``_write_carried_forward_routing``) with one warning, and
+    the run's exit code is unaffected either way. Returns the one summary
+    line to print.
+    """
+    home_region = regions[0]
+    previous_groups, previous_warnings = routing_mod.previous_routing_groups(result.previous_full)
+    warnings.extend(previous_warnings)
+    #: Captured as soon as the probe actually runs, so the summary line in
+    #: the except branch below still reflects real transport-level
+    #: reporting even when the step ultimately fails for a different
+    #: reason (e.g. every group under-covered) -- 0 when probing never
+    #: got that far at all.
+    regions_reported_count = 0
+
+    try:
+        members_by_group = routing_mod.group_members(result.gateway)
+        keys_by_group = routing_mod.gateway_keys_by_group(result.gateway)
+
+        probe_result = regionprobe_mod.probe_regions(
+            members_by_group=members_by_group,
+            regions=regions,
+            client_factory=client_factory,
+        )
+        regions_reported_count = len(probe_result.regions_reported)
+        warnings.extend(probe_result.warnings)
+
+        # A catalog with nothing to route yet is a trivial success, not a
+        # failure: only raise when there WAS something to measure and this
+        # run could not measure it.
+        if members_by_group and not probe_result.regions_reported:
+            raise _RoutingStepFailed("no region reported a usable measurement this run")
+        if members_by_group and not probe_result.medians_by_group:
+            raise _RoutingStepFailed(
+                "no storage group had a usable measurement from any region this run"
+            )
+
+        assignments = {
+            group: routing_mod.assign_group(
+                medians=probe_result.medians_by_group.get(group, {}),
+                previous=previous_groups.get(group),
+                home_region=home_region,
+                configured_regions=regions,
+            )
+            for group in members_by_group
+        }
+
+        state = routing_mod.routing_state(
+            assignments=assignments,
+            medians_by_group=probe_result.medians_by_group,
+            keys_by_group=keys_by_group,
+            samples_by_group=probe_result.samples_by_group,
+            regions=regions,
+            measured_iso=now_iso,
+        )
+        desired, collision_warnings = routing_mod.desired_routing_keys(
+            keys_by_group=keys_by_group, assignments=assignments, home_region=home_region
+        )
+        warnings.extend(collision_warnings)
+        warnings.extend(routing_mod.routing_size_warnings(desired))
+
+        manifest.set_gateway_routing(result.full, state)
+        document = routing_mod.routing_document(desired, generated_iso=now_iso)
+        with guard.item_guard("gateway routing document", "manifest/routing.json", warnings):
+            siteio.write_json(out, "manifest/routing.json", document)
+
+        moved = sum(
+            1
+            for group, assignment in assignments.items()
+            if group in previous_groups and previous_groups[group]["region"] != assignment.region
+        )
+        pending = sum(
+            1 for assignment in assignments.values() if assignment.pending_region is not None
+        )
+        return _routing_summary_line(
+            regions_reported=regions_reported_count,
+            regions_total=len(regions),
+            groups=len(assignments),
+            moved=moved,
+            pending=pending,
+            carried_forward=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - a routing failure must never fail the build
+        # Review fix round 1, minor 2 / round 2: a fixed marker plus the
+        # exception's own class (never its message or a traceback -- both
+        # are public: this warning reaches manifest/full.json and a CI
+        # workflow log, and a botocore ClientError's message routinely
+        # carries the account id, role ARN and function ARN), so an
+        # operator (or an alert on this string) can still tell an expected
+        # operational failure (_RoutingStepFailed) apart from an
+        # unexpected one, without either one ever failing the build or
+        # leaking account-specific detail. ``logger.error`` (not
+        # ``.exception``) deliberately omits the traceback.
+        logger.error("%s exc_type=%s", _ROUTING_STEP_FAILURE_MARKER, type(exc).__name__)
+        warnings.append(
+            "gateway_routing: routing step failed this run "
+            f"({regionprobe_mod.describe_exception_safely(exc)}); carrying the previous "
+            "assignment forward for every group"
+        )
+        carried_state, desired = _write_carried_forward_routing(
+            result=result, out=out, now_iso=now_iso, regions=regions, warnings=warnings
+        )
+        return _routing_summary_line(
+            regions_reported=regions_reported_count,
+            regions_total=len(regions),
+            groups=len(carried_state["groups"]),
+            moved=0,
+            pending=_pending_count(carried_state["groups"]),
+            carried_forward=True,
+        )
+
+
 async def _run_build(args: argparse.Namespace) -> int:
     message = _prepare_out_dir(args.out, overwrite=args.overwrite)
     if message is not None:
@@ -282,6 +615,7 @@ async def _run_build(args: argparse.Namespace) -> int:
     # contracts.md §3/§6/§8: the '…Z' whole-second form (task-13 D5).
     now_iso = manifest.iso_z(now)
     catalog_filter = set(args.catalogs) if args.catalogs else None
+    gateway_regions = _parse_gateway_regions(args.gateway_regions)
     basemaps_result: basemaps_mod.BasemapsResult
 
     # Build order (fix round 5, ruling D): prepare manifests (registry +
@@ -394,6 +728,7 @@ async def _run_build(args: argparse.Namespace) -> int:
 
     documents: documents_mod.DocumentsWritten | None = None
     rendered_pages: pages_mod.PagesWritten | None = None
+    routing_summary: str | None = None
 
     manifest_warnings: list[str] = []
     write_warnings: list[str] = []
@@ -502,6 +837,47 @@ async def _run_build(args: argparse.Namespace) -> int:
             )
             return 5
 
+        # Multi-region gateway plan, Task 9 (contracts.md §6/§11/§12): off
+        # unless explicitly enabled via --gateway-regions (the GitHub
+        # Actions role cannot invoke the probes yet -- that permission
+        # arrives in a later task), and skippable on its own via
+        # --skip-routing. Runs after documents/pages (so
+        # ``write_written``/``all_skipped`` above are unaffected by it) and
+        # before the manifests are written below (so ``gateway_routing``
+        # reaches the ``full.json`` this run writes).
+        if gateway_regions and not args.skip_routing:
+            if result.full.get("partial"):
+                # A partial run (--catalog/--skip-styles/--skip-basemaps/
+                # --skip-pages) never measures: ``result.gateway``
+                # describes only part of the catalog this run, which must
+                # never move a group that simply wasn't processed. The
+                # previous assignment is carried forward untouched, same
+                # as a measuring run whose step failed outright.
+                carried_state, _desired = _write_carried_forward_routing(
+                    result=result,
+                    out=args.out,
+                    now_iso=now_iso,
+                    regions=gateway_regions,
+                    warnings=result.warnings,
+                )
+                routing_summary = _routing_summary_line(
+                    regions_reported=0,
+                    regions_total=len(gateway_regions),
+                    groups=len(carried_state["groups"]),
+                    moved=0,
+                    pending=_pending_count(carried_state["groups"]),
+                    carried_forward=True,
+                )
+            else:
+                routing_summary = _apply_gateway_routing(
+                    result=result,
+                    out=args.out,
+                    now_iso=now_iso,
+                    regions=gateway_regions,
+                    client_factory=_lambda_client_factory,
+                    warnings=result.warnings,
+                )
+
         # contracts.md §6: "writes the two ``manifest/`` files last, after
         # every style, document and page has been written. A run that stops
         # early therefore leaves no manifest and cannot be published."
@@ -522,7 +898,7 @@ async def _run_build(args: argparse.Namespace) -> int:
             if warning is not None:
                 manifest_warnings.append(warning)
 
-    print(_summarize(result))
+    print(_summarize(result, routing_line=routing_summary))
     styles_summary = _summarize_styles(result.full.get("styles", {}))
     if styles_summary is not None:
         print(styles_summary)
@@ -575,6 +951,29 @@ async def _run_validate_sources(args: argparse.Namespace) -> int:
     # Exit code reflects schema/ID errors only (task brief): a URL that
     # fails to probe never fails the run.
     return 1 if errors else 0
+
+
+def _kvs_client_factory() -> Any:
+    """Build the ``cloudfront-keyvaluestore`` client ``routing_table.
+    publish_routing_table`` calls (contracts.md §11, Task 10) -- the same
+    dependency-injection seam as ``_lambda_client_factory``/``run_publish``'s
+    own ``s3_client``/``cloudfront_client``. No region: the data-plane API
+    is addressed by the store's ARN (spike A3), matching the existing
+    unqualified ``boto3.client("cloudfront")`` above."""
+    return boto3.client("cloudfront-keyvaluestore")
+
+
+def _summarize_routing_publish(result: routing_table_mod.RoutingPublishResult) -> str:
+    lines = [f"{'Dry run' if result.dry_run else ''} Gateway routing table publish:".strip()]
+    lines.append(f"  puts: {result.applied_puts}  deletes: {result.applied_deletes}")
+    lines.append(f"  batches: {result.batches}")
+    if result.warnings:
+        lines.append(f"  Warnings ({len(result.warnings)}):")
+        lines.extend(f"    - {warning}" for warning in result.warnings)
+    if result.errors:
+        lines.append(f"  Errors ({len(result.errors)}):")
+        lines.extend(f"    - {error}" for error in result.errors)
+    return "\n".join(lines)
 
 
 def _summarize_publish(result: publish_mod.PublishResult) -> str:
@@ -641,6 +1040,29 @@ def _run_publish(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         now=datetime.now(UTC),
     )
     print(_summarize_publish(result))
+
+    # Multi-region gateway plan, Task 10 (contracts.md §11/§12; spec D2/D5):
+    # off unless --kvs-arn is given, and run only after run_publish's own
+    # exit code is 0 -- this step's outcome is printed but never changes
+    # the exit code returned below, even on failure (D2: the routing table
+    # is only an optimisation; the site publish it followed already
+    # succeeded and must never be undone by this). The client is built
+    # lazily, inside publish_routing_table's own guard (fix round 1, C1):
+    # passing the factory itself, never calling it here, means a failure
+    # building the client is reported like any other AWS failure instead
+    # of an uncaught exception from this function.
+    if args.kvs_arn and exit_code == 0:
+        routing_result = routing_table_mod.publish_routing_table(
+            site_dir=args.site,
+            kvs_arn=args.kvs_arn,
+            kvs_client_factory=_kvs_client_factory,
+            dry_run=args.dry_run,
+            # fix round 1, I1: a separate flag from --force, which only
+            # governs run_publish's own object-delete guard above.
+            force_routing=args.force_routing,
+        )
+        print(_summarize_routing_publish(routing_result))
+
     return exit_code
 
 

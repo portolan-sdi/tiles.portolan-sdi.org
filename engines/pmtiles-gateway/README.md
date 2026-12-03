@@ -55,6 +55,14 @@ In Lambda, configure:
   bucket (contracts §3).
 - `AWS_REGION` — region for the S3 `GetObject` (and is already set by the
   Lambda runtime).
+- `MANIFEST_REGION` — optional, the AWS region `MANIFEST_BUCKET` itself
+  lives in, defaulting to `AWS_REGION` (contracts §3). A regional gateway
+  reading the home region's manifest cross-region (multi-region gateway
+  plan, D1) must set this to the home region.
+- `PORTOLAN_GATEWAY_REGION` — optional, the AWS region THIS gateway
+  instance runs in, defaulting to `AWS_REGION` (contracts §3/§4). Used
+  only to populate the `X-Portolan-Gateway-Region` response header; can
+  differ from `MANIFEST_REGION` above.
 - `DIRECTORY_CACHE_MB` — optional, default 64.
 - `HEADER_CACHE_ENTRIES` — optional, default 512 (clamped to at most
   65,536), `0` disables it.

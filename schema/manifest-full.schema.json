@@ -27,7 +27,8 @@
     },
     "styles": { "type": "object" },
     "basemaps": { "type": "object" },
-    "warnings": { "type": "array", "items": { "type": "string" } }
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "gateway_routing": { "$ref": "#/$defs/gateway_routing" }
   },
   "additionalProperties": true,
   "$defs": {
@@ -151,6 +152,48 @@
         "collection_id": { "type": "string" },
         "href": { "type": "string" },
         "removed": { "type": "string" }
+      }
+    },
+    "gateway_routing": {
+      "type": "object",
+      "required": ["schema", "measured", "regions", "groups"],
+      "properties": {
+        "schema": { "const": 1 },
+        "measured": { "type": "string" },
+        "regions": { "type": "array", "items": { "type": "string" } },
+        "groups": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/routing_group" }
+        }
+      }
+    },
+    "routing_group": {
+      "type": "object",
+      "required": [
+        "region",
+        "pending_region",
+        "pending_runs",
+        "medians_ms",
+        "samples",
+        "tilesets",
+        "reason"
+      ],
+      "properties": {
+        "region": { "type": "string" },
+        "pending_region": { "type": ["string", "null"] },
+        "pending_runs": { "type": "integer", "minimum": 0 },
+        "medians_ms": {
+          "description": "Region -> median read time in milliseconds for this run's sample; one entry per region still in gatewayRegions that reported a finite, non-negative measurement.",
+          "type": "object",
+          "additionalProperties": { "type": "number" }
+        },
+        "samples": {
+          "description": "How many archive URLs were range-read for this group this run (not how many regions reported).",
+          "type": "integer",
+          "minimum": 0
+        },
+        "tilesets": { "type": "integer", "minimum": 0 },
+        "reason": { "type": "string" }
       }
     }
   }

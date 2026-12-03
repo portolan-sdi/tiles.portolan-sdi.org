@@ -25,49 +25,84 @@ from _hostile_fixtures import LONE_SURROGATE, build_hostile_site
 from portolan_tiles_sync import documents, ids
 
 EDGE_SOURCE = Path(__file__).parents[2] / "edge" / "viewer-request.js"
+#: The driver loads the real function through the same harness
+#: edge/test/*.test.js use (one loader, not three), resolved from this test
+#: file's own location -- CI runs pytest with sync/ as the working
+#: directory, so a path relative to cwd would not reach the repo root.
+EDGE_HARNESS = Path(__file__).parents[2] / "edge" / "test" / "harness.js"
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
-#: Runs the real handler over a list of URIs and reports, for each, whether
-#: the edge rewrote/allowed it (routed) or produced its own 404 response.
+#: Loads the real handler via edge/test/harness.js (the function's own line 1
+#: is `import cf from 'cloudfront';` and its handler is async -- the harness
+#: strips the import, injects a stub cf/require, and sets ROUTING -- see
+#: edge/test/harness.js). For every URI, runs BOTH routing off and routing
+#: on with an empty store (every KVS lookup rejects KeyNotFound, exactly
+#: like a real empty store) and requires identical accept/refuse outcomes:
+#: the point of this test is that every published URL stays routable with
+#: the feature turned on, not just off. Any mismatch, or any failure to
+#: load/run the function at all, throws and exits non-zero -- this must
+#: never silently report a passing result.
 _DRIVER = """
 'use strict';
 const fs = require('node:fs');
-const vm = require('node:vm');
-const sandbox = {};
-vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox, {
-  filename: 'viewer-request.js',
-});
+const { loadHandler, makeEvent } = require(process.argv[2]);
+
+const REGIONS = ['us-west-2', 'eu-central-1'];
 const uris = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
-const out = uris.map(function (uri) {
-  const event = {
-    request: { method: 'GET', uri: uri, querystring: '', headers: {}, cookies: {} },
-  };
-  let result;
-  try {
-    result = sandbox.handler(event);
-  } catch (err) {
-    return { uri: uri, routed: false, why: 'threw: ' + err.message };
+
+function classify(handler, uri) {
+  return Promise.resolve()
+    .then(function () {
+      return handler(makeEvent('GET', uri));
+    })
+    .then(function (result) {
+      const isResponse = result && typeof result.statusCode !== 'undefined';
+      return {
+        routed: !isResponse,
+        why: isResponse ? 'status ' + result.statusCode : 'rewritten to ' + result.uri
+      };
+    })
+    .catch(function (err) {
+      return { routed: false, why: 'threw: ' + err.message };
+    });
+}
+
+async function main() {
+  const off = loadHandler({ regions: REGIONS, routing: 'off', kvs: {} }).handler;
+  const on = loadHandler({ regions: REGIONS, routing: 'on', kvs: {} }).handler;
+
+  const out = [];
+  for (const uri of uris) {
+    const offResult = await classify(off, uri);
+    const onResult = await classify(on, uri);
+    if (offResult.routed !== onResult.routed) {
+      throw new Error(
+        'routing on/off disagree for ' + uri +
+        ': off=' + JSON.stringify(offResult) + ' on=' + JSON.stringify(onResult)
+      );
+    }
+    out.push({ uri: uri, routed: offResult.routed, why: offResult.why });
   }
-  const isResponse = result && typeof result.statusCode !== 'undefined';
-  return {
-    uri: uri,
-    routed: !isResponse,
-    why: isResponse ? 'status ' + result.statusCode : 'rewritten to ' + result.uri,
-  };
+  console.log(JSON.stringify(out));
+}
+
+main().catch(function (err) {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
 });
-console.log(JSON.stringify(out));
 """
 
 
 def _route(uris: list[str], tmp_path: Path) -> list[dict]:
+    assert EDGE_SOURCE.is_file(), f"edge function not found at {EDGE_SOURCE}"
+    assert EDGE_HARNESS.is_file(), f"edge test harness not found at {EDGE_HARNESS}"
     driver = tmp_path / "driver.js"
     driver.write_text(_DRIVER)
     payload = tmp_path / "uris.json"
     payload.write_text(json.dumps(uris))
     completed = subprocess.run(
-        ["node", str(driver), str(EDGE_SOURCE), str(payload)],
+        ["node", str(driver), str(EDGE_HARNESS), str(payload)],
         capture_output=True,
         text=True,
         timeout=60,

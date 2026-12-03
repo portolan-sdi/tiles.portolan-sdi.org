@@ -112,6 +112,15 @@ the path only: no query strings, headers or cookies anywhere, except the
 normalised `Accept-Encoding` the CachingOptimized policy adds (needed for
 compression).
 
+The distribution also declares one `/__origin/{region}/*` behaviour per
+non-home `gatewayRegions` entry, appended after the three behaviours above.
+These exist only so CloudFront declares the per-region gateway origin at all
+(`cf.selectRequestOriginById()`, §11, requires the target origin to already be
+declared on the distribution, and CloudFront only declares an origin a
+behaviour actually references) -- the edge allowlist has no `/__origin/`
+route, so the viewer-request function answers 404 for these paths exactly
+like anything else outside the table, before CloudFront ever routes to them.
+
 ## 3. Gateway manifest (`manifest/gateway.json` in the site bucket)
 
 Loaded by the gateway at cold start and refreshed in the background at most
@@ -153,6 +162,15 @@ one refresh, not sixty).
 
 Location is configured by `MANIFEST_BUCKET` + `MANIFEST_KEY` (S3 API, used in
 Lambda) or `MANIFEST_PATH` (local file, used in development and tests).
+`MANIFEST_REGION` names the AWS region `MANIFEST_BUCKET` itself lives in and
+defaults to `AWS_REGION`; a gateway running outside the bucket's region must
+set it explicitly, or every manifest read fails. `PORTOLAN_GATEWAY_REGION`
+is a separate setting (multi-region gateway plan, D1): the AWS region THIS
+gateway instance itself runs in, used only for `X-Portolan-Gateway-Region`
+(§4) -- it defaults to `AWS_REGION` too, but the two can differ (e.g. a
+regional gateway that reads the home region's manifest cross-region sets
+`MANIFEST_REGION` to the home region while `PORTOLAN_GATEWAY_REGION`, or
+its own `AWS_REGION`, names the region it is actually running in).
 
 ## 4. Gateway HTTP behaviour
 
@@ -191,9 +209,16 @@ re-fetched by each.
 - Upstream timeouts: connect 3 s, 4 s per read, 8 s for all upstream work of one request.
 - `ETag`: strong, quoted, first 128 bits of SHA-256 of the response body, hex.
 - Every response carries `Access-Control-Allow-Origin: *`,
-  `Access-Control-Expose-Headers: ETag, Content-Length, Content-Type, X-Portolan-Build`,
-  `Timing-Allow-Origin: *`, `X-Content-Type-Options: nosniff` and
-  `X-Portolan-Build: {manifest generated}`. A tile response (success or a
+  `Access-Control-Expose-Headers: ETag, Content-Length, Content-Type, X-Portolan-Build, X-Portolan-Gateway-Region`,
+  `Timing-Allow-Origin: *`, `X-Content-Type-Options: nosniff`,
+  `X-Portolan-Build: {manifest generated}` and
+  `X-Portolan-Gateway-Region: {the region the gateway runs in, read from
+  PORTOLAN_GATEWAY_REGION, falling back to AWS_REGION -- §3}`. CloudFront
+  caches this header with the response under one
+  cache key shared by all regions, so on a cache hit it names the region
+  that produced the cached copy, not necessarily a region that handled this
+  request; it identifies the serving region only on a cache miss. A tile
+  response (success or a
   gateway-generated error with timings to report) also carries
   `Server-Timing` with `hdr`, `leaf`, `tile` (when a tile-data read
   happened), `dec` (when decompression happened), `total`, and `retry`
@@ -201,8 +226,10 @@ re-fetched by each.
   the response was decided by one uncached retry instead — see below)
   entries, fixed tokens and numbers only (never a URL, host name, tileset
   ID or error text): it describes the origin fetch that produced the
-  response, so CloudFront caching it with the tile means a cache hit still
-  shows the original miss's timings.
+  response, and CloudFront returns it only on a response it served from the
+  origin -- a cache hit carries no `Server-Timing` at all (measured
+  2026-12-02; corrected from an earlier, wrong claim that a cache hit still
+  showed the original miss's timings).
 - `OPTIONS` → 204 with `Access-Control-Allow-Methods: GET, HEAD, OPTIONS`,
   `Access-Control-Allow-Headers: Range, If-None-Match, If-Modified-Since`,
   `Access-Control-Max-Age: 86400`.
@@ -239,6 +266,9 @@ re-fetched by each.
 
 ## 5. Edge function (CloudFront Functions, viewer request)
 
+- Line 1 of `edge/viewer-request.js` is exactly `import cf from 'cloudfront';`
+  (CloudFront requires the import on the function's first line); the
+  handler is `async function handler(event)`.
 - Method not in `GET`, `HEAD`, `OPTIONS` → 405.
 - URI longer than 1,024 characters, containing `//`, `..`, a backslash or a
   control character → 404.
@@ -256,7 +286,19 @@ re-fetched by each.
   `Noto Sans Italic`; else contains `bold`, `medium`, `semibold`, `black` or
   `heavy` → `Noto Sans Medium`; else `Noto Sans Regular`. The URI is rewritten
   to `/basemaps/fonts/{face, percent-encoded}/{range}.pbf`.
-- Source file `edge/viewer-request.js` must stay under 10,240 bytes.
+- Source file `edge/viewer-request.js` must stay under 10,240 bytes; the
+  generated code (§11's region set injected into the committed source)
+  must also stay under 10,240 bytes, checked at the maximum region count.
+- For `/vector/*` and `/basemaps/tiles/*` only, and only when routing is
+  enabled, the function looks the gateway-manifest key up in the
+  KeyValueStore (§11) and calls `cf.selectRequestOriginById("gateway-" +
+  region)` when the stored value names a non-home region the distribution
+  has an origin for. A missing key, a lookup error, an unknown or
+  non-string value, or any exception means the default (home-region)
+  origin is used instead; the routing code never turns a request into an
+  error. Every other route does no store lookup at all. The set of valid
+  regions is generated at synth time from `gatewayRegions` and never
+  hand-edited.
 
 ## 6. Full manifest (`manifest/full.json`)
 
@@ -306,9 +348,58 @@ Authority for generated documents; never read by a Lambda.
                            "previous_version": "…", "previous_header": {},
                            "previous_since": "…", "previous_vector_layers": [] } },
   "partial": false,
-  "warnings": []
+  "warnings": [],
+  "gateway_routing": {
+    "schema": 1,
+    "measured": "…",
+    "regions": ["us-west-2", "eu-central-1"],
+    "groups": {
+      "<storage group key>": {
+        "region": "eu-central-1",
+        "pending_region": null,
+        "pending_runs": 0,
+        "medians_ms": { "us-west-2": 398.0, "eu-central-1": 41.0 },
+        "samples": 2,
+        "tilesets": 7,
+        "reason": "new group"
+      }
+    }
+  }
 }
 ```
+
+`gateway_routing` (spec D4) is not required, so a manifest written before this
+field existed still validates. `regions` is the full configured `gatewayRegions`
+list, home region first. A "storage group" is `scheme://host`, plus `/` + the
+first path segment for a multi-tenant host (`storage.googleapis.com`,
+`*.blob.core.windows.net`, `*.r2.cloudflarestorage.com`, path-style S3); all
+tilesets and basemap builds sharing a group's archives share its region. A
+group changes region only when another region's median is better by at least
+25% and at least 20 ms on two consecutive runs; a new group with no history
+goes to the best region immediately when that margin is met, otherwise it
+stays in the home region; a group whose measurement fails, whose CURRENT
+region did not report, or whose current region or pending region has been
+removed from `gatewayRegions` since the last run, keeps its existing
+assignment (a removed pending region is simply cleared; a removed current
+region is treated as no history at all, so the new-group rule decides it
+fresh). A measurement that is not a finite, non-negative number (`NaN`,
+infinite, negative, or any non-numeric value) counts as that region not
+having reported. A per-URL reading from the region probe (§10) only counts
+as usable when its `status` is exactly `206` (the range was honoured);
+any other status -- including a plain `200`, a redirect, or an error entry
+-- is dropped, never treated as a zero-millisecond read, since a host
+answering 403/404/416 quickly would otherwise look like the fastest region.
+Beyond that, a region counts as having reported *for a given group* only
+when it produced a usable reading for at least half (rounded up) of that
+group's sampled URLs this run -- a region whose reads mostly fail can never
+win a group on one lucky fast read. `medians_ms` holds milliseconds, one
+entry per region that cleared both bars AND is still in `regions` this run;
+`samples` is how many archive URLs were sampled (sent to every region) for
+the group this run -- not how many of them answered usably, and not how
+many regions reported; `tilesets` is how many gateway-manifest keys (tileset
+IDs and `<set>/<build>` basemap keys together) share the group. `reason` is a
+short operator-facing sentence naming which branch of the rule decided this
+run's assignment.
 
 The `previous_*` members of a basemap entry are present only while the set's
 previous build is still served (it stays in `gateway.json` next to the current
@@ -558,3 +649,93 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 | `.css`, `.js` | `text/css`, `text/javascript` | `public, max-age=86400` |
 
 `manifest/*` objects are private (the edge never routes to them).
+
+## 10. Region probe function
+
+A stdlib-only Lambda (`engines/region-probe/handler.py`), deployed once per
+entry in `gatewayRegions` (including the home region) by
+`infra/lib/region-probe-stack.ts`, function name `portolan-region-probe`
+in every region. It times short HTTPS range reads of archive URLs so the
+sync job can measure which region reads a given storage group fastest.
+**Invocable only by the sync job's `gha-sync` role** -- no other principal
+is granted `lambda:InvokeFunction` on it.
+
+Input (the Lambda event):
+
+| Field | Type | Default | Bounds |
+|---|---|---|---|
+| `urls` | array of string | required | 1-64 entries, each `https://`, default port only, no userinfo, an ASCII hostname that is neither a literal IP address nor a legacy numeric encoding of one (`2130706433`, `127.1`, `0x7f.1`, `0177.0.0.1`) nor has a trailing dot, at most 2048 characters -- any violation rejects the whole invocation |
+| `length` | integer | `16384` | clamped to 1-1,048,576; also the hard cap on bytes ever read from one response |
+| `timeout_ms` | number | `5000` | clamped to 1-10,000; the per-request socket timeout |
+| `attempts` | integer | `2` | clamped to 1-3; timed reads per URL, fastest kept |
+| `deadline_ms` | number | `20000` | clamped to 1,000-25,000 (below the function's 30s Lambda timeout); overall wall-clock budget, enforced during a read as well as between requests |
+
+`length`, `timeout_ms`, `attempts` and `deadline_ms` are never rejected for
+being out of bounds -- each is clamped into its range instead. Any field
+not listed above, a malformed/empty/oversized `urls`, or a wrong-shaped
+value for any field, is a `ValueError` for the whole invocation, raised
+before any network access.
+
+Output:
+
+```json
+{
+  "region": "us-west-2",
+  "results": [
+    {"url": "https://example.com/a.pmtiles", "ms": 41.2, "status": 206},
+    {"url": "https://unreachable.example/x", "error": "connect: ConnectionRefusedError"}
+  ]
+}
+```
+
+`results` is in input order; each entry is either `{"url", "ms", "status"}`
+(the fastest attempt that completed, whatever status code it got) or
+`{"url", "error"}` (that URL's failure, recorded rather than raised -- it
+never aborts the rest of the batch). An `error` value is built only from a
+fixed set of category tokens (`invalid-url`, `dns`, `refused-address`,
+`connect`, `tls`, `timeout`, `http-read`, `deadline`), optionally followed
+by `": " + <the failing exception's class name>` -- never an exception's
+message and never anything read from a response -- capped at 120
+characters. The probe never retries a URL beyond `attempts`, never follows
+a redirect, and never echoes anything from a response beyond its status
+code and the timing. Nothing about one invocation is observable in the
+next: every connection it opens is closed before it returns, on every
+path, and nothing is cached between invocations.
+
+## 11. Routing table
+
+The CloudFront KeyValueStore the edge function (§5) consults to pick a
+gateway request's origin region.
+
+- Key: the first 32 lowercase hex characters of the SHA-256 hash of the
+  gateway-manifest key -- the tileset ID for `/vector/*`, or
+  `<set>/<build>` for `/basemaps/tiles/*`. Hashed and truncated because
+  tileset IDs can exceed the store's 512-byte key limit.
+- Value: the AWS region name. Only non-home assignments are stored; an
+  empty store means everything stays in the home region.
+
+## 12. `manifest/routing.json`
+
+A private `manifest/` object (never routed by the edge; nothing here is added
+to any public per-catalog document) that mirrors the desired KeyValueStore
+routing table the sync job computed this run (spec D4, D5), so operators and
+`publish` can see and diff it without reading the KeyValueStore itself:
+
+```json
+{
+  "schema": 1,
+  "generated": "…",
+  "keys": {
+    "<first 32 hex chars of sha256(gateway-manifest key)>": "<AWS region>"
+  }
+}
+```
+
+- `keys`: only non-home-region assignments (contracts.md §6 `gateway_routing`
+  groups whose `region` is the home region contribute nothing); an empty
+  `keys` object means every tileset and basemap build is served from the
+  home region.
+- Each key is `hashlib.sha256(gateway_key.encode()).hexdigest()[:32]`, where
+  `gateway_key` is a `vector` tileset ID or a `basemaps` `<set>/<build>` key
+  (contracts.md §3) -- the same derivation the KeyValueStore entry for that
+  key uses, so the two stay comparable.

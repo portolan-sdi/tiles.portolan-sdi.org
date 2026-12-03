@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use pmtiles_gateway::headercache::header_cache_entries_from_env;
 use pmtiles_gateway::{
-    State, build_http_client, directory_cache_mb_from_env, manifest_source_from_env,
+    State, build_http_client, directory_cache_mb_from_env, gateway_region_from_env,
+    manifest_source_from_env,
 };
 
 fn init_tracing() {
@@ -27,12 +28,15 @@ async fn main() {
     let source = manifest_source_from_env()
         .await
         .expect("MANIFEST_PATH (or MANIFEST_BUCKET + MANIFEST_KEY) must be set");
-    let state = Arc::new(State::new(
-        source,
-        directory_cache_mb_from_env(),
-        header_cache_entries_from_env(),
-        build_http_client(),
-    ));
+    let state = Arc::new(
+        State::new(
+            source,
+            directory_cache_mb_from_env(),
+            header_cache_entries_from_env(),
+            build_http_client(),
+        )
+        .with_gateway_region(gateway_region_from_env()),
+    );
 
     state.manifest.refresh().await;
     state.prune_caches().await;

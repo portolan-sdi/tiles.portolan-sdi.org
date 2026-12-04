@@ -314,9 +314,46 @@ def test_invalidation_lookup_shards_collapse_to_a_shared_wildcard():
     # issue #3: every build rewrites all 256 shards (same as lookup.json's
     # own "generated" field), so without a collapse rule this would blow
     # the 15-path cap and fall back to "/*" on every ordinary run.
+    #
+    # The path is "/lookup/*", not "/lookup/*.json": CloudFront only
+    # treats "*" as a wildcard when it is the LAST character of an
+    # invalidation path (AWS invalidation-specifying-objects docs) --
+    # anywhere else it is a literal character. "/lookup/*.json" would
+    # therefore invalidate nothing but a literal object of that exact
+    # name, accepted by CreateInvalidation without error, leaving every
+    # real shard stale at the edge for up to its s-maxage (86,400 s). The
+    # "lookup/" prefix holds nothing but shard files (NEVER_DELETE_PREFIXES),
+    # so a bare trailing wildcard is safe here.
     changed = {f"lookup/{i:02x}.json" for i in range(256)}
     paths = publish.compute_invalidation_paths(changed)
-    assert paths == ["/lookup/*.json"]
+    assert paths == ["/lookup/*"]
+
+
+def test_invalidation_every_wildcard_path_has_the_star_as_its_final_character():
+    # Pins the CloudFront rule itself (AWS invalidation-specifying-objects
+    # docs: "*" wildcards only as the last character, else literal) across
+    # every collapse rule this function currently gets right, so this bug
+    # class -- a "*" buried mid-path that silently invalidates nothing --
+    # cannot return for any of them.
+    #
+    # NOT covered here: the pre-existing "/basemaps/*.json" collapse
+    # (triggered by two or more changed basemaps/*.json keys outside
+    # basemaps/styles/) has the identical defect and is INTENTIONALLY left
+    # unfixed this round -- see the comment at its call site for why no
+    # safe bounded replacement exists without guessing.
+    scenarios = [
+        {"catalogs/acme/index.html"},
+        {"catalogs/acme/index.json", "catalogs/other/index.json"},
+        {"vector/acme/some/collection/tilejson.json"},
+        {"styles/acme/coll/style-id.json"},
+        {"basemaps/styles/light.json", "basemaps/styles/dark.json"},
+        {f"lookup/{i:02x}.json" for i in range(256)},
+        {f"catalogs/catalog-{i}/index.json" for i in range(15)},
+    ]
+    for changed in scenarios:
+        for path in publish.compute_invalidation_paths(changed):
+            if "*" in path:
+                assert path.endswith("*"), (changed, path)
 
 
 def test_invalidation_multiple_catalogs_each_get_a_wildcard():

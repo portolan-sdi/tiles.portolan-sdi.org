@@ -409,11 +409,29 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
     paths.update(f"/styles/{catalog}/*" for catalog in style_catalogs)
     paths.update(f"/catalogs/{catalog}/*" for catalog in catalog_catalogs)
     if basemap_docs:
+        # KNOWN DEFECT, intentionally left: CloudFront only treats "*" as a
+        # wildcard when it is the LAST character of an invalidation path
+        # (AWS invalidation-specifying-objects docs) -- elsewhere it is a
+        # literal character, so "/basemaps/*.json" invalidates nothing but
+        # a literal object of that exact name (accepted by CreateInvalidation
+        # without error). This flag conflates two subtrees -- top-level
+        # basemaps/{set}.json (set count comes from an operator-supplied
+        # config document, not a contract-bounded constant) and
+        # basemaps/sprites/v4/*.json (a third-party asset tree) -- and a
+        # bare trailing-wildcard "/basemaps/*" would also invalidate
+        # basemaps/tiles/* (immutable) and basemaps/fonts/* (immutable),
+        # which is wrong and expensive. Fixing this needs either a real
+        # per-set bound or splitting sprites into their own flag, neither
+        # of which this fix guesses at; lookup_shards below is narrowed
+        # instead, since "lookup/" holds nothing but shard files.
         paths.add("/basemaps/*.json")
     if basemap_styles:
         paths.add("/basemaps/styles/*")
     if lookup_shards:
-        paths.add("/lookup/*.json")
+        # "lookup/" (NEVER_DELETE_PREFIXES) holds nothing but the 256
+        # shard files, so a bare trailing wildcard is safe -- unlike
+        # "/basemaps/*.json" above, this never needs the suffix filter.
+        paths.add("/lookup/*")
 
     if len(paths) > MAX_INVALIDATION_PATHS:
         return ["/*"]

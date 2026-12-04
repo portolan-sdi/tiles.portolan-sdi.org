@@ -87,11 +87,18 @@ catalog page prints this block already filled in for each tileset:
 
 ```
 Layer type: Vector Tiles
-URL: https://tiles.portolan-sdi.org/vector/trimet/rail-lines/{z}/{x}/{y}.pbf
+URL: https://tiles.portolan-sdi.org/vector/trimet/rail-lines/9c1b4f0a72de/{z}/{x}/{y}.pbf
 Min. Zoom Level: 0
 Max. Zoom Level: 14
 Style(s): https://tiles.portolan-sdi.org/styles/trimet/rail-lines/style.json
 ```
+
+The `{z}/{x}/{y}` template's 12-character segment is the tileset's current
+version token (`portolan:version` in its TileJSON, below) -- this versioned
+route gets an immutable, year-long cache policy once a re-sync's new token
+reaches the gateway. The older, unversioned route
+(`/vector/{tileset ID}/{z}/{x}/{y}.pbf`, no version segment) still works too,
+with a short, revalidate-often cache policy (`docs/contracts.md` §2/§4).
 
 ### TileJSON and basemap style URLs
 
@@ -240,8 +247,9 @@ assigned and kept stable across runs.
 | `/assets/{file}` | site bucket | CSS/JS/images for the pages |
 | `/catalogs/`, `/catalogs/{catalog}/` | site bucket `…/index.html` | |
 | `/catalogs/{catalog}/index.json` | site bucket | |
-| `/vector/{tileset ID}/{z}/{x}/{y}.mvt` (also `.pbf`) | gateway | |
-| `/vector/{tileset ID}/tilejson.json` | site bucket | |
+| `/vector/{tileset ID}/{z}/{x}/{y}.mvt` (also `.pbf`) | gateway | unversioned, short-lived cache |
+| `/vector/{tileset ID}/{v}/{z}/{x}/{y}.mvt` (also `.pbf`) | gateway | versioned (issue #18): immutable once `v` matches, else 404 |
+| `/vector/{tileset ID}/tilejson.json` | site bucket | `tiles[]` points at the versioned route |
 | `/styles/{catalog}/{collection path}/{style ID}.json` | site bucket | |
 | `/basemaps/tiles/{set}/{build}/{z}/{x}/{y}.mvt` (also `.pbf`) | gateway | immutable |
 | `/basemaps/{set}.json` | site bucket | TileJSON pointing at the current build |

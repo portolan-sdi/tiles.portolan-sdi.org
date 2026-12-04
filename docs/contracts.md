@@ -88,8 +88,9 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
 | `/assets/{file}` | site bucket | CSS/JS/images for the pages |
 | `/catalogs/`, `/catalogs/{catalog}/` | site bucket `…/index.html` | catalog pages live under `/catalogs/` so a catalog ID can never collide with a route prefix |
 | `/catalogs/{catalog}/index.json` | site bucket | |
-| `/vector/{tileset ID}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | the edge also accepts `.png`, `.jpg`, `.jpeg`, `.webp`, `.avif` on this route (raster PMTiles); the gateway checks the extension against the archive's tile type |
-| `/vector/{tileset ID}/tilejson.json` | site bucket | |
+| `/vector/{tileset ID}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | the unversioned route; the edge also accepts `.png`, `.jpg`, `.jpeg`, `.webp`, `.avif` here (raster PMTiles); the gateway checks the extension against the archive's tile type; headers and status unchanged by issue #18, byte-for-byte |
+| `/vector/{tileset ID}/{v}/{z}/{x}/{y}.mvt` and `.pbf` (issue #18) | gateway | the versioned route; same extension rules as the unversioned route. The gateway alone decides whether `v` is current (§4): a match serves with the immutable policy (200 and the empty-tile 204 alike), a mismatch or unknown `v` is a 404 with `public, max-age=60`. The edge forwards this path to the gateway **unchanged** -- it never checks `v` itself, so a stale or wrong `v` still reaches the gateway rather than 404ing at the edge |
+| `/vector/{tileset ID}/tilejson.json` | site bucket | `tiles[]` is the versioned template (§8) |
 | `/styles/{catalog}/{collection path}/{style ID}.json` | site bucket | |
 | `/basemaps/tiles/{set}/{build}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | immutable |
 | `/basemaps/{set}.json` | site bucket | TileJSON pointing at the current build |
@@ -106,6 +107,35 @@ Tile routes are parsed **from the right**: the last three segments are
 `{z}/{x}/{y}.{ext}`; everything between the route prefix and those three is the
 lookup key. Valid coordinates: `0 ≤ z ≤ 30`, `0 ≤ x,y < 2^z`, decimal digits
 only, no leading zeros except `0` itself.
+
+**Versioned-route disambiguation (issue #18).** A tileset ID can itself
+contain `/`, so the version segment is recognized by position AND shape, not
+by a delimiter: it is the segment immediately before `{z}/{x}/{y}.{ext}`
+*and* it matches the version-token shape confirmed from the sync pipeline
+(`pmtiles.version_token`, §3): exactly 12 lowercase hex characters
+(`^[0-9a-f]{12}$`), with at least one tileset-ID segment remaining before it
+(a bare version-shaped segment with nothing ahead of it is just an ordinary
+one-segment tileset ID, never a version). This shape is syntactically
+possible for an ordinary ID segment too (the ID grammar in §1 allows a
+12-character lowercase-hex-looking collection-path or archive-stem segment),
+so the **gateway**, which alone decides correctness, never trusts the shape
+match on its own: it looks up the candidate id (the key with that segment
+stripped) in its manifest first, and only commits to the versioned
+interpretation if that candidate actually names a live tileset. If it does
+not, the gateway falls back to the full, unstripped path as an ordinary
+unversioned key -- exactly as if the version-shaped segment had never been
+there -- so a live tileset whose own final ID segment happens to look like a
+version token is never misrouted into an incorrect 404; only a tileset that
+coincidentally has *both* a shorter sibling ID (the stripped prefix) and a
+version-shaped final segment on this ID could, in principle, be shadowed,
+which no catalog or archive-stem naming in this service's registry produces
+today. The **edge** cannot perform that manifest lookup (it has none), so it
+uses the shape-and-position rule alone, purely to derive the KeyValueStore
+routing key (§11) for region selection -- never to decide whether to forward
+the request, and never to alter the URI, which it always forwards to the
+gateway byte-for-byte unchanged. The edge does **not** know whether `v` is
+current: a request with a stale or wrong `v` is still forwarded to the
+gateway, which is the only place that 404s it (§4).
 
 CloudFront cache behaviors, in order: `*.json` → site bucket; `/vector/*` →
 gateway; `/basemaps/tiles/*` → gateway; default → site bucket. The cache key is
@@ -203,6 +233,7 @@ Methods: `GET`, `HEAD`, `OPTIONS`. Anything else → 405.
 | tile absent but coordinates valid | 204 | empty | same policy |
 | `If-None-Match` matches | 304 | empty | same policy |
 | key not in manifest, bad coordinates, or extension not matching the archive's tile type | 404 | short JSON | `public, max-age=300` |
+| versioned route (issue #18): the candidate id (§2's disambiguation rule) names a live tileset, but path `v` does not equal its manifest `v` | 404 | short JSON | `public, max-age=60` (shorter than the row above: a stale `v` is expected to become current again soon after a re-sync) |
 | archive unreadable / upstream error / upstream work exceeding 8 s in total | 502 | short JSON | `no-store` |
 | tile larger than the size limits below | 502 | short JSON | `no-store` |
 | archive changed underneath (header hash ≠ manifest `v`, or header tile type ≠ manifest `t`) | 503 | short JSON | `no-store`, after dropping the cached directory |
@@ -214,9 +245,11 @@ With Origin Shield enabled, an error response is cached at the shield for
 those 5 s too, so it can be served to several edge locations rather than
 re-fetched by each.
 
-- Mutable policy (`/vector/*`):
+- Mutable policy (`/vector/*`, unversioned route):
   `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800`
-- Immutable policy (`/basemaps/tiles/*`): `public, max-age=31536000, immutable`
+- Immutable policy (`/basemaps/tiles/*`, and `/vector/*`'s versioned route
+  once its `v` is confirmed to match -- issue #18): `public, max-age=31536000, immutable`.
+  Applies to a matching 200 and the matching empty-tile 204 alike.
 - Extension ↔ tile type: `mvt` accepts `.mvt` and `.pbf`; `png` → `.png`;
   `jpg` → `.jpg` and `.jpeg`; `webp` → `.webp`; `avif` → `.avif`.
 - `Content-Type`: `application/vnd.mapbox-vector-tile`, `image/png`,
@@ -566,12 +599,23 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 
 ## 8. Generated documents (phase 1)
 
-- TileJSON 3.0.0 at `vector/{tileset ID}/tilejson.json`:
+- TileJSON 3.0.0 at `vector/{tileset ID}/tilejson.json` (cache-control
+  unchanged by issue #18 -- still the `.json` row of §9):
   `tilejson`, `name`, `description`, `attribution`, `scheme: "xyz"`,
-  `tiles: ["{PUBLIC_BASE}/vector/{tileset ID}/{z}/{x}/{y}.mvt"]` (the extension
+  `tiles: ["{PUBLIC_BASE}/vector/{tileset ID}/{v}/{z}/{x}/{y}.mvt"]` (issue
+  #18: the **versioned** route, §2 -- `{v}` is this record's own `version`,
+  the same value written to `portolan:version` below, and the extension
   follows the tile type), `minzoom`, `maxzoom`, `bounds`, `center`,
   `vector_layers`, plus `portolan:source` (publisher's archive URL) and
-  `portolan:version`.
+  `portolan:version`. The same versioned template is used wherever a
+  ready-to-paste tile URL is built from one tileset record -- the
+  `catalogs/{catalog}/index.json` entry's own `tiles_url` and the "Use in
+  MapLibre"/"Use in OpenLayers"/QGIS snippets built from it -- so every
+  client-facing tile URL this service hands out gets the gateway's
+  immutable cache policy once its `v` is current (§4). The unversioned
+  route still exists and still works for a direct XYZ client that
+  constructs its own URL from `{tileset ID}` alone (§2); nothing here
+  writes it out anywhere.
 - `lookup.json`: `{"schema":1,"generated":"…","by_href":{"<publisher archive URL>":["<tileset ID>", …]},"by_collection":{"<catalog>|<original collection id>":["<tileset ID>", …]}}`.
   `by_href` is keyed on the tileset record's `href` field: the absolute
   URL `crawl._resolve` produced (`urllib.parse.urljoin` of a relative
@@ -844,7 +888,16 @@ gateway request's origin region.
 - Key: the first 32 lowercase hex characters of the SHA-256 hash of the
   gateway-manifest key -- the tileset ID for `/vector/*`, or
   `<set>/<build>` for `/basemaps/tiles/*`. Hashed and truncated because
-  tileset IDs can exceed the store's 512-byte key limit.
+  tileset IDs can exceed the store's 512-byte key limit. For `/vector/*`,
+  the tileset ID used here always **excludes** a versioned route's version
+  segment (§2's disambiguation rule): the versioned and unversioned forms
+  of one tileset hash to the same key, so a client that switches between
+  them never changes which region it is routed to. The edge derives this
+  purely from the URL's shape and position, with no manifest to confirm it
+  against -- unlike the gateway's own version check (§4), a wrong
+  disambiguation here only risks picking a less-optimal region, never an
+  incorrect response, since the forwarded request still reaches a real
+  gateway that re-validates everything itself.
 - Value: the AWS region name. Only non-home assignments are stored; an
   empty store means everything stays in the home region.
 

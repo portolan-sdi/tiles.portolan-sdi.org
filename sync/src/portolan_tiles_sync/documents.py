@@ -217,11 +217,14 @@ def _by_href_map(full: Mapping[str, Any], gateway: Mapping[str, Any]) -> dict[st
     crawl time (``crawl._resolve``, ``urllib.parse.urljoin``) and then
     ``sanitize.bounded_url``'s length/character bounds check, which only
     ever rejects outright, never mutates. ``urljoin`` itself DOES apply
-    four silent transformations before ``bounded_url`` sees the result
-    (contracts.md §8 spells them out precisely): scheme lower-casing, an
-    empty trailing ``?``/``#`` dropped, every tab/CR/LF removed anywhere
-    in the string, and leading (never trailing) C0 controls/space
-    stripped. This is the one function both ``build_lookup``'s
+    four silent transformations before ``bounded_url`` sees the result,
+    measured against ``sync/.python-version``'s pinned CPython 3.14
+    (contracts.md §8 spells them out precisely, and states why the pin
+    is part of this contract -- one of the four differs on 3.11): scheme
+    lower-casing, an empty trailing ``?``/``#`` preserved, every
+    tab/CR/LF removed anywhere in the string, and leading (never
+    trailing) C0 controls/space stripped. This is the one function both
+    ``build_lookup``'s
     ``by_href`` and every ``lookup/{prefix}.json`` shard
     (``build_lookup_shards``) key on, so the two can never disagree about
     which hrefs exist or which tileset IDs they map to."""
@@ -261,9 +264,10 @@ def href_shard_prefix(href: str) -> str:
     ``by_href``/shard key hashes it as received -- no further
     normalization. A client starting from a raw (unresolved) STAC asset
     href must first resolve it against its collection's own href with
-    ``urllib.parse.urljoin`` semantics (contracts.md §8 spells out
-    exactly which four transformations that applies) before hashing;
-    anything else lands on the wrong shard."""
+    the pinned CPython 3.14 ``urllib.parse.urljoin`` semantics
+    (``sync/.python-version``; contracts.md §8 spells out exactly which
+    four transformations that applies and why the pinned version
+    matters) before hashing; anything else lands on the wrong shard."""
     return hashlib.sha256(href.encode("utf-8")).hexdigest()[:2]
 
 

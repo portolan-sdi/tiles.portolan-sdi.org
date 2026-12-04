@@ -577,13 +577,26 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   URL `crawl._resolve` produced (`urllib.parse.urljoin` of a relative
   STAC asset href against its collection's own href), then
   `sanitize.bounded_url`'s length/character check, which only ever
-  rejects outright, never rewrites. `urljoin` itself (verified against
-  CPython 3.11's `urllib.parse`) applies exactly four transformations
-  before `bounded_url` ever sees the result, all silent -- none of them
-  is a rejection:
+  rejects outright, never rewrites.
+  **Version anchor:** `urljoin`'s own normalization is part of this
+  contract's key derivation, and it is NOT stable across CPython
+  versions -- confirmed by measurement: one of the four transformations
+  below differs between 3.11 and 3.14. `sync/.python-version` pins
+  CPython **3.14** for exactly this reason (CI and the production
+  nightly sync both resolve whatever `uv` reads from that file), and the
+  list below is measured against that exact pinned line. Changing the
+  pin requires re-running `sync/tests/test_crawl.py`'s `_resolve`
+  normalization battery under the new version and rewriting this
+  paragraph to match whatever it actually does -- never assuming the
+  old list still holds.
+  Under the pinned CPython 3.14, before `bounded_url` ever sees the
+  result, `urljoin` applies exactly four transformations, all silent --
+  none of them is a rejection:
   (a) the scheme component is lower-cased (`HTTPS://` → `https://`;
   the host and path are untouched);
-  (b) an empty trailing `?` or `#` with nothing after it is dropped;
+  (b) an empty trailing `?` or `#` with nothing after it is PRESERVED
+  (the one transformation that changed under measurement: CPython 3.11
+  dropped it, the pinned 3.14 keeps it);
   (c) every ASCII tab (`\t`), CR (`\r`) and LF (`\n`) character is
   removed from the string -- start, middle or end -- which is why such
   a character is never seen or rejected by `bounded_url`'s own
@@ -600,11 +613,13 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   **Client rule:** a client that already holds a `by_href`/shard key
   (read from `lookup.json` or a shard) hashes that string exactly as
   received -- no further normalization of any kind. A client starting
-  instead from a raw STAC asset `href` (not yet resolved) must first
-  resolve it against its collection's own href with the same semantics
-  as `urllib.parse.urljoin` (equivalently, the WHATWG URL parser's
-  relative-resolution algorithm) and hash the result; skipping or
-  differently implementing (a)-(d) above lands on the wrong shard.
+  instead from a raw STAC asset `href` (not yet resolved) must resolve
+  it against its collection's own href with the pinned CPython 3.14
+  `urllib.parse.urljoin` semantics (a)-(d) above -- NOT assumed
+  equivalent to a browser's URL parser, another language's URL library,
+  or any other CPython version, each of which may normalize
+  differently -- and hash the result; skipping (a)-(d), or implementing
+  them differently, lands on the wrong shard.
 - `lookup/{prefix}.json` (issue #3): 256 shard files, one per 2-lowercase-hex-
   character `{prefix}` (`00`–`ff`), written every build, even a `{prefix}`
   no href hashes to that build (`{"by_href":{}}`, never a missing file or a

@@ -52,8 +52,11 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
   ID keeps it, others get `-2`, `-3`, … appended to the last segment until the
   ID is free. **Every** case where the assigned ID differs from the desired ID
   is recorded as a warning naming the natural key, the desired ID and the
-  assigned ID. A tileset ID never ends in three all-digit segments (append `-t`
-  to the last segment if it would).
+  assigned ID. A tileset ID never ends in three all-digit segments, and (PR
+  #19 review finding 2, so the versioned-route disambiguation in §2 stays
+  structurally safe) never ends in a segment matching the version-token
+  shape `^[0-9a-f]{12}$` either (append `-t` to the last segment if it
+  would do either).
 - The same archive URL reachable from several collections yields one tileset
   entry per collection (each with its own ID) that share `read_url` and `version`.
 - **An ID follows its collection's archive when the file moves or is renamed.**
@@ -89,7 +92,7 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
 | `/catalogs/`, `/catalogs/{catalog}/` | site bucket `…/index.html` | catalog pages live under `/catalogs/` so a catalog ID can never collide with a route prefix |
 | `/catalogs/{catalog}/index.json` | site bucket | |
 | `/vector/{tileset ID}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | the unversioned route; the edge also accepts `.png`, `.jpg`, `.jpeg`, `.webp`, `.avif` here (raster PMTiles); the gateway checks the extension against the archive's tile type; headers and status unchanged by issue #18, byte-for-byte |
-| `/vector/{tileset ID}/{v}/{z}/{x}/{y}.mvt` and `.pbf` (issue #18) | gateway | the versioned route; same extension rules as the unversioned route. The gateway alone decides whether `v` is current (§4): a match serves with the immutable policy (200 and the empty-tile 204 alike), a mismatch or unknown `v` is a 404 with `public, max-age=60`. The edge forwards this path to the gateway **unchanged** -- it never checks `v` itself, so a stale or wrong `v` still reaches the gateway rather than 404ing at the edge |
+| `/vector/{tileset ID}/{v}/{z}/{x}/{y}.mvt` and `.pbf` (issue #18) | gateway | the versioned route; same extension rules as the unversioned route. The gateway alone decides whether `v` is current (§4): an exact match serves with the immutable policy (200 and the empty-tile 204 alike); a mismatch or unknown `v` (PR #19 review ruling A) serves the tileset's CURRENT tile under the exact same mutable policy the unversioned route uses -- never a 404. The edge forwards this path to the gateway **unchanged** -- it never checks `v` itself, so a stale or wrong `v` still reaches the gateway and is served, rather than 404ing at the edge |
 | `/vector/{tileset ID}/tilejson.json` | site bucket | `tiles[]` is the versioned template (§8) |
 | `/styles/{catalog}/{collection path}/{style ID}.json` | site bucket | |
 | `/basemaps/tiles/{set}/{build}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | immutable |
@@ -125,17 +128,23 @@ interpretation if that candidate actually names a live tileset. If it does
 not, the gateway falls back to the full, unstripped path as an ordinary
 unversioned key -- exactly as if the version-shaped segment had never been
 there -- so a live tileset whose own final ID segment happens to look like a
-version token is never misrouted into an incorrect 404; only a tileset that
-coincidentally has *both* a shorter sibling ID (the stripped prefix) and a
-version-shaped final segment on this ID could, in principle, be shadowed,
-which no catalog or archive-stem naming in this service's registry produces
-today. The **edge** cannot perform that manifest lookup (it has none), so it
+version token is never misrouted into an incorrect 404; it would take a
+tileset that coincidentally has *both* a shorter sibling ID (the stripped
+prefix) and a version-shaped final segment on this ID to be shadowed. §1's ID
+assignment rule now makes this STRUCTURALLY impossible rather than merely "no
+naming produces this today" (PR #19 review finding 2): a tileset ID's final
+segment can never match the version-token shape at all (the same mechanism,
+and the same `-t` suffix, that already keeps one from ending in three
+all-digit segments), and a sync-time hard check fails the build outright if
+one somehow still reaches the manifest being published. The **edge** cannot
+perform that manifest lookup (it has none), so it
 uses the shape-and-position rule alone, purely to derive the KeyValueStore
 routing key (§11) for region selection -- never to decide whether to forward
 the request, and never to alter the URI, which it always forwards to the
 gateway byte-for-byte unchanged. The edge does **not** know whether `v` is
 current: a request with a stale or wrong `v` is still forwarded to the
-gateway, which is the only place that 404s it (§4).
+gateway, which is the only place that decides -- and, since PR #19 review
+ruling A, serves it under the mutable policy rather than 404ing (§4).
 
 CloudFront cache behaviors, in order: `*.json` → site bucket; `/vector/*` →
 gateway; `/basemaps/tiles/*` → gateway; default → site bucket. The cache key is
@@ -233,7 +242,6 @@ Methods: `GET`, `HEAD`, `OPTIONS`. Anything else → 405.
 | tile absent but coordinates valid | 204 | empty | same policy |
 | `If-None-Match` matches | 304 | empty | same policy |
 | key not in manifest, bad coordinates, or extension not matching the archive's tile type | 404 | short JSON | `public, max-age=300` |
-| versioned route (issue #18): the candidate id (§2's disambiguation rule) names a live tileset, but path `v` does not equal its manifest `v` | 404 | short JSON | `public, max-age=60` (shorter than the row above: a stale `v` is expected to become current again soon after a re-sync) |
 | archive unreadable / upstream error / upstream work exceeding 8 s in total | 502 | short JSON | `no-store` |
 | tile larger than the size limits below | 502 | short JSON | `no-store` |
 | archive changed underneath (header hash ≠ manifest `v`, or header tile type ≠ manifest `t`) | 503 | short JSON | `no-store`, after dropping the cached directory |
@@ -245,10 +253,20 @@ With Origin Shield enabled, an error response is cached at the shield for
 those 5 s too, so it can be served to several edge locations rather than
 re-fetched by each.
 
-- Mutable policy (`/vector/*`, unversioned route):
-  `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800`
+- Mutable policy (`/vector/*`'s unversioned route, AND its versioned route
+  whenever the path's `v` does not exactly equal the manifest's -- PR #19
+  review ruling A, replacing issue #18's original "404 with a short TTL"):
+  `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800`.
+  A mismatched or unknown `v` on the versioned route is served exactly like
+  this -- the tileset's CURRENT tile, never a 404 -- so a pasted URL keeps
+  working across a resync (it degrades from immutable to mutable caching
+  rather than breaking), and the unavoidable timing windows between a
+  resync and an edge invalidation landing never surface as an error either.
+  Unknown-tileset fallback (§2's disambiguation rule) is unchanged by this:
+  it is still an ordinary unknown-key 404 above.
 - Immutable policy (`/basemaps/tiles/*`, and `/vector/*`'s versioned route
-  once its `v` is confirmed to match -- issue #18): `public, max-age=31536000, immutable`.
+  ONLY when its `v` exactly matches -- issue #18, narrowed by ruling A
+  above): `public, max-age=31536000, immutable`.
   Applies to a matching 200 and the matching empty-tile 204 alike.
 - Extension ↔ tile type: `mvt` accepts `.mvt` and `.pbf`; `png` → `.png`;
   `jpg` → `.jpg` and `.jpeg`; `webp` → `.webp`; `avif` → `.avif`.
@@ -601,23 +619,37 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 
 - TileJSON 3.0.0 at `vector/{tileset ID}/tilejson.json` (its own, tighter
   cache-control row as of issue #18 -- §9 -- rather than the generic
-  `.json` row: a stale cached copy now hands out a dead `v`, not just
-  slightly-old tiles):
+  `.json` row: a stale cached copy now hands out a dead `v`, which used to
+  be a hard 404; PR #19 review ruling A changed that to a degrade -- the
+  gateway now serves the current tile under the mutable policy instead --
+  but the tighter row is kept anyway, since TileJSON is the one place this
+  service still hands out the versioned template and the immutable caching
+  it can earn is worth keeping fresh):
   `tilejson`, `name`, `description`, `attribution`, `scheme: "xyz"`,
   `tiles: ["{PUBLIC_BASE}/vector/{tileset ID}/{v}/{z}/{x}/{y}.mvt"]` (issue
   #18: the **versioned** route, §2 -- `{v}` is this record's own `version`,
   the same value written to `portolan:version` below, and the extension
   follows the tile type), `minzoom`, `maxzoom`, `bounds`, `center`,
   `vector_layers`, plus `portolan:source` (publisher's archive URL) and
-  `portolan:version`. The same versioned template is used wherever a
-  ready-to-paste tile URL is built from one tileset record -- the
-  `catalogs/{catalog}/index.json` entry's own `tiles_url` and the "Use in
-  MapLibre"/"Use in OpenLayers"/QGIS snippets built from it -- so every
-  client-facing tile URL this service hands out gets the gateway's
-  immutable cache policy once its `v` is current (§4). The unversioned
-  route still exists and still works for a direct XYZ client that
-  constructs its own URL from `{tileset ID}` alone (§2); nothing here
-  writes it out anywhere.
+  `portolan:version`.
+
+  **PR #19 review ruling B.** This versioned template is handed out HERE
+  ONLY. Every human-paste surface -- the page's "Tile URL" display, the
+  "Use in OpenLayers"/QGIS snippets, and the
+  `catalogs/{catalog}/index.json` entry's own `tiles_url` -- uses the
+  PLAIN UNVERSIONED template instead (`documents.unversioned_tiles_url`),
+  never the versioned one. The reasoning: TileJSON is refetched
+  mechanically by a client, so a cached copy going stale is self-healing
+  and, since ruling A, even a stale fetch now degrades (mutable caching)
+  rather than breaking; a URL a human pasted into QGIS or bookmarked is
+  refetched by nothing and must keep working indefinitely, resync after
+  resync, however long it sits unused. The "Use in MapLibre" snippet is
+  the one exception that still reaches the versioned template
+  indirectly -- it points at the TileJSON URL itself (`tilejson_url`)
+  rather than inlining a tile template, so it inherits ruling B's
+  reasoning along with it, not ruling A's. The unversioned route still
+  exists and still works for a direct XYZ client that constructs its own
+  URL from `{tileset ID}` alone (§2).
 - `lookup.json`: `{"schema":1,"generated":"…","by_href":{"<publisher archive URL>":["<tileset ID>", …]},"by_collection":{"<catalog>|<original collection id>":["<tileset ID>", …]}}`.
   `by_href` is keyed on the tileset record's `href` field: the absolute
   URL `crawl._resolve` produced (`urllib.parse.urljoin` of a relative
@@ -822,7 +854,7 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 | Suffix | Content-Type | Cache-Control |
 |---|---|---|
 | `.json` | `application/json` | `public, max-age=300, s-maxage=3600, stale-while-revalidate=86400` |
-| key ending `tilejson.json` (issue #18) | `application/json` | `public, max-age=300, s-maxage=300` -- no `stale-while-revalidate`: unlike other generated JSON, a stale cached `tilejson.json` now hands out a dead `v` that the gateway's versioned route 404s outright (§2/§4), rather than merely serving slightly-old tiles, so SWR (serve-stale-while-fetching-fresh) is exactly the failure mode this avoids. Worst-case staleness window after a re-sync: browser `max-age` 300 s + CDN `s-maxage` 300 s + the gateway's own manifest refresh ≤60 s ≈ 11 minutes (the nightly publish also invalidates every changed `tilejson.json` path directly, so this bound mostly matters for a mirror or a client that ignores that invalidation) |
+| key matching `vector/.../tilejson.json` (`headers_for_key` requires BOTH the `vector/` prefix and the `/tilejson.json` suffix, so a style key sharing that filename, or any key merely ending in the substring without a path-segment boundary before it, never matches -- PR #19 review finding E1) (issue #18) | `application/json` | `public, max-age=300, s-maxage=300` -- no `stale-while-revalidate`: unlike other generated JSON, a stale cached `tilejson.json` hands out a stale `v`, which PR #19 review ruling A changed from a hard 404 on the gateway's versioned route to a degrade (the gateway now serves the current tile under the mutable policy instead) -- but the short TTL is kept anyway, since this is the one surface that still hands out the versioned template (ruling B) and the immutable caching it can earn is worth keeping fresh, so SWR (serve-stale-while-fetching-fresh) still works against that goal and stays dropped. Worst-case staleness window after a re-sync: browser `max-age` 300 s + CDN `s-maxage` 300 s + the gateway's own manifest refresh ≤60 s ≈ 11 minutes (the nightly publish also invalidates every changed `tilejson.json` path directly -- an exact path per key, never a catalog-level wildcard, since PR #19 review finding 5 found the wildcard unnecessary -- so this bound mostly matters for a mirror or a client that ignores that invalidation) |
 | prefix `lookup/` (any suffix `headers_for_key` recognizes, in practice always `.json`) | `application/json` | `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400` (longer `s-maxage`: a shard is immutable for one build's lifetime) |
 | `.html` | `text/html; charset=utf-8` | same |
 | `.pbf` (fonts) | `application/protobuf` | `public, max-age=31536000, immutable` |

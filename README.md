@@ -87,18 +87,23 @@ catalog page prints this block already filled in for each tileset:
 
 ```
 Layer type: Vector Tiles
-URL: https://tiles.portolan-sdi.org/vector/trimet/rail-lines/9c1b4f0a72de/{z}/{x}/{y}.pbf
+URL: https://tiles.portolan-sdi.org/vector/trimet/rail-lines/{z}/{x}/{y}.pbf
 Min. Zoom Level: 0
 Max. Zoom Level: 14
 Style(s): https://tiles.portolan-sdi.org/styles/trimet/rail-lines/style.json
 ```
 
-The `{z}/{x}/{y}` template's 12-character segment is the tileset's current
-version token (`portolan:version` in its TileJSON, below) -- this versioned
-route gets an immutable, year-long cache policy once a re-sync's new token
-reaches the gateway. The older, unversioned route
-(`/vector/{tileset ID}/{z}/{x}/{y}.pbf`, no version segment) still works too,
-with a short, revalidate-often cache policy (`docs/contracts.md` §2/§4).
+This is the plain, UNVERSIONED route (no version segment ahead of
+`{z}/{x}/{y}`), and it's deliberate: a pasted URL like this one has to keep
+working indefinitely, across any number of future re-syncs, with nothing
+around to refetch it (`docs/contracts.md` §2/§4/§8). There's also a
+**versioned** route, `/vector/{tileset ID}/{v}/{z}/{x}/{y}.pbf`, where `{v}`
+is the tileset's current version token (`portolan:version` in its TileJSON,
+below) -- it gets an immutable, year-long cache policy once its `v` matches,
+and otherwise is served exactly like the unversioned route above (never a
+404) -- but it's used only inside TileJSON's own `tiles[]` entry, which a
+client refetches rather than a human pasting it, never in a page snippet
+like this one.
 
 ### TileJSON and basemap style URLs
 
@@ -248,7 +253,7 @@ assigned and kept stable across runs.
 | `/catalogs/`, `/catalogs/{catalog}/` | site bucket `…/index.html` | |
 | `/catalogs/{catalog}/index.json` | site bucket | |
 | `/vector/{tileset ID}/{z}/{x}/{y}.mvt` (also `.pbf`) | gateway | unversioned, short-lived cache |
-| `/vector/{tileset ID}/{v}/{z}/{x}/{y}.mvt` (also `.pbf`) | gateway | versioned (issue #18): immutable once `v` matches, else 404 |
+| `/vector/{tileset ID}/{v}/{z}/{x}/{y}.mvt` (also `.pbf`) | gateway | versioned (issue #18): immutable once `v` matches; otherwise served exactly like the unversioned route above, never a 404 |
 | `/vector/{tileset ID}/tilejson.json` | site bucket | `tiles[]` points at the versioned route |
 | `/styles/{catalog}/{collection path}/{style ID}.json` | site bucket | |
 | `/basemaps/tiles/{set}/{build}/{z}/{x}/{y}.mvt` (also `.pbf`) | gateway | immutable |

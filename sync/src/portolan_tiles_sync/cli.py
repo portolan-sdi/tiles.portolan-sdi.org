@@ -33,6 +33,7 @@ from . import routing as routing_mod
 from . import routing_table as routing_table_mod
 from . import sources as sources_mod
 from . import styles as styles_mod
+from . import usagestats as usagestats_mod
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +194,34 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "which only governs the site publish's own object-delete guard -- "
             "the two guard unrelated things and never affect each other."
         ),
+    )
+
+    stats = subparsers.add_parser(
+        "stats",
+        help=(
+            "Aggregate CloudFront access logs into stats/ documents and "
+            "publish them to the site bucket (usage-stats spec)"
+        ),
+    )
+    stats.add_argument(
+        "--log-bucket", required=True, help="S3 bucket holding CloudFront standard access logs"
+    )
+    stats.add_argument(
+        "--bucket", required=True, help="Site bucket to publish stats/ documents into"
+    )
+    stats.add_argument(
+        "--distribution",
+        default=None,
+        help="CloudFront distribution ID (optional; invalidates /stats/* when stats change)",
+    )
+    stats.add_argument(
+        "--log-prefix", dest="log_prefix", default=usagestats_mod.DEFAULT_LOG_PREFIX
+    )
+    stats.add_argument(
+        "--retention-days",
+        dest="retention_days",
+        type=int,
+        default=usagestats_mod.RETENTION_DAYS,
     )
 
     return parser
@@ -1092,6 +1121,52 @@ def _run_publish(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     return exit_code
 
 
+def _summarize_stats(result: usagestats_mod.StatsPublishResult) -> str:
+    lines = ["Usage-stats publish summary:"]
+    lines.append(f"  uploaded: {len(result.uploaded)}")
+    lines.extend(f"    - {key}" for key in result.uploaded)
+    if result.invalidation_paths:
+        lines.append(f"  invalidation paths: {result.invalidation_paths}")
+        if result.invalidation_created:
+            lines.append("  invalidation created")
+        elif result.invalidation_skipped_cap:
+            lines.append("  invalidation skipped: monthly cap (800 paths) would be exceeded")
+    if result.warnings:
+        lines.append(f"Warnings ({len(result.warnings)}):")
+        lines.extend(f"  - {warning}" for warning in result.warnings)
+    return "\n".join(lines)
+
+
+def _run_stats(args: argparse.Namespace) -> int:
+    """Read ``--log-bucket``'s CloudFront access logs, build the four
+    ``stats/*.json`` documents, and publish them to ``--bucket`` (usage-
+    stats spec). Off by default in the workflow (``STATS_ENABLED``);
+    invoked here unconditionally once called."""
+    s3_client = boto3.client("s3")
+    cloudfront_client = boto3.client("cloudfront") if args.distribution else None
+    now = datetime.now(UTC)
+    documents = usagestats_mod.run_stats(
+        s3_client,
+        args.log_bucket,
+        now=now,
+        prefix=args.log_prefix,
+        retention_days=args.retention_days,
+    )
+    result = usagestats_mod.publish_stats_documents(
+        s3_client,
+        args.bucket,
+        documents,
+        cloudfront_client=cloudfront_client,
+        distribution_id=args.distribution,
+        now=now,
+    )
+    print(_summarize_stats(result))
+    # A document skipped for its size is a warning, never a fatal error
+    # (mirrors documents._write_bounded) -- but if nothing at all was
+    # uploaded, something is wrong enough to fail the step.
+    return 1 if not result.uploaded else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
@@ -1101,6 +1176,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_run_validate_sources(args))
     if args.command == "publish":
         return _run_publish(args, parser)
+    if args.command == "stats":
+        return _run_stats(args)
     parser.error(f"unknown command {args.command!r}")
     return 2  # pragma: no cover - argparse.error() raises SystemExit
 

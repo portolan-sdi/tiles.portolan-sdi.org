@@ -1,0 +1,122 @@
+"""Unit tests for the ``stats`` CLI subcommand (``cli.py``, usage-stats
+spec). Exercises argument parsing and the CLI's wiring to
+``usagestats.run_stats``/``usagestats.publish_stats_documents`` by
+monkeypatching them with canned results -- network-free, per
+global-constraints.md. ``boto3.client()`` objects are constructed (cheap,
+no network call) but never used, since both functions are replaced.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from portolan_tiles_sync import cli, usagestats
+from portolan_tiles_sync.usagestats import StatsPublishResult
+
+
+@pytest.fixture(autouse=True)
+def _aws_region(monkeypatch):
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
+
+
+def test_stats_parser_defaults():
+    parser = cli._build_arg_parser()
+    args = parser.parse_args(["stats", "--log-bucket", "logs-bucket", "--bucket", "site-bucket"])
+    assert args.log_bucket == "logs-bucket"
+    assert args.bucket == "site-bucket"
+    assert args.distribution is None
+    assert args.log_prefix == usagestats.DEFAULT_LOG_PREFIX
+    assert args.retention_days == usagestats.RETENTION_DAYS
+
+
+def test_stats_parser_accepts_all_flags():
+    parser = cli._build_arg_parser()
+    args = parser.parse_args(
+        [
+            "stats",
+            "--log-bucket",
+            "logs-bucket",
+            "--bucket",
+            "site-bucket",
+            "--distribution",
+            "EDIST123",
+            "--log-prefix",
+            "custom-prefix/",
+            "--retention-days",
+            "30",
+        ]
+    )
+    assert args.distribution == "EDIST123"
+    assert args.log_prefix == "custom-prefix/"
+    assert args.retention_days == 30
+
+
+def test_run_stats_calls_run_stats_and_publish_and_returns_0_on_success(monkeypatch):
+    captured = {}
+
+    def fake_run_stats(s3_client, log_bucket, *, now, prefix, retention_days):
+        captured["log_bucket"] = log_bucket
+        captured["prefix"] = prefix
+        captured["retention_days"] = retention_days
+        return {"stats/summary.json": {"schema": 1}}
+
+    def fake_publish_stats_documents(
+        s3_client, bucket, documents, *, cloudfront_client=None, distribution_id=None, now
+    ):
+        captured["bucket"] = bucket
+        captured["documents"] = documents
+        captured["distribution_id"] = distribution_id
+        return StatsPublishResult(uploaded=["stats/summary.json"], invalidation_paths=["/stats/*"])
+
+    monkeypatch.setattr(usagestats, "run_stats", fake_run_stats)
+    monkeypatch.setattr(usagestats, "publish_stats_documents", fake_publish_stats_documents)
+
+    exit_code = cli.main(["stats", "--log-bucket", "logs-bucket", "--bucket", "site-bucket"])
+
+    assert exit_code == 0
+    assert captured["log_bucket"] == "logs-bucket"
+    assert captured["bucket"] == "site-bucket"
+    assert captured["distribution_id"] is None
+
+
+def test_run_stats_passes_distribution_through(monkeypatch):
+    captured = {}
+
+    def fake_run_stats(s3_client, log_bucket, *, now, prefix, retention_days):
+        return {}
+
+    def fake_publish_stats_documents(
+        s3_client, bucket, documents, *, cloudfront_client=None, distribution_id=None, now
+    ):
+        captured["distribution_id"] = distribution_id
+        captured["cloudfront_client"] = cloudfront_client
+        return StatsPublishResult()
+
+    monkeypatch.setattr(usagestats, "run_stats", fake_run_stats)
+    monkeypatch.setattr(usagestats, "publish_stats_documents", fake_publish_stats_documents)
+
+    exit_code = cli.main(
+        [
+            "stats",
+            "--log-bucket",
+            "logs-bucket",
+            "--bucket",
+            "site-bucket",
+            "--distribution",
+            "EDIST123",
+        ]
+    )
+
+    assert captured["distribution_id"] == "EDIST123"
+    assert captured["cloudfront_client"] is not None
+    # Nothing was uploaded (empty documents) -- a real failure signal.
+    assert exit_code == 1
+
+
+def test_run_stats_returns_1_when_nothing_was_uploaded(monkeypatch):
+    monkeypatch.setattr(usagestats, "run_stats", lambda *a, **k: {})
+    monkeypatch.setattr(
+        usagestats, "publish_stats_documents", lambda *a, **k: StatsPublishResult(uploaded=[])
+    )
+    exit_code = cli.main(["stats", "--log-bucket", "logs-bucket", "--bucket", "site-bucket"])
+    assert exit_code == 1

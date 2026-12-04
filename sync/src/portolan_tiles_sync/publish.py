@@ -411,6 +411,7 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
     basemap_docs = False
     basemap_styles = False
     lookup_shards = False
+    stats_docs = False
     exact_paths: set[str] = set()
 
     for key in changed_keys:
@@ -434,6 +435,13 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         # and silently fall back to a full "/*" every single night.
         if key.startswith("lookup/") and key.endswith(".json"):
             lookup_shards = True
+            continue
+        # usage-stats spec: stats/ holds exactly the four stats/*.json
+        # documents, rewritten together every run they change at all
+        # (like the lookup/ shards above), so a bare trailing wildcard is
+        # the same safe collapse -- "stats/" holds nothing else.
+        if key.startswith("stats/") and key.endswith(".json"):
+            stats_docs = True
             continue
         exact_paths.update(_raw_paths_for_key(key))
 
@@ -464,6 +472,8 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         # shard files, so a bare trailing wildcard is safe -- unlike
         # "/basemaps/*.json" above, this never needs the suffix filter.
         paths.add("/lookup/*")
+    if stats_docs:
+        paths.add("/stats/*")
 
     if len(paths) > MAX_INVALIDATION_PATHS:
         return ["/*"]

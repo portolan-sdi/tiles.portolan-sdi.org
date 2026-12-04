@@ -32,9 +32,14 @@ async function assertMatchesRoutingOff(result, regions, method, uri, qs) {
   assert.deepEqual(JSON.parse(JSON.stringify(result)), JSON.parse(JSON.stringify(offResult)));
 }
 
-test('the committed source stays under 10,240 bytes', () => {
+// The real CloudFront Functions 10,240-byte code-size limit is enforced
+// against the GENERATED (compacted, comments-stripped) code, with at least
+// 1,024 bytes of headroom -- infra/test/edge-code-generated.test.ts (PR #19
+// review, finding E2). This is just a loose sanity cap on the raw,
+// human-readable source, same as viewer-request.test.js's own.
+test('the committed source stays under a loose 16 KiB sanity cap', () => {
   const size = fs.statSync(SOURCE_PATH).size;
-  assert.ok(size < 10240, `viewer-request.js is ${size} bytes, must stay under 10240`);
+  assert.ok(size < 16 * 1024, `viewer-request.js is ${size} bytes, must stay under 16 KiB`);
 });
 
 // --- Positive cases ---------------------------------------------------------

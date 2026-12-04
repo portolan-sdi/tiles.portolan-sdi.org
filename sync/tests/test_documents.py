@@ -264,16 +264,13 @@ def test_build_catalog_index_tileset_has_ready_to_paste_urls_and_source():
     full, _gateway = build_full_and_gateway()
     doc = documents.build_catalog_index("trimet", full)
     entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
-    record = full["tilesets"]["trimet/roads"]
     assert entry["tilejson_url"] == f"{PUBLIC_BASE}/vector/trimet/roads/tilejson.json"
-    # issue #18: the catalog index's own ready-to-paste tiles_url shares
-    # documents.tiles_url with the TileJSON's tiles[] entry, so it is
-    # versioned too -- the "Use in MapLibre"/"Use in OpenLayers"/QGIS
-    # snippets built from it get the immutable policy as well.
-    assert (
-        entry["tiles_url"]
-        == f"{PUBLIC_BASE}/vector/trimet/roads/{record['version']}/{{z}}/{{x}}/{{y}}.mvt"
-    )
+    # PR #19 review, design ruling B: a human-paste surface -- the catalog
+    # index's own ready-to-paste tiles_url, and the "Use in MapLibre"/"Use
+    # in OpenLayers"/QGIS snippets built from it -- must outlive a resync,
+    # so it is the UNVERSIONED template. Only TileJSON's tiles[] (refetched
+    # mechanically by clients) gets the versioned one.
+    assert entry["tiles_url"] == f"{PUBLIC_BASE}/vector/trimet/roads/{{z}}/{{x}}/{{y}}.mvt"
     assert entry["source_url"] == "https://trimet.example.org/data/roads.pmtiles"
     # review fix round 2, item 3: looked up by full style key (via each
     # style's own tileset_ids), not the manifest's per-tileset bare-id

@@ -211,6 +211,22 @@ def _record(**kwargs):
     return next(iter(usagestats.iter_log_records(raw)))
 
 
+def _simple_record(path, *, date="2026-12-01", status="200", result_type="Hit"):
+    # A minimal already-parsed record, bypassing the gzip round-trip
+    # above -- only the fields build_stats_documents actually reads.
+    # Used for volume tests where constructing thousands of records
+    # through _record()'s gzip compress/decompress would be needlessly
+    # slow.
+    return {
+        "date": date,
+        "cs-uri-stem": path,
+        "sc-status": status,
+        "sc-bytes": "100",
+        "x-edge-result-type": result_type,
+        "x-edge-location": "FRA50-C1",
+    }
+
+
 def test_summary_counts_requests_and_tile_requests():
     records = [
         _record(path="/vector/acme/roads/5/10/12.mvt", result_type="Hit"),
@@ -283,6 +299,97 @@ def test_documents_are_deterministic_regardless_of_input_order():
     docs_b = usagestats.build_stats_documents(list(reversed(records)), now=NOW)
     for key in docs_a:
         assert siteio.json_body(docs_a[key]) == siteio.json_body(docs_b[key])
+
+
+# ---------------------------------------------------------------------------
+# known_tileset_ids filtering (review finding 1, MERGE-BLOCKER): cs-uri-stem
+# is attacker-controlled, so an id that is not one of the build's known
+# tileset ids must never get its own entry anywhere -- only the known set
+# (from the manifest) is ever attributed to, keeping the in-memory dict and
+# the published catalogs/tilesets bounded regardless of how many distinct
+# bogus URIs an attacker sprays.
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_tileset_id_never_appears_in_any_published_document():
+    hostile_id = "<img src=x onerror=alert(1)>"
+    records = [
+        _record(path="/vector/acme/roads/5/10/12.mvt"),
+        _record(path=f"/vector/{hostile_id}/5/10/12.mvt"),
+    ]
+    docs = usagestats.build_stats_documents(records, now=NOW, known_tileset_ids={"acme/roads"})
+    for key, doc in docs.items():
+        assert hostile_id not in siteio.json_body(doc), f"leaked into {key}"
+    # The known id is still attributed normally.
+    tilesets = docs["stats/datasets.json"]["tilesets"]
+    assert [t["id"] for t in tilesets] == ["acme/roads"]
+
+
+def test_unknown_tileset_id_still_counts_toward_summary_totals():
+    hostile_id = "<img src=x onerror=alert(1)>"
+    records = [_record(path=f"/vector/{hostile_id}/5/10/12.mvt")]
+    docs = usagestats.build_stats_documents(records, now=NOW, known_tileset_ids={"acme/roads"})
+    totals = docs["stats/summary.json"]["totals"]
+    assert totals["requests"] == 1
+    assert totals["tile_requests"] == 1
+    # But it never gets a per-tileset entry.
+    assert docs["stats/datasets.json"]["tilesets"] == []
+    assert docs["stats/datasets.json"]["catalogs"] == []
+
+
+def test_unknown_tileset_id_is_not_attributed_in_map_json_cell_tilesets():
+    hostile_id = "<img src=x onerror=alert(1)>"
+    records = [_record(path=f"/vector/{hostile_id}/5/10/12.mvt") for _ in range(3)]
+    docs = usagestats.build_stats_documents(records, now=NOW, known_tileset_ids={"acme/roads"})
+    features = docs["stats/map.json"]["features"]
+    vector_feature = next(f for f in features if f["properties"]["kind"] == "vector")
+    # The cell still counts the traffic (bounded by grid position, not by
+    # id), but attributes no tileset ids to it.
+    assert vector_feature["properties"]["count"] == 3
+    assert vector_feature["properties"].get("tilesets") == []
+
+
+def test_known_tileset_ids_none_disables_filtering_for_direct_callers():
+    # Back-compat: a caller that passes no known_tileset_ids at all (e.g.
+    # existing direct unit tests above) gets the unfiltered behaviour --
+    # filtering is opt-in via the new keyword, never silently on.
+    records = [_record(path="/vector/whatever/5/10/12.mvt")]
+    docs = usagestats.build_stats_documents(records, now=NOW)
+    assert [t["id"] for t in docs["stats/datasets.json"]["tilesets"]] == ["whatever"]
+
+
+def test_in_memory_tilesets_dict_only_ever_contains_known_ids():
+    # Defense in depth against the OOM/size-blowup shape of the bug: even
+    # with many thousands of distinct attacker-controlled ids, only the
+    # known ones ever get a dict entry.
+    known = {"acme/roads"}
+    records = [_simple_record("/vector/acme/roads/5/10/12.mvt")]
+    records += [_simple_record(f"/vector/attacker-id-{i}/5/10/12.mvt") for i in range(500)]
+    docs = usagestats.build_stats_documents(records, now=NOW, known_tileset_ids=known)
+    tilesets = docs["stats/datasets.json"]["tilesets"]
+    assert len(tilesets) == 1
+    assert tilesets[0]["id"] == "acme/roads"
+
+
+def test_catalogs_list_is_capped_at_200_by_requests():
+    # Defense in depth, independent of the known-ids filter above: even
+    # when every id is "known" (filtering off), the published catalogs
+    # list itself is bounded.
+    known = {f"catalog{i}/tileset" for i in range(250)}
+    records = []
+    for i in range(250):
+        # Later catalogs get more requests so the cap keeps the highest.
+        path = f"/vector/catalog{i}/tileset/5/10/12.mvt"
+        records += [_simple_record(path) for _ in range(i)]
+    docs = usagestats.build_stats_documents(records, now=NOW, known_tileset_ids=known)
+    catalogs = docs["stats/datasets.json"]["catalogs"]
+    assert len(catalogs) <= usagestats.TOP_CATALOGS
+    assert len(catalogs) == usagestats.TOP_CATALOGS
+    kept = {c["catalog"] for c in catalogs}
+    # The highest-request catalogs (catalog50..catalog249) are kept; the
+    # lowest (catalog0..catalog49, each with few or zero requests) are not.
+    assert "catalog249" in kept
+    assert "catalog0" not in kept
 
 
 # ---------------------------------------------------------------------------

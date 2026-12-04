@@ -34,7 +34,7 @@ import math
 import re
 import zlib
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -58,6 +58,13 @@ RETENTION_DAYS = 90
 #: stats/datasets.json keeps at most this many tilesets, ranked by 30-day
 #: requests (spec).
 TOP_DATASETS = 200
+
+#: stats/datasets.json's catalogs list is capped the same way (review
+#: finding 1, defense in depth): ``catalog`` is derived from the tileset
+#: id, itself derived from attacker-controlled cs-uri-stem, so even when
+#: the known-tileset-ids filter below is not in play the published list
+#: must still be bounded.
+TOP_CATALOGS = 200
 
 #: Heat-cell binning zoom (spec decisions doc: z6 ≈ 611 km at the equator --
 #: wide enough to be privacy-safe, fine enough to look good).
@@ -351,7 +358,10 @@ def _window_totals(daily: Mapping[str, _DayStats], cutoff: date) -> dict[str, An
 
 
 def build_stats_documents(
-    records: Iterable[Mapping[str, str]], *, now: datetime
+    records: Iterable[Mapping[str, str]],
+    *,
+    now: datetime,
+    known_tileset_ids: Set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """The four published ``stats/*.json`` documents, built from parsed log
     records (``iter_log_records``' output, in any order -- the result does
@@ -361,6 +371,22 @@ def build_stats_documents(
     PRIVACY: only ``date``, ``cs-uri-stem``, ``sc-status``,
     ``sc-bytes``, ``x-edge-result-type`` and ``x-edge-location`` are ever
     read off a record here -- never any of ``PRIVATE_LOG_FIELDS``.
+
+    ``known_tileset_ids`` (review finding 1, MERGE-BLOCKER): ``cs-uri-stem``
+    is attacker-controlled, so without this, spraying ~100k distinct
+    ``/vector/{id}/...`` URIs grows the in-memory ``tilesets`` dict (and the
+    published ``catalogs``/``tilesets`` lists built from it) without bound --
+    an OOM risk, and a path for attacker strings to reach published bytes
+    and the dashboard (content injection). When given, only ids in this set
+    ever get a per-tileset ``tilesets`` dict entry, a ``stats/datasets.json``
+    row, or a ``stats/map.json`` cell ``tilesets`` attribution; a request for
+    any other id still counts toward the day's/window's ``requests``,
+    ``tile_requests`` and ``bytes`` totals (it is still real tile traffic),
+    and still bumps its z6 map cell's ``count`` (that cell dict is already
+    bounded by grid position, never by id) -- it is only ever not attributed
+    to a specific id. ``None`` (the default) disables filtering entirely,
+    for callers (direct unit tests, callers with no manifest) that want the
+    unfiltered behaviour.
     """
     generated = _iso(now)
     daily: dict[str, _DayStats] = defaultdict(_DayStats)
@@ -408,18 +434,25 @@ def build_stats_documents(
         if vector is not None:
             tileset_id, z, x, y = vector
             day_stats.tile_requests += 1
-            ts = tilesets[tileset_id]
-            ts.requests += 1
-            ts.bytes += nbytes
-            if is_hit:
-                ts.hits += 1
-            ts.days.add(day_key)
-            if day >= cutoff_30:
-                ts.requests_30d += 1
             cx, cy = _z6_cell(z, x, y)
             cell = cells[("vector", cx, cy)]
             cell.count += 1
-            cell.tilesets[tileset_id] += 1
+            # Finding 1: an id outside the known set still counts as tile
+            # traffic above/below, and still bumps this cell's count, but
+            # never gets its own tilesets dict entry or cell attribution --
+            # that's the whole fix, both for the OOM risk and for keeping
+            # attacker strings out of the published documents.
+            is_known_id = known_tileset_ids is None or tileset_id in known_tileset_ids
+            if is_known_id:
+                ts = tilesets[tileset_id]
+                ts.requests += 1
+                ts.bytes += nbytes
+                if is_hit:
+                    ts.hits += 1
+                ts.days.add(day_key)
+                if day >= cutoff_30:
+                    ts.requests_30d += 1
+                cell.tilesets[tileset_id] += 1
         elif basemap is not None:
             _set_name, _build, z, x, y = basemap
             day_stats.tile_requests += 1
@@ -479,10 +512,16 @@ def build_stats_documents(
         catalog = tileset_id.split("/", 1)[0]
         catalog_totals[catalog]["requests"] += ts.requests
         catalog_totals[catalog]["bytes"] += ts.bytes
-    catalogs_list = [
+    catalog_entries = [
         {"catalog": catalog, "requests": v["requests"], "bytes": v["bytes"]}
-        for catalog, v in sorted(catalog_totals.items())
+        for catalog, v in catalog_totals.items()
     ]
+    # Finding 1, defense in depth: capped the same way as TOP_DATASETS
+    # above, independent of the known-ids filter (which already bounds
+    # this when active) -- highest-requests catalogs first, catalog name
+    # breaking ties, same style as the tileset ranking.
+    catalog_entries.sort(key=lambda entry: (-entry["requests"], entry["catalog"]))
+    catalogs_list = catalog_entries[:TOP_CATALOGS]
 
     datasets_doc = {
         "schema": SCHEMA,
@@ -593,13 +632,16 @@ def run_stats(
     now: datetime,
     prefix: str = DEFAULT_LOG_PREFIX,
     retention_days: int = RETENTION_DAYS,
+    known_tileset_ids: Set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Read ``log_bucket``'s retained log objects and build the four
-    ``stats/*.json`` documents (the module's whole pipeline, end to end)."""
+    ``stats/*.json`` documents (the module's whole pipeline, end to end).
+    ``known_tileset_ids`` is forwarded to ``build_stats_documents`` -- see
+    its docstring (review finding 1)."""
     records = read_log_lines(
         s3_client, log_bucket, prefix=prefix, now=now, retention_days=retention_days
     )
-    return build_stats_documents(records, now=now)
+    return build_stats_documents(records, now=now, known_tileset_ids=known_tileset_ids)
 
 
 # ---------------------------------------------------------------------------

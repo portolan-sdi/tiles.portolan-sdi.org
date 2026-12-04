@@ -204,6 +204,7 @@ def test_every_endpoint_template_in_index_json_is_routable(tmp_path):
         documents.ENDPOINTS["catalog_page"].format(catalog="cat"),
         documents.ENDPOINTS["basemap_tilejson"].format(set="protomaps"),
         documents.ENDPOINTS["basemap_style"].format(name="light"),
+        documents.ENDPOINTS["href_lookup_shard"].format(prefix="ab"),
     ]
     base = "https://tiles.portolan-sdi.org"
     uris = [url[len(base) :] for url in filled]

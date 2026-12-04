@@ -1,19 +1,21 @@
 """Generated public JSON documents (contracts.md §8, task-6 brief part B):
-TileJSON per tileset, ``lookup.json``, ``index.json``, each catalog's
+TileJSON per tileset, ``lookup.json``, its 256 ``lookup/{prefix}.json``
+shards (issue #3), ``index.json``, each catalog's
 ``catalogs/{catalog}/index.json``, and ``errors/404.json``.
 
 Every builder here is pure (no I/O); ``write_documents`` is the thin
 orchestrator ``cli.py`` calls, which writes everything through
 ``siteio.write_json`` -- the one confining writer (contracts.md §8). The
 ``generated`` timestamp is taken from the manifest's own ``full["generated"]``
-rather than computed again here, and appears only in ``lookup.json`` and
-``index.json`` -- never in a per-tileset TileJSON document or a catalog
-index -- so an unchanged tileset or catalog never re-uploads on an
-otherwise quiet night.
+rather than computed again here, and appears only in ``lookup.json``,
+``index.json`` and every ``lookup/{prefix}.json`` shard -- never in a
+per-tileset TileJSON document or a catalog index -- so an unchanged
+tileset or catalog never re-uploads on an otherwise quiet night.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import defaultdict
 from collections.abc import Mapping
@@ -140,7 +142,13 @@ ENDPOINTS = {
     "catalog_page": f"{PUBLIC_BASE}/catalogs/{{catalog}}/",
     "basemap_tilejson": f"{PUBLIC_BASE}/basemaps/{{set}}.json",
     "basemap_style": f"{PUBLIC_BASE}/basemaps/styles/{{name}}.json",
+    "href_lookup_shard": f"{PUBLIC_BASE}/lookup/{{prefix}}.json",
 }
+
+#: Every ``lookup/{prefix}.json`` shard key (issue #3): the 256 two-lowercase-
+#: hex-character prefixes, in order -- one shard per prefix, every build,
+#: even when a prefix has no hrefs at all (contracts.md §8).
+SHARD_PREFIXES: tuple[str, ...] = tuple(f"{i:02x}" for i in range(256))
 
 
 def _tile_extension(record: Mapping[str, Any]) -> str:
@@ -201,24 +209,75 @@ def build_tilejson(tileset_id: str, record: Mapping[str, Any]) -> dict[str, Any]
 # ---------------------------------------------------------------------------
 
 
+def _by_href_map(full: Mapping[str, Any], gateway: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Every tileset present in ``gateway.json`` (any status), grouped by
+    publisher archive href -- the literal ``record["href"]`` string, with
+    no normalization of any kind applied here or upstream beyond resolving
+    a relative STAC asset href to an absolute URL at crawl time
+    (``crawl._resolve``) and the length/character bounds check
+    (``sanitize.bounded_url``), which rejects outright rather than
+    mutating. No case-folding, trimming or percent-decoding ever happens
+    to this string (contracts.md §8) -- this is the one function both
+    ``build_lookup``'s ``by_href`` and every ``lookup/{prefix}.json``
+    shard (``build_lookup_shards``) key on, so the two can never disagree
+    about which hrefs exist or which tileset IDs they map to."""
+    tilesets = full.get("tilesets", {})
+    by_href: dict[str, list[str]] = defaultdict(list)
+    for tileset_id in gateway.get("vector", {}):
+        record = tilesets[tileset_id]
+        by_href[record["href"]].append(tileset_id)
+    return {href: sorted(ids) for href, ids in by_href.items()}
+
+
 def build_lookup(
     full: Mapping[str, Any], gateway: Mapping[str, Any], now_iso: str
 ) -> dict[str, Any]:
     """``lookup.json``: every tileset present in ``gateway.json`` (any
     status), grouped by publisher archive URL and by original collection."""
     tilesets = full.get("tilesets", {})
-    by_href: dict[str, list[str]] = defaultdict(list)
     by_collection: dict[str, list[str]] = defaultdict(list)
     for tileset_id in gateway.get("vector", {}):
         record = tilesets[tileset_id]
-        by_href[record["href"]].append(tileset_id)
         key = f"{record['catalog']}|{record['collection_id']}"
         by_collection[key].append(tileset_id)
     return {
         "schema": 1,
         "generated": now_iso,
-        "by_href": {href: sorted(ids) for href, ids in by_href.items()},
+        "by_href": _by_href_map(full, gateway),
         "by_collection": {key: sorted(ids) for key, ids in by_collection.items()},
+    }
+
+
+def href_shard_prefix(href: str) -> str:
+    """The ``lookup/{prefix}.json`` shard a client must fetch to resolve
+    ``href`` (contracts.md §8, issue #3): the first 2 lowercase hex
+    characters of the SHA-256 digest of ``href``'s UTF-8 bytes, taken
+    EXACTLY as it is stored on a tileset record and keyed in
+    ``by_href``/``_by_href_map`` -- no case-folding, trimming or
+    percent-decoding. A client must hash the identical string it holds,
+    unmodified, to land on the same shard the sync job sorted it into."""
+    return hashlib.sha256(href.encode("utf-8")).hexdigest()[:2]
+
+
+def build_lookup_shards(
+    full: Mapping[str, Any], gateway: Mapping[str, Any], now_iso: str
+) -> dict[str, dict[str, Any]]:
+    """``lookup/{prefix}.json`` for every one of the 256 ``SHARD_PREFIXES``
+    (contracts.md §8, issue #3): the same ``by_href`` entries ``lookup.json``
+    carries, partitioned by ``href_shard_prefix`` so a client transfers one
+    small file to resolve one href instead of the whole index. Every prefix
+    gets a document every build, even one with no hrefs at all -- the same
+    ``{"schema":1,"generated":…,"by_href":{}}`` shape, never a missing key
+    or a 404. The union of every shard's ``by_href``, with no href
+    duplicated across two shards, is exactly ``lookup.json``'s own
+    ``by_href`` -- both are built from the same ``_by_href_map`` call."""
+    by_href = _by_href_map(full, gateway)
+    shards: dict[str, dict[str, list[str]]] = {prefix: {} for prefix in SHARD_PREFIXES}
+    for href, ids in by_href.items():
+        shards[href_shard_prefix(href)][href] = ids
+    return {
+        prefix: {"schema": 1, "generated": now_iso, "by_href": shard_by_href}
+        for prefix, shard_by_href in shards.items()
     }
 
 
@@ -689,6 +748,7 @@ def write_documents(
     #: its own counts dict for the 200-per-kind cap (``guard.finish_counts``).
     tileset_counts: dict[str, int] = {}
     catalog_counts: dict[str, int] = {}
+    shard_counts: dict[str, int] = {}
 
     # Built and measured first: if either is impossibly large this step
     # writes nothing, rather than part of a site.
@@ -730,6 +790,27 @@ def write_documents(
 
     _write_critical(out_dir, "lookup.json", lookup_doc, keys=written)
     _write_critical(out_dir, "index.json", index_doc, keys=written)
+
+    # issue #3: the same by_href data as lookup.json, partitioned into 256
+    # small shards so a client resolving one href transfers one small file
+    # instead of the whole index. Written through the ordinary bounded
+    # writer, like a tileset TileJSON or catalog index -- never the
+    # all-or-nothing critical path lookup.json/index.json use, since a
+    # client that already has lookup.json loses nothing a shard would have
+    # added, and one hostile/oversized shard must cost that shard alone.
+    for prefix, shard_doc in sorted(build_lookup_shards(full, gateway, now_iso).items()):
+        shard_key = f"lookup/{prefix}.json"
+        with guard.item_guard(
+            "lookup shard",
+            shard_key,
+            warnings,
+            reraise=(DocumentTooLargeError,),
+            skipped=skipped,
+            key=shard_key,
+            counts=shard_counts,
+        ):
+            _write_bounded(out_dir, shard_key, shard_doc, keys=written, warnings=warnings)
+    guard.finish_counts(shard_counts, warnings)
 
     for catalog_id in sorted(full.get("catalogs", {})):
         catalog_key = f"catalogs/{catalog_id}/index.json"

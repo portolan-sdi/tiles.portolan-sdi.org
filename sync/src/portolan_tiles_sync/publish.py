@@ -71,7 +71,9 @@ NEVER_DELETE_KEYS = frozenset(
         "robots.txt",
     }
 )
-NEVER_DELETE_PREFIXES = ("basemaps/fonts/", "basemaps/sprites/")
+#: issue #3: every lookup/{prefix}.json shard is always written, just like
+#: lookup.json/index.json above -- never a deletion candidate either.
+NEVER_DELETE_PREFIXES = ("basemaps/fonts/", "basemaps/sprites/", "lookup/")
 
 #: ``--delete`` refuses when it would remove more than this fraction of the
 #: objects known from the published index (or, when that index is missing,
@@ -99,9 +101,14 @@ JSON_CACHE_CONTROL = "public, max-age=300, s-maxage=3600, stale-while-revalidate
 DAY_CACHE_CONTROL = "public, max-age=86400"
 IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 NO_STORE_CACHE_CONTROL = "no-store"
+#: issue #3: a lookup/{prefix}.json shard is immutable for a build's
+#: lifetime (it is rewritten whole on the next one, never patched), so it
+#: can carry a longer edge cache time than lookup.json's own ``s-maxage``.
+SHARD_CACHE_CONTROL = "public, max-age=300, s-maxage=86400, stale-while-revalidate=86400"
 
 #: suffix -> (Content-Type, default Cache-Control). ``manifest/*`` overrides
-#: the cache-control (never the content type) to ``no-store`` (decisions doc).
+#: the cache-control (never the content type) to ``no-store``, and
+#: ``lookup/*`` to ``SHARD_CACHE_CONTROL`` (decisions doc / issue #3).
 _CONTENT_TYPES: dict[str, tuple[str, str]] = {
     ".json": ("application/json", JSON_CACHE_CONTROL),
     ".html": ("text/html; charset=utf-8", JSON_CACHE_CONTROL),
@@ -132,6 +139,8 @@ def headers_for_key(key: str) -> tuple[str, str]:
         raise ValueError(f"unknown suffix for key {key!r}; refusing to publish") from None
     if key.startswith("manifest/"):
         cache_control = NO_STORE_CACHE_CONTROL
+    elif key.startswith("lookup/"):
+        cache_control = SHARD_CACHE_CONTROL
     return content_type, cache_control
 
 
@@ -364,6 +373,7 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
     catalog_catalogs: set[str] = set()
     basemap_docs = False
     basemap_styles = False
+    lookup_shards = False
     exact_paths: set[str] = set()
 
     for key in changed_keys:
@@ -385,6 +395,13 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         if key.startswith("basemaps/") and key.endswith(".json"):
             basemap_docs = True
             continue
+        # issue #3: every build rewrites all 256 lookup/{prefix}.json shards
+        # (they carry ``generated`` like lookup.json itself), so without
+        # this collapse an ordinary run would need 256 invalidation paths
+        # and silently fall back to a full "/*" every single night.
+        if key.startswith("lookup/") and key.endswith(".json"):
+            lookup_shards = True
+            continue
         exact_paths.update(_raw_paths_for_key(key))
 
     paths = set(exact_paths)
@@ -395,6 +412,8 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         paths.add("/basemaps/*.json")
     if basemap_styles:
         paths.add("/basemaps/styles/*")
+    if lookup_shards:
+        paths.add("/lookup/*.json")
 
     if len(paths) > MAX_INVALIDATION_PATHS:
         return ["/*"]

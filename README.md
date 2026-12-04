@@ -34,6 +34,10 @@ this service.
 - [`/lookup.json`](https://tiles.portolan-sdi.org/lookup.json): maps a
   publisher's archive URL, or `(catalog, collection id)`, to the tileset
   ID(s) served here.
+- `/lookup/{prefix}.json`: one 256th of `lookup.json`'s `by_href` map, keyed
+  by the first 2 hex characters of `sha256(href)` -- fetch one small shard
+  instead of the whole index to resolve a single archive URL. The shard
+  template is in `/index.json`'s `endpoints.href_lookup_shard`.
 - `/catalogs/{catalog}/index.json` (e.g.
   [`trimet`](https://tiles.portolan-sdi.org/catalogs/trimet/index.json)):
   every tileset/style in a catalog, with ready-to-use and publisher URLs.
@@ -244,6 +248,7 @@ assigned and kept stable across runs.
 | `/basemaps/styles/{name}.json` | site bucket | |
 | `/basemaps/fonts/{fontstack}/{range}.pbf` | site bucket | fontstack aliased at the edge |
 | `/basemaps/sprites/{path}` | site bucket | |
+| `/lookup/{prefix}.json` | site bucket | `{prefix}` is 2 lowercase hex chars of `sha256(href)` |
 | anything else | 404 generated at the edge | includes `/manifest/*` |
 
 ### Running each component locally

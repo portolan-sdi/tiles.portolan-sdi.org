@@ -96,6 +96,7 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
 | `/basemaps/styles/{name}.json` | site bucket | |
 | `/basemaps/fonts/{fontstack}/{range}.pbf` | site bucket | fontstack is aliased at the edge (section 5) |
 | `/basemaps/sprites/{path}` | site bucket | `{path}` may have several segments (for example `v4/light@2x.png`) |
+| `/lookup/{prefix}.json` | site bucket | `{prefix}` is exactly 2 lowercase hex characters (`[0-9a-f]{2}`); never a tile route, never `GATEWAY_KEY`-bearing |
 | anything else | 404 generated at the edge | includes `/manifest/*` |
 
 Site-bucket keys equal the URL path without the leading slash
@@ -572,7 +573,37 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   `vector_layers`, plus `portolan:source` (publisher's archive URL) and
   `portolan:version`.
 - `lookup.json`: `{"schema":1,"generated":"…","by_href":{"<publisher archive URL>":["<tileset ID>", …]},"by_collection":{"<catalog>|<original collection id>":["<tileset ID>", …]}}`.
+  `by_href` is keyed on the tileset record's `href` field literally: the
+  absolute URL `crawl._resolve` produced (a relative STAC asset href
+  resolved against its collection's own href) and
+  `sanitize.bounded_url`'s length/character check, which only ever
+  rejects outright, never rewrites. No case-folding, trimming,
+  percent-decoding or any other normalization is ever applied to this
+  string, here or upstream.
+- `lookup/{prefix}.json` (issue #3): 256 shard files, one per 2-lowercase-hex-
+  character `{prefix}` (`00`–`ff`), written every build, even a `{prefix}`
+  no href hashes to that build (`{"by_href":{}}`, never a missing file or a
+  404). Each is `{"schema":1,"generated":"…","by_href":{"<publisher archive
+  URL>":["<tileset ID>", …]}}` — the same shape as `lookup.json`'s own
+  `by_href`, restricted to the hrefs whose shard a client would compute for
+  them. `{prefix}` is the first 2 hex characters (lowercase) of the SHA-256
+  digest of the href's UTF-8 bytes, taken EXACTLY as it is stored in
+  `by_href` above — a client must hash the identical, unnormalized string
+  it holds to land on the same shard the sync job sorted it into. The union
+  of every shard's `by_href`, with no href duplicated across two shards, is
+  exactly `lookup.json`'s `by_href`. Written through the ordinary bounded
+  per-item writer (contracts.md §8, like a tileset TileJSON or catalog
+  index), not the critical all-or-nothing path `lookup.json`/`index.json`
+  use — a client that already has `lookup.json` loses nothing a shard
+  would have added, so one oversized/hostile shard costs only that shard.
+  Never a deletion candidate (`publish.NEVER_DELETE_PREFIXES`), and its
+  Cache-Control carries a longer `s-maxage` than `lookup.json`'s own
+  (contracts.md §9) since a shard is immutable for one build's lifetime.
 - `index.json`: `{"schema":1,"service":"tiles.portolan-sdi.org","generated":"…","counts":{…},"endpoints":{…URL templates…},"catalogs":[{"id","title","tilesets","index","page"}]}`.
+  `endpoints.href_lookup_shard` is
+  `"https://tiles.portolan-sdi.org/lookup/{prefix}.json"` — a client fills
+  in `{prefix}` itself from `href_shard_prefix`, the same way it fills in
+  the other URL templates.
 - `catalogs/{catalog}/index.json`: every tileset and style of the catalog with
   its ready-to-paste URLs and the publisher's source URL.
 - `browser_url` (phase-1 pages brief part 2): an OPTIONAL string on the
@@ -665,7 +696,8 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   rendered in the browser from the catalog index. Any page over 2 MiB is
   replaced by a short page that links to the catalog's `index.json`.
 - `publish` never deletes `lookup.json`, `index.json`, `errors/404.json`,
-  `robots.txt` or its own two `manifest/` bookkeeping objects.
+  `robots.txt`, any `lookup/{prefix}.json` shard, or its own two
+  `manifest/` bookkeeping objects.
 
 - `errors/404.json`: `{"error":"not found"}` — served by CloudFront when the
   site bucket has no object for a routed path.
@@ -699,6 +731,7 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 | Suffix | Content-Type | Cache-Control |
 |---|---|---|
 | `.json` | `application/json` | `public, max-age=300, s-maxage=3600, stale-while-revalidate=86400` |
+| `lookup/*.json` | `application/json` | `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400` (longer `s-maxage`: a shard is immutable for one build's lifetime) |
 | `.html` | `text/html; charset=utf-8` | same |
 | `.pbf` (fonts) | `application/protobuf` | `public, max-age=31536000, immutable` |
 | `.png` | `image/png` | `public, max-age=86400` |

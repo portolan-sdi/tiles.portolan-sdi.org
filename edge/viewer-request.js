@@ -207,6 +207,7 @@ function route(uri) {
   if (uri.indexOf('/vector/') === 0) return routeVector(uri);
   if (uri.indexOf('/styles/') === 0) return routeStyles(uri);
   if (uri.indexOf('/basemaps/') === 0) return routeBasemaps(uri);
+  if (uri.indexOf('/lookup/') === 0) return /^\/lookup\/[0-9a-f]{2}\.json$/.test(uri) ? uri : null;
   return null;
 }
 

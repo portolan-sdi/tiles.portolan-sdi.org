@@ -329,3 +329,25 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$code"
+
+      - name: Stats
+        # usage-stats spec: off by default so a local/unconfigured
+        # environment never needs log-bucket access; enabled only by the
+        # STATS_ENABLED repository variable, exactly as the spec's
+        # pipeline doc describes.
+        if: vars.STATS_ENABLED == 'true'
+        env:
+          STATS_LOG_BUCKET: ${{ vars.STATS_LOG_BUCKET }}
+          SITE_BUCKET_NAME: ${{ vars.SITE_BUCKET_NAME }}
+          DISTRIBUTION_ID: ${{ vars.DISTRIBUTION_ID }}
+        run: |
+          # No pipe into `tee` here (unlike Publish above) -- a single
+          # command's own nonzero exit already fails this step under
+          # GitHub Actions' default `bash -e {0}` for a `run:` block with
+          # no `shell:` override, so there is nothing for `pipefail` to
+          # rescue and nothing for scripts/tests/test-sync-publish-step.sh's
+          # generic tee-without-pipefail guard to catch.
+          uv run --project sync portolan-tiles-sync stats \
+            --log-bucket "$STATS_LOG_BUCKET" \
+            --bucket "$SITE_BUCKET_NAME" \
+            --distribution "$DISTRIBUTION_ID"

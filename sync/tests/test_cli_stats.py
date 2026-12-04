@@ -8,6 +8,7 @@ no network call) but never used, since both functions are replaced.
 
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
@@ -30,6 +31,7 @@ def test_stats_parser_defaults():
     assert args.distribution is None
     assert args.log_prefix == usagestats.DEFAULT_LOG_PREFIX
     assert args.retention_days == usagestats.RETENTION_DAYS
+    assert args.manifest is None
 
 
 def test_stats_parser_accepts_all_flags():
@@ -47,17 +49,22 @@ def test_stats_parser_accepts_all_flags():
             "custom-prefix/",
             "--retention-days",
             "30",
+            "--manifest",
+            "build/site/manifest/full.json",
         ]
     )
     assert args.distribution == "EDIST123"
     assert args.log_prefix == "custom-prefix/"
     assert args.retention_days == 30
+    assert str(args.manifest) == "build/site/manifest/full.json"
 
 
 def test_run_stats_calls_run_stats_and_publish_and_returns_0_on_success(monkeypatch):
     captured = {}
 
-    def fake_run_stats(s3_client, log_bucket, *, now, prefix, retention_days):
+    def fake_run_stats(
+        s3_client, log_bucket, *, now, prefix, retention_days, known_tileset_ids=None
+    ):
         captured["log_bucket"] = log_bucket
         captured["prefix"] = prefix
         captured["retention_days"] = retention_days
@@ -85,7 +92,9 @@ def test_run_stats_calls_run_stats_and_publish_and_returns_0_on_success(monkeypa
 def test_run_stats_passes_distribution_through(monkeypatch):
     captured = {}
 
-    def fake_run_stats(s3_client, log_bucket, *, now, prefix, retention_days):
+    def fake_run_stats(
+        s3_client, log_bucket, *, now, prefix, retention_days, known_tileset_ids=None
+    ):
         return {}
 
     def fake_publish_stats_documents(
@@ -114,6 +123,73 @@ def test_run_stats_passes_distribution_through(monkeypatch):
     assert captured["cloudfront_client"] is not None
     # Nothing was uploaded (empty documents) -- a real failure signal.
     assert exit_code == 1
+
+
+def test_run_stats_reads_manifest_and_passes_known_tileset_ids_through(monkeypatch, tmp_path):
+    captured = {}
+    manifest_path = tmp_path / "full.json"
+    manifest_path.write_text(json.dumps({"tilesets": {"acme/roads": {}, "other/coast": {}}}))
+
+    def fake_run_stats(s3_client, log_bucket, *, now, prefix, retention_days, known_tileset_ids):
+        captured["known_tileset_ids"] = known_tileset_ids
+        return {"stats/summary.json": {"schema": 1}}
+
+    def fake_publish_stats_documents(
+        s3_client, bucket, documents, *, cloudfront_client=None, distribution_id=None, now
+    ):
+        return StatsPublishResult(uploaded=["stats/summary.json"])
+
+    monkeypatch.setattr(usagestats, "run_stats", fake_run_stats)
+    monkeypatch.setattr(usagestats, "publish_stats_documents", fake_publish_stats_documents)
+
+    exit_code = cli.main(
+        [
+            "stats",
+            "--log-bucket",
+            "logs-bucket",
+            "--bucket",
+            "site-bucket",
+            "--manifest",
+            str(manifest_path),
+        ]
+    )
+
+    assert exit_code == 0
+    assert captured["known_tileset_ids"] == {"acme/roads", "other/coast"}
+
+
+def test_run_stats_without_manifest_flag_passes_none_known_tileset_ids(monkeypatch):
+    captured = {}
+
+    def fake_run_stats(s3_client, log_bucket, *, now, prefix, retention_days, known_tileset_ids):
+        captured["known_tileset_ids"] = known_tileset_ids
+        return {}
+
+    monkeypatch.setattr(usagestats, "run_stats", fake_run_stats)
+    monkeypatch.setattr(usagestats, "publish_stats_documents", lambda *a, **k: StatsPublishResult())
+
+    cli.main(["stats", "--log-bucket", "logs-bucket", "--bucket", "site-bucket"])
+
+    assert captured["known_tileset_ids"] is None
+
+
+def test_run_stats_rejects_empty_log_bucket(monkeypatch, capsys):
+    run_calls = []
+    publish_calls = []
+    monkeypatch.setattr(usagestats, "run_stats", lambda *a, **k: run_calls.append(1) or {})
+    monkeypatch.setattr(
+        usagestats,
+        "publish_stats_documents",
+        lambda *a, **k: publish_calls.append(1) or StatsPublishResult(),
+    )
+
+    exit_code = cli.main(["stats", "--log-bucket", "", "--bucket", "site-bucket"])
+
+    assert exit_code != 0
+    assert run_calls == []
+    assert publish_calls == []
+    captured = capsys.readouterr()
+    assert "STATS_LOG_BUCKET" in captured.out
 
 
 def test_run_stats_returns_1_when_nothing_was_uploaded(monkeypatch):

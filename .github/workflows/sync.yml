@@ -334,8 +334,14 @@ jobs:
         # usage-stats spec: off by default so a local/unconfigured
         # environment never needs log-bucket access; enabled only by the
         # STATS_ENABLED repository variable, exactly as the spec's
-        # pipeline doc describes.
-        if: vars.STATS_ENABLED == 'true'
+        # pipeline doc describes. Review finding 3: STATS_ENABLED alone
+        # does not guarantee STATS_LOG_BUCKET is actually set (renamed,
+        # deleted, or just never configured alongside it) -- also require
+        # a non-empty STATS_LOG_BUCKET so the step never runs with an
+        # empty --log-bucket (which the CLI now refuses outright anyway,
+        # test_cli_stats.py::test_run_stats_rejects_empty_log_bucket, but
+        # should never even be attempted).
+        if: vars.STATS_ENABLED == 'true' && vars.STATS_LOG_BUCKET != ''
         env:
           STATS_LOG_BUCKET: ${{ vars.STATS_LOG_BUCKET }}
           SITE_BUCKET_NAME: ${{ vars.SITE_BUCKET_NAME }}
@@ -350,4 +356,5 @@ jobs:
           uv run --project sync portolan-tiles-sync stats \
             --log-bucket "$STATS_LOG_BUCKET" \
             --bucket "$SITE_BUCKET_NAME" \
-            --distribution "$DISTRIBUTION_ID"
+            --distribution "$DISTRIBUTION_ID" \
+            --manifest build/site/manifest/full.json

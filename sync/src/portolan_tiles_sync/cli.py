@@ -223,6 +223,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=usagestats_mod.RETENTION_DAYS,
     )
+    stats.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help=(
+            "Path to a locally-built manifest/full.json (e.g. build/site/manifest/full.json, "
+            "same job as this run's build step). Its tileset ids bound the known-tileset-id "
+            "filter (review finding 1): a vector-tile request whose id is not in this set "
+            "still counts toward summary totals but never gets its own stats/datasets.json "
+            "row or map.json cell attribution. Omit to disable filtering."
+        ),
+    )
 
     return parser
 
@@ -1142,16 +1154,41 @@ def _run_stats(args: argparse.Namespace) -> int:
     ``stats/*.json`` documents, and publish them to ``--bucket`` (usage-
     stats spec). Off by default in the workflow (``STATS_ENABLED``);
     invoked here unconditionally once called."""
+    # Review finding 3: argparse's `required=True` only guarantees the
+    # flag was passed, not that it is non-empty -- the workflow passes
+    # `"$STATS_LOG_BUCKET"` quoted, so an unset repository variable
+    # becomes a well-formed but empty argument here, which would
+    # otherwise reach boto3 as an invalid bucket name with a confusing
+    # botocore error. Caught up front, before any AWS client is built.
+    if not args.log_bucket:
+        print(
+            "usage-stats step failed: --log-bucket is empty (the STATS_LOG_BUCKET "
+            "repository variable is likely unset); nothing was read or published this run"
+        )
+        return 1
     s3_client = boto3.client("s3")
     cloudfront_client = boto3.client("cloudfront") if args.distribution else None
     now = datetime.now(UTC)
     try:
+        known_tileset_ids = None
+        if args.manifest is not None:
+            # Review finding 1: the sync job's own build step already
+            # wrote manifest/full.json locally (same job, this command
+            # always runs after `build`/`publish`); its "tilesets" keys
+            # are the known-good ids to filter attacker-controlled
+            # cs-uri-stem values against. Reuses manifest.py's own reader
+            # (same shape, same "unreadable raises" semantics) rather than
+            # a second ad hoc JSON loader.
+            full = manifest.load_previous_full(args.manifest)
+            if full is not None:
+                known_tileset_ids = set(full.get("tilesets", {}) or {})
         documents = usagestats_mod.run_stats(
             s3_client,
             args.log_bucket,
             now=now,
             prefix=args.log_prefix,
             retention_days=args.retention_days,
+            known_tileset_ids=known_tileset_ids,
         )
         result = usagestats_mod.publish_stats_documents(
             s3_client,

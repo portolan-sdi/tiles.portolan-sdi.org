@@ -577,17 +577,28 @@ documents).
 
 ## Remove stale stats/ documents
 
-`stats/` (docs/contracts.md §13) is outside the published tree Publish's
-`--delete` manages, so disabling `STATS_ENABLED` or revoking the Stats
-step's log-bucket access leaves the last-published `stats/*.json`
-documents in the site bucket indefinitely -- each still carries its own
+The four `stats/*.json` documents (docs/contracts.md §13) are outside the
+published tree Publish's `--delete` manages, so disabling `STATS_ENABLED`
+or revoking the Stats step's log-bucket access leaves the last-published
+copies in the site bucket indefinitely -- each still carries its own
 `generated` timestamp, so a reader can tell they've gone stale, but
 nothing removes them automatically. To remove them manually once stats
-are genuinely retired:
+are genuinely retired, delete exactly those four keys -- **never**
+`aws s3 rm --recursive .../stats/`, which also deletes `stats/index.html`
+(the `/stats/` dashboard page itself, published through the ordinary
+site-publish tree, not written by the Stats step). `stats/index.html` is
+never re-uploaded by a later `publish` run (its content, and so its hash
+in `manifest/published.json`, never changes) and is never re-created by
+`--delete`'s own guard either (`stats/` is in
+`publish.NEVER_DELETE_PREFIXES`) -- deleting it this way leaves a
+permanent 404 behind the site's own `/stats/` nav link until someone
+notices and re-publishes it by hand:
 
 ```sh
-aws s3 rm --profile portolan-tiles --recursive \
-  "s3://<SITE_BUCKET_NAME>/stats/"
+aws s3 rm --profile portolan-tiles "s3://<SITE_BUCKET_NAME>/stats/summary.json"
+aws s3 rm --profile portolan-tiles "s3://<SITE_BUCKET_NAME>/stats/datasets.json"
+aws s3 rm --profile portolan-tiles "s3://<SITE_BUCKET_NAME>/stats/map.json"
+aws s3 rm --profile portolan-tiles "s3://<SITE_BUCKET_NAME>/stats/edges.json"
 aws cloudfront create-invalidation --profile portolan-tiles \
   --distribution-id <DISTRIBUTION_ID> --paths "/stats/*"
 ```

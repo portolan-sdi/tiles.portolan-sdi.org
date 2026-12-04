@@ -997,11 +997,19 @@ input log lines, same as every other generated document (§8).
   request in the window (denominator) -- never just tile requests.
   `bytes` is the sum of CloudFront's own `sc-bytes` (response bytes sent
   to the viewer, including headers; not the archive's on-disk size).
-- `stats/datasets.json`: `tilesets` (at most 200 entries -- `id`,
-  `requests`, `requests_30d`, `days_seen`, `bytes`, `cache_hit_rate` --
-  sorted by `requests_30d` descending, tileset ID breaking ties) and
-  `catalogs` (one entry per catalog -- `catalog`, `requests`, `bytes` --
-  sorted by catalog name).
+- `stats/datasets.json`: `tilesets` (at most `TOP_DATASETS` (200)
+  entries -- `id`, `requests`, `requests_30d`, `days_seen`, `bytes`,
+  `cache_hit_rate` -- sorted by `requests_30d` descending, tileset ID
+  breaking ties) and `catalogs` (at most `TOP_CATALOGS` (200) entries --
+  `catalog`, `requests`, `bytes` -- sorted by `requests` descending,
+  catalog name breaking ties). Review finding 1: `cs-uri-stem` (and so a
+  tileset/catalog id derived from it) is attacker-controlled; a sync run
+  invoked with `--manifest` (the usual case -- see `cli.py`'s `stats`
+  command) filters `tilesets`/the in-memory aggregate to the build's own
+  known tileset ids, and an id outside that set still counts toward
+  `stats/summary.json`'s totals but never gets its own `tilesets` row, map
+  cell attribution, or (via its catalog) a `catalogs` row. The `catalogs`
+  cap applies either way, independent of that filter.
 - `stats/map.json`: a GeoJSON `FeatureCollection` of `/vector/*` and
   `/basemaps/tiles/*` tile requests binned to zoom-6 web-mercator cells
   (§3's `z`/`x`/`y` folded with `>> (z - 6)`, or the representative
@@ -1022,14 +1030,22 @@ content-type/cache-control (§9), and a changed stats document collapses
 to the single invalidation path `/stats/*` (`publish.compute_invalidation_paths`),
 sharing the same monthly invalidation cap as an ordinary site publish.
 
-**`stats/` is outside the published tree and is never auto-deleted.**
-The `stats` subcommand writes its four documents straight to the site
-bucket; they are never written into the local build tree `publish`'s
-`run_publish` hashes, so they never enter `manifest/published.json`
-(§ "publish" machinery above) either way. `stats/` is in
-`publish.NEVER_DELETE_PREFIXES` precisely because of this: `publish`'s
-ordinary delete path never considers them (they are not in the local
-tree to begin with), but its FALLBACK path -- taken whenever
+**The four `stats/*.json` documents are outside the published tree and
+are never auto-deleted; `stats/index.html` is NOT -- it is an ordinary
+published document.** The `stats` subcommand writes its four JSON
+documents straight to the site bucket; they are never written into the
+local build tree `publish`'s `run_publish` hashes, so they never enter
+`manifest/published.json` (§ "publish" machinery above) either way.
+`stats/index.html` (the `/stats/` dashboard page itself, `pages.py`) is
+different: it IS written into the local build tree and goes through the
+ordinary `run_publish`/`manifest/published.json` path like any other
+generated document, just like `stats/*.json`'s own content-type/
+cache-control (`headers_for_key`) is shared with every other published
+document (below) -- only the four JSON documents are stats-step-only.
+`stats/` (the whole prefix, including `stats/index.html`) is in
+`publish.NEVER_DELETE_PREFIXES` precisely because the four JSON documents
+are not in the local tree to begin with: `publish`'s ordinary delete path
+never considers them, but its FALLBACK path -- taken whenever
 `manifest/published.json` is missing or unreadable -- lists the whole
 bucket and would otherwise treat every `stats/*.json` key as stale and
 delete it, only for the Stats step to recreate it hours later (or not,
@@ -1039,7 +1055,12 @@ align. Disabling `STATS_ENABLED`, or a Stats-step failure, therefore
 leaves the *last-published* `stats/*.json` documents in place
 indefinitely; each still carries its own `generated` timestamp, so a
 reader can tell they have gone stale. Removing them requires a manual
-step (docs/runbook/operations.md, "Remove stale stats/ documents").
+step that deletes exactly those four keys, never the whole `stats/`
+prefix -- a recursive delete of `stats/` also deletes `stats/index.html`,
+which (being in `NEVER_DELETE_PREFIXES` and otherwise content-unchanged)
+is never re-planned or re-uploaded by a later `publish` run, leaving a
+permanent 404 behind the site's own `/stats/` nav link
+(docs/runbook/operations.md, "Remove stale stats/ documents").
 
 The `/stats/` page (`pages.py`'s `stats.html`, `static/stats.js`) fetches
 all four documents client-side and renders them as a full-bleed dark map

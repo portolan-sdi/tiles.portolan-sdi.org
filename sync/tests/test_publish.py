@@ -51,6 +51,17 @@ def test_headers_for_key_manifest_prefix_is_always_no_store():
     assert cache_control == "no-store"
 
 
+def test_headers_for_key_lookup_shard_prefix_gets_a_longer_s_maxage():
+    # issue #3: a shard is immutable for a build's lifetime, so it can carry
+    # a longer edge cache time than lookup.json's (reusing the same
+    # prefix-override mechanism manifest/ already uses, never new
+    # machinery).
+    content_type, cache_control = publish.headers_for_key("lookup/ab.json")
+    assert content_type == "application/json"
+    assert cache_control == publish.SHARD_CACHE_CONTROL
+    assert cache_control != publish.JSON_CACHE_CONTROL
+
+
 def test_headers_for_key_unknown_suffix_raises():
     with pytest.raises(ValueError, match="unknown suffix"):
         publish.headers_for_key("basemaps/tiles/readme")
@@ -299,6 +310,52 @@ def test_invalidation_exact_path_for_plain_document():
     assert paths == ["/lookup.json"]
 
 
+def test_invalidation_lookup_shards_collapse_to_a_shared_wildcard():
+    # issue #3: every build rewrites all 256 shards (same as lookup.json's
+    # own "generated" field), so without a collapse rule this would blow
+    # the 15-path cap and fall back to "/*" on every ordinary run.
+    #
+    # The path is "/lookup/*", not "/lookup/*.json": CloudFront only
+    # treats "*" as a wildcard when it is the LAST character of an
+    # invalidation path (AWS invalidation-specifying-objects docs) --
+    # anywhere else it is a literal character. "/lookup/*.json" would
+    # therefore invalidate nothing but a literal object of that exact
+    # name, accepted by CreateInvalidation without error, leaving every
+    # real shard stale at the edge for up to its s-maxage (86,400 s). The
+    # "lookup/" prefix holds nothing but shard files (NEVER_DELETE_PREFIXES),
+    # so a bare trailing wildcard is safe here.
+    changed = {f"lookup/{i:02x}.json" for i in range(256)}
+    paths = publish.compute_invalidation_paths(changed)
+    assert paths == ["/lookup/*"]
+
+
+def test_invalidation_every_wildcard_path_has_the_star_as_its_final_character():
+    # Pins the CloudFront rule itself (AWS invalidation-specifying-objects
+    # docs: "*" wildcards only as the last character, else literal) across
+    # every collapse rule this function currently gets right, so this bug
+    # class -- a "*" buried mid-path that silently invalidates nothing --
+    # cannot return for any of them.
+    #
+    # NOT covered here: the pre-existing "/basemaps/*.json" collapse
+    # (triggered by two or more changed basemaps/*.json keys outside
+    # basemaps/styles/) has the identical defect and is INTENTIONALLY left
+    # unfixed this round -- see the comment at its call site for why no
+    # safe bounded replacement exists without guessing.
+    scenarios = [
+        {"catalogs/acme/index.html"},
+        {"catalogs/acme/index.json", "catalogs/other/index.json"},
+        {"vector/acme/some/collection/tilejson.json"},
+        {"styles/acme/coll/style-id.json"},
+        {"basemaps/styles/light.json", "basemaps/styles/dark.json"},
+        {f"lookup/{i:02x}.json" for i in range(256)},
+        {f"catalogs/catalog-{i}/index.json" for i in range(15)},
+    ]
+    for changed in scenarios:
+        for path in publish.compute_invalidation_paths(changed):
+            if "*" in path:
+                assert path.endswith("*"), (changed, path)
+
+
 def test_invalidation_multiple_catalogs_each_get_a_wildcard():
     paths = publish.compute_invalidation_paths(
         {"catalogs/acme/index.json", "catalogs/other/index.json"}
@@ -401,3 +458,11 @@ def test_never_delete_keeps_the_documents_a_client_cannot_do_without():
     ]
     deletions = publish.plan_deletions(local_keys=[], previous_keys=published)
     assert deletions == ["vector/cat/col/tilejson.json"]
+
+
+def test_never_delete_keeps_a_lookup_shard_too():
+    # issue #3: every lookup/{prefix}.json shard is always written (like
+    # lookup.json/index.json), so --delete must never remove one either --
+    # same prefix-protection mechanism as basemaps/fonts/, basemaps/sprites/.
+    deletions = publish.plan_deletions(local_keys=[], previous_keys=["lookup/ab.json"])
+    assert deletions == []

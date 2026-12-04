@@ -168,6 +168,17 @@ const CASES = [
   ['fonts: disallowed character in decoded fontstack -> 404', '/basemaps/fonts/Noto$Sans/0-255.pbf', 404],
   ['fonts: wrong segment count -> 404', '/basemaps/fonts/Noto%20Sans%20Regular/extra/0-255.pbf', 404],
 
+  // /lookup/{prefix}.json -- prefix = 2 lowercase hex chars (contracts §2/§8)
+  ['lookup shard forwarded unchanged', '/lookup/ab.json', '/lookup/ab.json'],
+  ['lookup shard at prefix 00 forwarded unchanged', '/lookup/00.json', '/lookup/00.json'],
+  ['lookup shard at prefix ff forwarded unchanged', '/lookup/ff.json', '/lookup/ff.json'],
+  ['lookup shard prefix must be hex -> 404', '/lookup/zz.json', 404],
+  ['lookup shard prefix must be lowercase -> 404', '/lookup/AB.json', 404],
+  ['lookup shard prefix must be exactly 2 chars (1) -> 404', '/lookup/a.json', 404],
+  ['lookup shard prefix must be exactly 2 chars (3) -> 404', '/lookup/abc.json', 404],
+  ['lookup with no prefix -> 404', '/lookup/', 404],
+  ['lookup without trailing slash or .json -> 404', '/lookup', 404],
+
   // Catch-all
   ['/manifest/* is always 404', '/manifest/gateway.json', 404],
   ['unrelated top-level path -> 404', '/does-not-exist', 404],

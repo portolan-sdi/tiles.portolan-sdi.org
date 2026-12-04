@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, build_full_and_gateway
+from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, _tileset, build_full_and_gateway
 
 from portolan_tiles_sync import documents
 
@@ -127,6 +127,69 @@ def test_build_lookup_lists_are_sorted():
         assert ids == sorted(ids)
 
 
+# --- build_lookup_shards / href_shard_prefix (contracts.md §8, issue #3) -------
+
+
+def test_href_shard_prefix_matches_known_sha256():
+    # Known-answer check, computed independently of the function under test.
+    import hashlib
+
+    href = "https://trimet.example.org/data/roads.pmtiles"
+    assert hashlib.sha256(href.encode("utf-8")).hexdigest()[:2] == "7b"
+    assert documents.href_shard_prefix(href) == "7b"
+
+
+def test_build_lookup_shards_has_all_256_prefixes_every_build():
+    full, gateway = build_full_and_gateway()
+    shards = documents.build_lookup_shards(full, gateway, NOW_ISO)
+    assert set(shards) == {f"{i:02x}" for i in range(256)}
+
+
+def test_build_lookup_shards_empty_shard_has_the_full_document_shape():
+    full, gateway = build_full_and_gateway()
+    shards = documents.build_lookup_shards(full, gateway, NOW_ISO)
+    # No fixture href hashes to "00" (confirmed by the union/no-duplicates
+    # test below covering every href); it is still a real document, never
+    # missing or null.
+    assert shards["00"] == {"schema": 1, "generated": NOW_ISO, "by_href": {}}
+
+
+def test_build_lookup_shards_union_equals_by_href_with_no_duplicates():
+    full, gateway = build_full_and_gateway()
+    lookup = documents.build_lookup(full, gateway, NOW_ISO)
+    shards = documents.build_lookup_shards(full, gateway, NOW_ISO)
+    seen: dict[str, list[str]] = {}
+    for shard in shards.values():
+        for href, ids in shard["by_href"].items():
+            assert href not in seen, f"{href!r} duplicated across shards"
+            seen[href] = ids
+    assert seen == lookup["by_href"]
+
+
+def test_build_lookup_shards_a_sample_href_resolves_through_its_own_shard():
+    full, gateway = build_full_and_gateway()
+    href = "https://trimet.example.org/data/roads.pmtiles"
+    shards = documents.build_lookup_shards(full, gateway, NOW_ISO)
+    prefix = documents.href_shard_prefix(href)
+    assert prefix == "7b"
+    assert shards[prefix]["by_href"][href] == ["trimet/roads"]
+
+
+def test_build_lookup_shards_every_href_is_keyed_by_its_own_prefix():
+    full, gateway = build_full_and_gateway()
+    shards = documents.build_lookup_shards(full, gateway, NOW_ISO)
+    for prefix, shard in shards.items():
+        for href in shard["by_href"]:
+            assert documents.href_shard_prefix(href) == prefix
+
+
+def test_build_lookup_shards_is_deterministic():
+    full, gateway = build_full_and_gateway()
+    first = documents.build_lookup_shards(full, gateway, NOW_ISO)
+    second = documents.build_lookup_shards(full, gateway, NOW_ISO)
+    assert first == second
+
+
 # --- build_index ------------------------------------------------------------
 
 
@@ -159,6 +222,14 @@ def test_build_index_catalog_entries_have_urls():
     entry = next(c for c in doc["catalogs"] if c["id"] == "trimet")
     assert entry["index"] == f"{PUBLIC_BASE}/catalogs/trimet/index.json"
     assert entry["title"] == "TriMet"
+
+
+def test_build_index_endpoints_includes_href_lookup_shard_template():
+    # issue #3: a client discovers the shard route the same way it
+    # discovers every other route, through index.json's endpoints block.
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_index(full, NOW_ISO)
+    assert doc["endpoints"]["href_lookup_shard"] == f"{PUBLIC_BASE}/lookup/{{prefix}}.json"
 
 
 def test_build_index_truncates_a_long_catalog_title():
@@ -501,6 +572,82 @@ def test_write_documents_writes_lookup_index_and_catalog_indexes(tmp_path):
     for catalog_id in full["catalogs"]:
         assert (tmp_path / "catalogs" / catalog_id / "index.json").exists()
     assert (tmp_path / "errors" / "404.json").exists()
+
+
+def test_write_documents_writes_all_256_lookup_shards(tmp_path):
+    # issue #3: every shard file exists every build, even an empty one.
+    full, gateway = build_full_and_gateway()
+    documents.write_documents(tmp_path, full, gateway)
+    for i in range(256):
+        prefix = f"{i:02x}"
+        path = tmp_path / "lookup" / f"{prefix}.json"
+        assert path.exists(), prefix
+        doc = json.loads(path.read_text())
+        assert doc["schema"] == 1
+        assert "by_href" in doc
+
+
+def test_write_documents_lookup_shard_contains_the_sample_hrefs_own_entry(tmp_path):
+    full, gateway = build_full_and_gateway()
+    documents.write_documents(tmp_path, full, gateway)
+    href = "https://trimet.example.org/data/roads.pmtiles"
+    prefix = documents.href_shard_prefix(href)
+    doc = json.loads((tmp_path / "lookup" / f"{prefix}.json").read_text())
+    assert doc["by_href"][href] == ["trimet/roads"]
+
+
+def _full_and_gateway_with_one_oversized_shard(count: int) -> tuple[dict, dict]:
+    """``full``/``gateway`` with ``count`` tilesets whose hrefs all hash to
+    shard prefix ``"00"`` -- enough (measured independently with hashlib
+    and gzip: 600 crosses documents.MAX_SHARD_GZIPPED_BYTES with headroom
+    to spare) to push that one shard's gzipped size over the guideline."""
+    tilesets: dict[str, dict] = {}
+    i = 0
+    found = 0
+    while found < count:
+        href = (
+            f"https://publisher-{i}.example.org/data/"
+            f"archive-{i}-very-long-unique-path-segment.pmtiles"
+        )
+        i += 1
+        if documents.href_shard_prefix(href) != "00":
+            continue
+        tileset_id = f"huge/tileset-{found:06d}"
+        tilesets[tileset_id] = _tileset(
+            catalog="huge", collection_id=f"tileset-{found:06d}", href=href
+        )
+        found += 1
+    full = {"generated": NOW_ISO, "tilesets": tilesets, "catalogs": {}, "styles": {}}
+    gateway_vector = {
+        tid: {
+            "u": record["read_url"],
+            "v": record["version"],
+            "t": record["header"]["tile_type"],
+            "z": [record["header"]["minzoom"], record["header"]["maxzoom"]],
+        }
+        for tid, record in tilesets.items()
+    }
+    gateway = {"generated": NOW_ISO, "vector": gateway_vector, "basemaps": {}}
+    return full, gateway
+
+
+def test_write_documents_warns_when_a_shard_exceeds_the_gzip_guideline(tmp_path):
+    # issue #3's own measurement: real shards stay well under 4 KB
+    # gzipped, with ~2.1x headroom -- but that is not enforced anywhere,
+    # so an operator needs a warning before a client's "one small shard"
+    # premise quietly breaks down. This never changes what gets written.
+    full, gateway = _full_and_gateway_with_one_oversized_shard(600)
+    result = documents.write_documents(tmp_path, full, gateway)
+    assert (tmp_path / "lookup" / "00.json").exists()
+    assert any(
+        "lookup/00.json" in warning and "gzipped" in warning for warning in result.warnings
+    ), result.warnings
+
+
+def test_write_documents_does_not_warn_for_an_ordinary_small_shard(tmp_path):
+    full, gateway = build_full_and_gateway()
+    result = documents.write_documents(tmp_path, full, gateway)
+    assert not any("gzipped" in warning for warning in result.warnings), result.warnings
 
 
 def test_write_documents_output_is_valid_json_with_trailing_newline(tmp_path):

@@ -7,12 +7,14 @@ registry.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 from portolan_tiles_sync import sanitize
 from portolan_tiles_sync.crawl import (
+    _resolve,
     admitted_catalogs,
     attribution_from_providers,
     build_collection,
@@ -609,3 +611,84 @@ def test_intake_leaves_well_behaved_ascii_text_untouched():
     assert collection.description == "Road centrelines for the district."
     assert collection.license == "CC-BY-4.0"
     assert collection.tilesets[0].attribution == "TriMet"
+
+
+# --- _resolve's silent urljoin normalization (contracts.md §8, issue #3 ----
+#
+# documents.build_lookup/build_lookup_shards key by_href on this function's
+# output verbatim. A reviewer flagged contracts.md's original "no
+# normalization at all" claim as false: urljoin silently applies
+# transformations, measured here directly against CPython's own
+# urllib.parse behaviour -- but WHICH transformations is itself
+# Python-version-dependent (an earlier round of this pinned it against
+# 3.11, then CI resolved an unpinned 3.14 and one of the four flipped).
+# sync/.python-version pins CPython 3.14 for exactly this reason:
+# contracts.md §8 states its normalization semantics are those of that
+# pinned line, and changing the pin requires re-running this whole
+# battery and re-verifying §8 against whatever the new version does,
+# never assuming it still holds.
+#
+# The guard below makes a silently-ignored pin loud: if it ever fails,
+# every test in this section is being measured against the wrong
+# interpreter and its failures mean nothing until the pin is fixed.
+
+_COLLECTION_HREF = "https://registry.example.com/collection.json"
+
+
+def test_the_pinned_python_version_is_in_effect():
+    assert sys.version_info[:2] == (3, 14), (
+        f"running under {sys.version_info[:2]}, not the (3, 14) sync/.python-version "
+        "pins -- every _resolve normalization test below is measuring the wrong "
+        "interpreter and contracts.md §8 must be re-verified against whichever "
+        "version actually ran"
+    )
+
+
+def test_resolve_lowercases_only_the_scheme():
+    # (a): HTTPS:// -> https://, but the host's own case is untouched.
+    # Confirmed unchanged between CPython 3.11 and the pinned 3.14.
+    resolved = _resolve(_COLLECTION_HREF, "HTTPS://Example.ORG/data/a.pmtiles")
+    assert resolved == "https://Example.ORG/data/a.pmtiles"
+
+
+def test_resolve_keeps_an_empty_trailing_query_or_fragment_delimiter():
+    # (b): CHANGED from CPython 3.11 (which dropped it) -- the pinned 3.14
+    # preserves a bare trailing "?" or "#" with nothing after it.
+    assert _resolve(_COLLECTION_HREF, "https://example.org/data/a.pmtiles?") == (
+        "https://example.org/data/a.pmtiles?"
+    )
+    assert _resolve(_COLLECTION_HREF, "https://example.org/data/a.pmtiles#") == (
+        "https://example.org/data/a.pmtiles#"
+    )
+
+
+def test_resolve_removes_every_tab_cr_lf_anywhere_in_the_string():
+    # (c): removed wherever they occur, not just at the ends -- which is
+    # why sanitize.bounded_url's own whitespace check never sees or
+    # rejects one of these: urljoin has already deleted it.
+    hostile = "https://exa\tmple.org/da\r\nta/a.pmtiles"
+    assert _resolve(_COLLECTION_HREF, hostile) == "https://example.org/data/a.pmtiles"
+
+
+def test_resolve_strips_leading_but_not_trailing_c0_control_or_space():
+    # (d): CPython's urlsplit only ever lstrips ("some applications rely
+    # on preserving trailing space") -- a trailing control character or
+    # space survives _resolve and reaches bounded_url, which rejects it.
+    assert _resolve(_COLLECTION_HREF, "\x00 https://example.org/data/a.pmtiles") == (
+        "https://example.org/data/a.pmtiles"
+    )
+    trailing = _resolve(_COLLECTION_HREF, "https://example.org/data/a.pmtiles\x00")
+    assert trailing == "https://example.org/data/a.pmtiles\x00"
+    assert sanitize.bounded_url(trailing) is None
+
+
+def test_resolve_does_not_case_fold_the_host_or_path():
+    # Explicitly NOT one of the four: only the scheme is case-folded.
+    resolved = _resolve(_COLLECTION_HREF, "https://Example.ORG/Data/A.pmtiles")
+    assert resolved == "https://Example.ORG/Data/A.pmtiles"
+
+
+def test_resolve_does_not_percent_decode():
+    # Explicitly NOT one of the four: percent-encoding is left alone.
+    resolved = _resolve(_COLLECTION_HREF, "https://example.org/data/a%20b.pmtiles")
+    assert resolved == "https://example.org/data/a%20b.pmtiles"

@@ -96,6 +96,7 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
 | `/basemaps/styles/{name}.json` | site bucket | |
 | `/basemaps/fonts/{fontstack}/{range}.pbf` | site bucket | fontstack is aliased at the edge (section 5) |
 | `/basemaps/sprites/{path}` | site bucket | `{path}` may have several segments (for example `v4/light@2x.png`) |
+| `/lookup/{prefix}.json` | site bucket | `{prefix}` is exactly 2 lowercase hex characters (`[0-9a-f]{2}`); never a tile route, never `GATEWAY_KEY`-bearing |
 | anything else | 404 generated at the edge | includes `/manifest/*` |
 
 Site-bucket keys equal the URL path without the leading slash
@@ -572,7 +573,82 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   `vector_layers`, plus `portolan:source` (publisher's archive URL) and
   `portolan:version`.
 - `lookup.json`: `{"schema":1,"generated":"…","by_href":{"<publisher archive URL>":["<tileset ID>", …]},"by_collection":{"<catalog>|<original collection id>":["<tileset ID>", …]}}`.
+  `by_href` is keyed on the tileset record's `href` field: the absolute
+  URL `crawl._resolve` produced (`urllib.parse.urljoin` of a relative
+  STAC asset href against its collection's own href), then
+  `sanitize.bounded_url`'s length/character check, which only ever
+  rejects outright, never rewrites.
+  **Version anchor:** `urljoin`'s own normalization is part of this
+  contract's key derivation, and it is NOT stable across CPython
+  versions -- confirmed by measurement: one of the four transformations
+  below differs between 3.11 and 3.14. `sync/.python-version` pins
+  CPython **3.14** for exactly this reason (CI and the production
+  nightly sync both resolve whatever `uv` reads from that file), and the
+  list below is measured against that exact pinned line. Changing the
+  pin requires re-running `sync/tests/test_crawl.py`'s `_resolve`
+  normalization battery under the new version and rewriting this
+  paragraph to match whatever it actually does -- never assuming the
+  old list still holds.
+  Under the pinned CPython 3.14, before `bounded_url` ever sees the
+  result, `urljoin` applies exactly four transformations, all silent --
+  none of them is a rejection:
+  (a) the scheme component is lower-cased (`HTTPS://` → `https://`;
+  the host and path are untouched);
+  (b) an empty trailing `?` or `#` with nothing after it is PRESERVED
+  (the one transformation that changed under measurement: CPython 3.11
+  dropped it, the pinned 3.14 keeps it);
+  (c) every ASCII tab (`\t`), CR (`\r`) and LF (`\n`) character is
+  removed from the string -- start, middle or end -- which is why such
+  a character is never seen or rejected by `bounded_url`'s own
+  whitespace check;
+  (d) ASCII C0 control characters (`U+0000`-`U+001F`) and space are
+  stripped from the very START of the string only -- never the end
+  (CPython's own `urlsplit` only ever `lstrip`s, "as some applications
+  rely on preserving trailing space"), so a trailing control character
+  or space survives to reach, and is rejected by, `bounded_url`.
+  No other normalization happens, here or upstream: no percent-encoding
+  case change, no IDN/punycode, no default-port removal, no dot-segment
+  removal on an already-absolute URL, no case-folding of the host or
+  path, no trimming of anything but the leading run described in (d).
+  **Client rule:** a client that already holds a `by_href`/shard key
+  (read from `lookup.json` or a shard) hashes that string exactly as
+  received -- no further normalization of any kind. A client starting
+  instead from a raw STAC asset `href` (not yet resolved) must resolve
+  it against its collection's own href with the pinned CPython 3.14
+  `urllib.parse.urljoin` semantics (a)-(d) above -- NOT assumed
+  equivalent to a browser's URL parser, another language's URL library,
+  or any other CPython version, each of which may normalize
+  differently -- and hash the result; skipping (a)-(d), or implementing
+  them differently, lands on the wrong shard.
+- `lookup/{prefix}.json` (issue #3): 256 shard files, one per 2-lowercase-hex-
+  character `{prefix}` (`00`–`ff`), written every build, even a `{prefix}`
+  no href hashes to that build (`{"by_href":{}}`, never a missing file or a
+  404). Each is `{"schema":1,"generated":"…","by_href":{"<publisher archive
+  URL>":["<tileset ID>", …]}}` — the same shape as `lookup.json`'s own
+  `by_href`, restricted to the hrefs whose shard a client would compute for
+  them. `{prefix}` is the first 2 hex characters (lowercase) of the SHA-256
+  digest of the href's UTF-8 bytes, taken EXACTLY as it is stored in
+  `by_href` above — see the client rule above for exactly which string to
+  hash. The union of every shard's `by_href`, with no href duplicated
+  across two shards, is exactly `lookup.json`'s `by_href`. Written through
+  the ordinary bounded per-item writer (contracts.md §8, like a tileset
+  TileJSON or catalog index), not the critical all-or-nothing path
+  `lookup.json`/`index.json` use — a client that already has `lookup.json`
+  loses nothing a shard would have added, so one oversized/hostile shard
+  costs only that shard. Never a deletion candidate
+  (`publish.NEVER_DELETE_PREFIXES`), and its Cache-Control carries a
+  longer `s-maxage` than `lookup.json`'s own (contracts.md §9) since a
+  shard is immutable for one build's lifetime. Each shard keeps its own
+  `generated` timestamp (deliberately NOT dropped, unlike a per-tileset
+  TileJSON or a catalog index) exactly so a client can tell a shard is
+  stale against the rest of the site: compare it with `/index.json`'s own
+  `generated` — a mismatch means the shard was fetched from a different
+  build (for example, an edge cache still serving the previous one).
 - `index.json`: `{"schema":1,"service":"tiles.portolan-sdi.org","generated":"…","counts":{…},"endpoints":{…URL templates…},"catalogs":[{"id","title","tilesets","index","page"}]}`.
+  `endpoints.href_lookup_shard` is
+  `"https://tiles.portolan-sdi.org/lookup/{prefix}.json"` — a client fills
+  in `{prefix}` itself from `href_shard_prefix`, the same way it fills in
+  the other URL templates.
 - `catalogs/{catalog}/index.json`: every tileset and style of the catalog with
   its ready-to-paste URLs and the publisher's source URL.
 - `browser_url` (phase-1 pages brief part 2): an OPTIONAL string on the
@@ -665,7 +741,8 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   rendered in the browser from the catalog index. Any page over 2 MiB is
   replaced by a short page that links to the catalog's `index.json`.
 - `publish` never deletes `lookup.json`, `index.json`, `errors/404.json`,
-  `robots.txt` or its own two `manifest/` bookkeeping objects.
+  `robots.txt`, any `lookup/{prefix}.json` shard, or its own two
+  `manifest/` bookkeeping objects.
 
 - `errors/404.json`: `{"error":"not found"}` — served by CloudFront when the
   site bucket has no object for a routed path.
@@ -699,6 +776,7 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 | Suffix | Content-Type | Cache-Control |
 |---|---|---|
 | `.json` | `application/json` | `public, max-age=300, s-maxage=3600, stale-while-revalidate=86400` |
+| prefix `lookup/` (any suffix `headers_for_key` recognizes, in practice always `.json`) | `application/json` | `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400` (longer `s-maxage`: a shard is immutable for one build's lifetime) |
 | `.html` | `text/html; charset=utf-8` | same |
 | `.pbf` (fonts) | `application/protobuf` | `public, max-age=31536000, immutable` |
 | `.png` | `image/png` | `public, max-age=86400` |

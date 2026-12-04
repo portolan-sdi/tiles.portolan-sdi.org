@@ -599,8 +599,10 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 
 ## 8. Generated documents (phase 1)
 
-- TileJSON 3.0.0 at `vector/{tileset ID}/tilejson.json` (cache-control
-  unchanged by issue #18 -- still the `.json` row of §9):
+- TileJSON 3.0.0 at `vector/{tileset ID}/tilejson.json` (its own, tighter
+  cache-control row as of issue #18 -- §9 -- rather than the generic
+  `.json` row: a stale cached copy now hands out a dead `v`, not just
+  slightly-old tiles):
   `tilejson`, `name`, `description`, `attribution`, `scheme: "xyz"`,
   `tiles: ["{PUBLIC_BASE}/vector/{tileset ID}/{v}/{z}/{x}/{y}.mvt"]` (issue
   #18: the **versioned** route, §2 -- `{v}` is this record's own `version`,
@@ -820,6 +822,7 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 | Suffix | Content-Type | Cache-Control |
 |---|---|---|
 | `.json` | `application/json` | `public, max-age=300, s-maxage=3600, stale-while-revalidate=86400` |
+| key ending `tilejson.json` (issue #18) | `application/json` | `public, max-age=300, s-maxage=300` -- no `stale-while-revalidate`: unlike other generated JSON, a stale cached `tilejson.json` now hands out a dead `v` that the gateway's versioned route 404s outright (§2/§4), rather than merely serving slightly-old tiles, so SWR (serve-stale-while-fetching-fresh) is exactly the failure mode this avoids. Worst-case staleness window after a re-sync: browser `max-age` 300 s + CDN `s-maxage` 300 s + the gateway's own manifest refresh ≤60 s ≈ 11 minutes (the nightly publish also invalidates every changed `tilejson.json` path directly, so this bound mostly matters for a mirror or a client that ignores that invalidation) |
 | prefix `lookup/` (any suffix `headers_for_key` recognizes, in practice always `.json`) | `application/json` | `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400` (longer `s-maxage`: a shard is immutable for one build's lifetime) |
 | `.html` | `text/html; charset=utf-8` | same |
 | `.pbf` (fonts) | `application/protobuf` | `public, max-age=31536000, immutable` |

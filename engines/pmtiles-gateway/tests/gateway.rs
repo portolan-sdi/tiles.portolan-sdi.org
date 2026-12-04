@@ -401,6 +401,67 @@ async fn versioned_shaped_path_for_a_wholly_unknown_tileset_is_an_ordinary_404()
 }
 
 #[tokio::test]
+async fn the_version_candidate_wins_when_both_it_and_the_full_id_are_live() {
+    // contracts §2's documented precedence: when the version-shaped segment
+    // is stripped off and the remainder ("cat/coll") IS a live tileset, the
+    // gateway commits to the versioned interpretation even though the full,
+    // unstripped path ("cat/coll/aaaaaaaaaaaa") also happens to name a
+    // distinct, real tileset of its own. Two different archives (serving
+    // distinguishable tile bytes) prove which one actually answered.
+    use pmtiles::{PmTilesWriter, TileCoord, TileType};
+    use std::io::Cursor;
+
+    fn build_archive_with_tile(content: &[u8]) -> Vec<u8> {
+        let mut buffer = Cursor::new(Vec::new());
+        let mut writer = PmTilesWriter::new(TileType::Mvt)
+            .min_zoom(0)
+            .max_zoom(3)
+            .create(&mut buffer)
+            .expect("writer should create");
+        writer
+            .add_tile(TileCoord::new(1, 0, 0).unwrap(), content)
+            .expect("add_tile should succeed");
+        writer.finalize().expect("finalize should succeed");
+        buffer.into_inner()
+    }
+
+    let candidate_archive = build_archive_with_tile(b"candidate-tile");
+    let candidate_version = archive_version(&candidate_archive);
+    let candidate_server = TestArchiveServer::start(candidate_archive);
+
+    let full_id_archive = build_archive_with_tile(b"full-id-tile");
+    let full_id_version = archive_version(&full_id_archive);
+    let full_id_server = TestArchiveServer::start(full_id_archive);
+
+    // The request's version segment matches the CANDIDATE's own version, so
+    // if precedence is right, this must serve the candidate's tile
+    // immutable -- never the full id's tile under the mutable policy.
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {
+            "cat/coll": {"u": candidate_server.url(), "v": candidate_version.clone(), "t": "mvt", "z": [0, 3]},
+            "cat/coll/aaaaaaaaaaaa": {"u": full_id_server.url(), "v": full_id_version, "t": "mvt", "z": [0, 3]}
+        },
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let path = format!("/vector/cat/coll/{candidate_version}/1/0/0.mvt");
+    let resp = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.body(),
+        b"candidate-tile",
+        "the version candidate must win"
+    );
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::IMMUTABLE_CACHE_CONTROL,
+        "served as the versioned route, not the full id's unversioned one"
+    );
+}
+
+#[tokio::test]
 async fn unversioned_route_keeps_todays_exact_behaviour_alongside_the_versioned_one() {
     let archive = build_mvt_archive();
     let version = archive_version(&archive);

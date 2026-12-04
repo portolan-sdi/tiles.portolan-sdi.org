@@ -62,6 +62,31 @@ def test_headers_for_key_lookup_shard_prefix_gets_a_longer_s_maxage():
     assert cache_control != publish.JSON_CACHE_CONTROL
 
 
+def test_headers_for_key_tilejson_gets_a_shorter_s_maxage_and_no_swr():
+    # issue #18: a stale CDN-cached tilejson.json now hands out a dead `v`
+    # that the gateway 404s, rather than merely serving slightly-old tiles
+    # -- so tilejson.json gets its own, tighter row (same max-age=300, but
+    # s-maxage shrunk to 300 and stale-while-revalidate dropped entirely,
+    # since SWR is exactly the broken case here).
+    content_type, cache_control = publish.headers_for_key("vector/trimet/roads/tilejson.json")
+    assert content_type == "application/json"
+    assert cache_control == publish.TILEJSON_CACHE_CONTROL
+    assert cache_control != publish.JSON_CACHE_CONTROL
+    assert "stale-while-revalidate" not in cache_control
+    assert "max-age=300" in cache_control
+    assert "s-maxage=300" in cache_control
+
+
+def test_headers_for_key_other_json_under_vector_is_unaffected():
+    # Narrow match: only a key actually ending in "tilejson.json" gets the
+    # override -- nothing else under vector/ is affected (there happens to
+    # be no other json document under vector/ today, but the match must
+    # stay keyed on the filename, not the prefix).
+    content_type, cache_control = publish.headers_for_key("vector/trimet/roads/other.json")
+    assert content_type == "application/json"
+    assert cache_control == publish.JSON_CACHE_CONTROL
+
+
 def test_headers_for_key_unknown_suffix_raises():
     with pytest.raises(ValueError, match="unknown suffix"):
         publish.headers_for_key("basemaps/tiles/readme")

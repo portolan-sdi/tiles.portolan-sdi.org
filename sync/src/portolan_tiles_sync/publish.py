@@ -106,9 +106,21 @@ NO_STORE_CACHE_CONTROL = "no-store"
 #: can carry a longer edge cache time than lookup.json's own ``s-maxage``.
 SHARD_CACHE_CONTROL = "public, max-age=300, s-maxage=86400, stale-while-revalidate=86400"
 
+#: issue #18: a tilejson.json's tiles[] template is versioned, so a stale
+#: CDN-cached copy no longer just serves slightly-old tiles -- it hands out
+#: a dead `v` that the gateway's versioned route 404s outright (contracts
+#: §4). ``s-maxage`` is shrunk to match ``max-age`` (no longer edge cache
+#: than the browser gets), and ``stale-while-revalidate`` is dropped
+#: entirely: serving a stale copy while revalidating is exactly the broken
+#: case this exists to avoid. Worst-case staleness window is now browser
+#: 300s + CDN 300s + the gateway's own manifest refresh (<=60s) -- about 11
+#: minutes -- not the ~25h the generic JSON_CACHE_CONTROL row allowed.
+TILEJSON_CACHE_CONTROL = "public, max-age=300, s-maxage=300"
+
 #: suffix -> (Content-Type, default Cache-Control). ``manifest/*`` overrides
-#: the cache-control (never the content type) to ``no-store``, and
-#: ``lookup/*`` to ``SHARD_CACHE_CONTROL`` (decisions doc / issue #3).
+#: the cache-control (never the content type) to ``no-store``, ``lookup/*``
+#: to ``SHARD_CACHE_CONTROL`` (decisions doc / issue #3), and a key ending
+#: in ``tilejson.json`` to ``TILEJSON_CACHE_CONTROL`` (issue #18).
 _CONTENT_TYPES: dict[str, tuple[str, str]] = {
     ".json": ("application/json", JSON_CACHE_CONTROL),
     ".html": ("text/html; charset=utf-8", JSON_CACHE_CONTROL),
@@ -141,6 +153,8 @@ def headers_for_key(key: str) -> tuple[str, str]:
         cache_control = NO_STORE_CACHE_CONTROL
     elif key.startswith("lookup/"):
         cache_control = SHARD_CACHE_CONTROL
+    elif key.endswith("tilejson.json"):
+        cache_control = TILEJSON_CACHE_CONTROL
     return content_type, cache_control
 
 

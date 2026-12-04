@@ -21,11 +21,45 @@
     "July", "August", "September", "October", "November", "December"
   ];
 
+  // Shown instead of raw error text when a stats/*.json document 404s --
+  // the feature is merged but not enabled yet, or the first nightly
+  // aggregation simply hasn't run yet. A genuine failure (any other
+  // status, or a network error) keeps its own specific message below.
+  var EMPTY_STATE_TEXT = "Usage statistics will appear after the first nightly aggregation.";
+
   function fetchJson(url) {
     return fetch(url, { credentials: "omit" }).then(function (response) {
-      if (!response.ok) throw new Error("request failed: " + response.status);
+      if (!response.ok) {
+        var err = new Error("request failed: " + response.status);
+        err.status = response.status;
+        throw err;
+      }
       return response.json();
     });
+  }
+
+  function isNotFound(err) {
+    return !!err && err.status === 404;
+  }
+
+  // The friendly empty state on a 404, the caller's own "something is
+  // actually wrong" message otherwise.
+  function friendlyMessage(err, genericMessage) {
+    return isNotFound(err) ? EMPTY_STATE_TEXT : genericMessage;
+  }
+
+  // Wraps a render function that may throw (on a malformed/unexpected
+  // document) so the throw renders the same fallback a fetch failure
+  // would, rather than escaping as an unhandled promise rejection out of
+  // a bare `.then(fn)` with no further `.catch`.
+  function withErrorFallback(renderFn, onError) {
+    return function (value) {
+      try {
+        renderFn(value);
+      } catch (err) {
+        onError(err);
+      }
+    };
   }
 
   function formatNumber(n) {
@@ -105,7 +139,11 @@
       { label: "Requests (30d)", value: formatNumber(w30.requests || 0), unit: "" },
       { label: "Tilesets served", value: servedLabel, unit: "" },
       { label: "Cache hits", value: formatPercent(w30.cache_hit_rate).value, unit: "" },
-      { label: "Data served", value: formatBytes(totals.bytes).value, unit: formatBytes(totals.bytes).unit }
+      {
+        label: "Data served (90d)",
+        value: formatBytes(totals.bytes).value,
+        unit: formatBytes(totals.bytes).unit
+      }
     ];
 
     node.innerHTML = "";
@@ -615,50 +653,119 @@
 
   // --- wiring -------------------------------------------------------------
 
+  function showSparklineError(err) {
+    var node = document.getElementById("stats-sparkline");
+    if (node) node.textContent = friendlyMessage(err, "Could not load stats/summary.json.");
+  }
+
+  function showDatasetsError(err) {
+    var body = document.getElementById("stats-datasets-body");
+    if (!body) return;
+    body.innerHTML = "";
+    var row = el("tr");
+    var cell = el("td", null, friendlyMessage(err, "Could not load stats/datasets.json."));
+    cell.setAttribute("colspan", "5");
+    row.appendChild(cell);
+    body.appendChild(row);
+  }
+
+  function showEdgesError(err) {
+    var list = document.getElementById("stats-edges-list");
+    if (!list) return;
+    list.innerHTML = "";
+    list.appendChild(
+      el("li", "stats-edges-empty", friendlyMessage(err, "Could not load stats/edges.json."))
+    );
+  }
+
+  function showTotalsError(summaryErr, datasetsErr) {
+    var node = document.getElementById("stats-totals");
+    if (!node) return;
+    // The friendly empty state only when BOTH underlying fetches 404'd --
+    // a real error on either side is still a real error worth saying so
+    // about, not something to paper over as "no data yet".
+    node.textContent =
+      isNotFound(summaryErr) && isNotFound(datasetsErr)
+        ? EMPTY_STATE_TEXT
+        : "Could not load stats/summary.json.";
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     var summaryPromise = fetchJson("/stats/summary.json");
     var datasetsPromise = fetchJson("/stats/datasets.json");
-    var edgesPromise = fetchJson("/stats/edges.json").then(edgeEntries, function () { return []; });
+    var edgesDocPromise = fetchJson("/stats/edges.json");
+    // Lenient variant for the map's optional edge-bubble overlay: any
+    // failure there just means no bubbles, not a page-level error.
+    var edgesPromise = edgesDocPromise.then(edgeEntries, function () {
+      return [];
+    });
 
-    summaryPromise.then(renderUpdated, function () {});
-    summaryPromise.then(renderDaily, function () {
-      var node = document.getElementById("stats-sparkline");
-      if (node) node.textContent = "Could not load stats/summary.json.";
-    });
-    datasetsPromise.then(renderDatasetsTable, function () {
-      var body = document.getElementById("stats-datasets-body");
-      if (!body) return;
-      body.innerHTML = "";
-      var row = el("tr");
-      var cell = el("td", null, "Could not load stats/datasets.json.");
-      cell.setAttribute("colspan", "5");
-      row.appendChild(cell);
-      body.appendChild(row);
-    });
-    edgesPromise.then(renderEdgesList);
+    summaryPromise.then(withErrorFallback(renderUpdated, function () {}), function () {});
+    summaryPromise.then(withErrorFallback(renderDaily, showSparklineError), showSparklineError);
+    datasetsPromise.then(
+      withErrorFallback(renderDatasetsTable, showDatasetsError),
+      showDatasetsError
+    );
+    edgesDocPromise.then(
+      withErrorFallback(
+        function (doc) {
+          renderEdgesList(edgeEntries(doc));
+        },
+        showEdgesError
+      ),
+      showEdgesError
+    );
 
     Promise.all([
-      summaryPromise.catch(function () { return null; }),
-      datasetsPromise.catch(function () { return null; })
-    ]).then(function (both) {
-      if (!both[0] && !both[1]) {
-        var node = document.getElementById("stats-totals");
-        if (node) node.textContent = "Could not load stats/summary.json.";
+      summaryPromise.then(
+        function (doc) {
+          return { ok: true, value: doc };
+        },
+        function (err) {
+          return { ok: false, err: err };
+        }
+      ),
+      datasetsPromise.then(
+        function (doc) {
+          return { ok: true, value: doc };
+        },
+        function (err) {
+          return { ok: false, err: err };
+        }
+      )
+    ]).then(function (results) {
+      var summaryResult = results[0];
+      var datasetsResult = results[1];
+      if (!summaryResult.ok && !datasetsResult.ok) {
+        showTotalsError(summaryResult.err, datasetsResult.err);
         return;
       }
-      renderTotals(both[0], both[1]);
+      try {
+        renderTotals(
+          summaryResult.ok ? summaryResult.value : null,
+          datasetsResult.ok ? datasetsResult.value : null
+        );
+      } catch (err) {
+        showTotalsError(err, err);
+      }
     });
 
     var mapEl = document.getElementById("stats-map");
-    if (!mapEl || typeof maplibregl === "undefined") return;
+    if (!mapEl) return;
+    if (typeof maplibregl === "undefined") {
+      // Finding 6(a): the MapLibre CDN <script> failed to load -- say so
+      // instead of leaving the map area blank with no explanation.
+      showMapMessage("Could not load the map library; the usage map is unavailable.");
+      return;
+    }
     initMap(mapEl)
       .then(function (ready) {
         return ready.addCells().then(function () {
           return edgesPromise.then(ready.addEdges);
         });
       })
-      .catch(function () {
-        showMapMessage("Could not load the usage map (stats/map.json).");
+      .catch(function (err) {
+        showMapMessage(friendlyMessage(err, "Could not load the usage map (stats/map.json)."));
       });
   });
 })();

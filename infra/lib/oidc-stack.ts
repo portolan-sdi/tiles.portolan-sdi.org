@@ -7,6 +7,11 @@ import type { AppConfig } from "./config";
 import { REGION_PROBE_FUNCTION_NAME } from "./region-probe-stack";
 
 export interface OidcStackProps extends StackProps {
+  /**
+   * CloudFront access-log bucket (DataStack). The sync job's stats step
+   * reads `cloudfront-access-logs/*` from it; nothing here may write it.
+   */
+  readonly logBucket: s3.IBucket;
   readonly config: AppConfig;
   /** From DataStack (same region): read-only, for the gha-sync role's policy. */
   readonly siteBucket: s3.IBucket;
@@ -34,7 +39,13 @@ const GITHUB_OIDC_AUDIENCE = "sts.amazonaws.com";
 export class OidcStack extends Stack {
   constructor(scope: Construct, id: string, props: OidcStackProps) {
     super(scope, id, props);
-    const { config, siteBucket, distribution, routingKeyValueStoreArn } = props;
+    const {
+      config,
+      siteBucket,
+      logBucket,
+      distribution,
+      routingKeyValueStoreArn,
+    } = props;
 
     const provider = new iam.OpenIdConnectProvider(this, "GithubOidcProvider", {
       url: GITHUB_OIDC_URL,
@@ -133,6 +144,28 @@ export class OidcStack extends Stack {
           "cloudfront-keyvaluestore:UpdateKeys",
         ],
         resources: [routingKeyValueStoreArn],
+      }),
+    );
+
+    // Usage stats (contracts.md §13): the sync job's stats step reads the
+    // CloudFront access logs and publishes aggregates to the site bucket.
+    // Read-only, and only the access-log prefix: the log bucket must never
+    // be writable or listable beyond it from CI.
+    syncRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "ReadAccessLogObjects",
+        actions: ["s3:GetObject"],
+        resources: [logBucket.arnForObjects("cloudfront-access-logs/*")],
+      }),
+    );
+    syncRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "ListAccessLogPrefix",
+        actions: ["s3:ListBucket"],
+        resources: [logBucket.bucketArn],
+        conditions: {
+          StringLike: { "s3:prefix": "cloudfront-access-logs/*" },
+        },
       }),
     );
 

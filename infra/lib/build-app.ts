@@ -81,6 +81,7 @@ export function buildApp(app: App, config: AppConfig) {
     config,
     env: computeEnv,
     siteBucket: data.siteBucket,
+    logBucket: data.logBucket,
     distribution: cdn.distribution,
     // Task 10: CdnStack already exists above, so this is not a cycle.
     routingKeyValueStoreArn: cdn.routingKeyValueStore.keyValueStoreArn,

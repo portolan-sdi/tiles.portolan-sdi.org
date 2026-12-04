@@ -1023,7 +1023,13 @@ invalidation cap (§ "invalidation" machinery above) as an ordinary site
 publish.
 
 The `/stats/` page (`pages.py`'s `stats.html`, `static/stats.js`) fetches
-all four documents client-side and renders a MapLibre heat layer, an
-optional edge-city bubble overlay, a top-datasets table and a daily
-sparkline -- a structural pass; see the usage-stats spec for the visual
-design follow-up.
+all four documents client-side and renders them as a full-bleed dark map
+hero -- a log-weighted MapLibre heat layer with per-cell circles, an
+optional edge-location bubble overlay, and four totals tiles floating on
+the canvas -- over a ranked datasets table, a daily column chart and a
+ranked edge list. Unlike the catalog preview, the hero asks for a *dark*
+basemap style (`pages.py`'s `STATS_BASEMAP_STYLE_NAMES`, in order of
+preference); when none of those has been built it keeps a plain dark
+canvas and draws its own graticule rather than falling back to the light
+style. The privacy/operator-testing note above stays on the page, as a
+footnote under the charts.

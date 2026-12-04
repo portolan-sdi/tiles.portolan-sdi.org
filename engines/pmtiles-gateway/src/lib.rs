@@ -283,12 +283,14 @@ pub async fn handle<B>(req: Request<B>, state: &State) -> Response<Vec<u8>> {
     // live tileset whose own final id segment happens to be 12 lowercase hex
     // characters is never misrouted (contracts §2's disambiguation rule).
     let mut requested_version: Option<&str> = None;
-    let (entry, policy) = match tile_req.namespace {
+    let (entry, mut policy) = match tile_req.namespace {
         Namespace::Vector => {
             if let Some((candidate_key, v)) = tile_req.version_candidate
                 && let Some(e) = manifest.vector.get(candidate_key)
             {
                 requested_version = Some(v);
+                // Tentatively immutable; downgraded to mutable below if `v`
+                // turns out not to match the tileset's current token.
                 (Some(e), CachePolicy::Immutable)
             } else {
                 (manifest.vector.get(tile_req.key), CachePolicy::Mutable)
@@ -312,20 +314,21 @@ pub async fn handle<B>(req: Request<B>, state: &State) -> Response<Vec<u8>> {
         );
     };
 
-    // The path named a tileset that exists, but under the versioned route: a
-    // mismatched (or by construction, since the manifest has no history of
-    // past tokens, simply unknown) `v` is a 404 with the short TTL (contracts
-    // §2) -- never served, matching or not.
+    // The path named a tileset that exists, but under the versioned route
+    // with a mismatched (or by construction, since the manifest has no
+    // history of past tokens, simply unknown) `v`. Design ruling (PR #19
+    // review, findings 1/3/4): this must never 404 -- a pasted URL would
+    // then break permanently once the tileset resyncs to a new `v`, and
+    // there are unavoidable timing windows (e.g. between a resync and a
+    // CDN invalidation landing) where a perfectly current client request
+    // still carries a token that is technically stale. So a mismatch is
+    // served exactly like the unversioned route: the tileset's CURRENT
+    // tile, under the same mutable policy (contracts §2). Only an exact `v`
+    // match keeps the immutable policy set above.
     if let Some(v) = requested_version
         && v != entry.v
     {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            respond::VERSION_MISMATCH_CACHE_CONTROL,
-            "tile version mismatch",
-            generated.as_deref(),
-            region,
-        );
+        policy = CachePolicy::Mutable;
     }
 
     let Some(kind) = route::TileKind::from_manifest_t(&entry.t) else {

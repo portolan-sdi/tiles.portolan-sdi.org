@@ -52,13 +52,6 @@ pub const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 /// matching the archive's tile type).
 pub const NOT_FOUND_CACHE_CONTROL: &str = "public, max-age=300";
 
-/// Cache policy for a versioned-route 404 (issue #18): the path's `v` does
-/// not match the manifest's current token for that tileset, or names a
-/// tileset the versioned-route check could not resolve. Short-lived rather
-/// than [`NOT_FOUND_CACHE_CONTROL`]'s five minutes, since a stale `v` is
-/// expected to become current again soon after a re-sync (contracts §2).
-pub const VERSION_MISMATCH_CACHE_CONTROL: &str = "public, max-age=60";
-
 /// Which cache policy applies to a request, decided by its route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachePolicy {

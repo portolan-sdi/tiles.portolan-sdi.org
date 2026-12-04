@@ -352,7 +352,11 @@ async fn versioned_route_with_matching_v_and_an_absent_tile_is_204_immutable() {
 }
 
 #[tokio::test]
-async fn versioned_route_with_mismatched_v_is_404_with_max_age_60() {
+async fn versioned_route_with_mismatched_v_serves_mutable_not_404() {
+    // Design ruling (PR #19 review, finding 1/3/4): a mismatched v must
+    // never break a pasted URL. It serves the live tileset's current tile
+    // under the same mutable policy the unversioned route uses, instead of
+    // 404ing -- only an exact v match earns the immutable policy.
     let archive = build_mvt_archive();
     let version = archive_version(&archive);
     let server = TestArchiveServer::start(archive);
@@ -369,11 +373,56 @@ async fn versioned_route_with_mismatched_v_is_404_with_max_age_60() {
         &state,
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.body(), &tile_bytes(1, 0, 0));
     assert_eq!(
         header_str(&resp, "cache-control"),
-        "public, max-age=60",
-        "a version mismatch gets a short TTL, distinct from the general 404's max-age=300"
+        respond::MUTABLE_CACHE_CONTROL,
+        "a version mismatch serves under the mutable policy, not immutable, and never 404s"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_v_after_a_resync_serves_the_current_tile_mutable() {
+    // A realistic staleness window: the archive is resynced (a new content
+    // hash becomes the live v), but a previously-shared URL still carries
+    // the OLD v. Design ruling: it must serve the CURRENT tile bytes --
+    // never the old ones, never an error -- under the mutable policy.
+    let archive_v1 = build_mvt_archive();
+    let version_v1 = archive_version(&archive_v1);
+    let server = TestArchiveServer::start(archive_v1);
+    let manifest_v1 = json!({
+        "schema": 1, "generated": "g1",
+        "vector": {"cat/coll": {"u": server.url(), "v": version_v1.clone(), "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, path) = state_from_manifest(&manifest_v1).await;
+
+    let archive_v2 = replace_z100_tile(b"different-tile-content");
+    let version_v2 = archive_version(&archive_v2);
+    server.replace_bytes(archive_v2);
+
+    let manifest_v2 = json!({
+        "schema": 1, "generated": "g2",
+        "vector": {"cat/coll": {"u": server.url(), "v": version_v2, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    std::fs::write(&path, serde_json::to_vec(&manifest_v2).unwrap()).unwrap();
+    state.manifest.refresh().await;
+    state.prune_caches().await;
+
+    // Still using the OLD (now-stale) version token in the URL.
+    let path = format!("/vector/cat/coll/{version_v1}/1/0/0.mvt");
+    let resp = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.body(),
+        b"different-tile-content",
+        "a stale v serves the CURRENT tile, not the old one and not an error"
+    );
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::MUTABLE_CACHE_CONTROL
     );
 }
 

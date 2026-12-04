@@ -225,6 +225,18 @@ const CASES = [
   ['lookup with no prefix -> 404', '/lookup/', 404],
   ['lookup without trailing slash or .json -> 404', '/lookup', 404],
 
+  // /stats/, /stats/index.html, /stats/{doc}.json (usage-stats spec)
+  ['stats index rewritten to index.html', '/stats/', '/stats/index.html'],
+  ['stats index.html forwarded unchanged', '/stats/index.html', '/stats/index.html'],
+  ['stats summary.json forwarded unchanged', '/stats/summary.json', '/stats/summary.json'],
+  ['stats datasets.json forwarded unchanged', '/stats/datasets.json', '/stats/datasets.json'],
+  ['stats map.json forwarded unchanged', '/stats/map.json', '/stats/map.json'],
+  ['stats edges.json forwarded unchanged', '/stats/edges.json', '/stats/edges.json'],
+  ['stats unknown doc name -> 404', '/stats/other.json', 404],
+  ['stats without trailing slash or known file -> 404', '/stats', 404],
+  ['stats nested path -> 404', '/stats/sub/summary.json', 404],
+  ['stats doc with uppercase name -> 404', '/stats/Summary.json', 404],
+
   // Catch-all
   ['/manifest/* is always 404', '/manifest/gateway.json', 404],
   ['unrelated top-level path -> 404', '/does-not-exist', 404],

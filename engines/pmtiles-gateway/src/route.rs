@@ -89,13 +89,41 @@ impl TileKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileRequest<'a> {
     pub namespace: Namespace,
-    /// The lookup key: everything between the route prefix and the trailing
-    /// `{z}/{x}/{y}.{ext}`. May itself contain `/` and `:`.
+    /// The lookup key under the *unversioned* interpretation: everything
+    /// between the route prefix and the trailing `{z}/{x}/{y}.{ext}`. May
+    /// itself contain `/` and `:`. Still populated even when
+    /// [`version_candidate`](Self::version_candidate) is `Some`, so a caller
+    /// can fall back to it (contracts §2's disambiguation rule).
     pub key: &'a str,
     pub z: u8,
     pub x: u32,
     pub y: u32,
     pub ext: TileKind,
+    /// Issue #18's versioned route (`/vector/{id}/{v}/{z}/{x}/{y}.{ext}`),
+    /// `Namespace::Vector` only (basemap routes already encode `<set>/<build>`
+    /// in their key and are out of scope). `Some((id, v))` when the segment
+    /// immediately before `{z}/{x}/{y}.{ext}` has the version-token shape
+    /// ([`is_version_token_shape`]) and a non-empty tileset id remains
+    /// before it.
+    ///
+    /// This is a *candidate*, not a confirmation: the id segment of a live
+    /// tileset could in principle itself be 12 lowercase hex characters, so
+    /// the caller must still check this `id` against the manifest and fall
+    /// back to [`key`](Self::key) (the full, unversioned string) when it is
+    /// not a known tileset -- see contracts.md §2's disambiguation rule for
+    /// why that order can never misroute a tileset id that is actually
+    /// live.
+    pub version_candidate: Option<(&'a str, &'a str)>,
+}
+
+/// The version-token shape confirmed from the sync pipeline
+/// (`sync/src/portolan_tiles_sync/pmtiles.py::version_token`, contracts §3):
+/// exactly 12 lowercase hex characters (the first 12 of a SHA-256
+/// hexdigest, which `hashlib`/Python's own hex encoding always lower-cases).
+pub fn is_version_token_shape(s: &str) -> bool {
+    s.len() == 12
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 const VECTOR_PREFIX: &str = "/vector/";
@@ -143,6 +171,16 @@ pub fn parse(path: &str) -> Option<TileRequest<'_>> {
         return None;
     }
 
+    // Issue #18: a versioned vector route candidate -- see `version_candidate`'s
+    // own docs for why this is only a candidate, and only for `Vector`.
+    let version_candidate = if namespace == Namespace::Vector {
+        key.rsplit_once('/').and_then(|(prefix, last)| {
+            (!prefix.is_empty() && is_version_token_shape(last)).then_some((prefix, last))
+        })
+    } else {
+        None
+    };
+
     Some(TileRequest {
         namespace,
         key,
@@ -150,6 +188,7 @@ pub fn parse(path: &str) -> Option<TileRequest<'_>> {
         x,
         y,
         ext,
+        version_candidate,
     })
 }
 
@@ -327,5 +366,78 @@ mod tests {
         }
         assert_eq!(TileKind::from_manifest_t("jpeg"), None);
         assert_eq!(TileKind::from_manifest_t("bogus"), None);
+    }
+
+    // -- Issue #18: versioned tile paths --------------------------------
+
+    #[test]
+    fn version_token_shape_matches_the_sync_pipeline() {
+        // sync/src/portolan_tiles_sync/pmtiles.py::version_token: the first
+        // 12 lowercase hex characters of a SHA-256 hexdigest.
+        assert!(is_version_token_shape("9c1b4f0a72de"));
+        assert!(is_version_token_shape("000000000000"));
+        assert!(
+            !is_version_token_shape("9c1b4f0a72d"),
+            "11 chars, too short"
+        );
+        assert!(
+            !is_version_token_shape("9c1b4f0a72de0"),
+            "13 chars, too long"
+        );
+        assert!(
+            !is_version_token_shape("9C1B4F0A72DE"),
+            "uppercase is never produced"
+        );
+        assert!(!is_version_token_shape("9c1b4f0a72dg"), "g is not hex");
+        assert!(!is_version_token_shape(""), "empty");
+    }
+
+    #[test]
+    fn a_versioned_vector_url_yields_a_version_candidate() {
+        let r = vector("/vector/cat/coll/9c1b4f0a72de/5/9/12.mvt").unwrap();
+        assert_eq!(
+            r.key, "cat/coll/9c1b4f0a72de",
+            "the full, unversioned key stays available for fallback"
+        );
+        assert_eq!(r.version_candidate, Some(("cat/coll", "9c1b4f0a72de")));
+    }
+
+    #[test]
+    fn an_unversioned_vector_url_has_no_version_candidate() {
+        let r = vector("/vector/cat/coll/5/9/12.mvt").unwrap();
+        assert_eq!(r.key, "cat/coll");
+        assert_eq!(r.version_candidate, None);
+    }
+
+    #[test]
+    fn a_wrong_shape_segment_before_zxy_is_not_a_version_candidate() {
+        for key in [
+            "cat/9c1b4f0a72d",      // 11 chars
+            "cat/9c1b4f0a72de0",    // 13 chars
+            "cat/9C1B4F0A72DE",     // uppercase
+            "cat/bergingsgebieden", // an ordinary collection name
+        ] {
+            let path = format!("/vector/{key}/5/9/12.mvt");
+            let r = vector(&path).unwrap();
+            assert_eq!(r.version_candidate, None, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_version_shaped_single_segment_key_is_not_a_version_candidate() {
+        // No tileset id precedes it, so there is nothing to strip the
+        // version off of -- must fall through to the unversioned parse.
+        let r = vector("/vector/9c1b4f0a72de/5/9/12.mvt").unwrap();
+        assert_eq!(r.key, "9c1b4f0a72de");
+        assert_eq!(r.version_candidate, None);
+    }
+
+    #[test]
+    fn basemaps_never_compute_a_version_candidate() {
+        // Basemap routes already encode `<set>/<build>` in the key and are
+        // out of scope for issue #18.
+        let r = parse("/basemaps/tiles/base/9c1b4f0a72de/5/9/12.pbf").unwrap();
+        assert_eq!(r.namespace, Namespace::Basemaps);
+        assert_eq!(r.version_candidate, None);
     }
 }

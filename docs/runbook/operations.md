@@ -586,15 +586,20 @@ aws lambda put-function-concurrency --profile portolan-tiles --region us-west-2 
 ```
 
 This throttles every invocation of the gateway to nothing. CloudFront keeps
-serving whatever it already has cached. For `/vector/*` (the mutable cache
-policy in `docs/contracts.md` §4), that's `stale-if-error` kicking in once
-`max-age` expires, serving the stale cached tile for up to 7 more days
-instead of hitting the broken origin. For `/basemaps/tiles/*` (the immutable
-policy), there is no `stale-if-error` — it doesn't need one: `max-age=31536000,
-immutable` means CloudFront already treats every cached basemap tile as
-valid for a full year regardless of origin health, so an already-cached
-basemap tile just keeps being served as normal, not as a fallback. Either
-way, viewers mostly see cached tiles continue to work, with only
+serving whatever it already has cached. For `/vector/*`'s unversioned route
+(the mutable cache policy in `docs/contracts.md` §4), that's `stale-if-error`
+kicking in once `max-age` expires, serving the stale cached tile for up to 7
+more days instead of hitting the broken origin — and the SAME `stale-if-error`
+benefit now covers the **versioned** route too whenever its `v` does NOT
+exactly match (PR #19 review ruling A, replacing issue #18's original "404
+with a short TTL" for a mismatch): it gets the identical mutable policy, so a
+previously-cached response under a stale `v` also survives the kill switch.
+Only for `/basemaps/tiles/*`, and for `/vector/*`'s versioned route once its
+`v` has been confirmed current, is there no `stale-if-error` — neither needs
+one: `max-age=31536000, immutable` means CloudFront already treats every
+cached tile as valid for a full year regardless of origin health, so an
+already-cached tile just keeps being served as normal, not as a fallback.
+Either way, viewers mostly see cached tiles continue to work, with only
 previously-uncached tiles failing instead of reaching a broken origin.
 
 To restore service, remove the override (this is a plain Lambda API call,

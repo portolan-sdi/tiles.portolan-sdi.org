@@ -86,6 +86,52 @@ const CASES = [
   ['trailing slash on a tile route is rejected', '/vector/a/b/5/0/0.mvt/', 404],
   ['percent-encoding outside the fonts route is rejected', '/vector/a%20b/5/0/0.mvt', 404],
 
+  // Issue #18: /vector/{id}/{v}/{z}/{x}/{y}.{ext} -- the edge forwards the
+  // versioned path to the gateway completely unchanged (contracts §2); the
+  // gateway alone decides whether v matches.
+  [
+    'versioned vector tile forwarded unchanged',
+    '/vector/usgs/elevation/abcdef012345/5/10/20.mvt',
+    '/vector/usgs/elevation/abcdef012345/5/10/20.mvt'
+  ],
+  [
+    'versioned vector tile .pbf forwarded unchanged',
+    '/vector/usgs/elevation/abcdef012345/5/10/20.pbf',
+    '/vector/usgs/elevation/abcdef012345/5/10/20.pbf'
+  ],
+  [
+    'versioned raster vector tile forwarded unchanged',
+    '/vector/usgs/elevation/abcdef012345/5/10/20.png',
+    '/vector/usgs/elevation/abcdef012345/5/10/20.png'
+  ],
+  [
+    'versioned nested tileset id forwarded unchanged',
+    '/vector/unosat/tropical-cyclones/2018/archive1/abcdef012345/5/10/20.mvt',
+    '/vector/unosat/tropical-cyclones/2018/archive1/abcdef012345/5/10/20.mvt'
+  ],
+  [
+    // Wrong shape (13 chars): not a version candidate at all -- just an
+    // ordinary id segment, forwarded exactly as any other tileset id would be.
+    'a 13-character hex-looking segment is not version-shaped, forwarded unchanged',
+    '/vector/usgs/elevation/abcdef0123450/5/10/20.mvt',
+    '/vector/usgs/elevation/abcdef0123450/5/10/20.mvt'
+  ],
+  [
+    // Wrong shape (uppercase): the sync pipeline's version token is always
+    // lowercase hex, so this too is just an ordinary id segment.
+    'an uppercase hex-looking segment is not version-shaped, forwarded unchanged',
+    '/vector/usgs/elevation/ABCDEF012345/5/10/20.mvt',
+    '/vector/usgs/elevation/ABCDEF012345/5/10/20.mvt'
+  ],
+  [
+    // A bare version-shaped segment with nothing before it is a one-segment
+    // tileset id, not a version candidate (contracts §2's disambiguation
+    // rule requires a non-empty id ahead of it).
+    'a single version-shaped segment is an ordinary one-segment tileset id',
+    '/vector/abcdef012345/5/10/20.mvt',
+    '/vector/abcdef012345/5/10/20.mvt'
+  ],
+
   // /styles/{catalog}/{collection path}/{style ID}.json
   ['style route forwarded unchanged', '/styles/usgs/elevation/default.json', '/styles/usgs/elevation/default.json'],
   [

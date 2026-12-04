@@ -62,6 +62,51 @@ def test_headers_for_key_lookup_shard_prefix_gets_a_longer_s_maxage():
     assert cache_control != publish.JSON_CACHE_CONTROL
 
 
+def test_headers_for_key_tilejson_gets_a_shorter_s_maxage_and_no_swr():
+    # issue #18: a stale CDN-cached tilejson.json now hands out a dead `v`
+    # that the gateway 404s, rather than merely serving slightly-old tiles
+    # -- so tilejson.json gets its own, tighter row (same max-age=300, but
+    # s-maxage shrunk to 300 and stale-while-revalidate dropped entirely,
+    # since SWR is exactly the broken case here).
+    content_type, cache_control = publish.headers_for_key("vector/trimet/roads/tilejson.json")
+    assert content_type == "application/json"
+    assert cache_control == publish.TILEJSON_CACHE_CONTROL
+    assert cache_control != publish.JSON_CACHE_CONTROL
+    assert "stale-while-revalidate" not in cache_control
+    assert "max-age=300" in cache_control
+    assert "s-maxage=300" in cache_control
+
+
+def test_headers_for_key_other_json_under_vector_is_unaffected():
+    # Narrow match: only a key actually ending in "tilejson.json" gets the
+    # override -- nothing else under vector/ is affected (there happens to
+    # be no other json document under vector/ today, but the match must
+    # stay keyed on the filename, not the prefix).
+    content_type, cache_control = publish.headers_for_key("vector/trimet/roads/other.json")
+    assert content_type == "application/json"
+    assert cache_control == publish.JSON_CACHE_CONTROL
+
+
+def test_headers_for_key_style_json_named_tilejson_is_not_mistaken_for_a_tile_tilejson():
+    # PR #19 review, finding E1: a real TileJSON key always lives under
+    # vector/ (vector/{tileset id}/tilejson.json) -- a style key that
+    # happens to end in the literal filename "tilejson.json" (styles/ is a
+    # different route entirely) must NOT get TILEJSON_CACHE_CONTROL.
+    content_type, cache_control = publish.headers_for_key("styles/acme/coll/tilejson.json")
+    assert content_type == "application/json"
+    assert cache_control == publish.JSON_CACHE_CONTROL
+
+
+def test_headers_for_key_requires_a_slash_immediately_before_tilejson_json():
+    # The old `key.endswith("tilejson.json")` check also matched a
+    # filename merely ENDING in that substring with no path-segment
+    # boundary before it (e.g. "xtilejson.json") -- tightened to
+    # `endswith("/tilejson.json")`.
+    content_type, cache_control = publish.headers_for_key("vector/acme/coll/xtilejson.json")
+    assert content_type == "application/json"
+    assert cache_control == publish.JSON_CACHE_CONTROL
+
+
 def test_headers_for_key_unknown_suffix_raises():
     with pytest.raises(ValueError, match="unknown suffix"):
         publish.headers_for_key("basemaps/tiles/readme")
@@ -283,9 +328,22 @@ def test_invalidation_catalog_index_html_collapses_to_catalog_wildcard():
     assert paths == ["/catalogs/acme/*"]
 
 
-def test_invalidation_vector_tilejson_collapses_to_catalog_wildcard():
+def test_invalidation_vector_tilejson_is_an_exact_path_not_a_catalog_wildcard():
+    # PR #19 review, finding 5: tilejson.json has its own short-TTL cache
+    # row and the unversioned/mismatch tile route is mutable with a short
+    # TTL + SWR, so collapsing to a whole-catalog wildcard is unnecessary --
+    # it used to purge every immutable versioned tile entry for the catalog
+    # on every sync. The only vector/ key a build ever changes is a
+    # tileset's own tilejson.json, so this is now an exact path.
     paths = publish.compute_invalidation_paths({"vector/acme/some/collection/tilejson.json"})
-    assert paths == ["/vector/acme/*"]
+    assert paths == ["/vector/acme/some/collection/tilejson.json"]
+
+
+def test_invalidation_multiple_vector_tilejsons_each_get_their_own_exact_path():
+    paths = publish.compute_invalidation_paths(
+        {"vector/acme/a/tilejson.json", "vector/acme/b/tilejson.json"}
+    )
+    assert paths == ["/vector/acme/a/tilejson.json", "/vector/acme/b/tilejson.json"]
 
 
 def test_invalidation_style_collapses_to_catalog_wildcard():
@@ -344,7 +402,8 @@ def test_invalidation_every_wildcard_path_has_the_star_as_its_final_character():
     scenarios = [
         {"catalogs/acme/index.html"},
         {"catalogs/acme/index.json", "catalogs/other/index.json"},
-        {"vector/acme/some/collection/tilejson.json"},
+        # vector/ no longer collapses to a catalog wildcard (review finding
+        # 5); it is now an exact path, covered by its own tests.
         {"styles/acme/coll/style-id.json"},
         {"basemaps/styles/light.json", "basemaps/styles/dark.json"},
         {f"lookup/{i:02x}.json" for i in range(256)},
@@ -390,8 +449,8 @@ def test_invalidation_does_not_encode_colon_in_catalog_wildcard():
 
 
 def test_invalidation_wildcard_star_itself_is_never_encoded():
-    paths = publish.compute_invalidation_paths({"vector/acme/coll/tilejson.json"})
-    assert paths == ["/vector/acme/*"]
+    paths = publish.compute_invalidation_paths({"styles/acme/coll/tilejson.json"})
+    assert paths == ["/styles/acme/*"]
     assert "%2A" not in paths[0]
     assert "*" in paths[0]
 

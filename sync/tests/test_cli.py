@@ -437,6 +437,39 @@ def test_main_build_too_many_skipped_keys_exits_5_and_writes_no_manifest(
     assert "manifests were not written" in out
 
 
+# --- PR #19 review, finding 2: a version-shaped tileset id fails the build -
+
+
+def test_main_build_a_version_shaped_tileset_id_fails_the_build(tmp_path, monkeypatch, capsys):
+    # Structural safety net for the gateway's versioned-route disambiguation
+    # (contracts.md §2): ids.py's own guard keeps assign_tileset_ids from
+    # ever producing one of these, but a manifest reaching this check with
+    # one anyway (e.g. a sticky ID assigned before that guard existed) must
+    # stop the build outright, before anything is written.
+    result = make_result()
+    result.gateway["vector"]["cat/coll/aaaaaaaaaaaa"] = {
+        "u": "https://host/x.pmtiles",
+        "v": "aaaaaaaaaaaa",
+        "t": "mvt",
+        "z": [0, 3],
+    }
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path)])
+
+    assert exit_code == 7
+    assert not (tmp_path / "manifest" / "full.json").exists()
+    assert not (tmp_path / "manifest" / "gateway.json").exists()
+    out = capsys.readouterr().out
+    assert "cat/coll/aaaaaaaaaaaa" in out
+    assert "version-shaped" in out
+
+
 def test_main_build_a_few_skipped_keys_still_succeeds_and_records_them(
     tmp_path, monkeypatch, capsys
 ):

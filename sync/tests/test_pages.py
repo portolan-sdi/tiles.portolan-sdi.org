@@ -521,7 +521,11 @@ def test_catalog_detail_page_has_qgis_and_maplibre_snippets(built_pages):
     text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
     assert "Use in QGIS" in text
     assert "Use in MapLibre" in text
+    # PR #19 review, design ruling B: a human-paste surface -- these
+    # snippets share documents.unversioned_tiles_url, never the versioned
+    # template TileJSON's tiles[] uses -- so the page must outlive a resync.
     assert f"{PUBLIC_BASE}/vector/trimet/roads/{{z}}/{{x}}/{{y}}.mvt" in text
+    assert "abcdef012345" not in text
 
 
 def test_qgis_snippet_uses_pbf_extension_for_a_vector_tileset(built_pages):
@@ -533,6 +537,7 @@ def test_qgis_snippet_uses_pbf_extension_for_a_vector_tileset(built_pages):
     qgis_start = text.index("Use in QGIS")
     maplibre_start = text.index("Use in MapLibre")
     qgis_block = text[qgis_start:maplibre_start]
+    # PR #19 review, design ruling B: human-paste surface, unversioned.
     assert f"{PUBLIC_BASE}/vector/trimet/roads/{{z}}/{{x}}/{{y}}.pbf" in qgis_block
     assert ".mvt" not in qgis_block
 
@@ -543,6 +548,7 @@ def test_qgis_snippet_keeps_the_real_extension_for_a_raster_tileset(built_pages)
     qgis_start = text.index("Use in QGIS")
     maplibre_start = text.index("Use in MapLibre")
     qgis_block = text[qgis_start:maplibre_start]
+    # PR #19 review, design ruling B: human-paste surface, unversioned.
     assert f"{PUBLIC_BASE}/vector/unosat/imagery/{{z}}/{{x}}/{{y}}.png" in qgis_block
 
 
@@ -1393,6 +1399,7 @@ def test_catalog_detail_page_has_openlayers_snippet_for_vector_tileset(built_pag
     assert "import VectorTileSource from 'ol/source/VectorTile.js';" in snippet
     assert "import MVT from 'ol/format/MVT.js';" in snippet
     assert "new MVT()" in snippet
+    # PR #19 review, design ruling B: human-paste surface, unversioned.
     assert f"{PUBLIC_BASE}/vector/trimet/roads/{{z}}/{{x}}/{{y}}.mvt" in snippet
     assert "minZoom: 0" in snippet
     assert "maxZoom: 12" in snippet
@@ -1410,6 +1417,7 @@ def test_openlayers_snippet_for_raster_tileset_uses_xyz_source(built_pages):
     assert "import TileLayer from 'ol/layer/Tile.js';" in snippet
     assert "import XYZ from 'ol/source/XYZ.js';" in snippet
     assert "VectorTile" not in snippet
+    # PR #19 review, design ruling B: human-paste surface, unversioned.
     assert f"{PUBLIC_BASE}/vector/unosat/imagery/{{z}}/{{x}}/{{y}}.png" in snippet
 
 

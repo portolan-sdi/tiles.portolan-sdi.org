@@ -664,6 +664,24 @@ async def _run_build(args: argparse.Namespace) -> int:
             # traceback. Nothing has been written to --out at this point.
             print(f"Registry could not be read: {exc}")
             return 1
+        # PR #19 review, finding 2: a sync-time hard check, independent of
+        # (and in addition to) ids.py's own guard against ever ASSIGNING
+        # one of these -- a tileset ID reaching here with a version-token-
+        # shaped final segment would make the gateway's versioned-route
+        # disambiguation (contracts.md §2) structurally ambiguous. Checked
+        # before anything at all is written to --out, so a bad manifest
+        # never gets even a partial build on disk.
+        bad_ids = manifest.version_shaped_tileset_ids(result.gateway)
+        if bad_ids:
+            print(
+                "Refusing to build: "
+                f"{len(bad_ids)} tileset id(s) have a version-shaped final "
+                f"segment (matches ^[0-9a-f]{{12}}$), which would make the "
+                "gateway's versioned-route disambiguation ambiguous: "
+                + ", ".join(bad_ids)
+            )
+            print("Nothing was written. This is a bug in ID assignment; fix it and rebuild.")
+            return 7
         # The previous manifest this run already loaded (fix round 1, item
         # 11 of task 6): never read from disk a second time.
         previous_full = result.previous_full

@@ -24,6 +24,8 @@ var SEG_RE = /^[A-Za-z0-9._~:@-]+$/;
 var FONT_RE = /^[A-Za-z0-9 ,._-]+$/;
 var COORD_RE = /^(0|[1-9][0-9]*)$/;
 var RANGE_RE = /^(\d+)-(\d+)\.pbf$/;
+// Version-token shape (contracts §2/§3): used only to derive a routing key.
+var VERSION_SHAPE_RE = /^[0-9a-f]{12}$/;
 var SIMPLE_FILES = ['/index.json', '/lookup.json', '/robots.txt', '/favicon.ico'];
 
 function isMalformed(uri) {
@@ -149,7 +151,14 @@ function routeVector(uri) {
   // /vector/ also serves raster PMTiles archives through the same gateway,
   // so the raster extensions are accepted here (unlike /basemaps/tiles/).
   if (!validTileSuffix(zs, xs, yext, VECTOR_TILE_EXTS)) return null;
-  GATEWAY_KEY = idSegs2.join('/');
+  // Routing key excludes a trailing version segment (contracts §2); the
+  // forwarded uri is untouched -- only the gateway checks it (contracts §4).
+  var last = idSegs2[idSegs2.length - 1];
+  if (idSegs2.length > 1 && VERSION_SHAPE_RE.test(last)) {
+    GATEWAY_KEY = idSegs2.slice(0, idSegs2.length - 1).join('/');
+  } else {
+    GATEWAY_KEY = idSegs2.join('/');
+  }
   return uri;
 }
 

@@ -12,6 +12,7 @@ from portolan_tiles_sync.ids import (
     assign_tileset_ids,
     collection_path,
     is_valid_catalog_id,
+    is_valid_segment,
     natural_key,
     sanitize_segment,
     style_id,
@@ -469,3 +470,70 @@ def test_three_numeric_segments_rule_applies_after_archive_stem_is_appended():
     assigned, _warnings = assign_tileset_ids([a, b])
     assert assigned[natural_key(a)] == "cat/2020/01/02-t"
     assert assigned[natural_key(b)] == "cat/2020/01/03-t"
+
+
+# --- version-shaped final segment guard (PR #19 review, finding 2) ---------
+#
+# The gateway's versioned-route disambiguation (contracts.md §2) commits to
+# the versioned interpretation whenever a candidate id (the path with its
+# final version-shaped segment stripped) names a live tileset. That is only
+# ever safe because no live tileset id's OWN final segment can look like a
+# version token (``^[0-9a-f]{12}$``) -- otherwise two different URLs could
+# both resolve to the SAME tileset, one of them wrongly immutable. These
+# tests pin the sync-side half of that structural guarantee: a tileset id
+# whose final segment would be exactly 12 lowercase hex characters always
+# gets the same "-t" suffix treatment ``_avoid_numeric_triplet`` already
+# gives a three-all-digit-segment tail.
+
+
+def test_id_ending_in_a_version_shaped_segment_gets_t_suffix():
+    candidate = make_candidate(
+        catalog="trimet", collection_id="roads/aaaaaaaaaaaa", href="https://host/x.pmtiles"
+    )
+    assigned, _warnings = assign_tileset_ids([candidate])
+    tileset_id = assigned[natural_key(candidate)]
+    assert tileset_id == "trimet/roads/aaaaaaaaaaaa-t"
+    assert is_valid_segment(tileset_id.rsplit("/", 1)[-1])
+
+
+def test_id_ending_in_a_version_shaped_archive_stem_gets_t_suffix():
+    # Multi-archive form: the archive stem itself happens to be a 12-char
+    # lowercase hex string.
+    a = make_candidate(
+        catalog="cat", collection_id="coll", href="https://host/9c1b4f0a72de.pmtiles"
+    )
+    b = make_candidate(catalog="cat", collection_id="coll", href="https://host/other.pmtiles")
+    assigned, _warnings = assign_tileset_ids([a, b])
+    assert assigned[natural_key(a)] == "cat/coll/9c1b4f0a72de-t"
+
+
+def test_id_with_wrong_length_hex_segment_is_untouched():
+    # 11 and 13 hex characters are not the version-token shape.
+    short = make_candidate(
+        catalog="cat", collection_id="coll/aaaaaaaaaaa", href="https://host/x.pmtiles"
+    )
+    long_ = make_candidate(
+        catalog="cat", collection_id="coll/aaaaaaaaaaaaa", href="https://host/y.pmtiles"
+    )
+    assigned, _warnings = assign_tileset_ids([short, long_])
+    assert assigned[natural_key(short)] == "cat/coll/aaaaaaaaaaa"
+    assert assigned[natural_key(long_)] == "cat/coll/aaaaaaaaaaaaa"
+
+
+def test_id_with_uppercase_hex_final_segment_is_untouched():
+    # The version-token shape is lowercase-only (pmtiles.version_token/
+    # the gateway's is_version_token_shape); sanitize_segment never changes
+    # case, so an uppercase-looking segment is simply a different shape.
+    candidate = make_candidate(
+        catalog="cat", collection_id="coll/AAAAAAAAAAAA", href="https://host/x.pmtiles"
+    )
+    assigned, _warnings = assign_tileset_ids([candidate])
+    assert assigned[natural_key(candidate)] == "cat/coll/AAAAAAAAAAAA"
+
+
+def test_id_with_non_hex_twelve_char_segment_is_untouched():
+    candidate = make_candidate(
+        catalog="cat", collection_id="coll/zzzzzzzzzzzz", href="https://host/x.pmtiles"
+    )
+    assigned, _warnings = assign_tileset_ids([candidate])
+    assert assigned[natural_key(candidate)] == "cat/coll/zzzzzzzzzzzz"

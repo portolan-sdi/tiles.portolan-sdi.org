@@ -21,9 +21,13 @@ the manifest objects are written.
 
 Invalidation paths are derived only from the keys this run uploaded or
 deleted, collapsed per contracts.md's routes (catalog-level wildcards for
-``vector/``, ``styles/`` and ``catalogs/``; shared wildcards for the two
-``basemaps/`` document families; exact paths otherwise), capped at 15 paths
-per run (falling back to ``/*`` beyond that), and counted against a
+``styles/`` and ``catalogs/``; shared wildcards for the two ``basemaps/``
+document families; exact paths otherwise -- including every ``vector/``
+key, review finding 5: a tileset's own ``tilejson.json`` has its own
+short-TTL cache row and the tile route itself is either immutable or
+mutable-with-SWR, so a whole-catalog wildcard there would needlessly purge
+every immutable versioned tile entry on every ordinary sync), capped at 15
+paths per run (falling back to ``/*`` beyond that), and counted against a
 monthly cap stored in ``manifest/invalidations.json``. Each path is
 percent-encoded the way a browser would request it (CloudFront matches the
 encoded form), with the trailing ``*`` wildcard itself always left alone.
@@ -106,9 +110,22 @@ NO_STORE_CACHE_CONTROL = "no-store"
 #: can carry a longer edge cache time than lookup.json's own ``s-maxage``.
 SHARD_CACHE_CONTROL = "public, max-age=300, s-maxage=86400, stale-while-revalidate=86400"
 
+#: issue #18: a tilejson.json's tiles[] template is versioned, so a stale
+#: CDN-cached copy no longer just serves slightly-old tiles -- it hands out
+#: a dead `v` that the gateway's versioned route 404s outright (contracts
+#: §4). ``s-maxage`` is shrunk to match ``max-age`` (no longer edge cache
+#: than the browser gets), and ``stale-while-revalidate`` is dropped
+#: entirely: serving a stale copy while revalidating is exactly the broken
+#: case this exists to avoid. Worst-case staleness window is now browser
+#: 300s + CDN 300s + the gateway's own manifest refresh (<=60s) -- about 11
+#: minutes -- not the ~25h the generic JSON_CACHE_CONTROL row allowed.
+TILEJSON_CACHE_CONTROL = "public, max-age=300, s-maxage=300"
+
 #: suffix -> (Content-Type, default Cache-Control). ``manifest/*`` overrides
-#: the cache-control (never the content type) to ``no-store``, and
-#: ``lookup/*`` to ``SHARD_CACHE_CONTROL`` (decisions doc / issue #3).
+#: the cache-control (never the content type) to ``no-store``, ``lookup/*``
+#: to ``SHARD_CACHE_CONTROL`` (decisions doc / issue #3), and a real
+#: TileJSON key (``vector/{tileset id}/tilejson.json``) to
+#: ``TILEJSON_CACHE_CONTROL`` (issue #18).
 _CONTENT_TYPES: dict[str, tuple[str, str]] = {
     ".json": ("application/json", JSON_CACHE_CONTROL),
     ".html": ("text/html; charset=utf-8", JSON_CACHE_CONTROL),
@@ -141,6 +158,15 @@ def headers_for_key(key: str) -> tuple[str, str]:
         cache_control = NO_STORE_CACHE_CONTROL
     elif key.startswith("lookup/"):
         cache_control = SHARD_CACHE_CONTROL
+    elif key.startswith("vector/") and key.endswith("/tilejson.json"):
+        # A real TileJSON key is always `vector/{tileset id}/tilejson.json`
+        # (contracts.md §8) -- both halves of this match matter (review
+        # finding E1): `.endswith("tilejson.json")` alone also matched a
+        # filename merely ending in that substring with no path-segment
+        # boundary before it (e.g. "xtilejson.json"), and matched a
+        # DIFFERENT document that merely happens to share the filename
+        # (e.g. a style key, which lives under `styles/`, not `vector/`).
+        cache_control = TILEJSON_CACHE_CONTROL
     return content_type, cache_control
 
 
@@ -367,8 +393,19 @@ def _raw_paths_for_key(key: str) -> list[str]:
 def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
     """Collapse the keys that were uploaded or deleted this run into at most
     15 CloudFront invalidation paths (task-9 brief), falling back to a
-    single ``/*`` when more would be needed."""
-    vector_catalogs: set[str] = set()
+    single ``/*`` when more would be needed.
+
+    ``vector/`` keys are NEVER collapsed to a catalog wildcard (review
+    finding 5, contracts.md §8/§9): a tileset's own ``tilejson.json`` has
+    its own short ``max-age``/``s-maxage`` row, and the versioned tile
+    route (the only other thing under ``vector/{catalog}/``) is either
+    immutable (an exact ``v`` match -- never invalidated, by design) or
+    served under the SAME mutable, short-TTL-with-SWR policy the
+    unversioned route uses (design ruling A). A catalog-level wildcard
+    would needlessly purge every immutable versioned tile entry for the
+    whole catalog on every ordinary sync; an exact path for the one key
+    that actually changed (a tileset's ``tilejson.json``) is enough.
+    """
     style_catalogs: set[str] = set()
     catalog_catalogs: set[str] = set()
     basemap_docs = False
@@ -377,10 +414,6 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
     exact_paths: set[str] = set()
 
     for key in changed_keys:
-        catalog = _catalog_segment(key, "vector/")
-        if catalog is not None:
-            vector_catalogs.add(catalog)
-            continue
         catalog = _catalog_segment(key, "styles/")
         if catalog is not None:
             style_catalogs.add(catalog)
@@ -405,7 +438,6 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         exact_paths.update(_raw_paths_for_key(key))
 
     paths = set(exact_paths)
-    paths.update(f"/vector/{catalog}/*" for catalog in vector_catalogs)
     paths.update(f"/styles/{catalog}/*" for catalog in style_catalogs)
     paths.update(f"/catalogs/{catalog}/*" for catalog in catalog_catalogs)
     if basemap_docs:

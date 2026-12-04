@@ -231,6 +231,27 @@ def gateway_entry(record: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def version_shaped_tileset_ids(gateway: Mapping[str, Any]) -> list[str]:
+    """Every tileset ID in ``gateway["vector"]`` whose final segment matches
+    the version-token shape, sorted (contracts.md §1/§2, PR #19 review
+    finding 2).
+
+    ``ids._avoid_numeric_triplet`` already keeps ``assign_tileset_ids`` from
+    ever producing one of these going forward -- this is the sync-time hard
+    check that fails the build outright if one still reaches the manifest
+    being published (e.g. a sticky ID assigned before that rule existed),
+    so the gateway's version-candidate-wins heuristic (contracts.md §2)
+    stays STRUCTURALLY safe rather than merely safe by convention: a live
+    tileset whose own final segment looks like a version token could
+    otherwise be shadowed by a sibling tileset's versioned URL, making the
+    two indistinguishable to the gateway."""
+    return sorted(
+        tileset_id
+        for tileset_id in gateway.get("vector", {})
+        if ids.is_version_shaped_final_segment(tileset_id)
+    )
+
+
 def catalog_entry(catalog: Catalog, *, tileset_count: int) -> dict[str, Any]:
     """One entry of full.json's ``catalogs`` (contracts.md §6). ``catalog.source``
     is ``"registry"`` for everything crawl.py admits and ``"extra"`` for an

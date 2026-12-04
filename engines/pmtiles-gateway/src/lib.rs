@@ -273,11 +273,38 @@ pub async fn handle<B>(req: Request<B>, state: &State) -> Response<Vec<u8>> {
         );
     };
 
-    let (entry, policy) = match tile_req.namespace {
-        Namespace::Vector => (manifest.vector.get(tile_req.key), CachePolicy::Mutable),
+    // Issue #18: the versioned vector route (contracts §2). `version_candidate`
+    // is only ever a candidate (route::parse has no manifest access, so it
+    // cannot confirm it) -- here, with the manifest in hand, we confirm it by
+    // looking up the CANDIDATE id (the key with the version-shaped segment
+    // stripped) and committing to the versioned interpretation only if that
+    // id is actually a live tileset. If it is not, we fall back to the full,
+    // unversioned key exactly as `route::parse` always made available, so a
+    // live tileset whose own final id segment happens to be 12 lowercase hex
+    // characters is never misrouted (contracts §2's disambiguation rule).
+    let mut requested_version: Option<&str> = None;
+    let (entry, mut policy) = match tile_req.namespace {
+        Namespace::Vector => {
+            if let Some((candidate_key, v)) = tile_req.version_candidate
+                && let Some(e) = manifest.vector.get(candidate_key)
+            {
+                requested_version = Some(v);
+                // Tentatively immutable; downgraded to mutable below if `v`
+                // turns out not to match the tileset's current token.
+                (Some(e), CachePolicy::Immutable)
+            } else {
+                (manifest.vector.get(tile_req.key), CachePolicy::Mutable)
+            }
+        }
         Namespace::Basemaps => (manifest.basemaps.get(tile_req.key), CachePolicy::Immutable),
     };
     let Some(entry) = entry else {
+        // `requested_version` is only ever set in the branch above that
+        // already found an `entry` for the candidate id, so reaching here
+        // with it set would be a contradiction -- this is always the plain
+        // unknown-tileset case (contracts §2's disambiguation rule already
+        // fell back to the unversioned key before we got here).
+        debug_assert!(requested_version.is_none());
         return error_response(
             StatusCode::NOT_FOUND,
             respond::NOT_FOUND_CACHE_CONTROL,
@@ -286,6 +313,23 @@ pub async fn handle<B>(req: Request<B>, state: &State) -> Response<Vec<u8>> {
             region,
         );
     };
+
+    // The path named a tileset that exists, but under the versioned route
+    // with a mismatched (or by construction, since the manifest has no
+    // history of past tokens, simply unknown) `v`. Design ruling (PR #19
+    // review, findings 1/3/4): this must never 404 -- a pasted URL would
+    // then break permanently once the tileset resyncs to a new `v`, and
+    // there are unavoidable timing windows (e.g. between a resync and a
+    // CDN invalidation landing) where a perfectly current client request
+    // still carries a token that is technically stale. So a mismatch is
+    // served exactly like the unversioned route: the tileset's CURRENT
+    // tile, under the same mutable policy (contracts §2). Only an exact `v`
+    // match keeps the immutable policy set above.
+    if let Some(v) = requested_version
+        && v != entry.v
+    {
+        policy = CachePolicy::Mutable;
+    }
 
     let Some(kind) = route::TileKind::from_manifest_t(&entry.t) else {
         return error_response(

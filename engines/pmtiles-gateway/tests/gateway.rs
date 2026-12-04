@@ -302,6 +302,266 @@ async fn wrong_extension_is_404() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
+// -- Issue #18: versioned tile paths ------------------------------------
+
+#[tokio::test]
+async fn versioned_route_with_matching_v_is_served_immutable() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version.clone(), "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let path = format!("/vector/cat/coll/{version}/1/0/0.mvt");
+    let resp = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.body(), &tile_bytes(1, 0, 0));
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::IMMUTABLE_CACHE_CONTROL,
+        "a matching v gets the immutable policy, not the mutable one"
+    );
+}
+
+#[tokio::test]
+async fn versioned_route_with_matching_v_and_an_absent_tile_is_204_immutable() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version.clone(), "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    // z3/3/3 was deliberately not added to the fixture.
+    let path = format!("/vector/cat/coll/{version}/3/3/3.mvt");
+    let resp = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(resp.body().is_empty());
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::IMMUTABLE_CACHE_CONTROL,
+        "the empty-tile 204 gets the immutable policy too, same as a 200 (design ruling 1)"
+    );
+}
+
+#[tokio::test]
+async fn versioned_route_with_mismatched_v_serves_mutable_not_404() {
+    // Design ruling (PR #19 review, finding 1/3/4): a mismatched v must
+    // never break a pasted URL. It serves the live tileset's current tile
+    // under the same mutable policy the unversioned route uses, instead of
+    // 404ing -- only an exact v match earns the immutable policy.
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    // Right shape, wrong value: a stale v from before a re-sync.
+    let resp = handle(
+        req(Method::GET, "/vector/cat/coll/aaaaaaaaaaaa/1/0/0.mvt"),
+        &state,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.body(), &tile_bytes(1, 0, 0));
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::MUTABLE_CACHE_CONTROL,
+        "a version mismatch serves under the mutable policy, not immutable, and never 404s"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_v_after_a_resync_serves_the_current_tile_mutable() {
+    // A realistic staleness window: the archive is resynced (a new content
+    // hash becomes the live v), but a previously-shared URL still carries
+    // the OLD v. Design ruling: it must serve the CURRENT tile bytes --
+    // never the old ones, never an error -- under the mutable policy.
+    let archive_v1 = build_mvt_archive();
+    let version_v1 = archive_version(&archive_v1);
+    let server = TestArchiveServer::start(archive_v1);
+    let manifest_v1 = json!({
+        "schema": 1, "generated": "g1",
+        "vector": {"cat/coll": {"u": server.url(), "v": version_v1.clone(), "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, path) = state_from_manifest(&manifest_v1).await;
+
+    let archive_v2 = replace_z100_tile(b"different-tile-content");
+    let version_v2 = archive_version(&archive_v2);
+    server.replace_bytes(archive_v2);
+
+    let manifest_v2 = json!({
+        "schema": 1, "generated": "g2",
+        "vector": {"cat/coll": {"u": server.url(), "v": version_v2, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    std::fs::write(&path, serde_json::to_vec(&manifest_v2).unwrap()).unwrap();
+    state.manifest.refresh().await;
+    state.prune_caches().await;
+
+    // Still using the OLD (now-stale) version token in the URL.
+    let path = format!("/vector/cat/coll/{version_v1}/1/0/0.mvt");
+    let resp = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.body(),
+        b"different-tile-content",
+        "a stale v serves the CURRENT tile, not the old one and not an error"
+    );
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::MUTABLE_CACHE_CONTROL
+    );
+}
+
+#[tokio::test]
+async fn versioned_shaped_path_for_a_wholly_unknown_tileset_is_an_ordinary_404() {
+    // Neither "nope" (the candidate id with the version-shaped segment
+    // stripped) nor "nope/aaaaaaaaaaaa" (the full, unversioned key) names a
+    // live tileset, so this never commits to the versioned interpretation at
+    // all (contracts §2's disambiguation rule) -- it is an ordinary unknown-
+    // tileset 404, same max-age=300 as any other unknown key.
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(
+        req(Method::GET, "/vector/nope/aaaaaaaaaaaa/0/0/0.mvt"),
+        &state,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(header_str(&resp, "cache-control"), "public, max-age=300");
+}
+
+#[tokio::test]
+async fn the_version_candidate_wins_when_both_it_and_the_full_id_are_live() {
+    // contracts §2's documented precedence: when the version-shaped segment
+    // is stripped off and the remainder ("cat/coll") IS a live tileset, the
+    // gateway commits to the versioned interpretation even though the full,
+    // unstripped path ("cat/coll/aaaaaaaaaaaa") also happens to name a
+    // distinct, real tileset of its own. Two different archives (serving
+    // distinguishable tile bytes) prove which one actually answered.
+    use pmtiles::{PmTilesWriter, TileCoord, TileType};
+    use std::io::Cursor;
+
+    fn build_archive_with_tile(content: &[u8]) -> Vec<u8> {
+        let mut buffer = Cursor::new(Vec::new());
+        let mut writer = PmTilesWriter::new(TileType::Mvt)
+            .min_zoom(0)
+            .max_zoom(3)
+            .create(&mut buffer)
+            .expect("writer should create");
+        writer
+            .add_tile(TileCoord::new(1, 0, 0).unwrap(), content)
+            .expect("add_tile should succeed");
+        writer.finalize().expect("finalize should succeed");
+        buffer.into_inner()
+    }
+
+    let candidate_archive = build_archive_with_tile(b"candidate-tile");
+    let candidate_version = archive_version(&candidate_archive);
+    let candidate_server = TestArchiveServer::start(candidate_archive);
+
+    let full_id_archive = build_archive_with_tile(b"full-id-tile");
+    let full_id_version = archive_version(&full_id_archive);
+    let full_id_server = TestArchiveServer::start(full_id_archive);
+
+    // The request's version segment matches the CANDIDATE's own version, so
+    // if precedence is right, this must serve the candidate's tile
+    // immutable -- never the full id's tile under the mutable policy.
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {
+            "cat/coll": {"u": candidate_server.url(), "v": candidate_version.clone(), "t": "mvt", "z": [0, 3]},
+            "cat/coll/aaaaaaaaaaaa": {"u": full_id_server.url(), "v": full_id_version, "t": "mvt", "z": [0, 3]}
+        },
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let path = format!("/vector/cat/coll/{candidate_version}/1/0/0.mvt");
+    let resp = handle(req(Method::GET, &path), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.body(),
+        b"candidate-tile",
+        "the version candidate must win"
+    );
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::IMMUTABLE_CACHE_CONTROL,
+        "served as the versioned route, not the full id's unversioned one"
+    );
+}
+
+#[tokio::test]
+async fn unversioned_route_keeps_todays_exact_behaviour_alongside_the_versioned_one() {
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll": {"u": server.url(), "v": version.clone(), "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(req(Method::GET, "/vector/cat/coll/1/0/0.mvt"), &state).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::MUTABLE_CACHE_CONTROL,
+        "the unversioned route is untouched by issue #18 -- still the mutable policy"
+    );
+}
+
+#[tokio::test]
+async fn a_version_shaped_final_id_segment_falls_back_to_the_unversioned_parse() {
+    // Disambiguation rule (contracts.md §2): the segment immediately before
+    // {z}/{x}/{y}.{ext} is only a version CANDIDATE. Here "aaaaaaaaaaaa" has
+    // the right shape, but "cat/coll" (stripping it) is not a live tileset,
+    // so the whole thing -- "cat/coll/aaaaaaaaaaaa" -- must be tried as an
+    // ordinary (and here, real) unversioned tileset id instead of 404ing.
+    let archive = build_mvt_archive();
+    let version = archive_version(&archive);
+    let server = TestArchiveServer::start(archive);
+    let manifest = json!({
+        "schema": 1, "generated": "g",
+        "vector": {"cat/coll/aaaaaaaaaaaa": {"u": server.url(), "v": version, "t": "mvt", "z": [0, 3]}},
+        "basemaps": {}
+    });
+    let (state, _path) = state_from_manifest(&manifest).await;
+
+    let resp = handle(
+        req(Method::GET, "/vector/cat/coll/aaaaaaaaaaaa/1/0/0.mvt"),
+        &state,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.body(), &tile_bytes(1, 0, 0));
+    assert_eq!(
+        header_str(&resp, "cache-control"),
+        respond::MUTABLE_CACHE_CONTROL,
+        "resolved as the unversioned route, so the mutable policy applies"
+    );
+}
+
 #[tokio::test]
 async fn if_none_match_variants_produce_304() {
     let archive = build_mvt_archive();

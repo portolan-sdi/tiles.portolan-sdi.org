@@ -161,7 +161,37 @@ def _tile_extension(record: Mapping[str, Any]) -> str:
 
 
 def tiles_url(tileset_id: str, record: Mapping[str, Any]) -> str:
-    """The XYZ tile URL template for one tileset (contracts.md §2/§8)."""
+    """The XYZ tile URL template for one tileset's TileJSON `tiles[]` entry
+    ONLY (contracts.md §2/§8): issue #18's **versioned** route,
+    `/vector/{id}/{v}/{z}/{x}/{y}.{ext}`. The gateway serves this with an
+    immutable cache policy when the path's `v` still matches its manifest,
+    and under the same mutable policy the unversioned route uses when it
+    does not -- design ruling A of the PR #19 review -- so a mismatch now
+    degrades instead of breaking.
+
+    Design ruling B of that same review: this versioned template is handed
+    out HERE ONLY, in TileJSON's `tiles[]` -- never anywhere a human might
+    paste or bookmark a tile URL directly. TileJSON is refetched
+    mechanically by clients (it is not something a person copies out of a
+    page), so a cached copy going stale is self-healing; a pasted URL is
+    not refetched by anything and must keep working across a resync no
+    matter how long it sits in someone's QGIS project or a catalog index a
+    mirror cached forever. Every human-paste surface -- the page's "Tile
+    URL" display, the QGIS/OpenLayers snippets, and
+    `catalogs/{catalog}/index.json`'s own `tiles_url` -- uses
+    `unversioned_tiles_url` instead. The plain unversioned route keeps
+    serving unchanged for a direct XYZ client that builds its own URL."""
+    ext = _tile_extension(record)
+    return f"{PUBLIC_BASE}/vector/{tileset_id}/{record['version']}/{{z}}/{{x}}/{{y}}.{ext}"
+
+
+def unversioned_tiles_url(tileset_id: str, record: Mapping[str, Any]) -> str:
+    """The XYZ tile URL template for every human-paste surface (contracts.md
+    §2/§8, PR #19 review design ruling B): the page's "Tile URL" display,
+    the QGIS/OpenLayers snippets, and `catalogs/{catalog}/index.json`'s own
+    `tiles_url` all use this -- the plain unversioned route, which keeps
+    working across a resync -- rather than `tiles_url` above, which is
+    reserved for TileJSON's `tiles[]`."""
     ext = _tile_extension(record)
     return f"{PUBLIC_BASE}/vector/{tileset_id}/{{z}}/{{x}}/{{y}}.{ext}"
 
@@ -454,7 +484,7 @@ def _catalog_tileset_entry(
         ),
         "default_layer_count": len(default_layer_ids),
         "tilejson_url": tilejson_url(tileset_id),
-        "tiles_url": tiles_url(tileset_id, record),
+        "tiles_url": unversioned_tiles_url(tileset_id, record),
         "source_url": record["href"],
         "attribution": sanitize.plain_attribution(record.get("attribution")),
         "license": sanitize.display_text(

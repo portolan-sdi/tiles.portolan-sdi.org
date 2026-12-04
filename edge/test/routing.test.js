@@ -52,6 +52,89 @@ test('routes a tileset assigned to eu-central-1 to that origin', async () => {
   assert.deepEqual(selectCalls, ['gateway-eu-central-1']);
 });
 
+// --- Issue #18: versioned tile paths must route like their unversioned
+// sibling. The routing-key hash is derived from the gateway-manifest key
+// (the tileset id) -- the version segment, when present, must never be
+// folded into that key, so a request's region assignment does not flap
+// between a tileset's versioned and unversioned URL forms. ------------------
+
+test('a versioned vector path computes the same routing key as its unversioned form', async () => {
+  const key = kvsKey('carto/boundaries');
+  const { handler, selectCalls } = loadHandler({
+    regions: REGIONS,
+    routing: 'on',
+    kvs: { [key]: 'eu-central-1' }
+  });
+  const unversioned = await forward(handler, 'GET', '/vector/carto/boundaries/5/1/2.mvt');
+  const versioned = await forward(handler, 'GET', '/vector/carto/boundaries/abcdef012345/5/1/2.mvt');
+  assert.equal(unversioned.statusCode, undefined);
+  assert.equal(versioned.statusCode, undefined);
+  assert.equal(versioned.uri, '/vector/carto/boundaries/abcdef012345/5/1/2.mvt', 'forwarded unchanged');
+  assert.deepEqual(selectCalls, ['gateway-eu-central-1', 'gateway-eu-central-1']);
+});
+
+test('a versioned nested tileset id computes the same routing key as its unversioned form', async () => {
+  const key = kvsKey('unosat/tropical-cyclones/2018/archive1');
+  const { handler, selectCalls } = loadHandler({
+    regions: REGIONS,
+    routing: 'on',
+    kvs: { [key]: 'eu-central-1' }
+  });
+  const unversioned = await forward(handler, 'GET', '/vector/unosat/tropical-cyclones/2018/archive1/5/1/2.mvt');
+  const versioned = await forward(
+    handler,
+    'GET',
+    '/vector/unosat/tropical-cyclones/2018/archive1/abcdef012345/5/1/2.mvt'
+  );
+  assert.equal(unversioned.statusCode, undefined);
+  assert.equal(versioned.statusCode, undefined);
+  assert.deepEqual(selectCalls, ['gateway-eu-central-1', 'gateway-eu-central-1']);
+});
+
+test('a wrong-shape segment before z/x/y is never stripped from the routing key', async () => {
+  // 13 chars: not version-shaped, so it stays part of the id -- a request
+  // for THIS id must get a routing key distinct from the real,
+  // version-stripped "carto/boundaries" key.
+  const realKey = kvsKey('carto/boundaries');
+  const wrongShapeId = kvsKey('carto/boundaries/abcdef0123450');
+  const { handler, selectCalls, getCalls } = loadHandler({
+    regions: REGIONS,
+    routing: 'on',
+    kvs: { [realKey]: 'eu-central-1', [wrongShapeId]: 'eu-central-1' }
+  });
+  const result = await forward(handler, 'GET', '/vector/carto/boundaries/abcdef0123450/5/1/2.mvt');
+  assert.equal(result.statusCode, undefined);
+  assert.deepEqual(getCalls, [wrongShapeId], 'looked up by the full id, not the version-stripped one');
+  assert.deepEqual(selectCalls, ['gateway-eu-central-1']);
+});
+
+test('a single version-shaped segment with nothing before it is its own routing key', async () => {
+  // No id precedes it, so contracts §2's disambiguation rule never strips
+  // it: this is an ordinary one-segment tileset id.
+  const key = kvsKey('abcdef012345');
+  const { handler, selectCalls, getCalls } = loadHandler({
+    regions: REGIONS,
+    routing: 'on',
+    kvs: { [key]: 'eu-central-1' }
+  });
+  const result = await forward(handler, 'GET', '/vector/abcdef012345/5/1/2.mvt');
+  assert.equal(result.statusCode, undefined);
+  assert.deepEqual(getCalls, [key]);
+  assert.deepEqual(selectCalls, ['gateway-eu-central-1']);
+});
+
+test('a versioned basemaps path is unaffected (basemap routes are out of scope for issue #18)', async () => {
+  const key = kvsKey('protomaps/abcdef012345');
+  const { handler, selectCalls } = loadHandler({
+    regions: REGIONS,
+    routing: 'on',
+    kvs: { [key]: 'eu-central-1' }
+  });
+  const result = await forward(handler, 'GET', '/basemaps/tiles/protomaps/abcdef012345/5/1/2.mvt');
+  assert.equal(result.statusCode, undefined);
+  assert.deepEqual(selectCalls, ['gateway-eu-central-1']);
+});
+
 test('routes a basemap build by its set/build key', async () => {
   const key = kvsKey('protomaps/abc123');
   const { handler, selectCalls } = loadHandler({

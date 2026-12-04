@@ -1,22 +1,15 @@
 import cf from 'cloudfront';
 
 // CloudFront Functions (JS runtime 2.0) viewer-request handler.
-// Implements docs/contracts.md sections 2, 5, 11. Evaluated directly by
-// CloudFront; in tests, loaded as source text under node:vm with the
-// import dropped and a stub cf/require (edge/test/harness.js).
+// Implements docs/contracts.md sections 2, 5, 11.
 
-// Synth-time injection point (infra/lib/edge-code.ts): enabled mirrors
-// gatewayRouting; regions has one key per non-home gatewayRegions entry.
+// Synth-time injection point (infra/lib/edge-code.ts).
 var ROUTING = {"enabled":false,"regions":{}};
 
-// Set only by routeVector/routeBasemaps, only for a confirmed gateway tile
-// match (contracts §11); every other accepted route leaves it null. route()
-// resets it before each dispatch; handler() reads it synchronously right
-// after route() returns, before any await, so no other invocation's result
-// can land here first even if the runtime interleaves requests.
+// Set only by routeVector/routeBasemaps for a confirmed gateway tile match
+// (contracts §11); route() resets it before each dispatch.
 var GATEWAY_KEY = null;
-// Lazily acquired on first use inside applyRouting's try (never at module
-// load): their absence must disable routing, not the whole site.
+// Lazily acquired (never at module load): absence disables routing only.
 var CRYPTO;
 var KVS_HANDLE;
 
@@ -24,6 +17,8 @@ var SEG_RE = /^[A-Za-z0-9._~:@-]+$/;
 var FONT_RE = /^[A-Za-z0-9 ,._-]+$/;
 var COORD_RE = /^(0|[1-9][0-9]*)$/;
 var RANGE_RE = /^(\d+)-(\d+)\.pbf$/;
+// Version-token shape (contracts §2/§3): used only to derive a routing key.
+var VERSION_SHAPE_RE = /^[0-9a-f]{12}$/;
 var SIMPLE_FILES = ['/index.json', '/lookup.json', '/robots.txt', '/favicon.ico'];
 
 function isMalformed(uri) {
@@ -62,8 +57,7 @@ function isValidCoord(s) {
 var MVT_EXTS = ['.mvt', '.pbf'];
 var VECTOR_TILE_EXTS = ['.mvt', '.pbf', '.png', '.jpg', '.jpeg', '.webp', '.avif'];
 
-// Shared by routeVector and routeBasemaps' tiles/ branch: validates the
-// trailing {z}/{x}/{y}.{ext} triple parsed from the right (contracts §2).
+// Validates the trailing {z}/{x}/{y}.{ext} triple (contracts §2).
 function validTileSuffix(zs, xs, yext, exts) {
   var y = stripExt(yext, exts);
   return y !== null && validTile(zs, xs, y);
@@ -149,7 +143,14 @@ function routeVector(uri) {
   // /vector/ also serves raster PMTiles archives through the same gateway,
   // so the raster extensions are accepted here (unlike /basemaps/tiles/).
   if (!validTileSuffix(zs, xs, yext, VECTOR_TILE_EXTS)) return null;
-  GATEWAY_KEY = idSegs2.join('/');
+  // Routing key excludes a trailing version segment (contracts §2); the
+  // forwarded uri is untouched -- only the gateway checks it (contracts §4).
+  var last = idSegs2[idSegs2.length - 1];
+  if (idSegs2.length > 1 && VERSION_SHAPE_RE.test(last)) {
+    GATEWAY_KEY = idSegs2.slice(0, idSegs2.length - 1).join('/');
+  } else {
+    GATEWAY_KEY = idSegs2.join('/');
+  }
   return uri;
 }
 
@@ -188,8 +189,7 @@ function routeBasemaps(uri) {
     return newUri;
   }
   if (rest.indexOf('sprites/') === 0) {
-    // {path} (unlike assets' {file}) may have multiple segments, e.g. a
-    // per-style sprite subdirectory; each segment still gets char-checked.
+    // {path} may have several segments; each still gets char-checked.
     var path = rest.slice('sprites/'.length);
     if (path.length === 0) return null;
     return allValid(path.split('/')) ? uri : null;
@@ -239,14 +239,9 @@ function methodNotAllowedResponse() {
   };
 }
 
-// contracts.md §11: key = first 32 hex chars of SHA-256 of the gateway
-// manifest key (set by routeVector/routeBasemaps as GATEWAY_KEY -- the
-// SAME validated classification that accepted the request as a tile
-// route, never recomputed from the URI independently).
-// Must never throw or let a rejection escape: uncaught, that is a 503 for
-// every request on the distribution (spike A2). Any failure falls through
-// to the default origin. e.message is the only thing ever logged -- never
-// the URI or key.
+// contracts §11: key -> first 32 hex chars of SHA-256(key). Never throws:
+// any failure falls through to the default origin (spike A2); only
+// e.message is ever logged, never the URI or key.
 async function applyRouting(key) {
   try {
     if (CRYPTO === undefined) CRYPTO = require('crypto');

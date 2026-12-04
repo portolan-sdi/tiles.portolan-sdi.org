@@ -62,7 +62,7 @@ describe("OidcStack", () => {
     );
   });
 
-  it("gha-sync is trusted only from main and has exactly the five statements it needs", () => {
+  it("gha-sync is trusted only from main and has exactly the seven statements it needs", () => {
     template.hasResourceProperties("AWS::IAM::Role", {
       RoleName: "gha-sync",
       AssumeRolePolicyDocument: Match.objectLike({
@@ -92,7 +92,7 @@ describe("OidcStack", () => {
       };
     }>;
     const statements = policy.Properties.PolicyDocument.Statement;
-    expect(statements).toHaveLength(5);
+    expect(statements).toHaveLength(7);
 
     const objectRw = statements.find(
       (s) =>
@@ -105,12 +105,43 @@ describe("OidcStack", () => {
     });
     expect(JSON.stringify(objectRw?.Resource)).toContain("/*");
 
-    const listBucket = statements.find((s) => s.Action === "s3:ListBucket");
+    const listBucket = statements.find(
+      (s) => s.Action === "s3:ListBucket" && s.Sid === "ListSiteBucket",
+    );
     expect(listBucket).toMatchObject({
       Action: "s3:ListBucket",
       Effect: "Allow",
     });
     expect(JSON.stringify(listBucket?.Resource)).not.toContain("/*");
+
+    // Usage stats: the sync job may READ the CloudFront access logs, and
+    // nothing else about the log bucket -- no writes, no listing outside
+    // the access-log prefix.
+    const logRead = statements.find((s) => s.Sid === "ReadAccessLogObjects");
+    expect(logRead).toMatchObject({
+      Action: "s3:GetObject",
+      Effect: "Allow",
+    });
+    expect(JSON.stringify(logRead?.Resource)).toContain(
+      "cloudfront-access-logs/*",
+    );
+
+    const logList = statements.find((s) => s.Sid === "ListAccessLogPrefix");
+    expect(logList).toMatchObject({
+      Action: "s3:ListBucket",
+      Effect: "Allow",
+      Condition: {
+        StringLike: { "s3:prefix": "cloudfront-access-logs/*" },
+      },
+    });
+    expect(JSON.stringify(logList?.Resource)).not.toContain("/*");
+
+    const logWrite = statements.filter(
+      (s) =>
+        JSON.stringify(s.Resource).includes("logs") &&
+        JSON.stringify(s.Action).match(/Put|Delete/),
+    );
+    expect(logWrite).toHaveLength(0);
 
     const invalidate = statements.find(
       (s) =>

@@ -41,6 +41,11 @@ this service.
 - `/catalogs/{catalog}/index.json` (e.g.
   [`trimet`](https://tiles.portolan-sdi.org/catalogs/trimet/index.json)):
   every tileset/style in a catalog, with ready-to-use and publisher URLs.
+- [`/stats/`](https://tiles.portolan-sdi.org/stats/): a usage dashboard
+  built nightly from aggregated, anonymized CDN access logs — most-
+  requested datasets, a world map of where requests come from, and
+  overall traffic trends. No per-user or per-session data exists
+  anywhere in this pipeline; see `docs/contracts.md` §13.
 
 ### MapLibre GL JS
 
@@ -262,6 +267,8 @@ assigned and kept stable across runs.
 | `/basemaps/fonts/{fontstack}/{range}.pbf` | site bucket | fontstack aliased at the edge |
 | `/basemaps/sprites/{path}` | site bucket | |
 | `/lookup/{prefix}.json` | site bucket | `{prefix}` is 2 lowercase hex chars of `sha256(href)` |
+| `/stats/`, `/stats/index.html` | site bucket | usage-stats dashboard |
+| `/stats/{doc}.json` | site bucket | `{doc}` is one of `summary`, `datasets`, `map`, `edges` |
 | anything else | 404 generated at the edge | includes `/manifest/*` |
 
 ### Running each component locally
@@ -300,7 +307,7 @@ Four workflows under `.github/workflows/`:
 |---|---|---|
 | `ci.yml` | every pull request, push to `main` | edge, gateway, sync and infra tests in parallel; a `summary` job always reports and is the required check |
 | `validate-sources.yml` | pull requests touching `sources/**` | `validate-sources --probe`, report in the job summary; no secrets, no AWS access |
-| `sync.yml` | nightly cron, `repository_dispatch` (`registry-export-updated`), push to `main` touching `sources/**`/`sync/**`, manual | rebuilds the manifest and generated documents and publishes them to the site bucket, by assuming `gha-sync` |
+| `sync.yml` | nightly cron, `repository_dispatch` (`registry-export-updated`), push to `main` touching `sources/**`/`sync/**`, manual | rebuilds the manifest and generated documents and publishes them to the site bucket, by assuming `gha-sync`; also runs a `Stats` step (aggregates CloudFront access logs into `stats/`, docs/contracts.md §13) when the `STATS_ENABLED` repository variable is `true` |
 | `deploy.yml` | push to `main` touching `infra/**`/`edge/**`/`engines/**`, manual | builds the gateway Lambda artifact and runs `cdk deploy` for every stack except `OidcStack`, by assuming `gha-deploy` under the `production` GitHub environment (must exist and be restricted to `main` — see `docs/runbook/phase-0-account.md`) |
 
 `gha-sync` and `gha-deploy` are GitHub OIDC roles defined in

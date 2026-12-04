@@ -39,6 +39,10 @@ from portolan_tiles_sync import publish
         ("favicon.ico", "image/x-icon", publish.JSON_CACHE_CONTROL),
         ("assets/logo.svg", "image/svg+xml", publish.JSON_CACHE_CONTROL),
         ("basemaps/sprites/v4/light@2x.webp", "image/webp", publish.JSON_CACHE_CONTROL),
+        # usage-stats spec: stats/ gets the ordinary JSON cache control
+        # (s-maxage 3600) -- no prefix override needed, since the plain
+        # ".json" mapping already lands there.
+        ("stats/summary.json", "application/json", publish.JSON_CACHE_CONTROL),
     ],
 )
 def test_headers_for_key_matches_contract(key, content_type, cache_control):
@@ -255,6 +259,22 @@ def test_plan_deletions_never_includes_runtime_manifests():
     assert publish.plan_deletions(local, previous) == ["other.json"]
 
 
+def test_plan_deletions_never_deletes_stats_documents():
+    # Review ruling (usage-stats, follow-up fix): reversed from the
+    # earlier assumption that stats/ documents were ordinary and
+    # replaceable. stats/*.json are written straight to S3 by the
+    # separate `stats` subcommand, never into the local build tree, so
+    # in FALLBACK mode (test_publish_run.py's
+    # test_run_publish_fallback_never_deletes_stats_documents) a full
+    # bucket listing would otherwise mark them stale and delete them --
+    # they are outside the published tree entirely (contracts.md §13),
+    # same as a lookup/ shard or a basemap font.
+    assert "stats/" in publish.NEVER_DELETE_PREFIXES
+    local: set[str] = set()
+    previous = {"stats/summary.json"}
+    assert publish.plan_deletions(local, previous) == []
+
+
 # ---------------------------------------------------------------------------
 # review D4: can --delete remove a catalogs/{c}/index.json the current
 # build did not write? (contracts.md §8: "always written")
@@ -387,6 +407,15 @@ def test_invalidation_lookup_shards_collapse_to_a_shared_wildcard():
     assert paths == ["/lookup/*"]
 
 
+def test_invalidation_stats_docs_collapse_to_a_shared_wildcard():
+    # usage-stats spec: stats/ is rewritten whole every run its documents
+    # change at all, same shape as the lookup/ shards above, and holds
+    # nothing else -- a bare trailing wildcard is safe.
+    changed = {"stats/summary.json", "stats/datasets.json", "stats/map.json", "stats/edges.json"}
+    paths = publish.compute_invalidation_paths(changed)
+    assert paths == ["/stats/*"]
+
+
 def test_invalidation_every_wildcard_path_has_the_star_as_its_final_character():
     # Pins the CloudFront rule itself (AWS invalidation-specifying-objects
     # docs: "*" wildcards only as the last character, else literal) across
@@ -408,6 +437,7 @@ def test_invalidation_every_wildcard_path_has_the_star_as_its_final_character():
         {"basemaps/styles/light.json", "basemaps/styles/dark.json"},
         {f"lookup/{i:02x}.json" for i in range(256)},
         {f"catalogs/catalog-{i}/index.json" for i in range(15)},
+        {"stats/summary.json", "stats/datasets.json", "stats/map.json", "stats/edges.json"},
     ]
     for changed in scenarios:
         for path in publish.compute_invalidation_paths(changed):

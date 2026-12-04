@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Usage stats &middot; Portolan Tiles{% endblock %}
+{% block main_class %}stats-main{% endblock %}
+{% block head_extra %}
+<link rel="stylesheet" href="{{ maplibre_css_url }}" integrity="{{ maplibre_css_integrity }}" crossorigin="anonymous">
+{% endblock %}
+{% block content %}
+<div class="stats-head">
+<div>
+<p class="stats-eyebrow">Edge access logs</p>
+<h1>Usage stats</h1>
+</div>
+<p class="stats-updated" id="stats-updated">Aggregated request counts from this service's own edge.</p>
+</div>
+
+<section class="stats-hero" aria-labelledby="stats-map-heading">
+<h2 id="stats-map-heading" class="stats-hero-heading">Where requests come from</h2>
+<div class="stats-hero-canvas">
+<div id="stats-map" class="stats-map" role="region" aria-label="Map of aggregated request locations. The same counts are listed under Busiest edge locations and Most-requested datasets below."{% if basemap_style_url %} data-basemap-url="{{ basemap_style_url }}"{% endif %}></div>
+<div class="stats-map-vignette" aria-hidden="true"></div>
+<div class="stats-legend">
+<p class="stats-legend-title">Requests per cell</p>
+<div class="stats-legend-ramp" aria-hidden="true"></div>
+<p class="stats-legend-scale"><span>low</span><span id="stats-legend-max">high</span></p>
+<label class="stats-legend-toggle"><input type="checkbox" id="stats-edges-toggle" checked> <span class="stats-legend-dot" aria-hidden="true"></span> Edge locations</label>
+</div>
+<section id="stats-totals" class="stats-tiles" aria-label="Totals">
+<p class="stats-tiles-loading">Loading totals&hellip;</p>
+</section>
+</div>
+<p id="stats-map-message" class="notice" hidden></p>
+<noscript><p class="notice">Enable JavaScript to see the usage map. The numbers behind it are in <a href="/stats/summary.json">stats/summary.json</a>.</p></noscript>
+</section>
+
+<div class="stats-grid">
+<section class="stats-card stats-card-datasets" aria-labelledby="stats-datasets-heading">
+<div class="stats-card-head">
+<h2 id="stats-datasets-heading">Most-requested datasets</h2>
+<p class="stats-card-sub" id="stats-datasets-sub">Tile requests per tileset, last 30 days.</p>
+</div>
+<table id="stats-datasets-table" class="stats-table" aria-labelledby="stats-datasets-heading" aria-describedby="stats-datasets-sub">
+<thead><tr><th scope="col" class="stats-col-rank">#</th><th scope="col">Tileset</th><th scope="col" class="stats-col-num">Requests (30d)</th><th scope="col" class="stats-col-num stats-col-alltime">All-time</th><th scope="col" class="stats-col-num">Days seen</th></tr></thead>
+<tbody id="stats-datasets-body"><tr><td colspan="5">Loading&hellip;</td></tr></tbody>
+</table>
+<p class="stats-card-foot"><button type="button" id="stats-datasets-more" class="stats-more" hidden>Show all</button></p>
+</section>
+
+<div class="stats-col">
+<section class="stats-card" aria-labelledby="stats-daily-heading">
+<div class="stats-card-head">
+<h2 id="stats-daily-heading">Requests per day</h2>
+<p class="stats-card-sub" id="stats-daily-sub">Every request the edge logged, by day.</p>
+</div>
+<div id="stats-sparkline" class="stats-sparkline" role="img" aria-labelledby="stats-daily-heading" aria-describedby="stats-daily-sub"></div>
+<p class="stats-axis" id="stats-daily-axis"></p>
+</section>
+
+<section class="stats-card" aria-labelledby="stats-edges-heading">
+<div class="stats-card-head">
+<h2 id="stats-edges-heading">Busiest edge locations</h2>
+<p class="stats-card-sub" id="stats-edges-sub">Which CDN edge served the requests &mdash; roughly where the readers are.</p>
+</div>
+<ol class="stats-edges" id="stats-edges-list" aria-labelledby="stats-edges-heading" aria-describedby="stats-edges-sub"><li class="stats-edges-empty">Loading&hellip;</li></ol>
+</section>
+</div>
+</div>
+
+<p class="stats-footnote">
+These numbers are aggregated, anonymized request counts from the edge's
+own access logs. They include this service's own operator testing and
+automated checks, not only real visitors, and there is no per-user or
+per-session data anywhere here &mdash; CDN logs cannot tell one visitor
+from another, and this page does not try to. See
+<a href="/stats/summary.json">summary.json</a>,
+<a href="/stats/datasets.json">datasets.json</a>,
+<a href="/stats/map.json">map.json</a> and
+<a href="/stats/edges.json">edges.json</a> for the raw data behind
+every chart above.
+</p>
+{% endblock %}
+{% block scripts_extra %}
+<script src="{{ maplibre_js_url }}" integrity="{{ maplibre_js_integrity }}" crossorigin="anonymous"></script>
+<script src="/assets/stats.js"></script>
+{% endblock %}

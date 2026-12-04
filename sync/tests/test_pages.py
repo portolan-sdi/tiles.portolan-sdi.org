@@ -150,6 +150,94 @@ def test_write_pages_produces_the_expected_files(built_pages):
     assert (out_dir / "catalogs" / "bad-catalog" / "index.html").exists()
     assert (out_dir / "assets" / "site.css").exists()
     assert (out_dir / "assets" / "site.js").exists()
+    assert (out_dir / "stats" / "index.html").exists()
+    assert (out_dir / "assets" / "stats.js").exists()
+
+
+def test_write_pages_includes_stats_in_the_written_keys_and_nav(built_pages):
+    out_dir, _full, _gateway = built_pages
+    result = pages.write_pages(out_dir, _full)
+    assert "stats/index.html" in result.keys
+    assert "assets/stats.js" in result.keys
+    for key in ("index.html", "catalogs/index.html"):
+        html_text = (out_dir / key).read_text()
+        assert 'href="/stats/"' in html_text
+
+
+def test_stats_page_structural_hooks_present(built_pages):
+    out_dir, _full, _gateway = built_pages
+    html_text = (out_dir / "stats" / "index.html").read_text()
+    for hook_id in (
+        "stats-totals",
+        "stats-map",
+        "stats-edges-toggle",
+        "stats-sparkline",
+        "stats-datasets-body",
+        # Added by the design pass: the ranked edge list, the
+        # "show all"/"show top" control, the generated-at line and the
+        # heat-ramp legend's maximum.
+        "stats-edges-list",
+        "stats-datasets-more",
+        "stats-updated",
+        "stats-legend-max",
+    ):
+        assert f'id="{hook_id}"' in html_text
+    assert '/assets/stats.js' in html_text
+    # Plainly worded privacy/operator-testing note (usage-stats spec).
+    assert "operator testing" in html_text.lower() or "no per-user" in html_text.lower()
+
+
+def test_stats_page_labels_its_table_chart_and_map_for_assistive_tech(built_pages):
+    out_dir, _full, _gateway = built_pages
+    html_text = (out_dir / "stats" / "index.html").read_text()
+    # The datasets table names its own heading and sub-line.
+    assert 'aria-labelledby="stats-datasets-heading"' in html_text
+    assert 'aria-describedby="stats-datasets-sub"' in html_text
+    # The map is a labelled region, not an unlabelled <div> of canvas.
+    assert 'id="stats-map"' in html_text
+    assert 'role="region"' in html_text
+    # Column headers are scoped.
+    assert 'scope="col"' in html_text
+
+
+def test_stats_page_asks_for_a_dark_basemap_when_one_is_built(tmp_path):
+    full, _gateway = build_full_and_gateway()
+    full["basemaps"] = {
+        "protomaps": {
+            "build": "2026-11-20",
+            "read_url": "https://example.org/protomaps.pmtiles",
+            "version": "abc123abc123",
+            "header": {},
+            "attribution": "OpenStreetMap contributors",
+            "license": "ODbL",
+            "styles": ["protomaps-light", "protomaps-dark"],
+        }
+    }
+    pages.write_pages(tmp_path, full)
+    stats_text = (tmp_path / "stats" / "index.html").read_text()
+    assert f'data-basemap-url="{PUBLIC_BASE}/basemaps/styles/protomaps-dark.json"' in stats_text
+    # ...while the catalog preview keeps the light one it has always used.
+    catalog_text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert f'data-basemap-url="{PUBLIC_BASE}/basemaps/styles/protomaps-light.json"' in catalog_text
+
+
+def test_stats_page_takes_no_basemap_rather_than_a_light_one(tmp_path):
+    # A light basemap under the heat layer would wash it out, so the hero
+    # keeps its plain dark canvas instead (stats.js draws a graticule).
+    full, _gateway = build_full_and_gateway()
+    full["basemaps"] = {
+        "protomaps": {
+            "build": "2026-11-20",
+            "read_url": "https://example.org/protomaps.pmtiles",
+            "version": "abc123abc123",
+            "header": {},
+            "attribution": "OpenStreetMap contributors",
+            "license": "ODbL",
+            "styles": ["protomaps-light"],
+        }
+    }
+    pages.write_pages(tmp_path, full)
+    assert "data-basemap-url" not in (tmp_path / "stats" / "index.html").read_text()
 
 
 def test_every_page_is_tag_balanced_and_has_no_unsafe_constructs(built_pages):

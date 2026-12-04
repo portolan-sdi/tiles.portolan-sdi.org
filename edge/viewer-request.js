@@ -174,6 +174,15 @@ function routeStyles(uri) {
   return uri;
 }
 
+var STATS_DOC_RE = /^(summary|datasets|map|edges)\.json$/;
+
+function routeStats(uri) {
+  var rest = uri.slice('/stats/'.length);
+  if (rest === '') return '/stats/index.html';
+  if (rest === 'index.html') return uri;
+  return STATS_DOC_RE.test(rest) ? uri : null;
+}
+
 function routeBasemaps(uri) {
   var rest = uri.slice('/basemaps/'.length);
   if (rest.indexOf('tiles/') === 0) {
@@ -216,6 +225,7 @@ function route(uri) {
   if (uri.indexOf('/vector/') === 0) return routeVector(uri);
   if (uri.indexOf('/styles/') === 0) return routeStyles(uri);
   if (uri.indexOf('/basemaps/') === 0) return routeBasemaps(uri);
+  if (uri.indexOf('/stats/') === 0) return routeStats(uri);
   if (uri.indexOf('/lookup/') === 0) return /^\/lookup\/[0-9a-f]{2}\.json$/.test(uri) ? uri : null;
   return null;
 }

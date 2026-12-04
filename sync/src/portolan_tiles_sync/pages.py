@@ -131,6 +131,15 @@ MAX_URL_DISPLAY_LENGTH = 200
 #: dependency on a basemap existing at all).
 DEFAULT_BASEMAP_STYLE_NAME = "protomaps-light"
 
+#: /stats/ draws its heat layer on a dark canvas, so it asks for a dark
+#: basemap style instead of the light one the catalog previews use, in
+#: this order of preference. None of these existing is not a failure:
+#: ``stats.js`` then draws its own graticule on the plain dark
+#: background, exactly as it does when no basemaps were built at all --
+#: what it never does is fall back to ``DEFAULT_BASEMAP_STYLE_NAME``,
+#: whose light land and white labels would wash the heat layer out.
+STATS_BASEMAP_STYLE_NAMES = ("protomaps-dark", "protomaps-black", "overture-dark")
+
 
 @dataclass(frozen=True, slots=True)
 class PagesWritten:
@@ -243,6 +252,22 @@ def _default_basemap_style_url(full: Mapping[str, Any]) -> str | None:
     for entry in full.get("basemaps", {}).values():
         if DEFAULT_BASEMAP_STYLE_NAME in (entry.get("styles") or []):
             return f"{PUBLIC_BASE}/basemaps/styles/{DEFAULT_BASEMAP_STYLE_NAME}.json"
+    return None
+
+
+def _stats_basemap_style_url(full: Mapping[str, Any]) -> str | None:
+    """The URL of the dark basemap style the /stats/ hero map draws on
+    (``STATS_BASEMAP_STYLE_NAMES``, in preference order), or ``None`` when
+    no basemap set has built any of them -- in which case the hero keeps
+    its plain dark canvas and its own graticule."""
+    built = {
+        name
+        for entry in full.get("basemaps", {}).values()
+        for name in entry.get("styles") or []
+    }
+    for name in STATS_BASEMAP_STYLE_NAMES:
+        if name in built:
+            return f"{PUBLIC_BASE}/basemaps/styles/{name}.json"
     return None
 
 
@@ -663,7 +688,26 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
             )
     guard.finish_counts(page_counts, warnings)
 
-    for asset_name in ("site.css", "site.js"):
+    stats_html = env.get_template("stats.html").render(
+        csp=CSP_CONTENT,
+        maplibre_css_url=MAPLIBRE_CSS_URL,
+        maplibre_css_integrity=MAPLIBRE_CSS_INTEGRITY,
+        maplibre_js_url=MAPLIBRE_JS_URL,
+        maplibre_js_integrity=MAPLIBRE_JS_INTEGRITY,
+        basemap_style_url=_stats_basemap_style_url(full),
+    )
+    _write_page(
+        out_dir,
+        "stats/index.html",
+        stats_html,
+        env=env,
+        heading="Usage stats",
+        json_url="/stats/summary.json",
+        keys=written,
+        warnings=warnings,
+    )
+
+    for asset_name in ("site.css", "site.js", "stats.js"):
         content = (STATIC_DIR / asset_name).read_text(encoding="utf-8")
         key = f"assets/{asset_name}"
         siteio.write_site_file(out_dir, key, content)
@@ -688,6 +732,7 @@ __all__ = [
     "MAX_INLINE_TILESETS",
     "MAX_PAGE_BYTES",
     "PUBLIC_BASE",
+    "STATS_BASEMAP_STYLE_NAMES",
     "is_https_url",
     "write_pages",
 ]

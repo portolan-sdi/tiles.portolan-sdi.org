@@ -77,7 +77,17 @@ NEVER_DELETE_KEYS = frozenset(
 )
 #: issue #3: every lookup/{prefix}.json shard is always written, just like
 #: lookup.json/index.json above -- never a deletion candidate either.
-NEVER_DELETE_PREFIXES = ("basemaps/fonts/", "basemaps/sprites/", "lookup/")
+#: ``stats/`` (review ruling, usage-stats follow-up fix): stats/*.json
+#: documents are written straight to S3 by the separate ``stats``
+#: subcommand, never into the local build tree ``run_publish`` hashes --
+#: so they never appear in ``local_hashes`` and, in FALLBACK mode
+#: (``manifest/published.json`` missing/unreadable), a plain
+#: ``ListObjectsV2`` listing would otherwise mark them stale and delete
+#: them on the very next ordinary Publish run even though the Stats step
+#: never touched them. They are outside the published tree entirely --
+#: see docs/contracts.md §13 for the manual-cleanup command used when
+#: stats really are retired.
+NEVER_DELETE_PREFIXES = ("basemaps/fonts/", "basemaps/sprites/", "lookup/", "stats/")
 
 #: ``--delete`` refuses when it would remove more than this fraction of the
 #: objects known from the published index (or, when that index is missing,
@@ -411,6 +421,7 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
     basemap_docs = False
     basemap_styles = False
     lookup_shards = False
+    stats_docs = False
     exact_paths: set[str] = set()
 
     for key in changed_keys:
@@ -434,6 +445,13 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         # and silently fall back to a full "/*" every single night.
         if key.startswith("lookup/") and key.endswith(".json"):
             lookup_shards = True
+            continue
+        # usage-stats spec: stats/ holds exactly the four stats/*.json
+        # documents, rewritten together every run they change at all
+        # (like the lookup/ shards above), so a bare trailing wildcard is
+        # the same safe collapse -- "stats/" holds nothing else.
+        if key.startswith("stats/") and key.endswith(".json"):
+            stats_docs = True
             continue
         exact_paths.update(_raw_paths_for_key(key))
 
@@ -464,6 +482,8 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         # shard files, so a bare trailing wildcard is safe -- unlike
         # "/basemaps/*.json" above, this never needs the suffix filter.
         paths.add("/lookup/*")
+    if stats_docs:
+        paths.add("/stats/*")
 
     if len(paths) > MAX_INVALIDATION_PATHS:
         return ["/*"]

@@ -216,3 +216,617 @@ code {
 .tileset-styles > li {
   margin-bottom: 0.4rem;
 }
+
+/* /stats/ dashboard (usage-stats spec).
+
+   Palette: the map canvas is dark in both colour schemes (it is a lit
+   surface, not a page background), so everything drawn on it uses one
+   fixed set of tokens, --map-*. Two encodings appear there and nowhere
+   else: request cells on a single-hue blue sequential ramp (lightness
+   rising with count), and edge locations in orange -- the two hues are
+   the first two categorical slots of the validated data-viz palette
+   (CVD dE 27.5 protan / 32.9 tritan against #0b0e14), and the edge
+   bubbles carry a legend entry and a ranked list as well, so identity
+   is never colour alone. Cards below the map follow the site's own
+   --card-bg/--border/--fg tokens; their one series (requests) is drawn
+   in --accent. */
+
+/* The hero map is full-bleed, so <main> itself is unconstrained here and
+   every other direct child re-applies the site's own content column --
+   no 100vw/negative-margin breakout, which would fight the scrollbar. */
+.stats-main {
+  max-width: none;
+  padding: 0 0 3rem;
+}
+
+.stats-main > :not(.stats-hero) {
+  max-width: 1200px;
+  margin-inline: auto;
+  padding-inline: 1rem;
+}
+
+:root {
+  --map-bg: #0b0e14;
+  --map-ink: #eaf0f8;
+  --map-ink-dim: #9eb0c7;
+  --map-panel: rgba(12, 17, 27, 0.72);
+  --map-panel-border: rgba(150, 180, 220, 0.22);
+  --map-series: #338ced;
+  --map-edge: #e76624;
+}
+
+/* --- page heading ---------------------------------------------------- */
+
+.stats-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.5rem 1.5rem;
+  margin: 0.5rem 0 1.25rem;
+}
+
+.stats-head h1 {
+  margin: 0.1rem 0 0;
+  font-size: clamp(1.75rem, 1.2rem + 1.8vw, 2.5rem);
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+}
+
+.stats-eyebrow {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+}
+
+.stats-updated {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- hero map -------------------------------------------------------- */
+
+.stats-hero {
+  margin: 0 0 1.75rem;
+}
+
+.stats-hero-heading {
+  /* The map is the heading's illustration; the heading itself is only
+     for the accessibility tree and for a no-JS reader. */
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.stats-hero-canvas {
+  position: relative;
+  background: var(--map-bg);
+  border-block: 1px solid var(--border);
+  isolation: isolate;
+}
+
+.stats-map {
+  width: 100%;
+  height: clamp(400px, 64vh, 640px);
+  background: var(--map-bg);
+}
+
+.stats-map-vignette {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  background:
+    radial-gradient(130% 95% at 50% 42%, rgba(0, 0, 0, 0) 45%, rgba(3, 6, 12, 0.72) 100%),
+    linear-gradient(to bottom, rgba(3, 6, 12, 0.5), rgba(0, 0, 0, 0) 22%);
+}
+
+/* MapLibre's own chrome, dressed for the dark canvas. */
+.stats-hero-canvas .maplibregl-ctrl-group {
+  background: var(--map-panel);
+  border: 1px solid var(--map-panel-border);
+  box-shadow: none;
+}
+
+.stats-hero-canvas .maplibregl-ctrl-group button + button {
+  border-top-color: var(--map-panel-border);
+}
+
+.stats-hero-canvas .maplibregl-ctrl-group button span {
+  filter: invert(1);
+}
+
+.stats-hero-canvas .maplibregl-ctrl-attrib {
+  background: rgba(8, 12, 20, 0.7);
+  color: var(--map-ink-dim);
+}
+
+.stats-hero-canvas .maplibregl-ctrl-attrib a {
+  color: var(--map-ink-dim);
+}
+
+.stats-legend,
+.stats-tiles {
+  position: absolute;
+  z-index: 2;
+  border-radius: 0.75rem;
+  border: 1px solid var(--map-panel-border);
+  background: var(--map-panel);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  backdrop-filter: blur(14px) saturate(1.2);
+  color: var(--map-ink);
+}
+
+/* The floating panels line up with the content column below the map
+   rather than with the viewport edge, so the page reads as one grid. */
+.stats-legend,
+.stats-tiles {
+  left: max(0.75rem, calc(50% - 600px + 1rem));
+}
+
+.stats-legend {
+  top: 0.75rem;
+  width: 12.5rem;
+  padding: 0.6rem 0.75rem 0.55rem;
+  font-size: 0.75rem;
+}
+
+.stats-legend-title {
+  margin: 0 0 0.4rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--map-ink-dim);
+}
+
+.stats-legend-ramp {
+  height: 0.4rem;
+  border-radius: 0.2rem;
+  background: linear-gradient(90deg, #12325e, #1f5bb5, var(--map-series), #7cc4ff, #e8f4ff);
+}
+
+.stats-legend-scale {
+  display: flex;
+  justify-content: space-between;
+  margin: 0.25rem 0 0;
+  color: var(--map-ink-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.stats-legend-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: 0.55rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--map-panel-border);
+  cursor: pointer;
+}
+
+.stats-legend-toggle input {
+  accent-color: var(--map-edge);
+  margin: 0;
+}
+
+.stats-legend-dot {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--map-edge);
+  box-shadow: 0 0 0 2px rgba(231, 102, 36, 0.25);
+}
+
+.stats-tiles {
+  bottom: 0.75rem;
+  display: grid;
+  grid-auto-flow: column;
+  padding: 0.1rem 0.25rem;
+}
+
+.stats-tiles-loading {
+  margin: 0;
+  padding: 0.75rem 1rem;
+  color: var(--map-ink-dim);
+  font-size: 0.85rem;
+}
+
+.stats-tile {
+  padding: 0.6rem 1.1rem;
+  min-width: 8.5rem;
+}
+
+.stats-tile + .stats-tile {
+  border-left: 1px solid var(--map-panel-border);
+}
+
+.stats-tile-value {
+  font-size: 1.45rem;
+  font-weight: 650;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+
+.stats-tile-unit {
+  font-size: 0.8em;
+  font-weight: 500;
+  color: var(--map-ink-dim);
+  margin-left: 0.15em;
+}
+
+.stats-tile-label {
+  margin-top: 0.1rem;
+  color: var(--map-ink-dim);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+/* The map's hover readout (a MapLibre popup, restyled). */
+.stats-hero-canvas .maplibregl-popup-content {
+  padding: 0.45rem 0.65rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--map-panel-border);
+  background: rgba(10, 15, 24, 0.92);
+  color: var(--map-ink);
+  font-size: 0.8rem;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.stats-hero-canvas .maplibregl-popup-tip {
+  display: none;
+}
+
+.stats-popup-title {
+  font-weight: 650;
+}
+
+.stats-popup-sub {
+  color: var(--map-ink-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.stats-popup-list {
+  margin: 0.25rem 0 0;
+  padding-left: 1rem;
+  color: var(--map-ink-dim);
+}
+
+/* --- cards ----------------------------------------------------------- */
+
+.stats-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.stats-col {
+  display: grid;
+  gap: 1rem;
+}
+
+.stats-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  padding: 1rem 1.1rem 1.1rem;
+}
+
+.stats-card-head {
+  margin-bottom: 0.75rem;
+}
+
+.stats-card h2 {
+  margin: 0;
+  font-size: 1rem;
+  letter-spacing: -0.01em;
+}
+
+.stats-card-sub {
+  margin: 0.15rem 0 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.stats-card-foot {
+  margin: 0.75rem 0 0;
+}
+
+.stats-more {
+  font: inherit;
+  font-size: 0.8rem;
+  color: var(--accent);
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  padding: 0.3rem 0.7rem;
+  cursor: pointer;
+}
+
+.stats-more:hover {
+  border-color: var(--accent);
+}
+
+/* --- datasets table -------------------------------------------------- */
+
+.stats-table {
+  font-size: 0.85rem;
+  /* Fixed layout: a 70-character tileset id truncates with an ellipsis
+     instead of pushing the count columns out of the card. */
+  table-layout: fixed;
+}
+
+.stats-table th {
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  padding-bottom: 0.4rem;
+}
+
+.stats-table td {
+  padding: 0.4rem 0.5rem 0.55rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.stats-table tr:last-child td {
+  border-bottom: none;
+}
+
+.stats-col-rank {
+  width: 1.75rem;
+  text-align: right;
+  padding-right: 0 !important;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.stats-col-num {
+  width: 6.5rem;
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.stats-table th.stats-col-num:last-child,
+.stats-table td.stats-col-num:last-child {
+  width: 5rem;
+}
+
+.stats-dataset-cell {
+  position: relative;
+  min-width: 0;
+}
+
+/* The proportional bar is a rule under the tileset id, drawn in the same
+   accent as the edge list's bars -- rank, name and magnitude in one
+   line, without tinting the text behind it. */
+.stats-dataset-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0.15rem;
+  height: 0.1875rem;
+  border-radius: 0.1rem;
+  background: var(--accent);
+  opacity: 0.85;
+}
+
+.stats-dataset-id {
+  position: relative;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stats-row-extra[hidden] {
+  display: none;
+}
+
+/* --- daily chart ----------------------------------------------------- */
+
+.stats-sparkline {
+  width: 100%;
+}
+
+.stats-sparkline svg {
+  display: block;
+  width: 100%;
+  height: 140px;
+  overflow: visible;
+}
+
+.stats-sparkline-bar {
+  fill: var(--accent);
+}
+
+.stats-sparkline-bar:hover {
+  fill: var(--fg);
+}
+
+.stats-sparkline-peakrule {
+  stroke: var(--border);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+}
+
+.stats-sparkline-baseline {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.stats-sparkline-peak {
+  fill: var(--muted);
+  font-size: 9px;
+}
+
+.stats-axis {
+  display: flex;
+  justify-content: space-between;
+  margin: 0.4rem 0 0;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- edge list ------------------------------------------------------- */
+
+.stats-edges {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+}
+
+.stats-edge {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 0.1rem 0.75rem;
+}
+
+.stats-edge-city {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stats-edge-code {
+  color: var(--muted);
+  font-size: 0.75rem;
+  letter-spacing: 0.06em;
+}
+
+.stats-edge-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.stats-edge-track {
+  grid-column: 1 / -1;
+  height: 0.25rem;
+  border-radius: 0.125rem;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.stats-edge-fill {
+  display: block;
+  height: 100%;
+  border-radius: 0.125rem;
+  background: var(--accent);
+}
+
+.stats-edges-empty {
+  color: var(--muted);
+}
+
+/* --- footnote -------------------------------------------------------- */
+
+/* Stays in the content column (so its rule lines up with the cards),
+   but gives the text a readable measure rather than a 1200px line. */
+.stats-main > .stats-footnote {
+  margin: 2rem auto 0;
+  padding-top: 0.9rem;
+  padding-right: max(1rem, 38%);
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.6;
+}
+
+@media (max-width: 900px) {
+  .stats-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 720px) {
+  /* One world as wide as the phone is only so tall: a 60vh canvas would
+     be mostly empty ocean above and below it. */
+  .stats-map {
+    height: clamp(260px, 88vw, 460px);
+  }
+
+  .stats-legend {
+    top: 0.5rem;
+    left: 0.5rem;
+    width: auto;
+    max-width: 10.5rem;
+    padding: 0.5rem 0.6rem;
+  }
+
+  /* No room to float four tiles over a phone-width map: they become a
+     2x2 band directly under it, still on the dark canvas. */
+  .stats-tiles {
+    position: static;
+    display: grid;
+    grid-auto-flow: row;
+    grid-template-columns: 1fr 1fr;
+    border-radius: 0;
+    border: none;
+    border-top: 1px solid var(--map-panel-border);
+    padding: 0;
+  }
+
+  .stats-tile {
+    min-width: 0;
+    padding: 0.55rem 0.8rem;
+    border-top: 1px solid var(--map-panel-border);
+  }
+
+  .stats-tile:nth-child(-n + 2) {
+    border-top: none;
+  }
+
+  .stats-tile + .stats-tile {
+    border-left: none;
+  }
+
+  .stats-tile:nth-child(even) {
+    border-left: 1px solid var(--map-panel-border);
+  }
+
+  .stats-tile-value {
+    font-size: 1.2rem;
+  }
+
+  .stats-table {
+    font-size: 0.8rem;
+  }
+
+  .stats-table th {
+    white-space: normal;
+    line-height: 1.25;
+  }
+
+  /* Give the tileset id the width the all-time column gives up. */
+  .stats-table .stats-col-alltime {
+    display: none;
+  }
+
+  .stats-col-num {
+    width: 4.5rem;
+    padding-left: 0.75rem;
+  }
+
+  .stats-table th.stats-col-num:last-child,
+  .stats-table td.stats-col-num:last-child {
+    width: 3.25rem;
+  }
+}

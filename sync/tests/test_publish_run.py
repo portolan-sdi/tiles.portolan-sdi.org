@@ -477,6 +477,44 @@ def test_run_publish_fallback_deletions_use_list_objects_v2(s3, tmp_path):
     assert result.deleted == ["stale.json"]
 
 
+def test_run_publish_fallback_never_deletes_stats_documents(s3, tmp_path):
+    # Review ruling (usage-stats, follow-up fix): stats/*.json are written
+    # by the separate `stats` subcommand straight to S3, never into the
+    # local build tree -- so they never appear in `local_hashes` and, in
+    # FALLBACK mode (published.json missing/unreadable), a full
+    # ListObjectsV2 listing would otherwise mark them as stale and delete
+    # them on the very next ordinary Publish run. stats/ must be in
+    # NEVER_DELETE_PREFIXES so this can't happen, with or without --force.
+    files = {"keep.json": "{}"}
+    _write_site_tree(tmp_path, files)
+    s3.put_object(Bucket=BUCKET, Key="keep.json", Body=b"{}")
+    s3.put_object(Bucket=BUCKET, Key="stats/summary.json", Body=b"{}")
+    s3.put_object(Bucket=BUCKET, Key="stats/datasets.json", Body=b"{}")
+    s3.put_object(Bucket=BUCKET, Key="stats/map.json", Body=b"{}")
+    s3.put_object(Bucket=BUCKET, Key="stats/edges.json", Body=b"{}")
+    # No published.json: fallback must list the bucket.
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        delete=True,
+        force=True,
+        now=NOW,
+        allow_partial=True,
+    )
+
+    assert code == 0
+    assert result.deleted == []
+    for key in (
+        "stats/summary.json",
+        "stats/datasets.json",
+        "stats/map.json",
+        "stats/edges.json",
+    ):
+        s3.head_object(Bucket=BUCKET, Key=key)  # still present; raises if not
+
+
 def test_run_publish_rejects_symlink_in_site_tree(s3, tmp_path):
     real = tmp_path / "real.json"
     real.write_text("{}")

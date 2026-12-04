@@ -534,3 +534,41 @@ def test_publish_stats_documents_invalidation_path_is_a_trailing_wildcard(site_s
     docs = usagestats.build_stats_documents([_record()], now=NOW)
     result = usagestats.publish_stats_documents(site_s3, SITE_BUCKET, docs, now=NOW)
     assert result.invalidation_paths == ["/stats/*"]
+
+
+# ---------------------------------------------------------------------------
+# Finding 7 (test-coverage gap): the privacy sentinel checks above only ever
+# inspected build_stats_documents' in-memory return value. This proves the
+# bytes actually handed to the uploader -- via publish_stats_documents,
+# fetched back out of the (moto) S3 client exactly as a real reader would
+# see them -- are equally clean, closing the "what if publish_stats_
+# documents itself re-serializes or otherwise touches the content"
+# coverage gap.
+# ---------------------------------------------------------------------------
+
+
+def test_published_bytes_never_leak_private_columns(site_s3):
+    sentinels = {
+        "c_ip": "SENTINEL-C-IP-203.0.113.99",
+        "user_agent": "SENTINEL-USER-AGENT-EvilBot/1.0",
+        "referer": "SENTINEL-REFERER-https://evil.example/secret",
+        "forwarded_for": "SENTINEL-XFF-198.51.100.7",
+        "cookie": "SENTINEL-COOKIE-session=abc123",
+    }
+    records = [
+        _record(
+            c_ip=sentinels["c_ip"],
+            user_agent=sentinels["user_agent"],
+            referer=sentinels["referer"],
+            forwarded_for=sentinels["forwarded_for"],
+            cookie=sentinels["cookie"],
+        )
+    ]
+    docs = usagestats.build_stats_documents(records, now=NOW)
+    result = usagestats.publish_stats_documents(site_s3, SITE_BUCKET, docs, now=NOW)
+    assert sorted(result.uploaded) == sorted(docs)
+    for key in result.uploaded:
+        published_body = site_s3.get_object(Bucket=SITE_BUCKET, Key=key)["Body"].read()
+        published_text = published_body.decode("utf-8")
+        for name, sentinel in sentinels.items():
+            assert sentinel not in published_text, f"{name} leaked into published {key}"

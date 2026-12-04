@@ -161,9 +161,17 @@ def _tile_extension(record: Mapping[str, Any]) -> str:
 
 
 def tiles_url(tileset_id: str, record: Mapping[str, Any]) -> str:
-    """The XYZ tile URL template for one tileset (contracts.md §2/§8)."""
+    """The XYZ tile URL template for one tileset (contracts.md §2/§8):
+    issue #18's **versioned** route, `/vector/{id}/{v}/{z}/{x}/{y}.{ext}`.
+    The gateway serves this with an immutable cache policy when the path's
+    `v` still matches its manifest, and 404s (short TTL) when it does not
+    -- the version check lives entirely in the gateway, never here. The
+    plain unversioned route keeps serving unchanged for direct XYZ clients;
+    it is simply never the template this function, or anything built from
+    it (a TileJSON's `tiles[]`, a catalog index's `tiles_url`, the QGIS/
+    MapLibre/OpenLayers snippets), hands out."""
     ext = _tile_extension(record)
-    return f"{PUBLIC_BASE}/vector/{tileset_id}/{{z}}/{{x}}/{{y}}.{ext}"
+    return f"{PUBLIC_BASE}/vector/{tileset_id}/{record['version']}/{{z}}/{{x}}/{{y}}.{ext}"
 
 
 def tilejson_url(tileset_id: str) -> str:

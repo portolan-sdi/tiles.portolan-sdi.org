@@ -39,6 +39,7 @@ from portolan_tiles_sync.manifest import (
     should_write,
     tile_type_to_kind,
     tileset_belongs_in_gateway,
+    version_shaped_tileset_ids,
     write_manifest_json,
 )
 from portolan_tiles_sync.models import Catalog, TilesetCandidate
@@ -382,6 +383,43 @@ def test_gateway_entry_shape():
         "t": "mvt",
         "z": [0, 4],
     }
+
+
+# --- version_shaped_tileset_ids (PR #19 review, finding 2) -------------------
+
+
+def test_version_shaped_tileset_ids_empty_for_an_ordinary_gateway():
+    gateway = {"vector": {"cat/coll": {}, "cat/other": {}}}
+    assert version_shaped_tileset_ids(gateway) == []
+
+
+def test_version_shaped_tileset_ids_finds_a_version_shaped_final_segment():
+    gateway = {
+        "vector": {
+            "cat/coll": {},
+            "cat/coll/aaaaaaaaaaaa": {},
+            "other/9c1b4f0a72de": {},
+        }
+    }
+    assert version_shaped_tileset_ids(gateway) == [
+        "cat/coll/aaaaaaaaaaaa",
+        "other/9c1b4f0a72de",
+    ]
+
+
+def test_version_shaped_tileset_ids_ignores_wrong_shape_or_case():
+    gateway = {
+        "vector": {
+            "cat/aaaaaaaaaaa": {},  # 11 chars
+            "cat/AAAAAAAAAAAA": {},  # uppercase
+            "cat/zzzzzzzzzzzz": {},  # not hex
+        }
+    }
+    assert version_shaped_tileset_ids(gateway) == []
+
+
+def test_version_shaped_tileset_ids_handles_missing_vector_key():
+    assert version_shaped_tileset_ids({}) == []
 
 
 # --- catalog_entry -------------------------------------------------------------

@@ -38,6 +38,24 @@ _HASH_SUFFIX_LENGTH = 8
 #: Natural key of a tileset: (catalog, original collection id, absolute archive URL).
 NaturalKey = tuple[str, str, str]
 
+#: contracts.md §1/§2, PR #19 review finding 2: the version-token shape from
+#: the sync pipeline itself (``pmtiles.version_token``) and mirrored byte for
+#: byte by the gateway's own ``route::is_version_token_shape`` (Rust):
+#: exactly 12 lowercase hex characters. The gateway's versioned-route
+#: disambiguation commits to the versioned interpretation whenever a
+#: candidate id (a tileset ID with this shape stripped off its end) names a
+#: live tileset -- so a tileset ID whose OWN final segment has this shape
+#: would make that heuristic ambiguous (two different URLs resolving to the
+#: same tileset, one of them wrongly immutable). No tileset ID may ever end
+#: in one; matched with ``fullmatch``, never partial.
+_VERSION_TOKEN_SHAPE_RE = re.compile(r"[0-9a-f]{12}")
+
+
+def is_version_shaped_final_segment(tileset_id: str) -> bool:
+    """Whether ``tileset_id``'s final ``/``-separated segment matches the
+    version-token shape (``^[0-9a-f]{12}$``, contracts.md §1/§2)."""
+    return bool(_VERSION_TOKEN_SHAPE_RE.fullmatch(tileset_id.rsplit("/", 1)[-1]))
+
 
 def sanitize_segment(segment: str) -> str:
     """Replace every character outside ``[A-Za-z0-9._~:-]`` with ``-``.
@@ -192,12 +210,23 @@ def natural_key(candidate: TilesetCandidate) -> NaturalKey:
 
 
 def _avoid_numeric_triplet(tileset_id: str) -> str:
-    """A tileset ID never ends in three all-digit segments; append ``-t`` if
-    it would. The suffixed segment goes through the segment rule again, so
-    it can never exceed 200 characters (contracts.md §1 "Suffixes and
-    reserved IDs")."""
+    """A tileset ID never ends in three all-digit segments, and (PR #19
+    review, finding 2) never ends in a version-token-shaped segment
+    either (``is_version_shaped_final_segment``) -- append ``-t`` if it
+    would do either. The suffixed segment goes through the segment rule
+    again, so it can never exceed 200 characters (contracts.md §1
+    "Suffixes and reserved IDs").
+
+    The version-token guard is what makes the gateway's versioned-route
+    disambiguation (contracts.md §2) STRUCTURALLY safe rather than merely
+    safe by convention: it can never see a live tileset whose own final
+    segment, stripped off, collides with one of its sibling live tilesets'
+    IDs by looking like a version token."""
     segments = tileset_id.split("/")
-    if len(segments) >= 3 and all(segment.isdigit() for segment in segments[-3:]):
+    is_numeric_triplet = len(segments) >= 3 and all(
+        segment.isdigit() for segment in segments[-3:]
+    )
+    if is_numeric_triplet or is_version_shaped_final_segment(tileset_id):
         segments[-1] = sanitize_segment(f"{segments[-1]}-t")
         return "/".join(segments)
     return tileset_id

@@ -101,6 +101,8 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
 | `/basemaps/fonts/{fontstack}/{range}.pbf` | site bucket | fontstack is aliased at the edge (section 5) |
 | `/basemaps/sprites/{path}` | site bucket | `{path}` may have several segments (for example `v4/light@2x.png`) |
 | `/lookup/{prefix}.json` | site bucket | `{prefix}` is exactly 2 lowercase hex characters (`[0-9a-f]{2}`); never a tile route, never `GATEWAY_KEY`-bearing |
+| `/stats/`, `/stats/index.html` | site bucket `stats/index.html` | the usage-stats dashboard page (§13) |
+| `/stats/{doc}.json` | site bucket | `{doc}` is exactly one of `summary`, `datasets`, `map`, `edges` (§13) |
 | anything else | 404 generated at the edge | includes `/manifest/*` |
 
 Site-bucket keys equal the URL path without the leading slash
@@ -856,6 +858,7 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 | `.json` | `application/json` | `public, max-age=300, s-maxage=3600, stale-while-revalidate=86400` |
 | key matching `vector/.../tilejson.json` (`headers_for_key` requires BOTH the `vector/` prefix and the `/tilejson.json` suffix, so a style key sharing that filename, or any key merely ending in the substring without a path-segment boundary before it, never matches -- PR #19 review finding E1) (issue #18) | `application/json` | `public, max-age=300, s-maxage=300` -- no `stale-while-revalidate`: unlike other generated JSON, a stale cached `tilejson.json` hands out a stale `v`, which PR #19 review ruling A changed from a hard 404 on the gateway's versioned route to a degrade (the gateway now serves the current tile under the mutable policy instead) -- but the short TTL is kept anyway, since this is the one surface that still hands out the versioned template (ruling B) and the immutable caching it can earn is worth keeping fresh, so SWR (serve-stale-while-fetching-fresh) still works against that goal and stays dropped. Worst-case staleness window after a re-sync: browser `max-age` 300 s + CDN `s-maxage` 300 s + the gateway's own manifest refresh ≤60 s ≈ 11 minutes (the nightly publish also invalidates every changed `tilejson.json` path directly -- an exact path per key, never a catalog-level wildcard, since PR #19 review finding 5 found the wildcard unnecessary -- so this bound mostly matters for a mirror or a client that ignores that invalidation) |
 | prefix `lookup/` (any suffix `headers_for_key` recognizes, in practice always `.json`) | `application/json` | `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400` (longer `s-maxage`: a shard is immutable for one build's lifetime) |
+| prefix `stats/` (the four documents of §13) | `application/json` | the ordinary `.json` row above (`s-maxage=3600`) -- no prefix override; stats documents are rewritten nightly and are replaceable, unlike a `lookup/` shard |
 | `.html` | `text/html; charset=utf-8` | same |
 | `.pbf` (fonts) | `application/protobuf` | `public, max-age=31536000, immutable` |
 | `.png` | `image/png` | `public, max-age=86400` |
@@ -961,3 +964,66 @@ routing table the sync job computed this run (spec D4, D5), so operators and
   `gateway_key` is a `vector` tileset ID or a `basemaps` `<set>/<build>` key
   (contracts.md §3) -- the same derivation the KeyValueStore entry for that
   key uses, so the two stay comparable.
+
+## 13. Usage stats (`stats/`)
+
+A nightly, aggregated-only view of CloudFront's own standard access logs
+(`sync/src/portolan_tiles_sync/usagestats.py`), published under `stats/`
+in the site bucket and rendered at `/stats/` (§2, §9). Off unless the
+`STATS_ENABLED` repository variable is `true` (`.github/workflows/sync.yml`'s
+`Stats` step, run after `Publish`).
+
+**PRIVACY LINE (hard, test-enforced in `tests/test_usagestats.py`):**
+`c-ip`, `x-forwarded-for`, `cs(User-Agent)`, `cs(Referer)` and
+`cs(Cookie)` are never read into any aggregate, and therefore never
+appear in `stats/summary.json`, `stats/datasets.json`, `stats/map.json`
+or `stats/edges.json`, or anywhere else this service writes. There is no
+per-IP or per-session metric of any kind: a CDN access log cannot tell
+one visitor from another, and this feature does not pretend otherwise.
+The published numbers include this service's own operator testing and
+automated checks (the `/stats/` page says so in plain words) -- v1 does
+not try to filter them out.
+
+Every document is `{"schema": 1, "generated": "<ISO-8601 UTC, trailing Z>",
+…}` and deterministic (sorted keys, stable array ordering) given the same
+input log lines, same as every other generated document (§8).
+
+- `stats/summary.json`: `totals` (`requests`, `tile_requests`, `bytes`,
+  `cache_hit_rate`, `error_rate` over the full retained window, up to 90
+  days), `windows` (`"7d"`, `"30d"`, `"90d"`, each shaped like `totals`)
+  and `daily` (one entry per date seen, same fields plus `date`, sorted
+  ascending).
+- `stats/datasets.json`: `tilesets` (at most 200 entries -- `id`,
+  `requests`, `requests_30d`, `days_seen`, `bytes`, `cache_hit_rate` --
+  sorted by `requests_30d` descending, tileset ID breaking ties) and
+  `catalogs` (one entry per catalog -- `catalog`, `requests`, `bytes` --
+  sorted by catalog name).
+- `stats/map.json`: a GeoJSON `FeatureCollection` of `/vector/*` and
+  `/basemaps/tiles/*` tile requests binned to zoom-6 web-mercator cells
+  (§3's `z`/`x`/`y` folded with `>> (z - 6)`, or the representative
+  top-left cell when `z < 6`), capped at the 5,000 highest-count cells.
+  Each feature is a `Point` at its cell's center with properties
+  `count`, `kind` (`"vector"` or `"basemap"`) and, for a vector cell,
+  `tilesets` (its top 3 tileset IDs by request count).
+- `stats/edges.json`: `edges`, keyed by the 3-letter prefix of
+  `x-edge-location` (CloudFront's own edge-location code), each entry
+  `{"requests", "city", "lat", "lon"}`. A code in
+  `usagestats.EDGE_CITY_TABLE` gets real coordinates and a city name; an
+  unrecognized code still appears, with `city`/`lat`/`lon` all `null`
+  (never dropped, only un-plotted).
+
+Publishing reuses §8/§9's own machinery (`publish.upload_object`,
+`headers_for_key`): `stats/` gets the ordinary `.json`
+content-type/cache-control (§9), is deliberately NOT in
+`publish.NEVER_DELETE_PREFIXES` (a stats document no longer produced is
+removable, unlike a `lookup/` shard or a basemap font), and a changed
+stats document collapses to the single invalidation path `/stats/*`
+(`publish.compute_invalidation_paths`), sharing the same monthly
+invalidation cap (§ "invalidation" machinery above) as an ordinary site
+publish.
+
+The `/stats/` page (`pages.py`'s `stats.html`, `static/stats.js`) fetches
+all four documents client-side and renders a MapLibre heat layer, an
+optional edge-city bubble overlay, a top-datasets table and a daily
+sparkline -- a structural pass; see the usage-stats spec for the visual
+design follow-up.

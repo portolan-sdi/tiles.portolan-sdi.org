@@ -259,14 +259,20 @@ def test_plan_deletions_never_includes_runtime_manifests():
     assert publish.plan_deletions(local, previous) == ["other.json"]
 
 
-def test_plan_deletions_does_delete_stats_documents():
-    # usage-stats spec: stats/ documents are replaceable, deliberately NOT
-    # in NEVER_DELETE_PREFIXES -- unlike lookup/ shards or basemap fonts,
-    # a stats doc no longer produced should actually go away.
-    assert "stats/" not in publish.NEVER_DELETE_PREFIXES
+def test_plan_deletions_never_deletes_stats_documents():
+    # Review ruling (usage-stats, follow-up fix): reversed from the
+    # earlier assumption that stats/ documents were ordinary and
+    # replaceable. stats/*.json are written straight to S3 by the
+    # separate `stats` subcommand, never into the local build tree, so
+    # in FALLBACK mode (test_publish_run.py's
+    # test_run_publish_fallback_never_deletes_stats_documents) a full
+    # bucket listing would otherwise mark them stale and delete them --
+    # they are outside the published tree entirely (contracts.md §13),
+    # same as a lookup/ shard or a basemap font.
+    assert "stats/" in publish.NEVER_DELETE_PREFIXES
     local: set[str] = set()
     previous = {"stats/summary.json"}
-    assert publish.plan_deletions(local, previous) == ["stats/summary.json"]
+    assert publish.plan_deletions(local, previous) == []
 
 
 # ---------------------------------------------------------------------------

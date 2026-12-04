@@ -575,6 +575,23 @@ against the restored manifest shortly after the restore, independent of the
 CloudFront invalidation above (which only affects the site-bucket-served
 documents).
 
+## Remove stale stats/ documents
+
+`stats/` (docs/contracts.md §13) is outside the published tree Publish's
+`--delete` manages, so disabling `STATS_ENABLED` or revoking the Stats
+step's log-bucket access leaves the last-published `stats/*.json`
+documents in the site bucket indefinitely -- each still carries its own
+`generated` timestamp, so a reader can tell they've gone stale, but
+nothing removes them automatically. To remove them manually once stats
+are genuinely retired:
+
+```sh
+aws s3 rm --profile portolan-tiles --recursive \
+  "s3://<SITE_BUCKET_NAME>/stats/"
+aws cloudfront create-invalidation --profile portolan-tiles \
+  --distribution-id <DISTRIBUTION_ID> --paths "/stats/*"
+```
+
 ## Kill switch
 
 To stop the gateway from serving tiles immediately (for example, a bad

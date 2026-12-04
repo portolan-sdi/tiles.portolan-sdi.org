@@ -992,7 +992,11 @@ input log lines, same as every other generated document (§8).
   `cache_hit_rate`, `error_rate` over the full retained window, up to 90
   days), `windows` (`"7d"`, `"30d"`, `"90d"`, each shaped like `totals`)
   and `daily` (one entry per date seen, same fields plus `date`, sorted
-  ascending).
+  ascending). `cache_hit_rate` is the fraction of requests whose
+  `x-edge-result-type` is `Hit` or `RefreshHit` (numerator) over every
+  request in the window (denominator) -- never just tile requests.
+  `bytes` is the sum of CloudFront's own `sc-bytes` (response bytes sent
+  to the viewer, including headers; not the archive's on-disk size).
 - `stats/datasets.json`: `tilesets` (at most 200 entries -- `id`,
   `requests`, `requests_30d`, `days_seen`, `bytes`, `cache_hit_rate` --
   sorted by `requests_30d` descending, tileset ID breaking ties) and
@@ -1014,13 +1018,28 @@ input log lines, same as every other generated document (§8).
 
 Publishing reuses §8/§9's own machinery (`publish.upload_object`,
 `headers_for_key`): `stats/` gets the ordinary `.json`
-content-type/cache-control (§9), is deliberately NOT in
-`publish.NEVER_DELETE_PREFIXES` (a stats document no longer produced is
-removable, unlike a `lookup/` shard or a basemap font), and a changed
-stats document collapses to the single invalidation path `/stats/*`
-(`publish.compute_invalidation_paths`), sharing the same monthly
-invalidation cap (§ "invalidation" machinery above) as an ordinary site
-publish.
+content-type/cache-control (§9), and a changed stats document collapses
+to the single invalidation path `/stats/*` (`publish.compute_invalidation_paths`),
+sharing the same monthly invalidation cap as an ordinary site publish.
+
+**`stats/` is outside the published tree and is never auto-deleted.**
+The `stats` subcommand writes its four documents straight to the site
+bucket; they are never written into the local build tree `publish`'s
+`run_publish` hashes, so they never enter `manifest/published.json`
+(§ "publish" machinery above) either way. `stats/` is in
+`publish.NEVER_DELETE_PREFIXES` precisely because of this: `publish`'s
+ordinary delete path never considers them (they are not in the local
+tree to begin with), but its FALLBACK path -- taken whenever
+`manifest/published.json` is missing or unreadable -- lists the whole
+bucket and would otherwise treat every `stats/*.json` key as stale and
+delete it, only for the Stats step to recreate it hours later (or not,
+if that same run's log-bucket access also failed) -- a nightly 404
+window by construction, every time the two steps' outcomes didn't
+align. Disabling `STATS_ENABLED`, or a Stats-step failure, therefore
+leaves the *last-published* `stats/*.json` documents in place
+indefinitely; each still carries its own `generated` timestamp, so a
+reader can tell they have gone stale. Removing them requires a manual
+step (docs/runbook/operations.md, "Remove stale stats/ documents").
 
 The `/stats/` page (`pages.py`'s `stats.html`, `static/stats.js`) fetches
 all four documents client-side and renders them as a full-bleed dark map

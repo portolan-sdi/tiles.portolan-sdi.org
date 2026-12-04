@@ -77,7 +77,17 @@ NEVER_DELETE_KEYS = frozenset(
 )
 #: issue #3: every lookup/{prefix}.json shard is always written, just like
 #: lookup.json/index.json above -- never a deletion candidate either.
-NEVER_DELETE_PREFIXES = ("basemaps/fonts/", "basemaps/sprites/", "lookup/")
+#: ``stats/`` (review ruling, usage-stats follow-up fix): stats/*.json
+#: documents are written straight to S3 by the separate ``stats``
+#: subcommand, never into the local build tree ``run_publish`` hashes --
+#: so they never appear in ``local_hashes`` and, in FALLBACK mode
+#: (``manifest/published.json`` missing/unreadable), a plain
+#: ``ListObjectsV2`` listing would otherwise mark them stale and delete
+#: them on the very next ordinary Publish run even though the Stats step
+#: never touched them. They are outside the published tree entirely --
+#: see docs/contracts.md §13 for the manual-cleanup command used when
+#: stats really are retired.
+NEVER_DELETE_PREFIXES = ("basemaps/fonts/", "basemaps/sprites/", "lookup/", "stats/")
 
 #: ``--delete`` refuses when it would remove more than this fraction of the
 #: objects known from the published index (or, when that index is missing,

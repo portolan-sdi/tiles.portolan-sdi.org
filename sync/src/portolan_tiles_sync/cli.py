@@ -1145,21 +1145,37 @@ def _run_stats(args: argparse.Namespace) -> int:
     s3_client = boto3.client("s3")
     cloudfront_client = boto3.client("cloudfront") if args.distribution else None
     now = datetime.now(UTC)
-    documents = usagestats_mod.run_stats(
-        s3_client,
-        args.log_bucket,
-        now=now,
-        prefix=args.log_prefix,
-        retention_days=args.retention_days,
-    )
-    result = usagestats_mod.publish_stats_documents(
-        s3_client,
-        args.bucket,
-        documents,
-        cloudfront_client=cloudfront_client,
-        distribution_id=args.distribution,
-        now=now,
-    )
+    try:
+        documents = usagestats_mod.run_stats(
+            s3_client,
+            args.log_bucket,
+            now=now,
+            prefix=args.log_prefix,
+            retention_days=args.retention_days,
+        )
+        result = usagestats_mod.publish_stats_documents(
+            s3_client,
+            args.bucket,
+            documents,
+            cloudfront_client=cloudfront_client,
+            distribution_id=args.distribution,
+            now=now,
+        )
+    except Exception as exc:  # noqa: BLE001 - never let a raw exception reach the public CI log
+        # Same pattern as _apply_gateway_routing's own failure path: a
+        # botocore ClientError's message routinely carries the account id
+        # and role/function ARNs, and this reaches a public workflow log,
+        # so only the exception's class name (plus a validated AWS error
+        # code) is ever reported -- never its message, never a traceback
+        # (logger.error, not .exception). Nothing is published this run:
+        # a failure reading logs must never still upload whatever (if
+        # anything) was built from a partial read.
+        logger.error("usage-stats step failed exc_type=%s", type(exc).__name__)
+        print(
+            "usage-stats step failed "
+            f"({regionprobe_mod.describe_exception_safely(exc)}); nothing was published this run"
+        )
+        return 1
     print(_summarize_stats(result))
     # A document skipped for its size is a warning, never a fatal error
     # (mirrors documents._write_bounded) -- but if nothing at all was

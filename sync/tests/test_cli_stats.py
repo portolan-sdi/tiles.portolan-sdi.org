@@ -8,7 +8,10 @@ no network call) but never used, since both functions are replaced.
 
 from __future__ import annotations
 
+import logging
+
 import pytest
+from botocore.exceptions import ClientError
 
 from portolan_tiles_sync import cli, usagestats
 from portolan_tiles_sync.usagestats import StatsPublishResult
@@ -120,3 +123,36 @@ def test_run_stats_returns_1_when_nothing_was_uploaded(monkeypatch):
     )
     exit_code = cli.main(["stats", "--log-bucket", "logs-bucket", "--bucket", "site-bucket"])
     assert exit_code == 1
+
+
+def test_run_stats_wraps_a_client_error_without_leaking_its_message(monkeypatch, capsys, caplog):
+    # Review follow-up fix: an AccessDenied (e.g. IAM not yet redeployed)
+    # must never surface its raw botocore message (account id, role/
+    # function ARNs) into the public CI log, and a failure reading logs
+    # must never still publish whatever (nothing, here) was built.
+    leaky_account_id = "246332569805"
+    leaky_message = f"User: arn:aws:sts::{leaky_account_id}:assumed-role/gha-sync is not authorized"
+    publish_calls = []
+
+    def fake_run_stats(*_args, **_kwargs):
+        raise ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": leaky_message}}, "ListObjectsV2"
+        )
+
+    def fake_publish_stats_documents(*_args, **_kwargs):
+        publish_calls.append(1)
+        return StatsPublishResult()
+
+    monkeypatch.setattr(usagestats, "run_stats", fake_run_stats)
+    monkeypatch.setattr(usagestats, "publish_stats_documents", fake_publish_stats_documents)
+
+    with caplog.at_level(logging.ERROR):
+        exit_code = cli.main(["stats", "--log-bucket", "logs-bucket", "--bucket", "site-bucket"])
+
+    assert exit_code == 1
+    assert publish_calls == [], "a failed run_stats must never still call publish_stats_documents"
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err + caplog.text
+    assert leaky_account_id not in combined
+    assert leaky_message not in combined
+    assert "Traceback" not in combined

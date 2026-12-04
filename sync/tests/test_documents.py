@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, build_full_and_gateway
+from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, _tileset, build_full_and_gateway
 
 from portolan_tiles_sync import documents
 
@@ -594,6 +594,60 @@ def test_write_documents_lookup_shard_contains_the_sample_hrefs_own_entry(tmp_pa
     prefix = documents.href_shard_prefix(href)
     doc = json.loads((tmp_path / "lookup" / f"{prefix}.json").read_text())
     assert doc["by_href"][href] == ["trimet/roads"]
+
+
+def _full_and_gateway_with_one_oversized_shard(count: int) -> tuple[dict, dict]:
+    """``full``/``gateway`` with ``count`` tilesets whose hrefs all hash to
+    shard prefix ``"00"`` -- enough (measured independently with hashlib
+    and gzip: 600 crosses documents.MAX_SHARD_GZIPPED_BYTES with headroom
+    to spare) to push that one shard's gzipped size over the guideline."""
+    tilesets: dict[str, dict] = {}
+    i = 0
+    found = 0
+    while found < count:
+        href = (
+            f"https://publisher-{i}.example.org/data/"
+            f"archive-{i}-very-long-unique-path-segment.pmtiles"
+        )
+        i += 1
+        if documents.href_shard_prefix(href) != "00":
+            continue
+        tileset_id = f"huge/tileset-{found:06d}"
+        tilesets[tileset_id] = _tileset(
+            catalog="huge", collection_id=f"tileset-{found:06d}", href=href
+        )
+        found += 1
+    full = {"generated": NOW_ISO, "tilesets": tilesets, "catalogs": {}, "styles": {}}
+    gateway_vector = {
+        tid: {
+            "u": record["read_url"],
+            "v": record["version"],
+            "t": record["header"]["tile_type"],
+            "z": [record["header"]["minzoom"], record["header"]["maxzoom"]],
+        }
+        for tid, record in tilesets.items()
+    }
+    gateway = {"generated": NOW_ISO, "vector": gateway_vector, "basemaps": {}}
+    return full, gateway
+
+
+def test_write_documents_warns_when_a_shard_exceeds_the_gzip_guideline(tmp_path):
+    # issue #3's own measurement: real shards stay well under 4 KB
+    # gzipped, with ~2.1x headroom -- but that is not enforced anywhere,
+    # so an operator needs a warning before a client's "one small shard"
+    # premise quietly breaks down. This never changes what gets written.
+    full, gateway = _full_and_gateway_with_one_oversized_shard(600)
+    result = documents.write_documents(tmp_path, full, gateway)
+    assert (tmp_path / "lookup" / "00.json").exists()
+    assert any(
+        "lookup/00.json" in warning and "gzipped" in warning for warning in result.warnings
+    ), result.warnings
+
+
+def test_write_documents_does_not_warn_for_an_ordinary_small_shard(tmp_path):
+    full, gateway = build_full_and_gateway()
+    result = documents.write_documents(tmp_path, full, gateway)
+    assert not any("gzipped" in warning for warning in result.warnings), result.warnings
 
 
 def test_write_documents_output_is_valid_json_with_trailing_newline(tmp_path):

@@ -15,6 +15,7 @@ tileset or catalog never re-uploads on an otherwise quiet night.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import re
 from collections import defaultdict
@@ -211,16 +212,19 @@ def build_tilejson(tileset_id: str, record: Mapping[str, Any]) -> dict[str, Any]
 
 def _by_href_map(full: Mapping[str, Any], gateway: Mapping[str, Any]) -> dict[str, list[str]]:
     """Every tileset present in ``gateway.json`` (any status), grouped by
-    publisher archive href -- the literal ``record["href"]`` string, with
-    no normalization of any kind applied here or upstream beyond resolving
-    a relative STAC asset href to an absolute URL at crawl time
-    (``crawl._resolve``) and the length/character bounds check
-    (``sanitize.bounded_url``), which rejects outright rather than
-    mutating. No case-folding, trimming or percent-decoding ever happens
-    to this string (contracts.md §8) -- this is the one function both
-    ``build_lookup``'s ``by_href`` and every ``lookup/{prefix}.json``
-    shard (``build_lookup_shards``) key on, so the two can never disagree
-    about which hrefs exist or which tileset IDs they map to."""
+    publisher archive href -- the literal ``record["href"]`` string, as
+    produced by resolving a relative STAC asset href to an absolute URL at
+    crawl time (``crawl._resolve``, ``urllib.parse.urljoin``) and then
+    ``sanitize.bounded_url``'s length/character bounds check, which only
+    ever rejects outright, never mutates. ``urljoin`` itself DOES apply
+    four silent transformations before ``bounded_url`` sees the result
+    (contracts.md §8 spells them out precisely): scheme lower-casing, an
+    empty trailing ``?``/``#`` dropped, every tab/CR/LF removed anywhere
+    in the string, and leading (never trailing) C0 controls/space
+    stripped. This is the one function both ``build_lookup``'s
+    ``by_href`` and every ``lookup/{prefix}.json`` shard
+    (``build_lookup_shards``) key on, so the two can never disagree about
+    which hrefs exist or which tileset IDs they map to."""
     tilesets = full.get("tilesets", {})
     by_href: dict[str, list[str]] = defaultdict(list)
     for tileset_id in gateway.get("vector", {}):
@@ -252,10 +256,14 @@ def href_shard_prefix(href: str) -> str:
     """The ``lookup/{prefix}.json`` shard a client must fetch to resolve
     ``href`` (contracts.md §8, issue #3): the first 2 lowercase hex
     characters of the SHA-256 digest of ``href``'s UTF-8 bytes, taken
-    EXACTLY as it is stored on a tileset record and keyed in
-    ``by_href``/``_by_href_map`` -- no case-folding, trimming or
-    percent-decoding. A client must hash the identical string it holds,
-    unmodified, to land on the same shard the sync job sorted it into."""
+    EXACTLY as ``href`` is stored on a tileset record and keyed in
+    ``by_href``/``_by_href_map``. A client that already holds a
+    ``by_href``/shard key hashes it as received -- no further
+    normalization. A client starting from a raw (unresolved) STAC asset
+    href must first resolve it against its collection's own href with
+    ``urllib.parse.urljoin`` semantics (contracts.md §8 spells out
+    exactly which four transformations that applies) before hashing;
+    anything else lands on the wrong shard."""
     return hashlib.sha256(href.encode("utf-8")).hexdigest()[:2]
 
 
@@ -279,6 +287,23 @@ def build_lookup_shards(
         prefix: {"schema": 1, "generated": now_iso, "by_href": shard_by_href}
         for prefix, shard_by_href in shards.items()
     }
+
+
+#: issue #3's own measurement, on the live 7,106-href lookup.json
+#: (2026-12): largest shard 1,964 B gzipped -- about 2.1x headroom under
+#: this line, crossed around ~15,000 hrefs. A soft guideline, logged so an
+#: operator notices well before a client's "fetch one small shard" premise
+#: breaks down; never a reason to skip writing the shard (unlike
+#: MAX_DOCUMENT_BYTES, which bounds the much larger raw/on-disk size).
+MAX_SHARD_GZIPPED_BYTES = 4096
+
+
+def _shard_gzip_size(doc: Mapping[str, Any]) -> int:
+    """The gzip level 9 (matching issue #3's own measurement) byte size a
+    client actually transfers for one shard -- what the issue's "largest
+    shard below 4 KB gzipped" check is about, distinct from the larger
+    raw size ``_write_bounded``/``MAX_DOCUMENT_BYTES`` already bound."""
+    return len(gzip.compress(siteio.json_body(doc).encode("utf-8"), compresslevel=9))
 
 
 # ---------------------------------------------------------------------------
@@ -809,7 +834,17 @@ def write_documents(
             key=shard_key,
             counts=shard_counts,
         ):
-            _write_bounded(out_dir, shard_key, shard_doc, keys=written, warnings=warnings)
+            was_written = _write_bounded(
+                out_dir, shard_key, shard_doc, keys=written, warnings=warnings
+            )
+            if was_written:
+                gzipped_size = _shard_gzip_size(shard_doc)
+                if gzipped_size > MAX_SHARD_GZIPPED_BYTES:
+                    warnings.append(
+                        f"{shard_key} is {gzipped_size} bytes gzipped, over the "
+                        f"{MAX_SHARD_GZIPPED_BYTES}-byte guideline from issue #3 "
+                        "(a client expects one small shard); written anyway"
+                    )
     guard.finish_counts(shard_counts, warnings)
 
     for catalog_id in sorted(full.get("catalogs", {})):

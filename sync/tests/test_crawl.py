@@ -13,6 +13,7 @@ import pytest
 
 from portolan_tiles_sync import sanitize
 from portolan_tiles_sync.crawl import (
+    _resolve,
     admitted_catalogs,
     attribution_from_providers,
     build_collection,
@@ -609,3 +610,63 @@ def test_intake_leaves_well_behaved_ascii_text_untouched():
     assert collection.description == "Road centrelines for the district."
     assert collection.license == "CC-BY-4.0"
     assert collection.tilesets[0].attribution == "TriMet"
+
+
+# --- _resolve's silent urljoin normalization (contracts.md §8, issue #3 ----
+#
+# documents.build_lookup/build_lookup_shards key by_href on this function's
+# output verbatim. A reviewer flagged contracts.md's original "no
+# normalization at all" claim as false: urljoin silently applies four
+# transformations, measured here directly against CPython's own
+# urllib.parse behaviour, so a Python upgrade that changes any of them
+# fails this test loudly instead of silently drifting the contract.
+
+_COLLECTION_HREF = "https://registry.example.com/collection.json"
+
+
+def test_resolve_lowercases_only_the_scheme():
+    # (a): HTTPS:// -> https://, but the host's own case is untouched.
+    resolved = _resolve(_COLLECTION_HREF, "HTTPS://Example.ORG/data/a.pmtiles")
+    assert resolved == "https://Example.ORG/data/a.pmtiles"
+
+
+def test_resolve_drops_an_empty_trailing_query_or_fragment_delimiter():
+    # (b): a bare trailing "?" or "#" with nothing after it disappears.
+    assert _resolve(_COLLECTION_HREF, "https://example.org/data/a.pmtiles?") == (
+        "https://example.org/data/a.pmtiles"
+    )
+    assert _resolve(_COLLECTION_HREF, "https://example.org/data/a.pmtiles#") == (
+        "https://example.org/data/a.pmtiles"
+    )
+
+
+def test_resolve_removes_every_tab_cr_lf_anywhere_in_the_string():
+    # (c): removed wherever they occur, not just at the ends -- which is
+    # why sanitize.bounded_url's own whitespace check never sees or
+    # rejects one of these: urljoin has already deleted it.
+    hostile = "https://exa\tmple.org/da\r\nta/a.pmtiles"
+    assert _resolve(_COLLECTION_HREF, hostile) == "https://example.org/data/a.pmtiles"
+
+
+def test_resolve_strips_leading_but_not_trailing_c0_control_or_space():
+    # (d): CPython's urlsplit only ever lstrips ("some applications rely
+    # on preserving trailing space") -- a trailing control character or
+    # space survives _resolve and reaches bounded_url, which rejects it.
+    assert _resolve(_COLLECTION_HREF, "\x00 https://example.org/data/a.pmtiles") == (
+        "https://example.org/data/a.pmtiles"
+    )
+    trailing = _resolve(_COLLECTION_HREF, "https://example.org/data/a.pmtiles\x00")
+    assert trailing == "https://example.org/data/a.pmtiles\x00"
+    assert sanitize.bounded_url(trailing) is None
+
+
+def test_resolve_does_not_case_fold_the_host_or_path():
+    # Explicitly NOT one of the four: only the scheme is case-folded.
+    resolved = _resolve(_COLLECTION_HREF, "https://Example.ORG/Data/A.pmtiles")
+    assert resolved == "https://Example.ORG/Data/A.pmtiles"
+
+
+def test_resolve_does_not_percent_decode():
+    # Explicitly NOT one of the four: percent-encoding is left alone.
+    resolved = _resolve(_COLLECTION_HREF, "https://example.org/data/a%20b.pmtiles")
+    assert resolved == "https://example.org/data/a%20b.pmtiles"

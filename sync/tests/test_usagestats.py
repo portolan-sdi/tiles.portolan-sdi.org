@@ -367,6 +367,43 @@ def test_read_log_lines_reads_gzipped_objects_under_the_prefix(log_s3):
     assert len(records) == 4  # two objects x two lines each
 
 
+def test_read_log_lines_skips_a_truncated_gzip_object_without_raising(log_s3):
+    # A truncated gzip stream decompresses incompletely and raises
+    # EOFError, not OSError -- the original bug (finding 2): one bad log
+    # object must never abort the whole nightly run.
+    good = _gz_log([_log_line()])
+    truncated = good[:-5]
+    log_s3.put_object(
+        Bucket=BUCKET,
+        Key="cloudfront-access-logs/dist.2026-12-01-00.truncated.gz",
+        Body=truncated,
+    )
+    log_s3.put_object(
+        Bucket=BUCKET, Key="cloudfront-access-logs/dist.2026-12-01-01.good.gz", Body=good
+    )
+    records = list(usagestats.read_log_lines(log_s3, BUCKET, now=NOW))
+    assert len(records) == 1
+
+
+def test_read_log_lines_skips_a_mid_stream_corrupted_gzip_object_without_raising(log_s3):
+    # A bad byte inside the deflate stream (not the trailing CRC) raises
+    # zlib.error, not OSError -- a second, distinct corruption shape from
+    # the truncation case above.
+    good = _gz_log([_log_line()])
+    corrupted = bytearray(good)
+    corrupted[10] ^= 0x55  # first byte past the fixed 10-byte gzip header
+    log_s3.put_object(
+        Bucket=BUCKET,
+        Key="cloudfront-access-logs/dist.2026-12-01-00.corrupt.gz",
+        Body=bytes(corrupted),
+    )
+    log_s3.put_object(
+        Bucket=BUCKET, Key="cloudfront-access-logs/dist.2026-12-01-01.good.gz", Body=good
+    )
+    records = list(usagestats.read_log_lines(log_s3, BUCKET, now=NOW))
+    assert len(records) == 1
+
+
 def test_run_stats_builds_documents_from_a_fake_bucket(log_s3):
     raw = _gz_log([_log_line()])
     key = "cloudfront-access-logs/dist.2026-12-01-00.abc.gz"

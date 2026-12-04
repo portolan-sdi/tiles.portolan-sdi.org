@@ -32,6 +32,7 @@ import gzip
 import json
 import math
 import re
+import zlib
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -576,7 +577,12 @@ def read_log_lines(
             raw = response["Body"].read()
             try:
                 yield from iter_log_records(raw)
-            except OSError:
+            except (OSError, EOFError, zlib.error):
+                # A truncated gzip object raises EOFError (incomplete
+                # stream) and a mid-stream-corrupted one raises zlib.error
+                # (invalid deflate data) -- neither is an OSError, so both
+                # used to escape this guard and kill the whole nightly run
+                # on one bad log object (finding 2).
                 continue
 
 

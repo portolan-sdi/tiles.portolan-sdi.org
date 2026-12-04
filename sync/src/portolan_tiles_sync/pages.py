@@ -663,7 +663,26 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
             )
     guard.finish_counts(page_counts, warnings)
 
-    for asset_name in ("site.css", "site.js"):
+    stats_html = env.get_template("stats.html").render(
+        csp=CSP_CONTENT,
+        maplibre_css_url=MAPLIBRE_CSS_URL,
+        maplibre_css_integrity=MAPLIBRE_CSS_INTEGRITY,
+        maplibre_js_url=MAPLIBRE_JS_URL,
+        maplibre_js_integrity=MAPLIBRE_JS_INTEGRITY,
+        basemap_style_url=_default_basemap_style_url(full),
+    )
+    _write_page(
+        out_dir,
+        "stats/index.html",
+        stats_html,
+        env=env,
+        heading="Usage stats",
+        json_url="/stats/summary.json",
+        keys=written,
+        warnings=warnings,
+    )
+
+    for asset_name in ("site.css", "site.js", "stats.js"):
         content = (STATIC_DIR / asset_name).read_text(encoding="utf-8")
         key = f"assets/{asset_name}"
         siteio.write_site_file(out_dir, key, content)

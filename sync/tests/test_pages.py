@@ -150,6 +150,34 @@ def test_write_pages_produces_the_expected_files(built_pages):
     assert (out_dir / "catalogs" / "bad-catalog" / "index.html").exists()
     assert (out_dir / "assets" / "site.css").exists()
     assert (out_dir / "assets" / "site.js").exists()
+    assert (out_dir / "stats" / "index.html").exists()
+    assert (out_dir / "assets" / "stats.js").exists()
+
+
+def test_write_pages_includes_stats_in_the_written_keys_and_nav(built_pages):
+    out_dir, _full, _gateway = built_pages
+    result = pages.write_pages(out_dir, _full)
+    assert "stats/index.html" in result.keys
+    assert "assets/stats.js" in result.keys
+    for key in ("index.html", "catalogs/index.html"):
+        html_text = (out_dir / key).read_text()
+        assert 'href="/stats/"' in html_text
+
+
+def test_stats_page_structural_hooks_present(built_pages):
+    out_dir, _full, _gateway = built_pages
+    html_text = (out_dir / "stats" / "index.html").read_text()
+    for hook_id in (
+        "stats-totals",
+        "stats-map",
+        "stats-edges-toggle",
+        "stats-sparkline",
+        "stats-datasets-body",
+    ):
+        assert f'id="{hook_id}"' in html_text
+    assert '/assets/stats.js' in html_text
+    # Plainly worded privacy/operator-testing note (usage-stats spec).
+    assert "operator testing" in html_text.lower() or "no per-user" in html_text.lower()
 
 
 def test_every_page_is_tag_balanced_and_has_no_unsafe_constructs(built_pages):

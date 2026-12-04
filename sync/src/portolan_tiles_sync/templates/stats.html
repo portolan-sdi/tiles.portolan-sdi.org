@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Usage stats &middot; Portolan Tiles{% endblock %}
+{% block head_extra %}
+<link rel="stylesheet" href="{{ maplibre_css_url }}" integrity="{{ maplibre_css_integrity }}" crossorigin="anonymous">
+{% endblock %}
+{% block content %}
+<h1>Usage stats</h1>
+<p class="notice">
+These numbers are aggregated, anonymized request counts from the edge's
+own access logs. They include this service's own operator testing and
+automated checks, not only real visitors, and there is no per-user or
+per-session data anywhere here &mdash; CDN logs cannot tell one visitor
+from another, and this page does not try to. See
+<a href="/stats/summary.json">stats/summary.json</a>,
+<a href="/stats/datasets.json">stats/datasets.json</a>,
+<a href="/stats/map.json">stats/map.json</a> and
+<a href="/stats/edges.json">stats/edges.json</a> for the raw data behind
+every chart below.
+</p>
+
+<section id="stats-totals" class="stats-tiles" aria-label="Totals">
+<p>Loading totals&hellip;</p>
+</section>
+
+<section class="stats-map-section">
+<h2>Where requests come from</h2>
+<p>
+<label><input type="checkbox" id="stats-edges-toggle" checked> Show edge-location bubbles</label>
+</p>
+<div id="stats-map" class="stats-map"{% if basemap_style_url %} data-basemap-url="{{ basemap_style_url }}"{% endif %}></div>
+<p id="stats-map-message" class="notice" hidden></p>
+<noscript><p>Enable JavaScript to see the usage map.</p></noscript>
+</section>
+
+<section class="stats-sparkline-section">
+<h2>Requests per day</h2>
+<div id="stats-sparkline" class="stats-sparkline" role="img" aria-label="Daily request counts"></div>
+</section>
+
+<section class="stats-datasets-section">
+<h2>Most-requested datasets</h2>
+<table id="stats-datasets-table">
+<thead><tr><th>Tileset</th><th>Requests (30d)</th><th>All-time requests</th><th>Days seen</th></tr></thead>
+<tbody id="stats-datasets-body"><tr><td colspan="4">Loading&hellip;</td></tr></tbody>
+</table>
+</section>
+{% endblock %}
+{% block scripts_extra %}
+<script src="{{ maplibre_js_url }}" integrity="{{ maplibre_js_integrity }}" crossorigin="anonymous"></script>
+<script src="/assets/stats.js"></script>
+{% endblock %}

@@ -51,13 +51,41 @@ function nonNegativeMs(value) {
   return Math.max(0, Math.round(Number(value) || 0));
 }
 
+// contracts.md §14: "Every response carries ... Server-Timing" -- true for
+// every status, not just 200/304. `style`/`render` entries are included
+// only when that phase actually ran; `total` is always present. Fixed
+// token names and computed numbers only, never request-derived data.
 function serverTimingHeader(timings) {
-  const { style, render, total } = timings ?? {};
-  return (
-    `style;dur=${nonNegativeMs(style)}, ` +
-    `render;dur=${nonNegativeMs(render)}, ` +
-    `total;dur=${nonNegativeMs(total)}`
-  );
+  const entries = [];
+  if (timings?.style !== undefined) {
+    entries.push(`style;dur=${nonNegativeMs(timings.style)}`);
+  }
+  if (timings?.render !== undefined) {
+    entries.push(`render;dur=${nonNegativeMs(timings.render)}`);
+  }
+  entries.push(`total;dur=${nonNegativeMs(timings?.total)}`);
+  return entries.join(', ');
+}
+
+// RFC 7232 §2.3.2 / §3.2: `If-None-Match` carries a comma-separated list of
+// entity-tags (or `*`), compared using *weak* comparison -- a `W/` prefix
+// on either side is ignored (review round 1, Important finding 2).
+function bareEntityTag(tag) {
+  const trimmed = tag.trim();
+  return trimmed.startsWith('W/') ? trimmed.slice(2) : trimmed;
+}
+
+/**
+ * @param {string | undefined} header the raw `If-None-Match` header value
+ * @param {string} etag this response's own (strong, quoted) ETag
+ */
+export function ifNoneMatchMatches(header, etag) {
+  if (typeof header !== 'string' || header === '') return false;
+  const wanted = bareEntityTag(etag);
+  return header.split(',').some((candidate) => {
+    const bare = bareEntityTag(candidate);
+    return bare === '*' || bare === wanted;
+  });
 }
 
 /**
@@ -90,9 +118,12 @@ export function imageResponse({ body, ext, rendererVersion, timings }) {
  * error.
  * @param {404|405|502|503} status
  * @param {string} message
- * @param {{ rendererVersion: string }} params
+ * @param {{ rendererVersion: string, timings?: { style?: number,
+ *   render?: number, total?: number } }} params `timings` is optional;
+ *   `total` defaults to 0 when omitted. Pass whichever of `style`/`render`
+ *   actually ran before this error was built.
  */
-export function errorResponse(status, message, { rendererVersion }) {
+export function errorResponse(status, message, { rendererVersion, timings }) {
   const body = JSON.stringify({ error: message });
   const cacheControl = CACHE_CONTROL_BY_STATUS[status] ?? NO_STORE_CACHE_CONTROL;
   return {
@@ -102,6 +133,7 @@ export function errorResponse(status, message, { rendererVersion }) {
       'Content-Type': 'application/json',
       'Content-Length': String(Buffer.byteLength(body)),
       'Cache-Control': cacheControl,
+      'Server-Timing': serverTimingHeader(timings),
     },
     body,
   };
@@ -109,9 +141,9 @@ export function errorResponse(status, message, { rendererVersion }) {
 
 /**
  * The 204 CORS-preflight response for `OPTIONS`.
- * @param {{ rendererVersion: string }} params
+ * @param {{ rendererVersion: string, timings?: { total?: number } }} params
  */
-export function optionsResponse({ rendererVersion }) {
+export function optionsResponse({ rendererVersion, timings }) {
   return {
     status: 204,
     headers: {
@@ -119,6 +151,7 @@ export function optionsResponse({ rendererVersion }) {
       'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
       'Access-Control-Allow-Headers': 'If-None-Match',
       'Access-Control-Max-Age': '86400',
+      'Server-Timing': serverTimingHeader(timings),
     },
     body: '',
   };

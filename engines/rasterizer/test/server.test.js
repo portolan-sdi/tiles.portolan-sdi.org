@@ -13,6 +13,13 @@ const RENDERER_VERSION = '2.0.5';
 const COLLECTION_PATH = '/rendered/acme/coll/style/4/8/5.png';
 const COLLECTION_STYLE_PATH = '/styles/acme/coll/style.json';
 
+// contracts.md §14: "Every response carries ... Server-Timing" (review
+// round 1, Important finding 1) — total always, style/render only when
+// those phases ran.
+const TOTAL_ONLY_RE = /^total;dur=\d+$/;
+const STYLE_AND_TOTAL_RE = /^style;dur=\d+, total;dur=\d+$/;
+const STYLE_RENDER_TOTAL_RE = /^style;dur=\d+, render;dur=\d+, total;dur=\d+$/;
+
 function baseConfig({ stylePort, chiitilerPort, overrides = {} }) {
   return {
     publicBase: PUBLIC_BASE,
@@ -109,6 +116,7 @@ test('OPTIONS returns 204 and the allow headers', async () => {
   assert.equal(res.headers['Access-Control-Max-Age'], '86400');
   assert.equal(res.headers['Content-Length'], undefined);
   assert.equal(res.body, '');
+  assert.match(res.headers['Server-Timing'], TOTAL_ONLY_RE);
 });
 
 test('POST returns 405', async () => {
@@ -119,6 +127,7 @@ test('POST returns 405', async () => {
 
   assert.equal(res.statusCode, 405);
   assert.deepEqual(JSON.parse(res.body), { error: 'method not allowed' });
+  assert.match(res.headers['Server-Timing'], TOTAL_ONLY_RE);
 });
 
 test('304 when If-None-Match matches the ETag', async () => {
@@ -142,6 +151,99 @@ test('304 when If-None-Match matches the ETag', async () => {
       res.headers['Cache-Control'],
       'public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800',
     );
+    assert.match(res.headers['Server-Timing'], STYLE_RENDER_TOTAL_RE);
+  } finally {
+    await style.close();
+    await chiitiler.close();
+  }
+});
+
+// RFC 7232 §2.3.2/§3.2 If-None-Match semantics (review round 1, Important
+// finding 2): a comma-separated list of validators, weak comparison (a
+// `W/` prefix on either side is ignored), and `*` matching unconditionally.
+
+test('304 when If-None-Match carries multiple validators and ours is second', async () => {
+  const body = Buffer.from('rendered png bytes');
+  const style = await startFixture(styleFixtureHandler(200));
+  const chiitiler = await startFixture(chiitilerFixtureHandler({ body }));
+  try {
+    const config = baseConfig({ stylePort: style.port, chiitilerPort: chiitiler.port });
+    const fetchImpl = makeFetchImpl({ publicBase: PUBLIC_BASE, stylePort: style.port });
+    const handler = createHandler({ config, fetchImpl });
+
+    const res = await invoke(handler, {
+      url: COLLECTION_PATH,
+      headers: { 'if-none-match': `"some-other-etag", ${etagOf(body)}` },
+    });
+
+    assert.equal(res.statusCode, 304);
+    assert.equal(res.body, '');
+  } finally {
+    await style.close();
+    await chiitiler.close();
+  }
+});
+
+test('304 when If-None-Match is a weak validator for our ETag', async () => {
+  const body = Buffer.from('rendered png bytes');
+  const style = await startFixture(styleFixtureHandler(200));
+  const chiitiler = await startFixture(chiitilerFixtureHandler({ body }));
+  try {
+    const config = baseConfig({ stylePort: style.port, chiitilerPort: chiitiler.port });
+    const fetchImpl = makeFetchImpl({ publicBase: PUBLIC_BASE, stylePort: style.port });
+    const handler = createHandler({ config, fetchImpl });
+
+    const res = await invoke(handler, {
+      url: COLLECTION_PATH,
+      headers: { 'if-none-match': `W/${etagOf(body)}` },
+    });
+
+    assert.equal(res.statusCode, 304);
+    assert.equal(res.body, '');
+  } finally {
+    await style.close();
+    await chiitiler.close();
+  }
+});
+
+test('304 when If-None-Match is "*"', async () => {
+  const body = Buffer.from('rendered png bytes');
+  const style = await startFixture(styleFixtureHandler(200));
+  const chiitiler = await startFixture(chiitilerFixtureHandler({ body }));
+  try {
+    const config = baseConfig({ stylePort: style.port, chiitilerPort: chiitiler.port });
+    const fetchImpl = makeFetchImpl({ publicBase: PUBLIC_BASE, stylePort: style.port });
+    const handler = createHandler({ config, fetchImpl });
+
+    const res = await invoke(handler, {
+      url: COLLECTION_PATH,
+      headers: { 'if-none-match': '*' },
+    });
+
+    assert.equal(res.statusCode, 304);
+    assert.equal(res.body, '');
+  } finally {
+    await style.close();
+    await chiitiler.close();
+  }
+});
+
+test('200 when If-None-Match is a non-matching list', async () => {
+  const body = Buffer.from('rendered png bytes');
+  const style = await startFixture(styleFixtureHandler(200));
+  const chiitiler = await startFixture(chiitilerFixtureHandler({ body }));
+  try {
+    const config = baseConfig({ stylePort: style.port, chiitilerPort: chiitiler.port });
+    const fetchImpl = makeFetchImpl({ publicBase: PUBLIC_BASE, stylePort: style.port });
+    const handler = createHandler({ config, fetchImpl });
+
+    const res = await invoke(handler, {
+      url: COLLECTION_PATH,
+      headers: { 'if-none-match': '"zzz", "yyy"' },
+    });
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body, body);
   } finally {
     await style.close();
     await chiitiler.close();
@@ -157,6 +259,8 @@ test('404 when the path does not parse', async () => {
   assert.equal(res.statusCode, 404);
   assert.equal(res.headers['Cache-Control'], 'public, max-age=300');
   assert.deepEqual(JSON.parse(res.body), { error: 'not found' });
+  // No style/render phase ever ran for an unparseable path.
+  assert.match(res.headers['Server-Timing'], TOTAL_ONLY_RE);
 });
 
 test('404 when the style URL answers 404', async () => {
@@ -176,6 +280,8 @@ test('404 when the style URL answers 404', async () => {
 
     assert.equal(res.statusCode, 404);
     assert.deepEqual(JSON.parse(res.body), { error: 'not found' });
+    // The style HEAD phase ran (and told us 404); render never did.
+    assert.match(res.headers['Server-Timing'], STYLE_AND_TOTAL_RE);
   } finally {
     await style.close();
   }
@@ -250,6 +356,8 @@ test('502 when chiitiler answers 500', async () => {
 
     assert.equal(res.statusCode, 502);
     assert.equal(res.headers['Cache-Control'], 'no-store');
+    // The style phase succeeded; the render phase ran and then failed.
+    assert.match(res.headers['Server-Timing'], STYLE_RENDER_TOTAL_RE);
   } finally {
     await style.close();
     await chiitiler.close();
@@ -354,6 +462,9 @@ test('503 when chiitiler is unreachable', async () => {
 
     assert.equal(res.statusCode, 503);
     assert.equal(res.headers['Cache-Control'], 'no-store');
+    // The style phase succeeded; chiitiler's connection was attempted
+    // (and failed immediately), so render ran too.
+    assert.match(res.headers['Server-Timing'], STYLE_RENDER_TOTAL_RE);
   } finally {
     await style.close();
   }

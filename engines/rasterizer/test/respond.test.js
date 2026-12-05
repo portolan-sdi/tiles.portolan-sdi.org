@@ -5,6 +5,7 @@ import {
   errorResponse,
   optionsResponse,
   etagOf,
+  ifNoneMatchMatches,
   EXPOSE_HEADERS,
 } from '../src/respond.js';
 
@@ -90,7 +91,40 @@ test('errorResponse: 404 carries the short-cache Cache-Control', () => {
   assert.equal(result.headers['Content-Length'], String(Buffer.byteLength(result.body)));
   assert.deepEqual(JSON.parse(result.body), { error: 'not found' });
   assert.equal(result.headers.ETag, undefined);
-  assert.equal(result.headers['Server-Timing'], undefined);
+});
+
+// contracts.md §14: "Every response carries ... Server-Timing" — including
+// error and OPTIONS responses, not just the 200/304 image case (review
+// round 1, Important finding 1). At least `total` always; `style`/`render`
+// only when those phases actually ran.
+
+test('errorResponse: no timings given still carries Server-Timing with a total entry', () => {
+  const result = errorResponse(404, 'not found', { rendererVersion: '2.0.5' });
+  assert.equal(result.headers['Server-Timing'], 'total;dur=0');
+});
+
+test('errorResponse: timings with only total', () => {
+  const result = errorResponse(404, 'not found', {
+    rendererVersion: '2.0.5',
+    timings: { total: 7 },
+  });
+  assert.equal(result.headers['Server-Timing'], 'total;dur=7');
+});
+
+test('errorResponse: timings with style and total (style phase ran, render did not)', () => {
+  const result = errorResponse(404, 'not found', {
+    rendererVersion: '2.0.5',
+    timings: { style: 3, total: 9 },
+  });
+  assert.equal(result.headers['Server-Timing'], 'style;dur=3, total;dur=9');
+});
+
+test('errorResponse: timings with style, render and total', () => {
+  const result = errorResponse(502, 'render failed', {
+    rendererVersion: '2.0.5',
+    timings: { style: 3, render: 40, total: 44 },
+  });
+  assert.equal(result.headers['Server-Timing'], 'style;dur=3, render;dur=40, total;dur=44');
 });
 
 test('errorResponse: 502 and 503 carry no-store', () => {
@@ -115,4 +149,53 @@ test('optionsResponse: 204 with the allow headers and no Content-Length', () => 
   assert.equal(result.headers['Access-Control-Max-Age'], '86400');
   assert.equal(result.headers['Content-Length'], undefined);
   assert.equal(result.body, '');
+});
+
+test('optionsResponse: carries Server-Timing with a total entry', () => {
+  const result = optionsResponse({ rendererVersion: '2.0.5' });
+  assert.equal(result.headers['Server-Timing'], 'total;dur=0');
+
+  const withTiming = optionsResponse({ rendererVersion: '2.0.5', timings: { total: 2 } });
+  assert.equal(withTiming.headers['Server-Timing'], 'total;dur=2');
+});
+
+// RFC 7232 §2.3.2/§3.2 If-None-Match semantics (review round 1, Important
+// finding 2): comma-separated list, weak comparison (a `W/` prefix on
+// either side is ignored), and `*` matches unconditionally.
+
+test('ifNoneMatchMatches: exact single value matches', () => {
+  assert.equal(ifNoneMatchMatches('"abc"', '"abc"'), true);
+});
+
+test('ifNoneMatchMatches: a non-matching single value does not match', () => {
+  assert.equal(ifNoneMatchMatches('"xyz"', '"abc"'), false);
+});
+
+test('ifNoneMatchMatches: multiple validators, ours second', () => {
+  assert.equal(ifNoneMatchMatches('"zzz", "abc"', '"abc"'), true);
+});
+
+test('ifNoneMatchMatches: a non-matching list does not match', () => {
+  assert.equal(ifNoneMatchMatches('"zzz", "yyy"', '"abc"'), false);
+});
+
+test('ifNoneMatchMatches: weak prefix on the header side uses weak comparison', () => {
+  assert.equal(ifNoneMatchMatches('W/"abc"', '"abc"'), true);
+});
+
+test('ifNoneMatchMatches: weak prefix on the etag side uses weak comparison', () => {
+  assert.equal(ifNoneMatchMatches('"abc"', 'W/"abc"'), true);
+});
+
+test('ifNoneMatchMatches: "*" matches unconditionally', () => {
+  assert.equal(ifNoneMatchMatches('*', '"anything"'), true);
+});
+
+test('ifNoneMatchMatches: tolerates surrounding whitespace in the list', () => {
+  assert.equal(ifNoneMatchMatches('  "zzz" ,  "abc"  ', '"abc"'), true);
+});
+
+test('ifNoneMatchMatches: a missing or empty header does not match', () => {
+  assert.equal(ifNoneMatchMatches(undefined, '"abc"'), false);
+  assert.equal(ifNoneMatchMatches('', '"abc"'), false);
 });

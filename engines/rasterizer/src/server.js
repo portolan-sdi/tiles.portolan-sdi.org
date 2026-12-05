@@ -12,7 +12,13 @@
 import http from 'node:http';
 import { parseRenderedPath } from './route.js';
 import { styleUrlFor, isOurStyleUrl } from './styleurl.js';
-import { imageResponse, errorResponse, optionsResponse, etagOf } from './respond.js';
+import {
+  imageResponse,
+  errorResponse,
+  optionsResponse,
+  etagOf,
+  ifNoneMatchMatches,
+} from './respond.js';
 
 const ALLOWED_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const OVER_LIMIT = Symbol('rasterizer:over-limit');
@@ -101,14 +107,23 @@ function writeResponse(res, result, method) {
 export function createHandler({ config, fetchImpl = fetch }) {
   return async function handler(req, res) {
     const rendererVersion = config.rendererVersion;
+    const requestStart = Date.now();
+    const totalMs = () => Date.now() - requestStart;
 
     if (req.method === 'OPTIONS') {
-      writeResponse(res, optionsResponse({ rendererVersion }), req.method);
+      writeResponse(
+        res,
+        optionsResponse({ rendererVersion, timings: { total: totalMs() } }),
+        req.method,
+      );
       return;
     }
 
     if (!ALLOWED_METHODS.has(req.method)) {
-      const result = errorResponse(405, 'method not allowed', { rendererVersion });
+      const result = errorResponse(405, 'method not allowed', {
+        rendererVersion,
+        timings: { total: totalMs() },
+      });
       result.headers.Allow = 'GET, HEAD, OPTIONS';
       writeResponse(res, result, req.method);
       return;
@@ -118,36 +133,66 @@ export function createHandler({ config, fetchImpl = fetch }) {
     const parsed = pathname === null ? null : parseRenderedPath(pathname);
     if (!parsed) {
       console.log('rasterizer: 404 path_parse_failed');
-      writeResponse(res, errorResponse(404, 'not found', { rendererVersion }), req.method);
+      writeResponse(
+        res,
+        errorResponse(404, 'not found', { rendererVersion, timings: { total: totalMs() } }),
+        req.method,
+      );
       return;
     }
 
     const styleUrl = styleUrlFor(parsed, config.publicBase);
     if (!isOurStyleUrl(styleUrl, config.publicBase)) {
       console.log('rasterizer: 404 style_url_check_failed');
-      writeResponse(res, errorResponse(404, 'not found', { rendererVersion }), req.method);
+      writeResponse(
+        res,
+        errorResponse(404, 'not found', { rendererVersion, timings: { total: totalMs() } }),
+        req.method,
+      );
       return;
     }
 
-    const t0 = Date.now();
+    const styleStart = Date.now();
     let styleResp;
     try {
       styleResp = await headStyleUrl(fetchImpl, styleUrl, config.styleFetchTimeoutMs);
     } catch {
+      const styleMs = Date.now() - styleStart;
       console.log('rasterizer: 502 style_fetch_failed');
-      writeResponse(res, errorResponse(502, 'style unavailable', { rendererVersion }), req.method);
+      writeResponse(
+        res,
+        errorResponse(502, 'style unavailable', {
+          rendererVersion,
+          timings: { style: styleMs, total: totalMs() },
+        }),
+        req.method,
+      );
       return;
     }
-    const styleMs = Date.now() - t0;
+    const styleMs = Date.now() - styleStart;
 
     if (styleResp.status === 404 || styleResp.status === 403) {
       console.log('rasterizer: 404 style_not_found');
-      writeResponse(res, errorResponse(404, 'not found', { rendererVersion }), req.method);
+      writeResponse(
+        res,
+        errorResponse(404, 'not found', {
+          rendererVersion,
+          timings: { style: styleMs, total: totalMs() },
+        }),
+        req.method,
+      );
       return;
     }
     if (!styleResp.ok) {
       console.log('rasterizer: 502 style_fetch_status');
-      writeResponse(res, errorResponse(502, 'style unavailable', { rendererVersion }), req.method);
+      writeResponse(
+        res,
+        errorResponse(502, 'style unavailable', {
+          rendererVersion,
+          timings: { style: styleMs, total: totalMs() },
+        }),
+        req.method,
+      );
       return;
     }
 
@@ -164,7 +209,7 @@ export function createHandler({ config, fetchImpl = fetch }) {
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), config.renderTimeoutMs);
-    const t1 = Date.now();
+    const renderStart = Date.now();
     let body;
     try {
       const renderResp = await fetchImpl(chiitilerUrl, {
@@ -173,38 +218,60 @@ export function createHandler({ config, fetchImpl = fetch }) {
       });
       if (!renderResp.ok) {
         clearTimeout(timer);
+        const renderMs = Date.now() - renderStart;
         console.log('rasterizer: 502 render_status');
-        writeResponse(res, errorResponse(502, 'render failed', { rendererVersion }), req.method);
+        writeResponse(
+          res,
+          errorResponse(502, 'render failed', {
+            rendererVersion,
+            timings: { style: styleMs, render: renderMs, total: totalMs() },
+          }),
+          req.method,
+        );
         return;
       }
       body = await readCapped(renderResp.body, config.maxImageBytes, controller);
     } catch (err) {
       clearTimeout(timer);
+      const renderMs = Date.now() - renderStart;
+      const timings = { style: styleMs, render: renderMs, total: totalMs() };
       if (controller.signal.aborted) {
         console.log('rasterizer: 502 render_timeout');
         writeResponse(
           res,
-          errorResponse(502, 'render timed out', { rendererVersion }),
+          errorResponse(502, 'render timed out', { rendererVersion, timings }),
           req.method,
         );
       } else if (isConnectionRefused(err)) {
         console.log('rasterizer: 503 chiitiler_unreachable');
         writeResponse(
           res,
-          errorResponse(503, 'renderer unavailable', { rendererVersion }),
+          errorResponse(503, 'renderer unavailable', { rendererVersion, timings }),
           req.method,
         );
       } else {
         console.log('rasterizer: 502 render_fetch_failed');
-        writeResponse(res, errorResponse(502, 'render failed', { rendererVersion }), req.method);
+        writeResponse(
+          res,
+          errorResponse(502, 'render failed', { rendererVersion, timings }),
+          req.method,
+        );
       }
       return;
     }
     clearTimeout(timer);
+    const renderMs = Date.now() - renderStart;
 
     if (body === OVER_LIMIT) {
       console.log('rasterizer: 502 image_too_large');
-      writeResponse(res, errorResponse(502, 'image too large', { rendererVersion }), req.method);
+      writeResponse(
+        res,
+        errorResponse(502, 'image too large', {
+          rendererVersion,
+          timings: { style: styleMs, render: renderMs, total: totalMs() },
+        }),
+        req.method,
+      );
       return;
     }
 
@@ -213,11 +280,11 @@ export function createHandler({ config, fetchImpl = fetch }) {
       body,
       ext: parsed.ext,
       rendererVersion,
-      timings: { style: styleMs, render: Date.now() - t1, total: Date.now() - t0 },
+      timings: { style: styleMs, render: renderMs, total: totalMs() },
     });
 
     const ifNoneMatch = req.headers['if-none-match'];
-    if (ifNoneMatch && ifNoneMatch === etag) {
+    if (ifNoneMatchMatches(ifNoneMatch, etag)) {
       const headers = { ...imgResult.headers };
       delete headers['Content-Length'];
       writeResponse(res, { status: 304, headers, body: '' }, req.method);

@@ -1,0 +1,125 @@
+// Response builders for the rasterizer shim (docs/contracts.md §14).
+//
+// Every exported builder returns a plain `{ status, headers, body }` object;
+// `server.js` is the only place that writes one onto a real `node:http`
+// response. Error bodies and log lines carry fixed tokens and numbers
+// only -- never a URL, host, style ID or upstream error text (Review
+// Focus 1 / this task's controller corrections).
+
+import { createHash } from 'node:crypto';
+
+export const EXPOSE_HEADERS = 'ETag, Content-Length, Content-Type, X-Portolan-Renderer';
+
+const MUTABLE_CACHE_CONTROL =
+  'public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800';
+const NOT_FOUND_CACHE_CONTROL = 'public, max-age=300';
+const NO_STORE_CACHE_CONTROL = 'no-store';
+
+const CACHE_CONTROL_BY_STATUS = {
+  404: NOT_FOUND_CACHE_CONTROL,
+  502: NO_STORE_CACHE_CONTROL,
+  503: NO_STORE_CACHE_CONTROL,
+};
+
+const CONTENT_TYPE_BY_EXT = {
+  png: 'image/png',
+  webp: 'image/webp',
+  jpg: 'image/jpeg',
+};
+
+/**
+ * Strong ETag for a response body: the leading 128 bits of its SHA-256,
+ * quoted.
+ * @param {Buffer | string} buffer
+ */
+export function etagOf(buffer) {
+  const digest = createHash('sha256').update(buffer).digest('hex');
+  return `"${digest.slice(0, 32)}"`;
+}
+
+function commonHeaders(rendererVersion) {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers': EXPOSE_HEADERS,
+    'Timing-Allow-Origin': '*',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Portolan-Renderer': `chiitiler/${rendererVersion}`,
+  };
+}
+
+function nonNegativeMs(value) {
+  return Math.max(0, Math.round(Number(value) || 0));
+}
+
+function serverTimingHeader(timings) {
+  const { style, render, total } = timings ?? {};
+  return (
+    `style;dur=${nonNegativeMs(style)}, ` +
+    `render;dur=${nonNegativeMs(render)}, ` +
+    `total;dur=${nonNegativeMs(total)}`
+  );
+}
+
+/**
+ * The 200 response carrying rendered tile bytes.
+ * @param {{ body: Buffer, ext: 'png'|'webp'|'jpg', rendererVersion: string,
+ *   timings: { style: number, render: number, total: number } }} params
+ */
+export function imageResponse({ body, ext, rendererVersion, timings }) {
+  const contentType = CONTENT_TYPE_BY_EXT[ext];
+  if (!contentType) {
+    throw new TypeError('imageResponse requires ext to be one of png, webp, jpg');
+  }
+  return {
+    status: 200,
+    headers: {
+      ...commonHeaders(rendererVersion),
+      'Content-Type': contentType,
+      'Content-Length': String(body.length),
+      'Cache-Control': MUTABLE_CACHE_CONTROL,
+      ETag: etagOf(body),
+      'Server-Timing': serverTimingHeader(timings),
+    },
+    body,
+  };
+}
+
+/**
+ * A short JSON error response: `{"error": message}`. `message` must always
+ * be a fixed token, never anything derived from the request or an upstream
+ * error.
+ * @param {404|405|502|503} status
+ * @param {string} message
+ * @param {{ rendererVersion: string }} params
+ */
+export function errorResponse(status, message, { rendererVersion }) {
+  const body = JSON.stringify({ error: message });
+  const cacheControl = CACHE_CONTROL_BY_STATUS[status] ?? NO_STORE_CACHE_CONTROL;
+  return {
+    status,
+    headers: {
+      ...commonHeaders(rendererVersion),
+      'Content-Type': 'application/json',
+      'Content-Length': String(Buffer.byteLength(body)),
+      'Cache-Control': cacheControl,
+    },
+    body,
+  };
+}
+
+/**
+ * The 204 CORS-preflight response for `OPTIONS`.
+ * @param {{ rendererVersion: string }} params
+ */
+export function optionsResponse({ rendererVersion }) {
+  return {
+    status: 204,
+    headers: {
+      ...commonHeaders(rendererVersion),
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': 'If-None-Match',
+      'Access-Control-Max-Age': '86400',
+    },
+    body: '',
+  };
+}

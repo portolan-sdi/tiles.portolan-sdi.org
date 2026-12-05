@@ -1,0 +1,176 @@
+// Process wiring for `src/bin/local.js` (Task 5): it spawns chiitiler,
+// waits for chiitiler to be *listening* before starting the shim, exits
+// non-zero if chiitiler exits on its own, and kills chiitiler on SIGINT.
+// chiitiler itself is always stubbed here (`test/fixtures/chiitiler-stub.js`,
+// via CHIITILER_CMD) -- no real chiitiler, no network, in this suite.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import http from 'node:http';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const RASTERIZER_DIR = path.resolve(TEST_DIR, '..');
+const LOCAL_BIN = path.join(RASTERIZER_DIR, 'src', 'bin', 'local.js');
+const STUB = path.join(TEST_DIR, 'fixtures', 'chiitiler-stub.js');
+
+/** An OS-assigned loopback port, freed again right away for a child to bind. */
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const probe = http.createServer();
+    probe.on('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+/** `OPTIONS` to the shim -- the one request every test can make without
+ * depending on chiitiler actually rendering anything (route.js/server.js
+ * answer it directly, 204, no fetch involved). Rejects on connection
+ * refused so callers can poll. */
+function probeShim(shimPort) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port: shimPort, method: 'OPTIONS', path: '/rendered/x/y/z/0/0/0.png', timeout: 500 },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      },
+    );
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy(new Error('probe timed out'));
+    });
+    req.end();
+  });
+}
+
+async function pollUntil(fn, { timeoutMs = 5000, intervalMs = 25 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (Date.now() >= deadline) throw err;
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
+  }
+}
+
+function spawnLocal(env) {
+  return spawn(process.execPath, [LOCAL_BIN], {
+    env: {
+      ...process.env,
+      SHIM_HOST: '127.0.0.1',
+      CHIITILER_READY_POLL_MS: '20',
+      CHIITILER_READY_TIMEOUT_MS: '4000',
+      ...env,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+function waitForExit(child) {
+  return new Promise((resolve) => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+}
+
+test('local.js starts the shim only after the stub chiitiler is listening', async () => {
+  const chiitilerPort = await getFreePort();
+  const shimPort = await getFreePort();
+  const delayMs = 300;
+  const startedAt = Date.now();
+
+  const child = spawnLocal({
+    CHIITILER_CMD: `${process.execPath} ${STUB}`,
+    CHIITILER_BASE: `http://127.0.0.1:${chiitilerPort}`,
+    CHIITILER_STUB_PORT: String(chiitilerPort),
+    CHIITILER_STUB_DELAY_MS: String(delayMs),
+    SHIM_PORT: String(shimPort),
+  });
+
+  try {
+    // Immediately after spawn, chiitiler hasn't started listening yet
+    // (its own startTimeout hasn't fired), so the shim must not be up
+    // either -- local.js has to be waiting, not racing ahead of it.
+    await assert.rejects(() => probeShim(shimPort));
+
+    const status = await pollUntil(() => probeShim(shimPort), { timeoutMs: 4000 });
+    const readyAfterMs = Date.now() - startedAt;
+
+    assert.equal(status, 204);
+    assert.ok(
+      readyAfterMs >= delayMs,
+      `shim answered after only ${readyAfterMs}ms, before the stub's ${delayMs}ms startup delay elapsed`,
+    );
+  } finally {
+    // SIGTERM, not SIGKILL: local.js must get the chance to run its own
+    // shutdown and take the stub chiitiler process down with it -- a
+    // SIGKILL here would orphan the stub (it inherits local.js's stdio,
+    // so the orphan keeps those pipes open and the test runner hangs
+    // waiting for them to close).
+    child.kill('SIGTERM');
+    await waitForExit(child);
+  }
+});
+
+test('local.js exits non-zero when chiitiler exits', async () => {
+  const chiitilerPort = await getFreePort();
+  const shimPort = await getFreePort();
+
+  const child = spawnLocal({
+    CHIITILER_CMD: `${process.execPath} ${STUB}`,
+    CHIITILER_BASE: `http://127.0.0.1:${chiitilerPort}`,
+    CHIITILER_STUB_PORT: String(chiitilerPort),
+    CHIITILER_STUB_EXIT_CODE: '7',
+    SHIM_PORT: String(shimPort),
+  });
+
+  const startedAt = Date.now();
+  const { code } = await waitForExit(child);
+  const exitedAfterMs = Date.now() - startedAt;
+
+  assert.notEqual(code, 0);
+  // Event-driven on the child's own 'exit', not a fallback to the (much
+  // longer) readiness-poll timeout -- otherwise this is just a slow pass.
+  assert.ok(
+    exitedAfterMs < 2000,
+    `local.js took ${exitedAfterMs}ms to exit after chiitiler exited -- looks like it fell through to the readiness timeout instead of reacting to the exit`,
+  );
+});
+
+test('local.js kills chiitiler on SIGINT', async () => {
+  const chiitilerPort = await getFreePort();
+  const shimPort = await getFreePort();
+  const dir = await mkdtemp(path.join(tmpdir(), 'local-bin-test-'));
+  const exitFile = path.join(dir, 'chiitiler-stub-exit.log');
+
+  const child = spawnLocal({
+    CHIITILER_CMD: `${process.execPath} ${STUB}`,
+    CHIITILER_BASE: `http://127.0.0.1:${chiitilerPort}`,
+    CHIITILER_STUB_PORT: String(chiitilerPort),
+    CHIITILER_STUB_EXIT_FILE: exitFile,
+    SHIM_PORT: String(shimPort),
+  });
+
+  try {
+    await pollUntil(() => probeShim(shimPort), { timeoutMs: 4000 });
+
+    child.kill('SIGINT');
+    const { code } = await waitForExit(child);
+
+    const contents = await readFile(exitFile, 'utf8');
+    assert.match(contents, /^killed:SIGTERM$/m);
+    // A user-requested interrupt is a clean shutdown, not a failure.
+    assert.equal(code, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

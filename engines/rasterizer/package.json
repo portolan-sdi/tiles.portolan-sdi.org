@@ -5,7 +5,13 @@
   "type": "module",
   "description": "On-demand raster-tile rasterizer for tiles.portolan-sdi.org",
   "license": "Apache-2.0",
+  "//": "Dependency justification (global constraint: no new dependency without one). chiitiler is the only dependency this package adds, and the one planned by docs/superpowers/plans/2026-12-05-phase-2-compat-layer.md Task 5: the renderer this whole engine wraps, pinned to the exact npm version Task 1's spike measured (R8: chiitiler@2.0.5, resolved/confirmed again at Task 5). src/ (the shim itself: route.js, styleurl.js, respond.js, server.js, config.js) uses only node: builtins -- this dependency is consumed solely by src/bin/local.js, which spawns it as a separate process (reached over loopback) rather than importing it, so a chiitiler defect can't run in the shim's own process. No alternative renderer was considered; there is no second candidate to rule out.",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "start": "node src/bin/local.js",
+    "e2e": "bash scripts/local-render.sh"
+  },
+  "dependencies": {
+    "chiitiler": "2.0.5"
   }
 }

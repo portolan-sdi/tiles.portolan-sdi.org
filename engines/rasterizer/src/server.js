@@ -16,12 +16,39 @@ import {
   imageResponse,
   errorResponse,
   optionsResponse,
+  healthzResponse,
   etagOf,
   ifNoneMatchMatches,
 } from './respond.js';
 
 const ALLOWED_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const OVER_LIMIT = Symbol('rasterizer:over-limit');
+
+// Task 6: `AWS_LWA_READINESS_CHECK_PATH=/healthz` -- Lambda Web Adapter
+// polls this on the shim itself before routing any invocation here.
+// `/crs` is chiitiler's own cheapest real route (src/server/routes.js in
+// the chiitiler package): it always answers 200 with no render, no style
+// fetch, no CRS catalog required. This probe only cares whether chiitiler
+// answers at all, on loopback -- not what it answers.
+const HEALTHZ_PATH = '/healthz';
+const HEALTHZ_PROBE_PATH = '/crs';
+const HEALTHZ_TIMEOUT_MS = 2000;
+
+async function chiitilerIsUp(fetchImpl, chiitilerBase, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    await fetchImpl(new URL(HEALTHZ_PROBE_PATH, chiitilerBase), {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function parsePathname(rawUrl) {
   try {
@@ -130,6 +157,13 @@ export function createHandler({ config, fetchImpl = fetch }) {
     }
 
     const pathname = parsePathname(req.url);
+
+    if (pathname === HEALTHZ_PATH) {
+      const up = await chiitilerIsUp(fetchImpl, config.chiitilerBase, HEALTHZ_TIMEOUT_MS);
+      writeResponse(res, healthzResponse(up), req.method);
+      return;
+    }
+
     const parsed = pathname === null ? null : parseRenderedPath(pathname);
     if (!parsed) {
       console.log('rasterizer: 404 path_parse_failed');

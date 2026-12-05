@@ -70,7 +70,7 @@ or, for the full read-only demo against the live service:
 
 ```
 npm install
-npm run e2e     # bash scripts/local-render.sh
+npm run demo     # bash scripts/local-render.sh
 ```
 
 `npm start` runs `src/bin/local.js`, which:
@@ -84,7 +84,7 @@ npm run e2e     # bash scripts/local-render.sh
    on its own first, tears the shim down too and exits non-zero (there is
    nothing left to render with).
 
-`npm run e2e` (`scripts/local-render.sh`) does the same startup, then:
+`npm run demo` (`scripts/local-render.sh`) does the same startup, then:
 
 - renders four tiles of real published styles against the live
   `tiles.portolan-sdi.org` -- a basemap at 1x and 2x, a vector collection
@@ -162,6 +162,66 @@ npm test
 (readiness ordering, exit propagation, SIGINT teardown) against a stub
 chiitiler (`test/fixtures/chiitiler-stub.js`) -- no network, no real
 chiitiler. Every other test in `npm test` is likewise network-free.
-`scripts/local-render.sh`, by contrast, deliberately does make real,
-read-only requests to the live service -- that is the point of the demo,
-and it is not part of `npm test`.
+`scripts/local-render.sh` (`npm run demo`), by contrast, deliberately
+makes real, read-only requests to the live service -- that is the point
+of the demo.
+
+`test/e2e.test.js` (`npm run e2e`) is a third kind: it matches
+`node --test`'s own default discovery glob, so `npm test` loads it too,
+but every test in it is skipped unless `E2E_BASE` is set (see the file's
+own header comment) -- `npm test` makes no network call because of it,
+the same guarantee the two paragraphs above describe for the rest of
+this directory. It exists to run against a real built container, not a
+bare `node src/bin/local.js`; see "Container image" below.
+
+## Container image
+
+`Dockerfile` builds the image Lambda actually runs: [Lambda Web
+Adapter](https://github.com/awslabs/aws-lambda-web-adapter) as an
+`/opt/extensions` layer, fronting `entrypoint.sh`, which sets
+`SHIM_HOST=0.0.0.0` and `SHIM_PORT=$AWS_LWA_PORT` and then `exec`s
+`src/bin/local.js` -- the same, already-tested process supervision
+(`npm start` uses it too) that spawns chiitiler, waits for it, starts the
+shim, and tears both down on a signal or a crash.
+
+**Node base image:** `public.ecr.aws/docker/library/node:24-slim`, not
+the `node:22-slim` an earlier draft of this task named. `chiitiler`'s own
+`package.json` (`"engines": { "node": ">=24.22.1" }`) and
+`@ml2drender/node`'s (`"engines": { "node": "^22.23.4 || ^24.22.1 ||
+>=26.12.1" }` -- chiitiler's native renderer) only overlap from Node 24
+onward; the image is pinned by digest to the `linux/amd64` manifest of
+tag `24.22.1-slim`, the smallest published `-slim` patch that satisfies
+both floors.
+
+**Lambda Web Adapter:** pinned to `1.1.0` (by digest), the version the
+adapter's own README currently recommends -- not the `0.9.1` an earlier
+draft of this task named.
+
+**`/healthz`:** `AWS_LWA_READINESS_CHECK_PATH=/healthz` (`http`,
+`AWS_LWA_INVOKE_MODE=buffered`, `AWS_LWA_PORT=8080`) -- the adapter polls
+this on the shim itself, which answers 503 until chiitiler responds on
+loopback at all (to its own cheap `/crs` route -- no render, no style
+fetch) and 200 once it does.
+
+**Why `pnpm`, not `npm ci`:** this directory's dependency is locked with
+`pnpm-lock.yaml` (Task 5, matching `basemaps/` and `infra/`'s own
+convention for a real JS dependency), not a `package-lock.json` -- there
+isn't one to run `npm ci` against. The image installs with
+`corepack prepare pnpm@12.26.0 --activate && pnpm install --prod
+--frozen-lockfile` instead, pinning the same pnpm version `infra/`'s own
+CI job does.
+
+**chiitiler never faces the internet here either.** The container binds
+chiitiler the only way it can (every interface -- it has no
+bind-address option, see "The shim" above) and the shim on
+`0.0.0.0:$AWS_LWA_PORT`; what actually keeps chiitiler unreachable from
+outside is that the Lambda execution environment's own network sandbox
+exposes no inbound path to chiitiler's port at all, not either
+process's bind address (docs/contracts.md §14).
+
+CI (`.github/workflows/ci.yml`'s `rasterizer-image` job) builds this
+image, runs it with `-p 8080:8080`, waits for `/healthz`, then runs
+`npm run e2e` against it -- the one place this repo proves the image
+actually resolved chiitiler's native renderer for `linux/amd64` and
+renders real tiles end to end. That is deferred to CI: there is no
+Docker on the machine this file was authored on.

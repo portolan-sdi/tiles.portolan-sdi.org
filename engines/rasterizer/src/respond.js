@@ -140,6 +140,28 @@ export function errorResponse(status, message, { rendererVersion, timings }) {
 }
 
 /**
+ * The `/healthz` liveness response Lambda Web Adapter polls
+ * (`AWS_LWA_READINESS_CHECK_PATH=/healthz`, Task 6): `ok` only once
+ * chiitiler itself answers on loopback, `not ready` before. Not part of
+ * contracts.md §14's `/rendered/*` table -- this is a deployment-internal
+ * check, never meant for a browser, so it carries no CORS/Server-Timing
+ * headers and is never cached.
+ * @param {boolean} ok
+ */
+export function healthzResponse(ok) {
+  const body = JSON.stringify({ status: ok ? 'ok' : 'not ready' });
+  return {
+    status: ok ? 200 : 503,
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': String(Buffer.byteLength(body)),
+      'Cache-Control': 'no-store',
+    },
+    body,
+  };
+}
+
+/**
  * The 204 CORS-preflight response for `OPTIONS`.
  * @param {{ rendererVersion: string, timings?: { total?: number } }} params
  */

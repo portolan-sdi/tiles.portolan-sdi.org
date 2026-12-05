@@ -147,10 +147,111 @@ jobs:
         working-directory: infra
         run: pnpm exec cdk synth -c account=111111111111 -c alertEmail=alerts@example.org
 
+  rasterizer:
+    name: rasterizer (node --test)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # engines/rasterizer's one real dependency (chiitiler) is locked with
+      # its own pnpm-lock.yaml (Task 5, matching basemaps/ and infra/'s own
+      # convention) -- there is no package-lock.json to run `npm ci`
+      # against, so this installs with pnpm, then runs the package's own
+      # `npm test` (plain `node --test`, package-manager-agnostic).
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "12.26.0"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: engines/rasterizer/pnpm-lock.yaml
+      - name: pnpm install
+        working-directory: engines/rasterizer
+        run: pnpm install --frozen-lockfile
+      - name: npm test
+        working-directory: engines/rasterizer
+        run: npm test
+
+  rasterizer-image:
+    name: rasterizer (container image + e2e)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      # test/e2e.test.js checks magic bytes and distinct-colour counts via
+      # Pillow (same tool, same reasoning as scripts/local-render.sh's own
+      # check_image) -- not a new dependency of the package itself, only
+      # of this CI job. --break-system-packages: ubuntu-latest's system
+      # Python is externally managed (PEP 668); there is no venv to lose
+      # here.
+      - name: pip install Pillow
+        run: python3 -m pip install --quiet --break-system-packages Pillow
+
+      - name: docker build
+        working-directory: engines/rasterizer
+        run: docker build -t rasterizer-ci .
+
+      # Port 3000 (chiitiler's own CHIITILER_PORT default) is mapped, and
+      # host.docker.internal wired up, for this job's own use only: Review
+      # Focus 4 in test/e2e.test.js renders directly through chiitiler,
+      # bypassing the shim, against a style this job serves from the
+      # runner itself -- see that file's own header comment. Production
+      # never maps chiitiler's port; docs/contracts.md §14's security
+      # invariant (Task 6) is unaffected by a disposable CI container
+      # reachable only from the runner that started it.
+      - name: docker run
+        run: |
+          set -euo pipefail
+          docker run -d --name rasterizer-ci \
+            -p 8080:8080 -p 3000:3000 \
+            --add-host=host.docker.internal:host-gateway \
+            rasterizer-ci
+
+      - name: wait for /healthz
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 60); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz || true)"
+            if [ "$code" = "200" ]; then
+              echo "ready (healthz=200)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "rasterizer-ci never answered 200 on /healthz" >&2
+          docker logs rasterizer-ci >&2 || true
+          exit 1
+
+      - name: npm run e2e
+        working-directory: engines/rasterizer
+        env:
+          E2E_BASE: http://127.0.0.1:8080
+          CHIITILER_DIRECT_BASE: http://127.0.0.1:3000
+        run: npm run e2e
+
+      - name: container logs (on failure)
+        if: failure()
+        run: docker logs rasterizer-ci || true
+
+      - name: stop container
+        if: always()
+        run: docker rm -f rasterizer-ci || true
+
   summary:
     name: CI summary
     if: always()
-    needs: [lint-workflows, edge, gateway, sync, infra]
+    needs: [lint-workflows, edge, gateway, sync, infra, rasterizer, rasterizer-image]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -166,8 +267,10 @@ jobs:
             echo "| gateway | ${{ needs.gateway.result }} |"
             echo "| sync | ${{ needs.sync.result }} |"
             echo "| infra | ${{ needs.infra.result }} |"
+            echo "| rasterizer | ${{ needs.rasterizer.result }} |"
+            echo "| rasterizer-image | ${{ needs.rasterizer-image.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
-          for result in "${{ needs.lint-workflows.result }}" "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}"; do
+          for result in "${{ needs.lint-workflows.result }}" "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}" "${{ needs.rasterizer.result }}" "${{ needs.rasterizer-image.result }}"; do
             if [ "$result" != "success" ]; then
               echo "At least one component job did not succeed." >&2
               exit 1

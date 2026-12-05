@@ -611,6 +611,67 @@ test('a fully transparent render is still a 200', async () => {
   }
 });
 
+// Task 6: AWS_LWA_READINESS_CHECK_PATH=/healthz -- Lambda Web Adapter polls
+// this before routing any invocation to the shim. 503 until chiitiler
+// itself answers on loopback (whatever it answers with -- this is a
+// reachability probe, not a style/render check), 200 once it does.
+test('GET /healthz is 503 before chiitiler answers and 200 after', async () => {
+  const style = await startFixture(styleFixtureHandler(200));
+  // A port nothing listens on, for the "before" half: bind and immediately
+  // close to get a free loopback port, same trick as the 503 test above.
+  const closedPortHolder = await startFixture(() => {});
+  const deadPort = closedPortHolder.port;
+  await closedPortHolder.close();
+  try {
+    const notReadyConfig = baseConfig({ stylePort: style.port, chiitilerPort: deadPort });
+    const fetchImpl = makeFetchImpl({ publicBase: PUBLIC_BASE, stylePort: style.port });
+    const notReadyHandler = createHandler({ config: notReadyConfig, fetchImpl });
+
+    const before = await invoke(notReadyHandler, { url: '/healthz' });
+    assert.equal(before.statusCode, 503);
+    assert.deepEqual(JSON.parse(before.body), { status: 'not ready' });
+    assert.equal(before.headers['Cache-Control'], 'no-store');
+
+    // Now chiitiler is up: a fixture that answers anything (the probe
+    // never inspects the body or status, only whether chiitiler is there).
+    const chiitiler = await startFixture((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[]');
+    });
+    try {
+      const readyConfig = baseConfig({ stylePort: style.port, chiitilerPort: chiitiler.port });
+      const readyHandler = createHandler({ config: readyConfig, fetchImpl });
+
+      const after = await invoke(readyHandler, { url: '/healthz' });
+      assert.equal(after.statusCode, 200);
+      assert.deepEqual(JSON.parse(after.body), { status: 'ok' });
+      assert.equal(after.headers['Cache-Control'], 'no-store');
+    } finally {
+      await chiitiler.close();
+    }
+  } finally {
+    await style.close();
+  }
+});
+
+test('HEAD /healthz carries no body', async () => {
+  const chiitiler = await startFixture((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('[]');
+  });
+  try {
+    const config = baseConfig({ stylePort: 1, chiitilerPort: chiitiler.port });
+    const handler = createHandler({ config, fetchImpl: makeFetchImpl({ publicBase: PUBLIC_BASE, stylePort: 1 }) });
+
+    const res = await invoke(handler, { method: 'HEAD', url: '/healthz' });
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body, '');
+  } finally {
+    await chiitiler.close();
+  }
+});
+
 test('createServer wires the handler onto a real node:http server', async () => {
   const style = await startFixture(styleFixtureHandler(200));
   const body = Buffer.from('real server bytes');

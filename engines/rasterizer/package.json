@@ -9,7 +9,8 @@
   "scripts": {
     "test": "node --test",
     "start": "node src/bin/local.js",
-    "e2e": "bash scripts/local-render.sh"
+    "demo": "bash scripts/local-render.sh",
+    "e2e": "node --test test/e2e.test.js"
   },
   "dependencies": {
     "chiitiler": "2.0.5"

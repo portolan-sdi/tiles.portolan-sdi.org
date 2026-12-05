@@ -1138,6 +1138,14 @@ D1: the shim, not the CloudFront Function, builds this URL -- see
   wanting transparency use png or webp (`docs/plan.md` decision 6, amended by
   deviation D5).
 - The rasterizer holds no manifest and emits no `X-Portolan-Build`.
+- **Security invariant (container image, Task 6):** chiitiler has no
+  bind-address option (confirmed against chiitiler 2.0.5) -- inside the
+  container it listens on every interface, not loopback only. What keeps
+  it unreachable from anything but the shim is not a bind address: it is
+  that the Lambda execution environment's own network sandbox exposes no
+  inbound path to chiitiler's port from outside that sandbox. Lambda Web
+  Adapter is the only thing AWS ever hands a request to, and it is
+  configured to forward to the shim's port, never chiitiler's.
 
 ## 15. WMTS capabilities documents
 

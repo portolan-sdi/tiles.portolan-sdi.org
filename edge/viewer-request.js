@@ -71,10 +71,12 @@ function validTileSuffix(zs, xs, yext, exts) {
   return y !== null && validTile(zs, xs, y);
 }
 
-function validTile(zs, xs, ys) {
+// maxZ defaults to 30 (contracts §2); routeRendered passes 22, its own
+// tighter ceiling (contracts §2's /rendered rows).
+function validTile(zs, xs, ys, maxZ) {
   if (!isValidCoord(zs) || !isValidCoord(xs) || !isValidCoord(ys)) return false;
   var z = parseInt(zs, 10);
-  if (z < 0 || z > 30) return false;
+  if (z < 0 || z > (maxZ || 30)) return false;
   var x = parseInt(xs, 10);
   var y = parseInt(ys, 10);
   var max = Math.pow(2, z);
@@ -216,6 +218,27 @@ function routeBasemaps(uri) {
   return setId !== null && setId.indexOf('/') === -1 && SEG_RE.test(setId) ? uri : null;
 }
 
+// /rendered/* is forwarded unchanged to the rasterizer (contracts §2, §5):
+// no rewrite, no GATEWAY_KEY, no KeyValueStore lookup.
+//   - 10 === '/rendered/'.length.
+//   - allValid(segs) char-checks every segment at once, catalog/collection/
+//     style AND the trailing z/x/y[@2x].ext segment alike -- the latter is
+//     pure digits/dot/"@", always inside SEG_RE's class when well-formed,
+//     so one pass replaces a separate per-branch SEG_RE.test.
+//   - y: stripExt leaves an optional trailing "@2x" on a match; the
+//     ".replace" drops it. A failed stripExt (null) becomes '' via "||",
+//     which isValidCoord (inside validTile) then rejects on its own --
+//     no separate null check needed.
+//   - n === 5 with segs[0] === 'basemaps' is exactly {basemaps}/{name}/z/x/y;
+//     n > 5 otherwise is {catalog}/{collection path, >=1 seg}/{style ID}/z/x/y.
+//   - validTile's 4th arg tightens its z ceiling from 30 to this route's 22.
+function routeRendered(uri) {
+  var segs = uri.slice(10).split('/'), n = segs.length;
+  var y = (stripExt(segs[n - 1], ['.png', '.webp', '.jpg']) || '').replace(/@2x$/, '');
+  return allValid(segs) && validTile(segs[n - 3], segs[n - 2], y, 22) &&
+    (segs[0] === 'basemaps' ? n === 5 : n > 5) ? uri : null;
+}
+
 function route(uri) {
   GATEWAY_KEY = null;
   if (uri === '/') return '/index.html';
@@ -227,6 +250,7 @@ function route(uri) {
   if (uri.indexOf('/basemaps/') === 0) return routeBasemaps(uri);
   if (uri.indexOf('/stats/') === 0) return routeStats(uri);
   if (uri.indexOf('/lookup/') === 0) return /^\/lookup\/[0-9a-f]{2}\.json$/.test(uri) ? uri : null;
+  if (uri.indexOf('/rendered/') === 0) return routeRendered(uri);
   return null;
 }
 

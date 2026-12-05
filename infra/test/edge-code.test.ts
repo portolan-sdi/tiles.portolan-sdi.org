@@ -4,6 +4,19 @@ import {
   viewerRequestCode,
 } from "../lib/edge-code";
 
+// Six regions, each passing config.ts's GATEWAY_REGION_RE and longer than a
+// typical region name, to measure the worst case rather than an arbitrary
+// one -- the maximum MAX_GATEWAY_REGIONS count (infra config) with the
+// longest plausible names.
+const sixWorstCaseRegions = [
+  "us-west-2",
+  "ap-southeast-4",
+  "us-gov-west-1",
+  "ap-northeast-3",
+  "eu-central-2",
+  "me-central-1",
+];
+
 describe("viewerRequestCode", () => {
   it("injects only the non-home regions", () => {
     const code = viewerRequestCode({
@@ -41,20 +54,18 @@ describe("viewerRequestCode", () => {
   });
 
   it("stays under the 10 KB limit at the maximum region count with the longest plausible region names", () => {
-    // Each of these passes config.ts's GATEWAY_REGION_RE and is longer
-    // than a typical region name, to measure the worst case rather than
-    // an arbitrary one.
-    const regions = [
-      "us-west-2",
-      "ap-southeast-4",
-      "us-gov-west-1",
-      "ap-northeast-3",
-      "eu-central-2",
-      "me-central-1",
-    ];
-    const code = viewerRequestCode({ regions, routing: "on" });
+    const code = viewerRequestCode({ regions: sixWorstCaseRegions, routing: "on" });
     const size = Buffer.byteLength(code, "utf8");
     expect(size).toBeLessThan(EDGE_CODE_LIMIT_BYTES);
+  });
+
+  // Printed on every run so a task that adds a route can record the
+  // measured number in its commit message -- the delta is what the next
+  // task's size budget (and the hard-gate task after it) is checked against.
+  it("prints and bounds the generated size at the maximum region count", () => {
+    const code = viewerRequestCode({ regions: sixWorstCaseRegions, routing: "on" });
+    console.log(`generated edge bytes: ${Buffer.byteLength(code, "utf8")}`);
+    expect(Buffer.byteLength(code, "utf8")).toBeLessThan(EDGE_CODE_LIMIT_BYTES);
   });
 });
 

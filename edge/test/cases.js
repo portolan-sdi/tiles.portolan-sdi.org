@@ -237,6 +237,30 @@ const CASES = [
   ['stats nested path -> 404', '/stats/sub/summary.json', 404],
   ['stats doc with uppercase name -> 404', '/stats/Summary.json', 404],
 
+  // /rendered/{catalog}/{collection path}/{style ID}/{z}/{x}/{y}[@2x].{ext}
+  // and /rendered/basemaps/{name}/{z}/{x}/{y}[@2x].{ext} (contracts §2, §5)
+  [
+    'rendered collection tile forwarded unchanged',
+    '/rendered/gaul-geoparquet/l1/style/4/8/5.png',
+    '/rendered/gaul-geoparquet/l1/style/4/8/5.png'
+  ],
+  [
+    'rendered deep collection path @2x webp forwarded unchanged',
+    '/rendered/fieldmaps-international/cc0/humanitarian/adm0-polygons/default/4/8/5@2x.webp',
+    '/rendered/fieldmaps-international/cc0/humanitarian/adm0-polygons/default/4/8/5@2x.webp'
+  ],
+  [
+    'rendered basemaps tile forwarded unchanged',
+    '/rendered/basemaps/protomaps-light/5/16/10.jpg',
+    '/rendered/basemaps/protomaps-light/5/16/10.jpg'
+  ],
+  ['rendered route rejects .jpeg (not in the ext allow-list) -> 404', '/rendered/gaul-geoparquet/l1/style/4/8/5.jpeg', 404],
+  ['rendered route rejects z > 22 -> 404', '/rendered/gaul-geoparquet/l1/style/23/8/5.png', 404],
+  ['rendered route missing a collection path segment -> 404', '/rendered/gaul-geoparquet/style/4/8/5.png', 404],
+  ['rendered basemaps route rejects an extra segment -> 404', '/rendered/basemaps/protomaps-light/extra/5/16/10.png', 404],
+  ['rendered route rejects a stray % in a segment -> 404', '/rendered/a/b/c/4/8/5.png%00', 404],
+  ['bare /rendered/ has no path -> 404', '/rendered/', 404],
+
   // Catch-all
   ['/manifest/* is always 404', '/manifest/gateway.json', 404],
   ['unrelated top-level path -> 404', '/does-not-exist', 404],

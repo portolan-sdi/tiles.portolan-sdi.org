@@ -114,6 +114,28 @@ test(`table covers at least 60 cases (has ${CASES.length})`, () => {
   assert.ok(CASES.length >= 60, `expected at least 60 table cases, found ${CASES.length}`);
 });
 
+// --- /rendered: no KeyValueStore lookup, query string removal ---------------
+//
+// /rendered forwards straight to the rasterizer (contracts.md §5); it is
+// never a gateway tile route, so it must never touch GATEWAY_KEY or the
+// KeyValueStore, even with routing enabled.
+
+test('a /rendered request does no KeyValueStore lookup', async () => {
+  const { handler: onHandler, getCalls } = loadHandler({ regions: ['us-west-2', 'eu-central-1'], routing: 'on' });
+  const result = await onHandler(makeEvent('GET', '/rendered/gaul-geoparquet/l1/style/4/8/5.png'));
+  assert.equal(result.statusCode, undefined);
+  assert.equal(getCalls.length, 0, 'expected no KeyValueStore lookups for /rendered');
+});
+
+test('the viewer query string is removed on /rendered', () => {
+  return expectForward(
+    'GET',
+    '/rendered/gaul-geoparquet/l1/style/4/8/5.png',
+    '/rendered/gaul-geoparquet/l1/style/4/8/5.png',
+    { x: { value: '1' } }
+  );
+});
+
 // --- Request object identity ---------------------------------------------
 
 test('a forwarded request mutates and returns the original request object', async () => {

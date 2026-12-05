@@ -162,7 +162,7 @@ normalised `Accept-Encoding` the CachingOptimized policy adds (needed for
 compression).
 
 The distribution also declares one `/__origin/{region}/*` behaviour per
-non-home `gatewayRegions` entry, appended after the three behaviours above.
+non-home `gatewayRegions` entry, appended after the four behaviours above.
 These exist only so CloudFront declares the per-region gateway origin at all
 (`cf.selectRequestOriginById()`, §11, requires the target origin to already be
 declared on the distribution, and CloudFront only declares an origin a

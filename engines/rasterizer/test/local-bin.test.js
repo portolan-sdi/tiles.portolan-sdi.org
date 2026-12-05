@@ -17,6 +17,20 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const RASTERIZER_DIR = path.resolve(TEST_DIR, '..');
 const LOCAL_BIN = path.join(RASTERIZER_DIR, 'src', 'bin', 'local.js');
 const STUB = path.join(TEST_DIR, 'fixtures', 'chiitiler-stub.js');
+const WRAPPER = path.join(TEST_DIR, 'fixtures', 'chiitiler-wrapper.js');
+
+/** True if `pid` names a live process (review round 1: used to confirm a
+ * process-group signal reached a grandchild, not just local.js's
+ * immediate child). `EPERM` means the process exists but this test can't
+ * signal it -- still alive. Only `ESRCH` means it's actually gone. */
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code !== 'ESRCH';
+  }
+}
 
 /** An OS-assigned loopback port, freed again right away for a child to bind. */
 function getFreePort() {
@@ -187,6 +201,66 @@ test('local.js kills chiitiler on an uncaught exception in the shim', async () =
       'chiitiler should have been killed on the uncaught exception, but the stub never saw SIGTERM',
     );
   } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('local.js signals the whole chiitiler process group, not just its immediate child (review round 1)', async () => {
+  const chiitilerPort = await getFreePort();
+  const shimPort = await getFreePort();
+  const dir = await mkdtemp(path.join(tmpdir(), 'local-bin-test-'));
+  const pidFile = path.join(dir, 'wrapper-grandchild.pid');
+  let grandchildPid;
+
+  // CHIITILER_CMD here has the same shape as the real default (`npx
+  // chiitiler`): a layer (the wrapper, standing in for npx) that SPAWNS
+  // rather than execs the actual renderer (the stub, standing in for
+  // chiitiler). local.js only ever sees the wrapper's pid as "the
+  // child" -- this is exactly the multi-process chain review round 1
+  // found untested.
+  const child = spawnLocal({
+    CHIITILER_CMD: `${process.execPath} ${WRAPPER} ${STUB}`,
+    CHIITILER_BASE: `http://127.0.0.1:${chiitilerPort}`,
+    CHIITILER_STUB_PORT: String(chiitilerPort),
+    SHIM_PORT: String(shimPort),
+    WRAPPER_PID_FILE: pidFile,
+  });
+
+  try {
+    await pollUntil(() => probeShim(shimPort), { timeoutMs: 4000 });
+
+    grandchildPid = Number((await readFile(pidFile, 'utf8')).trim());
+    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+    assert.ok(
+      isAlive(grandchildPid),
+      'expected the stub (standing in for the real chiitiler process) to be running before shutdown',
+    );
+
+    child.kill('SIGINT');
+    await waitForExit(child);
+
+    // Bounded poll, not an immediate check: even a correct kill is not
+    // instantaneous.
+    await pollUntil(
+      () => {
+        if (isAlive(grandchildPid)) throw new Error('still alive');
+      },
+      { timeoutMs: 2000 },
+    );
+  } finally {
+    // Best-effort cleanup only, in case the assertions above failed
+    // (i.e. the bug this test guards against is back): the test's own
+    // verdict already came from the assertions, not from this.
+    if (grandchildPid && isAlive(grandchildPid)) {
+      try {
+        process.kill(grandchildPid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+    }
     if (child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL');
     }

@@ -84,8 +84,39 @@ export async function main(env = process.env) {
   const chiitilerHost = chiitilerUrl.hostname;
   const chiitilerPort = Number(chiitilerUrl.port || 80);
 
+  // review round 1: the default `CHIITILER_CMD` (`npx chiitiler`) is not
+  // the chiitiler process itself -- confirmed directly that
+  // `node_modules/.bin/chiitiler` only `exec`s `node` after npm's own
+  // `exec` machinery has already forked a layer, so `child` below is
+  // that layer, not necessarily the real renderer. `detached: true`
+  // makes `child` the leader of its own new process group; any further
+  // descendant it spawns (rather than `exec`s) inherits that same
+  // group unless it deliberately detaches itself again. Signalling the
+  // group (`process.kill(-child.pid, sig)`) in `killChild` below, not
+  // just `child` itself, reaches that whole chain regardless of how
+  // many layers of fork/exec sit between `child` and the actual
+  // chiitiler process.
   const [cmd, ...args] = splitCommand(env.CHIITILER_CMD ?? 'npx chiitiler');
-  const child = spawn(cmd, args, { stdio: 'inherit', env });
+  const child = spawn(cmd, args, { stdio: 'inherit', env, detached: true });
+
+  // Signals chiitiler's whole process group, not just `child` itself
+  // (see the comment above `child`'s own `spawn`). `process.kill` with a
+  // negative pid is a group signal on POSIX; `-child.pid` is correct
+  // exactly because `detached: true` made `child` its own group leader.
+  // Falls back to signalling `child` directly if the group itself is
+  // already gone (`ESRCH` -- e.g. a race with the child's own exit).
+  function killChild(sig) {
+    try {
+      process.kill(-child.pid, sig);
+    } catch (err) {
+      if (err?.code !== 'ESRCH') throw err;
+      try {
+        child.kill(sig);
+      } catch {
+        // already gone -- nothing left to signal.
+      }
+    }
+  }
 
   let stopped = false;
   let shimServer;
@@ -98,7 +129,7 @@ export async function main(env = process.env) {
       shimServer.close();
     }
     if (child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGTERM');
+      killChild('SIGTERM');
     }
     // Not `.unref()`'d: it must itself keep the event loop alive for the
     // grace period, otherwise Node can drain the loop and exit with its

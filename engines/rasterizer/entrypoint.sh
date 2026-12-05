@@ -31,4 +31,9 @@ export SHIM_HOST="0.0.0.0"
 export SHIM_PORT="${AWS_LWA_PORT:-8080}"
 
 cd "$(dirname "$0")"
+# `exec` here replaces THIS script with `local.js` (PID 1 in the
+# container) -- it is `local.js`'s own `detached`/process-group signalling
+# (review round 1) that reaches chiitiler's whole process chain from
+# there; nothing bash-level needs to signal anything, because nothing
+# bash-level still exists once this line runs.
 exec node src/bin/local.js

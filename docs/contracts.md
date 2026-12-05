@@ -155,7 +155,8 @@ gateway, which is the only place that decides -- and, since PR #19 review
 ruling A, serves it under the mutable policy rather than 404ing (§4).
 
 CloudFront cache behaviors, in order: `*.json` → site bucket; `/vector/*` →
-gateway; `/basemaps/tiles/*` → gateway; default → site bucket. The cache key is
+gateway; `/basemaps/tiles/*` → gateway; `/rendered/*` → rasterizer; default →
+site bucket. The cache key is
 the path only: no query strings, headers or cookies anywhere, except the
 normalised `Accept-Encoding` the CachingOptimized policy adds (needed for
 compression).
@@ -366,7 +367,10 @@ re-fetched by each.
   letters, digits, space, comma, `.`, `_`, `-`).
 - The route table of section 2 is the allowlist. No match → 404 response from
   the edge with `cache-control: public, max-age=300` and a short JSON body.
-- A path ending in `/` that matches a page route is rewritten to `…/index.html`.
+- A path ending in `/` that matches a page route is rewritten to
+  `…/index.html`, except an `/ogc/` path, whose own trailing-slash rule is
+  given in §2: it resolves to `…/index.json` per §16, trailing slash accepted
+  and equivalent to the same path without one.
 - The viewer's query string is always removed.
 - Fonts: `{range}` must be `{start}-{end}` with `start` a multiple of 256,
   `end = start + 255`, `end ≤ 65535`. The fontstack is split on `,`; the first
@@ -1117,7 +1121,8 @@ D1: the shim, not the CloudFront Function, builds this URL -- see
 | chiitiler not ready | 503 | short JSON | `no-store` |
 
 - `Content-Type`: `image/png`, `image/webp`, `image/jpeg`. `Content-Length` on
-  every response with a body; omitted on 204/304.
+  every response with a body; omitted on the `OPTIONS` 204 below and on 304
+  (the rasterizer has no other 204 case: it either renders bytes or errors).
 - `ETag`: strong, quoted, first 128 bits of SHA-256 of the body, hex (as §4).
 - Every response carries `Access-Control-Allow-Origin: *`,
   `Access-Control-Expose-Headers: ETag, Content-Length, Content-Type, X-Portolan-Renderer`,

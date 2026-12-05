@@ -146,6 +146,54 @@ test('local.js exits non-zero when chiitiler exits', async () => {
   );
 });
 
+test('local.js kills chiitiler on an uncaught exception in the shim', async () => {
+  const chiitilerPort = await getFreePort();
+  const shimPort = await getFreePort();
+  const dir = await mkdtemp(path.join(tmpdir(), 'local-bin-test-'));
+  const exitFile = path.join(dir, 'chiitiler-stub-exit.log');
+
+  const child = spawnLocal({
+    CHIITILER_CMD: `${process.execPath} ${STUB}`,
+    CHIITILER_BASE: `http://127.0.0.1:${chiitilerPort}`,
+    CHIITILER_STUB_PORT: String(chiitilerPort),
+    CHIITILER_STUB_EXIT_FILE: exitFile,
+    SHIM_PORT: String(shimPort),
+    // Test-only hook (see src/bin/local.js): throws inside local.js's own
+    // process right after the shim starts listening, simulating a bug in
+    // the shim's request handling (review round 1's reproduced failure
+    // mode) without needing a real crash-prone bug in server.js, which
+    // isn't this task's file to introduce one into.
+    LOCAL_SIMULATE_CRASH: 'true',
+  });
+
+  try {
+    // Bounded: without an uncaughtException handler, local.js would
+    // crash but never run shutdown(), so chiitiler is never asked to
+    // exit and this would hang forever waiting for 'exit'. A timeout
+    // here turns that into a clear failure instead of a stuck test run.
+    const result = await Promise.race([
+      waitForExit(child),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('local.js did not exit after the simulated crash')), 3000),
+      ),
+    ]);
+
+    assert.notEqual(result.code, 0);
+
+    const contents = await readFile(exitFile, 'utf8');
+    assert.match(
+      contents,
+      /^killed:SIGTERM$/m,
+      'chiitiler should have been killed on the uncaught exception, but the stub never saw SIGTERM',
+    );
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('local.js kills chiitiler on SIGINT', async () => {
   const chiitilerPort = await getFreePort();
   const shimPort = await getFreePort();

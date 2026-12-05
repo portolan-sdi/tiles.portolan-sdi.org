@@ -121,6 +121,22 @@ export async function main(env = process.env) {
     });
   }
 
+  // review round 1: without these, a bug in the shim's own request
+  // handling (e.g. a thrown error, or a rejected promise nothing awaits)
+  // crashes this process via Node's default uncaughtException/
+  // unhandledRejection behaviour -- which skips `shutdown()` entirely and
+  // orphans the chiitiler child (reparented to PID 1, still listening on
+  // loopback; reproduced directly in review). These two handlers make
+  // that the same shutdown(1) path as every other failure here.
+  process.on('uncaughtException', (err) => {
+    console.error(`local: uncaught exception, shutting down: ${err?.stack ?? err}`);
+    shutdown(1);
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error(`local: unhandled rejection, shutting down: ${reason?.stack ?? reason}`);
+    shutdown(1);
+  });
+
   try {
     await waitForPort(chiitilerHost, chiitilerPort, {
       timeoutMs: READY_TIMEOUT_MS,
@@ -144,6 +160,18 @@ export async function main(env = process.env) {
   });
   console.error(`local: shim listening on http://${SHIM_HOST}:${SHIM_PORT}`);
   console.error(`local: chiitiler listening on ${config.chiitilerBase}`);
+
+  if (env.LOCAL_SIMULATE_CRASH === 'true') {
+    // Test-only (test/local-bin.test.js, "kills chiitiler on an uncaught
+    // exception in the shim"): deliberately throws here to exercise the
+    // uncaughtException handler above against a real crash, without
+    // needing a real crash-prone bug in server.js's request handling --
+    // not this task's file to introduce one into. Never set outside that
+    // test.
+    setImmediate(() => {
+      throw new Error('local: LOCAL_SIMULATE_CRASH=true, simulating a shim crash');
+    });
+  }
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

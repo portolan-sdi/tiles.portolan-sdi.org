@@ -1,0 +1,11 @@
+{
+  "name": "@portolan-tiles/rasterizer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "On-demand raster-tile rasterizer for tiles.portolan-sdi.org",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node --test"
+  }
+}

@@ -2017,7 +2017,9 @@ class _ProbeRow:
 def test_render_probe_report_escapes_pipes_backticks_and_newlines():
     row = _ProbeRow("https://example.com/a|b`c\nd.pmtiles", 200, "bytes", True, "*")
     report = render_probe_report([row])
-    body_line = next(line for line in report.splitlines() if "example.com" in line)
+    # The one-row table is exactly [header, separator, body]; select the
+    # body by position rather than matching a substring of the URL.
+    body_line = report.splitlines()[2]
     assert "\\|" in body_line
     assert "\\`" in body_line
     assert "\n" not in body_line
@@ -2029,7 +2031,9 @@ def test_render_probe_report_escapes_markdown_formatting_characters():
     # must not be allowed to alter the job summary's rendering.
     row = _ProbeRow("https://example.com/[a](b)<c>*d*_e_.pmtiles", 200, "bytes", True, "*")
     report = render_probe_report([row])
-    body_line = next(line for line in report.splitlines() if "example.com" in line)
+    # The one-row table is exactly [header, separator, body]; select the
+    # body by position rather than matching a substring of the URL.
+    body_line = report.splitlines()[2]
     for char in "[](  )<>*_".replace(" ", ""):
         assert f"\\{char}" in body_line, f"{char!r} was not escaped in {body_line!r}"
 
@@ -2220,7 +2224,9 @@ def test_apply_deny_host_deny_is_not_a_suffix_match():
     _kept_catalogs, kept_collections, warnings = apply_deny(catalogs, collections, deny, {})
     [collection] = kept_collections
     assert len(collection.tilesets) == 1  # the suffix match never applies
-    assert any("example.com" in w for w in warnings)  # the exact host never matched
+    # The exact host never matched, so it's reported as unused -- assert the
+    # exact warning text rather than substring-matching the host in it.
+    assert warnings == ["deny.yaml hosts: 'example.com' matches no tileset (reason: x)"]
 
 
 def test_apply_deny_removes_tileset_by_sticky_previous_id():

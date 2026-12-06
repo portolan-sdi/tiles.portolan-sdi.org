@@ -271,7 +271,7 @@ test('404 when the style URL answers 404', async () => {
     const handler = createHandler({
       config,
       fetchImpl: (url, init) => {
-        if (new URL(url).href.startsWith(PUBLIC_BASE)) return fetchImpl(url, init);
+        if (new URL(url).origin === new URL(PUBLIC_BASE).origin) return fetchImpl(url, init);
         throw new Error('must not reach chiitiler');
       },
     });
@@ -295,7 +295,7 @@ test('404 when the style URL answers 403', async () => {
     const handler = createHandler({
       config,
       fetchImpl: (url, init) => {
-        if (new URL(url).href.startsWith(PUBLIC_BASE)) return fetchImpl(url, init);
+        if (new URL(url).origin === new URL(PUBLIC_BASE).origin) return fetchImpl(url, init);
         throw new Error('must not reach chiitiler');
       },
     });
@@ -316,7 +316,7 @@ test('502 when the style host answers 500', async () => {
     const handler = createHandler({
       config,
       fetchImpl: (url, init) => {
-        if (new URL(url).href.startsWith(PUBLIC_BASE)) return fetchImpl(url, init);
+        if (new URL(url).origin === new URL(PUBLIC_BASE).origin) return fetchImpl(url, init);
         throw new Error('must not reach chiitiler');
       },
     });
@@ -573,7 +573,7 @@ test('no response body ever contains the style URL or the upstream error text', 
     const handler = createHandler({
       config,
       fetchImpl: (url, init) => {
-        if (new URL(url).href.startsWith(PUBLIC_BASE)) return fetchImpl(url, init);
+        if (new URL(url).origin === new URL(PUBLIC_BASE).origin) return fetchImpl(url, init);
         throw new Error('must not reach chiitiler');
       },
     });
@@ -581,9 +581,10 @@ test('no response body ever contains the style URL or the upstream error text', 
     const res = await invoke(handler, { url: COLLECTION_PATH });
 
     assert.equal(res.statusCode, 502);
-    assert.ok(!res.body.includes(PUBLIC_BASE));
-    assert.ok(!res.body.includes(COLLECTION_STYLE_PATH));
-    assert.ok(!res.body.includes('super secret upstream error text'));
+    // The body is byte-for-byte the fixed error token — proving it carries
+    // nothing from the request (style URL, style path) or the upstream
+    // response (its error text), without substring-matching a URL.
+    assert.deepEqual(JSON.parse(res.body), { error: 'style unavailable' });
   } finally {
     await style.close();
   }

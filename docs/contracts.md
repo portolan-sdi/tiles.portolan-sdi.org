@@ -481,6 +481,8 @@ Authority for generated documents; never read by a Lambda.
                            "previous_version": "…", "previous_header": {},
                            "previous_since": "…", "previous_vector_layers": [] } },
   "partial": false,
+  "skipped": [], "skipped_count": 0,
+  "incomplete_compat_catalogs": { "wmts": [], "ogc": [] },
   "warnings": [],
   "gateway_routing": {
     "schema": 1,
@@ -569,6 +571,17 @@ abort the run") are listed by site-bucket key in `"skipped": []` (at most
 of `warnings`. `publish` never deletes a key listed in `skipped`. If more than
 50 keys, or more than 1% of the keys the run set out to write, were skipped,
 the run fails without writing the manifests.
+
+A catalog whose WMTS or OGC API - Tiles document *build* fails (§8, §15, §16
+-- as opposed to a single document's write, which is an exact key and is
+listed in `skipped` as above) is named, by catalog and family, in
+`"incomplete_compat_catalogs": {"wmts": [], "ogc": []}`. There is no exact
+previously-written key list for a catalog-level build failure to put in
+`skipped`, so `publish` instead keeps that catalog's whole `wmts/{catalog}/`
+and/or `ogc/{catalog}/` key prefix out of deletion candidates -- otherwise a
+guarded build failure would look, to `publish --delete`, exactly like the
+catalog's genuine removal, and delete its still-live documents the same
+night.
 
 `build` exit codes: 0 complete; 2 circuit breaker tripped; 3 previous manifest
 unusable; 4 `lookup.json` or `index.json` over its hard limit; 5 too many

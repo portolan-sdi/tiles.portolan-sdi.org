@@ -536,6 +536,23 @@ def set_skipped(full: dict[str, Any], skipped: Sequence[str]) -> None:
     full["skipped_count"] = len(skipped)
 
 
+def set_incomplete_compat_catalogs(
+    full: dict[str, Any], incomplete: Mapping[str, Sequence[str]]
+) -> None:
+    """Fill in full.json's ``incomplete_compat_catalogs`` (contracts.md
+    §6, task-15 review round 2 F2): ``{"wmts": [...], "ogc": [...]}``,
+    the catalogs whose compat-document BUILD (not a single key's write,
+    which is already covered by ``skipped``) raised and was caught this
+    run. ``publish`` reads this to keep that catalog's whole
+    ``wmts/``/``ogc/`` key prefix out of deletion candidates -- there is
+    no exact previously-written key list for a catalog-level BUILD
+    failure to name in ``skipped`` instead."""
+    full["incomplete_compat_catalogs"] = {
+        "wmts": sorted(incomplete.get("wmts", [])),
+        "ogc": sorted(incomplete.get("ogc", [])),
+    }
+
+
 def too_many_skipped(skipped_count: int, intended_total: int) -> bool:
     """Whether the run must fail without writing its manifests
     (contracts.md §6): more than ``SKIPPED_KEYS_ABSOLUTE_THRESHOLD`` keys

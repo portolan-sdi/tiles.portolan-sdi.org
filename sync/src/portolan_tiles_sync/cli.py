@@ -907,6 +907,17 @@ async def _run_build(args: argparse.Namespace) -> int:
             *(rendered_pages.skipped if rendered_pages is not None else []),
         ]
         manifest.set_skipped(result.full, all_skipped)
+        # task-15 review round 2, F2: a catalog whose wmts/ogc BUILD
+        # failed this run (as opposed to a single key's write, already
+        # covered by ``all_skipped`` above) is named here so ``publish``
+        # can keep its whole wmts/ogc key prefix out of deletion
+        # candidates.
+        manifest.set_incomplete_compat_catalogs(
+            result.full,
+            documents.incomplete_compat_catalogs
+            if documents is not None
+            else {"wmts": [], "ogc": []},
+        )
         intended_total = len(write_written) + len(all_skipped)
         if manifest.too_many_skipped(len(all_skipped), intended_total):
             # ``_summarize`` already shows every merged warning (above); the

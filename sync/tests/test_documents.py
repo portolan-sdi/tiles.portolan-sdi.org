@@ -1163,6 +1163,9 @@ def test_one_bad_catalog_does_not_stop_the_ogc_step_for_other_catalogs(tmp_path,
     # every other document family) still gets written.
     assert any("unosat" in warning for warning in result.warnings), result.warnings
     assert (tmp_path / "index.json").exists()
+    # task-15 review round 2, F2: named by catalog, for publish to protect
+    # its previously-published keys from deletion.
+    assert result.incomplete_compat_catalogs == {"wmts": [], "ogc": ["unosat"]}
 
 
 def test_one_bad_catalog_does_not_stop_the_wmts_step_for_other_catalogs(tmp_path, monkeypatch):
@@ -1188,6 +1191,29 @@ def test_one_bad_catalog_does_not_stop_the_wmts_step_for_other_catalogs(tmp_path
     # the sibling family (OGC) for the SAME catalog is unaffected.
     assert (tmp_path / "ogc" / "unosat" / "index.json").exists()
     assert any("unosat" in warning for warning in result.warnings), result.warnings
+    assert (tmp_path / "index.json").exists()
+    assert result.incomplete_compat_catalogs == {"wmts": ["unosat"], "ogc": []}
+
+
+def test_a_bad_ogc_root_document_build_does_not_crash_write_documents(tmp_path, monkeypatch):
+    # task-15 review round 2, F1: ogcapi.root_documents(full) was being
+    # built as part of the write loop's own `sorted(...)` header, OUTSIDE
+    # any guard -- a build-time exception there (root_document iterates
+    # every catalog) must cost only the 3 catalog-independent OGC
+    # documents, never crash the whole step.
+    full, gateway = build_full_and_gateway()
+
+    def flaky_root_document(full_arg):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ogcapi, "root_document", flaky_root_document)
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    assert not (tmp_path / "ogc" / "index.json").exists()
+    # every catalog's own OGC/WMTS documents are still written.
+    assert (tmp_path / "ogc" / "trimet" / "index.json").exists()
+    assert (tmp_path / "wmts" / "trimet" / "1.0.0" / "WMTSCapabilities.xml").exists()
+    assert any("ogc root document" in warning for warning in result.warnings), result.warnings
     assert (tmp_path / "index.json").exists()
 
 

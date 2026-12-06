@@ -718,11 +718,25 @@ class DocumentsWritten:
     and the keys it INTENDED to write but could not (contracts.md §6
     ``"skipped"``, fix round 2 M2) -- a guarded per-item failure, not a
     document refused for its size (that is bounded and reported
-    separately, never a crash)."""
+    separately, never a crash).
+
+    ``incomplete_compat_catalogs`` (task-15 review round 2, F2):
+    ``{"wmts": [...], "ogc": [...]}``, the catalogs (per family) whose
+    compat-document BUILD -- not a single key's write -- raised and was
+    caught this run. There is no exact previously-written key list for a
+    BUILD failure to name in ``skipped``, so it is named by catalog here
+    instead; ``cli.py`` carries this into
+    ``full["incomplete_compat_catalogs"]``, which ``publish.py`` reads to
+    keep that catalog's whole ``wmts/``/``ogc/`` key prefix out of
+    deletion candidates, the same way ``skipped`` already protects an
+    exact key."""
 
     keys: list[str]
     warnings: list[str]
     skipped: list[str] = field(default_factory=list)
+    incomplete_compat_catalogs: dict[str, list[str]] = field(
+        default_factory=lambda: {"wmts": [], "ogc": []}
+    )
 
 
 #: How much indentation one entry of the ``tilesets``/``styles`` array
@@ -971,6 +985,12 @@ def write_documents(
             _write_catalog_index(out_dir, catalog_id, full, keys=written, warnings=warnings)
     guard.finish_counts(catalog_counts, warnings)
 
+    #: task-15 review round 2, F2: the catalogs (per family) whose
+    #: wmts/ogc BUILD failed this run -- empty when ``skip_compat`` is
+    #: True, same as every other compat-family output.
+    incomplete_wmts_catalogs: list[str] = []
+    incomplete_ogc_catalogs: list[str] = []
+
     if not skip_compat:
         # local imports: wmts.py and ogcapi.py both import this module
         # (wmts.py for documents.unversioned_tiles_url/MAX_DOCUMENT_BYTES,
@@ -1019,10 +1039,30 @@ def write_documents(
         wmts_write_counts: dict[str, int] = {}
         ogc_build_counts: dict[str, int] = {}
         ogc_write_counts: dict[str, int] = {}
+        # task-15 review round 2, F2: a catalog-level BUILD failure (the
+        # outer guard below catching) has no exact previously-written key
+        # list to name in ``skipped`` -- unlike a per-key WRITE failure,
+        # which still does and is still recorded there exactly as before.
+        # Left unrecorded anywhere, that catalog's previously published
+        # wmts/ogc documents would be indistinguishable, to ``publish``,
+        # from a genuine removal: production's nightly publish runs
+        # ``--delete`` unconditionally, so a guarded build failure would
+        # delete that catalog's live documents the same night. Recorded
+        # instead by CATALOG (not by key) in ``incomplete_compat_catalogs``,
+        # which ``manifest.py``/``cli.py`` carry into
+        # ``full["incomplete_compat_catalogs"]`` and ``publish.py`` reads
+        # to exclude that catalog's whole ``wmts/{catalog}/``/
+        # ``ogc/{catalog}/`` prefix from deletion candidates -- the same
+        # prefix-based shape ``compute_invalidation_paths`` already uses
+        # for these two families, chosen because the exact-key
+        # ``skipped`` list cannot express "every key this catalog ever
+        # published, most of which this run never even attempted to
+        # rebuild."
         for catalog in compat_catalog_ids:
             if catalog == wmts_mod._RESERVED_BASEMAPS_CATALOG:
                 continue
 
+            wmts_build_ok = False
             with guard.item_guard(
                 "wmts catalog documents",
                 catalog,
@@ -1052,7 +1092,11 @@ def write_documents(
                         f"{dropped_key} not written: exceeds the "
                         f"{MAX_DOCUMENT_BYTES}-byte per-document limit"
                     )
+                wmts_build_ok = True
+            if not wmts_build_ok:
+                incomplete_wmts_catalogs.append(catalog)
 
+            ogc_build_ok = False
             with guard.item_guard(
                 "ogc catalog documents",
                 catalog,
@@ -1078,6 +1122,9 @@ def write_documents(
                         counts=ogc_write_counts,
                     ):
                         _write_bounded(out_dir, key, doc, keys=written, warnings=warnings)
+                ogc_build_ok = True
+            if not ogc_build_ok:
+                incomplete_ogc_catalogs.append(catalog)
         guard.finish_counts(wmts_build_counts, warnings)
         guard.finish_counts(wmts_write_counts, warnings)
         guard.finish_counts(ogc_build_counts, warnings)
@@ -1106,23 +1153,51 @@ def write_documents(
                     f"{MAX_DOCUMENT_BYTES}-byte per-document limit"
                 )
 
-        for key, doc in sorted(ogcapi_mod.root_documents(full).items()):
-            with guard.item_guard(
-                "ogc root document",
-                key,
-                warnings,
-                reraise=(DocumentTooLargeError,),
-                skipped=skipped,
-                key=key,
-            ):
-                _write_bounded(out_dir, key, doc, keys=written, warnings=warnings)
+        # task-15 review round 2, F1: ``ogcapi_mod.root_documents(full)``
+        # must be built INSIDE a guard, not as part of this loop's own
+        # ``sorted(...)`` header -- evaluated there, a build-time exception
+        # (``root_document`` iterates every catalog and calls
+        # ``_catalog_title`` for each) would still propagate straight out
+        # of ``write_documents`` uncaught, reproducing I1's exact failure
+        # mode scoped to these 3 keys. No single key to attribute a BUILD
+        # failure to, so ``counts=`` only here, same reasoning as the
+        # per-catalog guards above; the per-key write guard below is
+        # unaffected and still records an individual write failure in
+        # ``skipped`` as before.
+        ogc_root_counts: dict[str, int] = {}
+        with guard.item_guard(
+            "ogc root documents",
+            "ogc/*",
+            warnings,
+            counts=ogc_root_counts,
+        ):
+            root_docs = ogcapi_mod.root_documents(full)
+            for key, doc in sorted(root_docs.items()):
+                with guard.item_guard(
+                    "ogc root document",
+                    key,
+                    warnings,
+                    reraise=(DocumentTooLargeError,),
+                    skipped=skipped,
+                    key=key,
+                ):
+                    _write_bounded(out_dir, key, doc, keys=written, warnings=warnings)
+        guard.finish_counts(ogc_root_counts, warnings)
 
     with guard.item_guard(
         "errors/404.json", "errors/404.json", warnings, skipped=skipped, key="errors/404.json"
     ):
         _write_bounded(out_dir, "errors/404.json", errors_404(), keys=written, warnings=warnings)
 
-    return DocumentsWritten(keys=written, warnings=warnings, skipped=skipped)
+    return DocumentsWritten(
+        keys=written,
+        warnings=warnings,
+        skipped=skipped,
+        incomplete_compat_catalogs={
+            "wmts": sorted(incomplete_wmts_catalogs),
+            "ogc": sorted(incomplete_ogc_catalogs),
+        },
+    )
 
 
 def _write_catalog_index(

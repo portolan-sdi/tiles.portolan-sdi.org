@@ -27,6 +27,22 @@
 #   4. the build-and-push step's own script builds/tags/pushes `latest`
 #      for convenience, but the value it exports to GITHUB_ENV as
 #      RASTERIZER_IMAGE_TAG is never the literal "latest".
+#   5. STRUCTURALLY (review round 1, C1): every `cdk deploy` step that
+#      comes AFTER "Build and push the rasterizer image" -- not just
+#      "Deploy RasterizerStack" and "Deploy CdnStack" by name, but ANY
+#      such step, found generically by parsing the whole file -- carries
+#      BOTH a RASTERIZER_IMAGE_TAG and a RENDERED_ROUTING entry in its
+#      own `env:` block. Rationale: `cdk deploy <Stack>` also
+#      resynthesizes and redeploys that stack's dependency stacks using
+#      THAT step's own context (see scripts/ci-cdk-context.sh's header
+#      comment and deploy.yml's job-level `env:` comment) -- "Deploy
+#      OpsStack" depends on CdnStack (infra/lib/build-app.ts), so a
+#      step that leaks RASTERIZER_IMAGE_TAG (via GITHUB_ENV, automatic
+#      for every later step) without also carrying RENDERED_ROUTING
+#      silently resynthesizes CdnStack with renderedRouting defaulted
+#      back to "off" and pushes that diff, reverting the feature within
+#      the same job run. A future step added after the image push would
+#      fail this check too if it made the same mistake.
 #
 # Extraction and execution technique mirrors
 # scripts/tests/test-deploy-regional-stacks.sh (indentation-tracking
@@ -40,6 +56,7 @@ DEPLOY_YML="$REPO_ROOT/.github/workflows/deploy.yml"
 BUILD_STEP="Build and push the rasterizer image"
 RASTERIZER_STEP="Deploy RasterizerStack"
 CDN_STEP="Deploy CdnStack"
+OPS_STEP="Deploy OpsStack"
 
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
@@ -163,6 +180,87 @@ step_line_number() {
   { grep -nF -- "- name: $wanted" "$DEPLOY_YML" || true; } | head -1 | cut -d: -f1
 }
 
+# Parses $1, populating the global arrays STEP_NAMES, STEP_LINENOS,
+# STEP_ENV_TEXT, STEP_RUN_TEXT -- one entry per `- name:` step in the
+# file, in document order (steps with no `name:`, e.g. a bare `- uses:`,
+# are skipped entirely). Same indentation-tracking technique as
+# extract_step_script()/extract_all_run_blocks() above, generalized to
+# track an `env:` mapping block alongside the `run: |` block scalar, so a
+# later check can inspect what each step's own `env:` actually carries
+# without re-parsing the file per step.
+STEP_NAMES=()
+STEP_LINENOS=()
+STEP_ENV_TEXT=()
+STEP_RUN_TEXT=()
+parse_all_steps() {
+  local file="$1"
+  STEP_NAMES=()
+  STEP_LINENOS=()
+  STEP_ENV_TEXT=()
+  STEP_RUN_TEXT=()
+
+  local line indent trimmed lineno=0
+  local in_env=0 env_indent=-1
+  local in_run=0 run_indent=-1
+  local have_step=0
+  local cur_name="" cur_lineno=0 cur_env="" cur_run=""
+
+  flush_current_step() {
+    if [ "$have_step" -eq 1 ]; then
+      STEP_NAMES+=("$cur_name")
+      STEP_LINENOS+=("$cur_lineno")
+      STEP_ENV_TEXT+=("$cur_env")
+      STEP_RUN_TEXT+=("$cur_run")
+    fi
+  }
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    indent="$(count_leading_spaces "$line")"
+
+    if [ "$in_run" -eq 1 ]; then
+      if [[ -n "${line//[[:space:]]/}" ]] && [ "$indent" -le "$run_indent" ]; then
+        in_run=0
+      else
+        cur_run="$cur_run"$'\n'"$line"
+        continue
+      fi
+    fi
+    if [ "$in_env" -eq 1 ]; then
+      if [[ -n "${line//[[:space:]]/}" ]] && [ "$indent" -le "$env_indent" ]; then
+        in_env=0
+      else
+        cur_env="$cur_env"$'\n'"$line"
+        continue
+      fi
+    fi
+
+    case "$line" in
+      *"- name: "*)
+        flush_current_step
+        cur_name="${line#*- name: }"
+        cur_lineno="$lineno"
+        cur_env=""
+        cur_run=""
+        have_step=1
+        ;;
+    esac
+
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    case "$trimmed" in
+      "env:"*)
+        in_env=1
+        env_indent="$indent"
+        ;;
+      "run: |"*)
+        in_run=1
+        run_indent="$indent"
+        ;;
+    esac
+  done < "$file"
+  flush_current_step
+}
+
 # =========================================================================
 # 1. All three steps exist, in the required strict order.
 # =========================================================================
@@ -200,6 +298,7 @@ fi
 BUILD_SCRIPT="$(extract_step_script "$DEPLOY_YML" "$BUILD_STEP")"
 RASTERIZER_SCRIPT="$(extract_step_script "$DEPLOY_YML" "$RASTERIZER_STEP")"
 CDN_SCRIPT="$(extract_step_script "$DEPLOY_YML" "$CDN_STEP")"
+OPS_SCRIPT="$(extract_step_script "$DEPLOY_YML" "$OPS_STEP")"
 
 if [ -n "${BUILD_SCRIPT//[[:space:]]/}" ]; then
   ok "extracted a non-empty run: block for \"$BUILD_STEP\""
@@ -261,7 +360,58 @@ assert_contains "Deploy CdnStack deploys CdnStack" "$CDN_SCRIPT" "cdk deploy Cdn
 assert_not_contains "Deploy CdnStack script never mentions latest" "$CDN_SCRIPT" "latest"
 
 # =========================================================================
-# 5. Functional: run each extracted step script for real (fake pnpm/cdk,
+# 5. STRUCTURAL (review round 1, C1): every `cdk deploy` step found AFTER
+#    "Build and push the rasterizer image" in document order -- parsed
+#    generically, by name pattern not a fixed list, so a future step
+#    added after the image push is covered automatically -- carries BOTH
+#    a RASTERIZER_IMAGE_TAG and a RENDERED_ROUTING entry in its own
+#    `env:` block. Catches exactly the "Deploy OpsStack" gap from review
+#    round 1: OpsStack depends on CdnStack (infra/lib/build-app.ts), so
+#    `cdk deploy OpsStack` also resynthesizes and redeploys CdnStack with
+#    OpsStack's own context -- if that context carries
+#    RASTERIZER_IMAGE_TAG (leaked automatically via GITHUB_ENV to every
+#    later step) without RENDERED_ROUTING, CdnStack gets silently
+#    redeployed with renderedRouting defaulted back to "off".
+# =========================================================================
+parse_all_steps "$DEPLOY_YML"
+
+BUILD_INDEX=-1
+for i in "${!STEP_NAMES[@]}"; do
+  if [ "${STEP_NAMES[$i]}" = "$BUILD_STEP" ]; then
+    BUILD_INDEX="$i"
+    break
+  fi
+done
+
+if [ "$BUILD_INDEX" -ge 0 ]; then
+  ok "found \"$BUILD_STEP\" while walking the parsed step list"
+else
+  fail "found \"$BUILD_STEP\" while walking the parsed step list"
+fi
+
+CHECKED_DEPLOY_STEPS=0
+if [ "$BUILD_INDEX" -ge 0 ]; then
+  for ((i = BUILD_INDEX + 1; i < ${#STEP_NAMES[@]}; i++)); do
+    step_name="${STEP_NAMES[$i]}"
+    step_run="${STEP_RUN_TEXT[$i]}"
+    step_env="${STEP_ENV_TEXT[$i]}"
+    if printf '%s' "$step_run" | grep -qE '\bcdk[[:space:]]+deploy\b'; then
+      CHECKED_DEPLOY_STEPS=$((CHECKED_DEPLOY_STEPS + 1))
+      assert_contains "step \"$step_name\" (after the image-push step) carries a RASTERIZER_IMAGE_TAG env entry" \
+        "$step_env" "RASTERIZER_IMAGE_TAG"
+      assert_contains "step \"$step_name\" (after the image-push step) carries a RENDERED_ROUTING env entry" \
+        "$step_env" "RENDERED_ROUTING"
+    fi
+  done
+fi
+if [ "$CHECKED_DEPLOY_STEPS" -gt 0 ]; then
+  ok "checked $CHECKED_DEPLOY_STEPS cdk-deploy step(s) after the image-push step for the context pair"
+else
+  fail "checked at least one cdk-deploy step after the image-push step for the context pair (found none)"
+fi
+
+# =========================================================================
+# 6. Functional: run each extracted step script for real (fake pnpm/cdk,
 #    the REAL scripts/ci-cdk-context.sh) and inspect exactly what context
 #    reached `cdk deploy`.
 # =========================================================================
@@ -348,6 +498,25 @@ assert_not_contains "(c) Deploy CdnStack adds no rasterizerImageTag flag when un
   "$DEPLOY_LINE_C" "rasterizerImageTag"
 assert_not_contains "(c) Deploy CdnStack adds no renderedRouting flag when unset" \
   "$DEPLOY_LINE_C" "renderedRouting"
+
+# --- (d) review round 1, C1: Deploy OpsStack also carries both flags.
+#     OpsStack depends on CdnStack, so its own `cdk deploy OpsStack`
+#     resynthesizes and redeploys CdnStack with THIS step's context --
+#     if renderedRouting were missing here while rasterizerImageTag
+#     leaked in (as it does, via GITHUB_ENV), CdnStack would get
+#     silently redeployed with renderedRouting defaulted back to "off". ---
+PNPM_LOG_D="$WORKDIR/pnpm-d.log"
+: > "$PNPM_LOG_D"
+run_step_script "Deploy OpsStack" "$OPS_SCRIPT" \
+  "$BASE_ENV RASTERIZER_IMAGE_TAG=deadbeef1234 RENDERED_ROUTING=on PNPM_LOG=$PNPM_LOG_D"
+assert_eq "(d) Deploy OpsStack exits 0 with RASTERIZER_IMAGE_TAG and RENDERED_ROUTING set" "0" "$LAST_EXIT_CODE"
+DEPLOY_LINE_D="$(grep '^exec cdk deploy OpsStack ' "$PNPM_LOG_D" || true)"
+assert_contains "(d) Deploy OpsStack passes rasterizerImageTag as a context flag" \
+  "$DEPLOY_LINE_D" "rasterizerImageTag=deadbeef1234"
+assert_contains "(d) Deploy OpsStack passes renderedRouting as a context flag" \
+  "$DEPLOY_LINE_D" "renderedRouting=on"
+assert_not_contains "(d) Deploy OpsStack never passes latest as the deployed tag" \
+  "$DEPLOY_LINE_D" "rasterizerImageTag=latest"
 
 # =========================================================================
 echo

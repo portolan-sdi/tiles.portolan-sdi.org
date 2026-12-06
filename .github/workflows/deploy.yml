@@ -277,6 +277,7 @@ jobs:
         working-directory: infra
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          RASTERIZER_IMAGE_TAG: ${{ env.RASTERIZER_IMAGE_TAG }}
           RENDERED_ROUTING: ${{ vars.RENDERED_ROUTING }}
         run: |
           context_args="$(../scripts/ci-cdk-context.sh)"
@@ -296,6 +297,7 @@ jobs:
         working-directory: infra
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          RASTERIZER_IMAGE_TAG: ${{ env.RASTERIZER_IMAGE_TAG }}
           RENDERED_ROUTING: ${{ vars.RENDERED_ROUTING }}
         run: |
           context_args="$(../scripts/ci-cdk-context.sh)"
@@ -304,10 +306,27 @@ jobs:
             args+=("$arg")
           done <<< "$context_args"
           pnpm exec cdk deploy CdnStack --require-approval never "${args[@]}"
+      # Review round 1, C1: OpsStack has a hard CDK dependency on CdnStack
+      # (infra/lib/build-app.ts: `distribution: cdn.distribution`), so
+      # `cdk deploy OpsStack` also resynthesizes and redeploys CdnStack
+      # with THIS step's own context (no `cdk deploy` call here ever
+      # passes `--exclusively`). RASTERIZER_IMAGE_TAG already reaches
+      # this step automatically (GITHUB_ENV, set above, is plain process
+      # environment for every later step) -- without RENDERED_ROUTING
+      # carried the SAME way here, that leaked tag with no routing flag
+      # at all would make CdnStack's resynthesis default renderedRouting
+      # back to "off" and silently revert the Deploy CdnStack step that
+      # ran moments earlier in this same job.
+      # scripts/tests/test-deploy-rasterizer-step.sh's structural check
+      # (section 5) asserts BOTH entries on every cdk-deploy step after
+      # the image push, generically -- not just this one by name -- so a
+      # future step added here would be caught the same way.
       - name: Deploy OpsStack
         working-directory: infra
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          RASTERIZER_IMAGE_TAG: ${{ env.RASTERIZER_IMAGE_TAG }}
+          RENDERED_ROUTING: ${{ vars.RENDERED_ROUTING }}
         run: |
           context_args="$(../scripts/ci-cdk-context.sh)"
           args=()

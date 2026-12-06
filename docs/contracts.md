@@ -1459,8 +1459,9 @@ single-letter-keyed object, exhaustively: `"i"` bidx (the band-index list),
 `"r"` rescale, `"m"` colormap (the explicit map), `"n"` colormap_name (a
 named colormap), `"d"` nodata, `"s"` resampling, `"e"` sel (the Zarr
 `time`/`band` pin dict, `null` for a COG preset). A key with an empty/null
-value is omitted rather than written `null`, as `gateway.json`'s own compact
-records do. `title` and `source` do **not** survive into the compact form:
+value is omitted rather than written `null`, as §8's style `sources`
+entries already omit an empty `attribution` rather than write it. `title`
+and `source` do **not** survive into the compact form:
 both are display-only (the catalog page and `full.json` already carry
 them), raster-data never reads either to render a tile, and the 2 MB/1,000-
 record budget is tighter without them.
@@ -1471,11 +1472,14 @@ neither ever a tie-break: (a) raster-vs-raster — a raster ID that is also
 another raster record's ID plus one more segment, or whose last segment
 equals one of its own presets' ids (the optional asset/variable segment
 makes two different manifest keys look alike); both losers are excluded
-with a warning. (b) raster-vs-**tileset** (fix round 1, C2) — a raster
-record whose ID (`{catalog}/{collection path}`, no asset/variable segment)
-equals an existing **tileset** ID (§1): the collection carries both a
-PMTiles archive and a COG/Zarr asset, and the **tileset wins** — the raster
-record is excluded with a warning. A tileset already owns that key's
+with a warning. (b) raster-vs-**tileset** (fix round 1, C2; broadened,
+final polish) — **any** raster ID, at any segment depth and with or
+without an asset/variable suffix, whose full string equals any **tileset**
+ID's full string (§1) — including when the tileset side of the match is
+itself archive-stem-suffixed (§1's multi-archive case) — is a collision:
+the collection carries both a PMTiles archive and a COG/Zarr asset that
+happen to stringify identically, and the **tileset wins** — the raster
+record is excluded with the §8 warning. A tileset already owns that key's
 `/vector/...` route and, more pressingly, the shared
 `ogc/{catalog}/collections/{collectionId}/index.json` site-bucket key
 (§16) that an uncaught collision would have both document families write

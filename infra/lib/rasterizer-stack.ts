@@ -23,10 +23,17 @@ export const RASTERIZER_REPOSITORY_NAME = "portolan-rasterizer";
  * talks to S3/GCS directly. Lambda Web Adapter's own AWS_LWA_
  * configuration lives baked into the image
  * (engines/rasterizer/Dockerfile), not here.
+ *
+ * I3 (final review): `PUBLIC_BASE` is derived from `config.domainName`,
+ * the same way every other stack derives host names (`config.ts:166-169`
+ * validates it) -- never hard-coded. Deployed under any other
+ * `domainName`, a hard-coded value here would make the shim build style
+ * URLs for the wrong host, and `isOurStyleUrl` would then reject every
+ * request (404 on all of `/rendered/*`, `style_url_check_failed`).
  */
-function rasterizerEnvironment(): Record<string, string> {
+function rasterizerEnvironment(domainName: string): Record<string, string> {
   return {
-    PUBLIC_BASE: "https://tiles.portolan-sdi.org",
+    PUBLIC_BASE: `https://${domainName}`,
     CHIITILER_BASE: "http://127.0.0.1:3000",
     TILE_SIZE: "256",
     RENDER_TIMEOUT_MS: "20000",
@@ -115,8 +122,21 @@ export class RasterizerStack extends Stack {
         timeout: Duration.seconds(25),
         role,
         logGroup,
+        // C2 (final review): omitted (undefined) by default -- the
+        // account's Lambda concurrency quota is still 10 (as of this
+        // writing) and any reservation needs 10 unreserved, so setting
+        // this unconditionally would get RasterizerStack's deploy
+        // rejected. Mirrors the gateway's own `gatewayReservedConcurrency`
+        // exactly (`compute-stack.ts`/`regional-gateway-stack.ts`). Until
+        // the quota is raised (infra/README.md, "Manual steps outside
+        // CDK"), the ACTIVE controls against a runaway rasterizer are the
+        // `RenderedRateLimitPerIp` WAF rate rule (`EdgeStack`) and the
+        // invocation/error/throttle/duration alarms below plus
+        // `HourlyRasterizerInvocationsAlarm` (`OpsStack`) -- not this
+        // ceiling, which stays unset until an operator explicitly passes
+        // `-c rasterizerReservedConcurrency=<N>`.
         reservedConcurrentExecutions: config.rasterizerReservedConcurrency,
-        environment: rasterizerEnvironment(),
+        environment: rasterizerEnvironment(config.domainName),
       },
     );
 

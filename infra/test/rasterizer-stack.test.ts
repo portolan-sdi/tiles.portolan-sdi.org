@@ -40,7 +40,6 @@ describe("RasterizerStack", () => {
         PackageType: "Image",
         MemorySize: 1536,
         Timeout: 25,
-        ReservedConcurrentExecutions: 6,
         Architectures: ["x86_64"],
         Code: Match.objectLike({
           ImageUri: Match.objectLike({
@@ -51,6 +50,17 @@ describe("RasterizerStack", () => {
         }),
       });
       expect(rasterizer.functionUrl).toBeDefined();
+    });
+
+    // C2 (final review): no default reservation at all -- the account's
+    // Lambda concurrency quota is still 10, and any reservation needs 10
+    // unreserved, so a default here would get this stack's deploy
+    // rejected. Mirrors the gateway's own gatewayReservedConcurrency.
+    it("sets no reservedConcurrentExecutions by default", () => {
+      const fn = Object.values(
+        template.findResources("AWS::Lambda::Function"),
+      )[0] as { Properties: Record<string, unknown> };
+      expect(fn.Properties).not.toHaveProperty("ReservedConcurrentExecutions");
     });
 
     it("sets the environment from contracts §14", () => {
@@ -140,6 +150,39 @@ describe("RasterizerStack", () => {
       expect(alarms).toEqual(
         expect.arrayContaining(["Errors", "Throttles", "Duration"]),
       );
+    });
+  });
+
+  // C2 (final review): an operator who has had the quota raised can still
+  // opt back into a hard ceiling by passing the context value explicitly.
+  it("sets reservedConcurrentExecutions when rasterizerReservedConcurrency is configured", () => {
+    const { rasterizer } = buildStacks({
+      rasterizerImageTag: "abc123",
+      rasterizerReservedConcurrency: 10,
+    });
+    const template = Template.fromStack(rasterizer);
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: RASTERIZER_FUNCTION_NAME,
+      ReservedConcurrentExecutions: 10,
+    });
+  });
+
+  // I3 (final review): PUBLIC_BASE must track config.domainName, not a
+  // hard-coded host -- deployed under any other domainName, a mismatch
+  // makes the shim's own isOurStyleUrl check reject every request.
+  it("derives PUBLIC_BASE from config.domainName, not a hard-coded host", () => {
+    const { rasterizer } = buildStacks({
+      domainName: "staging.example.org",
+      rasterizerImageTag: "abc123",
+    });
+    const template = Template.fromStack(rasterizer);
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: RASTERIZER_FUNCTION_NAME,
+      Environment: {
+        Variables: Match.objectLike({
+          PUBLIC_BASE: "https://staging.example.org",
+        }),
+      },
     });
   });
 });

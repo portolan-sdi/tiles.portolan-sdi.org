@@ -269,21 +269,26 @@ need.
     --function-name portolan-rasterizer --reserved-concurrent-executions 0
   ```
 
-  **Caveat, unlike the gateway's kill switch below: this one does not
-  stick.** `RasterizerStack` always sets `reservedConcurrentExecutions`
-  from `config.rasterizerReservedConcurrency` (default 6) whenever the
-  function exists -- it is not left unmanaged the way the gateway's own
-  reservation is. `deploy.yml` redeploys `RasterizerStack` on every push
-  touching `infra/**`/`edge/**`/`engines/**` (the image-push and
-  `RasterizerStack` steps run every time, independent of
-  `RENDERED_ROUTING`), and passes no `rasterizerReservedConcurrency`
-  context at all -- there is no repository variable for it, and
-  `scripts/ci-cdk-context.sh` does not read one. The very next such
-  deploy reconciles the Lambda straight back to 6, silently undoing the
-  CLI override above. To make it durable you must either repeat the CLI
-  call after every later `RasterizerStack` deploy, or redeploy with the
-  context value set by hand (needs the current image tag too -- see "Roll
-  the rasterizer image back" below for finding it):
+  **Caveat: this one does not stick either, the same way the gateway's
+  kill switch below doesn't.** C2 (final review) made
+  `rasterizerReservedConcurrency` optional, mirroring
+  `gatewayReservedConcurrency` exactly: `RasterizerStack` sets
+  `reservedConcurrentExecutions` from `config.rasterizerReservedConcurrency`
+  ONLY when that context value is explicitly passed -- by default (no
+  value passed) it sets no reservation at all, and the account's Lambda
+  concurrency quota is still 10 (as of this writing), so a value here
+  would fail the deploy unless that quota has been raised. `deploy.yml`
+  redeploys `RasterizerStack` on every push touching
+  `infra/**`/`edge/**`/`engines/**` (the image-push and `RasterizerStack`
+  steps run every time, independent of `RENDERED_ROUTING`), and passes no
+  `rasterizerReservedConcurrency` context at all -- there is no
+  repository variable for it, and `scripts/ci-cdk-context.sh` does not
+  read one. The very next such deploy reconciles the Lambda straight back
+  to "no reservation", silently undoing the CLI override above. To make
+  it durable you must either repeat the CLI call after every later
+  `RasterizerStack` deploy, or redeploy with the context value set by
+  hand (needs the current image tag too -- see "Roll the rasterizer image
+  back" below for finding it):
 
   ```sh
   scripts/cdk.sh deploy RasterizerStack --exclusively -c alertEmail=<ADDR> \

@@ -24,16 +24,22 @@ Deploy order (also see "Bootstrap and deploy" below): `DnsStack` →
 `EdgeStack` → `DataStack` → `ComputeStack` → `GatewayStack-<region>` /
 `RegionProbeStack-<region>` (every region) → `RasterizerStack` →
 `CdnStack` → `OpsStack`. This is also `deploy.yml`'s own step order,
-which deploys the regional gateway and probe stacks BEFORE
-`RasterizerStack` (it builds and pushes the rasterizer image only after
-those regional stacks are up, then deploys `RasterizerStack` with that
-image's tag). `RasterizerStack` has no CDK dependency on anything after
-it in this list (nothing references it back except `CdnStack`, for
+which deploys the regional gateway and probe stacks, THEN `RasterizerStack`
+a FIRST time with no image tag at all ("Pre-create the rasterizer ECR
+repository", C1 final review) -- so the `portolan-rasterizer` ECR
+repository exists before anything tries to push to it, which matters on
+the very first run after this stack is ever merged, since ECR never
+auto-creates a repository on `docker push` -- THEN builds and pushes the
+rasterizer image, THEN deploys `RasterizerStack` a SECOND time with that
+image's tag (this is the deploy that actually creates/updates the
+Lambda). `RasterizerStack` has no CDK dependency on anything after it in
+this list (nothing references it back except `CdnStack`, for
 `functionUrl`, and `OidcStack`, for the ECR repository's ARN -- both
-deployed later), so it could equally well run any time before
-`CdnStack` -- `deploy.yml`'s particular placement after the regional
-stacks is a workflow-authoring choice, not something a CDK dependency
-requires.
+deployed later), so either of its two deploys could equally well run any
+time before `CdnStack` -- `deploy.yml`'s particular placement is a
+workflow-authoring choice, not something a CDK dependency requires; only
+the ORDER relative to the image push (repository must exist before the
+push; the Lambda-creating deploy must happen after it) is load-bearing.
 `GatewayStack-<region>` and `RasterizerStack` must both deploy before
 `CdnStack`: `CdnStack` reads each `GatewayStack-<region>`'s Lambda
 function URL through CDK's cross-region reference machinery to build
@@ -88,7 +94,7 @@ full reasoning):
 | `gatewayRouting`             | `on`                                                            | Kill switch for the viewer-request Function's KeyValueStore lookup (multi-region gateway plan, D4): `on` consults the store and may route a `/vector/*` or `/basemaps/tiles/*` request to a non-home region; `off` skips the lookup entirely and every request goes to the home region, which serves every tileset correctly (D2) -- just without the latency win. Does not affect which regions get stacks, only which one serves a request. `-c gatewayRouting=off`, or `GATEWAY_ROUTING=off` as a `deploy.yml` repository variable (read by `scripts/ci-cdk-context.sh`). Emptying the KeyValueStore has the same effect without a redeploy -- see `docs/runbook/operations.md`, "Routing kill switch". Any other value is a synth error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `rasterizerImageTag`         | unset                                                           | **The first of the two rollout switches (Phase 2 `/rendered`, Task 9/12).** Tag (or digest) of the image in the `portolan-rasterizer` ECR repository to deploy as the rasterizer Lambda. Unset/empty (the default): `RasterizerStack` creates the ECR repository only -- no function, no function URL, no alarms -- safe to deploy at any time, even with no image ever pushed. `deploy.yml` always sets this to the commit SHA of the image it just built and pushed (`RASTERIZER_IMAGE_TAG`, never `latest`) on every run, independent of `renderedRouting` -- see "The rasterizer rollout" below. Must match `/^[A-Za-z0-9._-]{1,128}$/` or synth fails.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `renderedRouting`            | `off`                                                           | **The second rollout switch.** Whether `CdnStack` routes `/rendered/*` at the rasterizer's function URL (`on`) or not at all (`off`, the default -- no behaviour is added to the distribution, see "RasterizerStack"/"CdnStack" in the Stacks table above). Independent of `rasterizerImageTag`: together they let the image be deployed and smoke-tested (direct `aws lambda invoke`, never through CloudFront) before any real traffic reaches it. `-c renderedRouting=on` requires `rasterizerImageTag` to also be set (routing at an image that was never deployed is a synth error); `-c renderedRouting=off`, or the `RENDERED_ROUTING` `deploy.yml` repository variable, is the documented panic switch -- see `docs/runbook/operations.md`, "Pull the rasterizer breaker". Any other value is a synth error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `rasterizerReservedConcurrency` | `6`                                                          | Reserved concurrency ceiling for the rasterizer Lambda, unconditionally set whenever the function exists (unlike the gateway's own `gatewayReservedConcurrency`, which is only set when explicitly passed). `0` throttles every invocation to nothing -- the tighter, cost-focused half of the panic switch above, but NOT durable across an ordinary `deploy.yml` run, since no repository variable passes this context value through `scripts/ci-cdk-context.sh` today (see `docs/runbook/operations.md`, "Pull the rasterizer breaker" for the exact caveat and commands).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `rasterizerReservedConcurrency` | unset                                                       | **C2 (final review): omitted by default, mirroring the gateway's own `gatewayReservedConcurrency` exactly** (unlike the rest of this row's history before that fix, this is no longer set unconditionally). **It cannot be set while the account's Lambda concurrency limit is 10** (any reservation needs 10 unreserved, so a value here would fail every `RasterizerStack` deploy once `rasterizerImageTag` is set). Until the quota increase is granted, the ACTIVE controls against a runaway rasterizer are the `RenderedRateLimitPerIp` WAF rule (`EdgeStack`) and the `HourlyRasterizerInvocationsAlarm`/`RasterizerErrorsAlarm`/`RasterizerThrottlesAlarm`/`RasterizerP99DurationAlarm` alarms, not a concurrency ceiling -- see "The rasterizer rollout" below. Once granted, this is a named pre-launch step, the same shape as `gatewayReservedConcurrency`'s. `0` is a legal value and throttles every invocation to nothing -- the tighter, cost-focused half of the panic switch above, but NOT durable across an ordinary `deploy.yml` run, since no repository variable passes this context value through `scripts/ci-cdk-context.sh` today (see `docs/runbook/operations.md`, "Pull the rasterizer breaker" for the exact caveat and commands). `infra/cdk.json` deliberately has no default for this key.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `rasterizerMemoryMb`         | `1536`                                                          | Memory, in MB, for the rasterizer Lambda (must be an integer 128-10,240). Paired with `rasterizerReservedConcurrency` in the cost ceiling below ("The rasterizer rollout").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 Every resource is tagged `project=portolan-tiles` (applied once, at the `App` level, in `lib/build-app.ts`).
@@ -128,30 +134,59 @@ Reversing that order -- wiring the route before the image has been
 smoke-tested -- is exactly what the independence of the two switches
 exists to prevent.
 
-**Cost ceiling.** The rasterizer ships with `rasterizerReservedConcurrency
-= 6` at `rasterizerMemoryMb = 1536` (1.5 GB), so a saturated renderer
-running flat out for a whole month is bounded at roughly:
+**Cost ceiling -- C2 (final review): there is no concurrency-reservation
+ceiling by default.** Earlier drafts of this section described
+`rasterizerReservedConcurrency = 6` as a hard safety ceiling, but that
+value is **unreachable in this account as deployed**: the account's
+Lambda concurrent-executions quota is still 10 (as of this writing), any
+reservation needs 10 unreserved, and 6 reserved + 10 unreserved is 16 --
+CloudFormation rejects the deploy outright (`UnreservedConcurrentExecution
+below its minimum value of [10]`). So `rasterizerReservedConcurrency` is
+now omitted by default (mirroring `gatewayReservedConcurrency` exactly --
+see the context table above), and the rasterizer Lambda has **no
+concurrency ceiling of its own** until an operator explicitly sets one.
+
+Until the quota increase is granted (see "Manual steps outside CDK"
+below), the ACTIVE controls against a runaway rasterizer -- financially
+and operationally -- are:
+
+- The `RenderedRateLimitPerIp` WAF rule (600 requests/5 min per IP,
+  scoped to `/rendered/` only, `EdgeStack`), which caps any single client.
+- `OpsStack`'s `HourlyRasterizerInvocationsAlarm` and the two hourly spend
+  alarms (see `docs/runbook/operations.md`, "Alarms"), plus
+  `RasterizerStack`'s own self-contained `RasterizerErrorsAlarm`/
+  `RasterizerThrottlesAlarm`/`RasterizerP99DurationAlarm`, which page
+  `alertEmail` well before a cost incident is large.
+- The two-switch rollout itself (`rasterizerImageTag`/`renderedRouting`)
+  and the panic switches in `docs/runbook/operations.md`, "Pull the
+  rasterizer breaker" (`renderedRouting=off` is the durable one;
+  `rasterizerReservedConcurrency=0` is immediate but does not survive the
+  next ordinary `deploy.yml` run, same caveat as before this fix).
+
+None of these is a hard mathematical ceiling the way a reserved
+concurrency value is -- that is the honest state of this account today,
+not a design choice. Once the Lambda concurrency quota increase is
+granted, set `rasterizerReservedConcurrency=<N>` (same mechanism as
+`gatewayReservedConcurrency`) to restore a hard ceiling. For reference,
+at the account's current quota a value high enough to be useful would
+still need to leave 10 unreserved; for example, with a 50-execution quota
+(the same figure used as the gateway's own post-quota-increase example),
+`rasterizerReservedConcurrency=40` at `rasterizerMemoryMb = 1536` (1.5 GB)
+bounds a saturated renderer running flat out for a whole month at roughly:
 
 ```
-6 reservations × 1.5 GB × 2.59 Ms/month × $0.0000166667/GB-s ≈ $389/month
+40 reservations × 1.5 GB × 2.59 Ms/month × $0.0000166667/GB-s ≈ $2,592/month
 ```
 
 using the **x86_64** GB-second price, not the cheaper arm64/Graviton one
 `docs/plan.md`'s own cost-ceiling note uses -- `rasterizer-stack.ts` sets
 `architecture: lambda.Architecture.X86_64` (`linux/amd64`, matching the
 `engines/rasterizer/Dockerfile` base image), unlike the gateway Lambda,
-which is arm64. **This ceiling alone, saturated, would exceed the
-project's $300/month design budget** (`docs/plan.md`, "Budget") -- that
-is the point of stating the honest number here rather than the cheaper
-one: `rasterizerReservedConcurrency = 6` is a safety ceiling against a
-runaway cost incident, not a figure anyone expects to be reached and
-sustained for a full month under normal traffic, and the alarms below are
-what is meant to catch that situation long before the ceiling itself would
-be the only thing standing between the service and a budget breach.
-The `RenderedRateLimitPerIp` WAF rule (600 requests/5 min per IP,
-`EdgeStack`) and the two hourly spend alarms (`OpsStack` -- see
-`docs/runbook/operations.md`, "Alarms") exist to catch a runaway client
-well before that ceiling is reached in practice.
+which is arm64. That number is far above the project's $300/month design
+budget (`docs/plan.md`, "Budget") precisely because it is a worst-case
+mathematical ceiling, not a target -- pick the smallest value that still
+gives the rollout headroom, and let the WAF rule and the alarms above do
+the actual, practical cost control.
 
 ### Why each regional gateway's invoke permission is scoped to `distribution/*`
 
@@ -387,11 +422,20 @@ Manual steps outside CDK:
 - Confirm the SNS email subscription and the AWS Budget email subscription
   (both send a confirmation link to `alertEmail`).
 - **Pre-launch: request a Lambda concurrent-executions quota increase**
-  (Service Quotas, `lambda` -> "Concurrent executions") above the account
-  default of 10. Until it's granted, `gatewayReservedConcurrency` cannot
-  be set at all (any reservation needs 10 unreserved, so it would fail
-  every `ComputeStack` deploy) and the gateway Lambda has no concurrency
-  ceiling of its own. Once granted, set `GATEWAY_RESERVED_CONCURRENCY=50`
-  as a repository variable (`deploy.yml`'s `ComputeStack` step) and, for a
-  workstation deploy, pass `-c gatewayReservedConcurrency=50` via
-  `scripts/cdk.sh` (see "Bootstrap and deploy" above).
+  (Service Quotas, `lambda` -> "Concurrent executions", in `us-west-2` --
+  the quota is set PER REGION, and `ComputeStack`/`RasterizerStack` both
+  deploy into `COMPUTE_REGION`, so one request covers both) above the
+  account default of 10. Until it's granted, neither
+  `gatewayReservedConcurrency` nor `rasterizerReservedConcurrency` (C2,
+  final review -- it is now omitted by default for exactly this reason,
+  see "The rasterizer rollout" above) can be set at all: any reservation
+  needs 10 unreserved, so either would fail its stack's deploy, and both
+  Lambdas have no concurrency ceiling of their own in the meantime. Once
+  granted, set `GATEWAY_RESERVED_CONCURRENCY=50` as a repository variable
+  (`deploy.yml`'s `ComputeStack` step) and, for a workstation deploy, pass
+  `-c gatewayReservedConcurrency=50` via `scripts/cdk.sh` (see "Bootstrap
+  and deploy" above); for the rasterizer, `deploy.yml` does not yet read a
+  repository variable for `rasterizerReservedConcurrency` (see
+  `docs/runbook/operations.md`, "Pull the rasterizer breaker" for the
+  exact caveat), so pass `-c rasterizerReservedConcurrency=<N>` via
+  `scripts/cdk.sh deploy RasterizerStack --exclusively` by hand instead.

@@ -348,22 +348,43 @@ describe("loadConfig", () => {
       return loadConfig(app);
     }
 
-    it("defaults renderedRouting to off and the breaker to 6 at 1536 MB", () => {
+    it("defaults renderedRouting to off, the breaker to unset (no ceiling), at 1536 MB", () => {
       const config = loadTestConfig();
       expect(config.rasterizerImageTag).toBeUndefined();
       expect(config.renderedRouting).toBe("off");
-      expect(config.rasterizerReservedConcurrency).toBe(6);
+      expect(config.rasterizerReservedConcurrency).toBeUndefined();
       expect(config.rasterizerMemoryMb).toBe(1536);
     });
 
-    it.each([["-1"], ["abc"], ["0.5"]])(
-      "rejects rasterizerReservedConcurrency %p",
-      (value) => {
-        expect(() =>
-          loadTestConfig({ rasterizerReservedConcurrency: value }),
-        ).toThrow(/rasterizerReservedConcurrency/);
-      },
-    );
+    // C2 (final review): mirrors gatewayReservedConcurrency exactly -- the
+    // account's Lambda concurrency quota is still 10, and a reservation
+    // needs 10 unreserved, so the default must be "omitted", never a
+    // number that would make every RasterizerStack deploy fail once
+    // rasterizerImageTag is set.
+    describe("rasterizerReservedConcurrency", () => {
+      it("accepts 0 as an explicit kill switch", () => {
+        expect(
+          loadTestConfig({ rasterizerReservedConcurrency: 0 })
+            .rasterizerReservedConcurrency,
+        ).toBe(0);
+      });
+
+      it("accepts 0 passed as a string (the -c command-line form)", () => {
+        expect(
+          loadTestConfig({ rasterizerReservedConcurrency: "0" })
+            .rasterizerReservedConcurrency,
+        ).toBe(0);
+      });
+
+      it.each([["-1"], ["abc"], ["0.5"], [""], ["   "]])(
+        "rejects rasterizerReservedConcurrency %p",
+        (value) => {
+          expect(() =>
+            loadTestConfig({ rasterizerReservedConcurrency: value }),
+          ).toThrow(/rasterizerReservedConcurrency/);
+        },
+      );
+    });
 
     it("rejects an unknown renderedRouting value", () => {
       expect(() => loadTestConfig({ renderedRouting: "maybe" })).toThrow(

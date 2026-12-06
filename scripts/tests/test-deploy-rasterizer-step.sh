@@ -2,17 +2,34 @@
 #
 # Tests for Task 11's rasterizer deploy-pipeline changes in
 # .github/workflows/deploy.yml:
+#   - "Pre-create the rasterizer ECR repository (RasterizerStack, no image)": the very first
+#     RasterizerStack deploy, strictly before the image push, with NO
+#     rasterizerImageTag/renderedRouting context -- creates (or,
+#     idempotently, leaves alone) only the portolan-rasterizer ECR
+#     repository. C1 (final review): without this step, the first deploy
+#     after merge pushes to a repository that does not exist yet (ECR
+#     never auto-creates one), failing the push and, because this job's
+#     steps are sequential and fail-fast, never reaching "Deploy CdnStack"
+#     or "Deploy OpsStack" -- where the new route grammar actually lives.
 #   - "Build and push the rasterizer image": logs into ECR, builds
 #     engines/rasterizer, tags/pushes BOTH the commit SHA and `latest`,
 #     and exports RASTERIZER_IMAGE_TAG (the SHA) to GITHUB_ENV.
-#   - "Deploy RasterizerStack": strictly after the image push, strictly
-#     before "Deploy CdnStack", passing -c rasterizerImageTag=... through
-#     the existing scripts/ci-cdk-context.sh mechanism.
+#   - "Deploy RasterizerStack": the SECOND RasterizerStack deploy, strictly
+#     after the image push, strictly before "Deploy CdnStack", passing
+#     -c rasterizerImageTag=... through the existing
+#     scripts/ci-cdk-context.sh mechanism.
 #   - The existing "Deploy CdnStack" step gains the same rasterizerImageTag
 #     context flag plus -c renderedRouting.
 #
 # This test asserts (bash 3.2, shellcheck-clean, no network/AWS/docker/cdk
 # ever invoked):
+#   0. C1 (final review): "Pre-create the rasterizer ECR repository (RasterizerStack, no image)"
+#      exists, runs strictly before "Build and push the rasterizer image",
+#      and its own script neither reads nor needs a RASTERIZER_IMAGE_TAG
+#      or RENDERED_ROUTING env entry -- run for real (fake pnpm, the REAL
+#      ci-cdk-context.sh), it deploys RasterizerStack with no
+#      rasterizerImageTag context flag at all, which is config.ts's own
+#      "repository only" mode.
 #   1. all three steps exist, in the required order (build-push step
 #      strictly before "Deploy RasterizerStack", strictly before
 #      "Deploy CdnStack").
@@ -53,6 +70,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DEPLOY_YML="$REPO_ROOT/.github/workflows/deploy.yml"
 
+REPO_ONLY_STEP="Pre-create the rasterizer ECR repository (RasterizerStack, no image)"
 BUILD_STEP="Build and push the rasterizer image"
 RASTERIZER_STEP="Deploy RasterizerStack"
 CDN_STEP="Deploy CdnStack"
@@ -262,6 +280,17 @@ parse_all_steps() {
 }
 
 # =========================================================================
+# 0. C1 (final review): "Pre-create the rasterizer ECR repository (RasterizerStack, no image)"
+#    exists and runs strictly before the image push.
+# =========================================================================
+REPO_ONLY_LINE="$(step_line_number "$REPO_ONLY_STEP")"
+if [ -n "$REPO_ONLY_LINE" ]; then
+  ok "step \"$REPO_ONLY_STEP\" exists"
+else
+  fail "step \"$REPO_ONLY_STEP\" exists"
+fi
+
+# =========================================================================
 # 1. All three steps exist, in the required strict order.
 # =========================================================================
 BUILD_LINE="$(step_line_number "$BUILD_STEP")"
@@ -293,6 +322,22 @@ if [ -n "$RASTERIZER_LINE" ] && [ -n "$CDN_LINE" ] && [ "$RASTERIZER_LINE" -lt "
   ok "\"$RASTERIZER_STEP\" runs strictly before \"$CDN_STEP\""
 else
   fail "\"$RASTERIZER_STEP\" runs strictly before \"$CDN_STEP\" (lines: rasterizer=$RASTERIZER_LINE, cdn=$CDN_LINE)"
+fi
+
+# C1 (final review): the ECR-repository-only deploy must run strictly
+# before the image push, or the first deploy after merge fails the push
+# (ECR never auto-creates a repository).
+if [ -n "$REPO_ONLY_LINE" ] && [ -n "$BUILD_LINE" ] && [ "$REPO_ONLY_LINE" -lt "$BUILD_LINE" ]; then
+  ok "\"$REPO_ONLY_STEP\" runs strictly before \"$BUILD_STEP\""
+else
+  fail "\"$REPO_ONLY_STEP\" runs strictly before \"$BUILD_STEP\" (lines: repo-only=$REPO_ONLY_LINE, build=$BUILD_LINE)"
+fi
+
+REPO_ONLY_SCRIPT="$(extract_step_script "$DEPLOY_YML" "$REPO_ONLY_STEP")"
+if [ -n "${REPO_ONLY_SCRIPT//[[:space:]]/}" ]; then
+  ok "extracted a non-empty run: block for \"$REPO_ONLY_STEP\""
+else
+  fail "extracted a non-empty run: block for \"$REPO_ONLY_STEP\""
 fi
 
 BUILD_SCRIPT="$(extract_step_script "$DEPLOY_YML" "$BUILD_STEP")"
@@ -358,6 +403,13 @@ assert_not_contains "Deploy RasterizerStack script never mentions latest" "$RAST
 assert_contains "Deploy CdnStack calls ci-cdk-context.sh" "$CDN_SCRIPT" "ci-cdk-context.sh"
 assert_contains "Deploy CdnStack deploys CdnStack" "$CDN_SCRIPT" "cdk deploy CdnStack"
 assert_not_contains "Deploy CdnStack script never mentions latest" "$CDN_SCRIPT" "latest"
+
+# C1 (final review): static shape of the repository-only deploy -- same
+# ci-cdk-context.sh mechanism, no hard-coded -c flag, never mentions
+# "latest" (it deploys no image at all).
+assert_contains "$REPO_ONLY_STEP calls ci-cdk-context.sh" "$REPO_ONLY_SCRIPT" "ci-cdk-context.sh"
+assert_contains "$REPO_ONLY_STEP deploys RasterizerStack" "$REPO_ONLY_SCRIPT" "cdk deploy RasterizerStack"
+assert_not_contains "$REPO_ONLY_STEP script never mentions latest" "$REPO_ONLY_SCRIPT" "latest"
 
 # =========================================================================
 # 5. STRUCTURAL (review round 1, C1): every `cdk deploy` step found AFTER
@@ -455,6 +507,27 @@ run_step_script() {
 }
 
 BASE_ENV='AWS_ACCOUNT_ID=123456789012 ALERT_EMAIL=ops@example.org GATEWAY_ASSET_PATH=y'
+
+# --- (0) C1 (final review): the ECR-repository-only deploy, run with no
+#     rasterizer context at all (the state on the very first deploy ever,
+#     and on every later run before the image push) -- must succeed and
+#     must add no rasterizerImageTag flag, i.e. config.ts's own
+#     "repository only" mode. ---
+PNPM_LOG_0="$WORKDIR/pnpm-0.log"
+: > "$PNPM_LOG_0"
+run_step_script "$REPO_ONLY_STEP" "$REPO_ONLY_SCRIPT" \
+  "$BASE_ENV PNPM_LOG=$PNPM_LOG_0"
+assert_eq "(0) $REPO_ONLY_STEP exits 0 with no rasterizer context at all" "0" "$LAST_EXIT_CODE"
+DEPLOY_LINE_0="$(grep '^exec cdk deploy RasterizerStack ' "$PNPM_LOG_0" || true)"
+if [ -n "$DEPLOY_LINE_0" ]; then
+  ok "(0) $REPO_ONLY_STEP actually calls cdk deploy RasterizerStack"
+else
+  fail "(0) $REPO_ONLY_STEP actually calls cdk deploy RasterizerStack"
+fi
+assert_not_contains "(0) $REPO_ONLY_STEP adds no rasterizerImageTag flag" \
+  "$DEPLOY_LINE_0" "rasterizerImageTag"
+assert_not_contains "(0) $REPO_ONLY_STEP adds no renderedRouting flag" \
+  "$DEPLOY_LINE_0" "renderedRouting"
 
 # --- (a) Deploy RasterizerStack, image tag set: tag reaches cdk deploy ---
 PNPM_LOG_A="$WORKDIR/pnpm-a.log"

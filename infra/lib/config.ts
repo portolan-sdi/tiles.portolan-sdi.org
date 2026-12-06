@@ -99,8 +99,21 @@ export interface AppConfig {
    * image be deployed and warmed up before any traffic reaches it.
    */
   readonly renderedRouting: "on" | "off";
-  /** Reserved concurrency ceiling for the rasterizer Lambda. Default 6. */
-  readonly rasterizerReservedConcurrency: number;
+  /**
+   * Optional reserved concurrency ceiling for the rasterizer Lambda.
+   * Omitted by default -- mirrors `gatewayReservedConcurrency` exactly,
+   * for the same reason: the account's Lambda concurrent-executions quota
+   * is still 10 (as of this writing), and any reservation needs 10
+   * unreserved, so a default here would fail every `RasterizerStack`
+   * deploy once `rasterizerImageTag` is set. Until the quota is raised,
+   * the active controls against a runaway rasterizer are the
+   * `RenderedRateLimitPerIp` WAF rule (`EdgeStack`) and the
+   * `HourlyRasterizerInvocationsAlarm`/`RasterizerErrorsAlarm`/
+   * `RasterizerThrottlesAlarm`/`RasterizerP99DurationAlarm` alarms
+   * (`OpsStack`/`RasterizerStack`), not this ceiling -- see
+   * `infra/README.md`, "The rasterizer rollout".
+   */
+  readonly rasterizerReservedConcurrency?: number;
   /** Memory, in MB, for the rasterizer Lambda. Default 1536. */
   readonly rasterizerMemoryMb: number;
 }
@@ -361,16 +374,22 @@ export function loadConfig(app: App): AppConfig {
     );
   }
 
+  // C2 (final review): mirrors gatewayReservedConcurrency exactly --
+  // omitted (undefined) is the only way to mean "no ceiling", because the
+  // account's Lambda concurrency limit is still 10 while a quota increase
+  // is pending and AWS refuses any reservation that leaves fewer than 10
+  // unreserved. infra/cdk.json must never set a default here either.
   const rasterizerReservedConcurrencyRaw = app.node.tryGetContext(
     "rasterizerReservedConcurrency",
   );
-  let rasterizerReservedConcurrency = 6;
+  let rasterizerReservedConcurrency: number | undefined;
   if (rasterizerReservedConcurrencyRaw !== undefined) {
     const trimmed = String(rasterizerReservedConcurrencyRaw).trim();
     const parsed = Number(trimmed);
     if (trimmed === "" || !Number.isInteger(parsed) || parsed < 0) {
       throw new Error(
-        'CDK context "rasterizerReservedConcurrency" must be a non-negative integer, got: ' +
+        'CDK context "rasterizerReservedConcurrency" must be a non-negative integer when set ' +
+          "(omit it entirely for \"no ceiling\"), got: " +
           `${JSON.stringify(rasterizerReservedConcurrencyRaw)}`,
       );
     }

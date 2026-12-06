@@ -347,6 +347,20 @@ export function loadConfig(app: App): AppConfig {
     );
   }
 
+  // Review round 1: "on" with no image deployed would have CdnStack
+  // (Task 10) wire /rendered/* at a rasterizer function that RasterizerStack
+  // (Task 9) never actually created -- reject the combination here, at
+  // config load, rather than letting it surface downstream as a missing
+  // origin.
+  if (renderedRouting === "on" && rasterizerImageTag === undefined) {
+    throw new Error(
+      'CDK context "renderedRouting" is "on" but "rasterizerImageTag" is unset: ' +
+        "routing /rendered/* at a rasterizer image that was never deployed. " +
+        "Set rasterizerImageTag to the pushed image tag, or leave renderedRouting " +
+        "unset/off until it is.",
+    );
+  }
+
   const rasterizerReservedConcurrencyRaw = app.node.tryGetContext(
     "rasterizerReservedConcurrency",
   );

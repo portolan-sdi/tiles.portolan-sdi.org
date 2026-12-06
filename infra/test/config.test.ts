@@ -403,5 +403,32 @@ describe("loadConfig", () => {
         /rasterizerMemoryMb/,
       );
     });
+
+    // Review round 1: renderedRouting=on with no rasterizerImageTag would
+    // have CdnStack (Task 10) wire /rendered/* at a function that was
+    // never deployed -- reject this combination here, pre-synth, rather
+    // than letting it surface as a missing-origin failure downstream.
+    it("rejects renderedRouting=on when rasterizerImageTag is unset", () => {
+      expect(() => loadTestConfig({ renderedRouting: "on" })).toThrow(
+        /renderedRouting.*rasterizerImageTag|rasterizerImageTag.*renderedRouting/,
+      );
+    });
+
+    it("rejects renderedRouting=on when rasterizerImageTag is an empty string", () => {
+      expect(() =>
+        loadTestConfig({ renderedRouting: "on", rasterizerImageTag: "" }),
+      ).toThrow(
+        /renderedRouting.*rasterizerImageTag|rasterizerImageTag.*renderedRouting/,
+      );
+    });
+
+    it("accepts renderedRouting=on when rasterizerImageTag is set", () => {
+      const config = loadTestConfig({
+        renderedRouting: "on",
+        rasterizerImageTag: "abc123",
+      });
+      expect(config.renderedRouting).toBe("on");
+      expect(config.rasterizerImageTag).toBe("abc123");
+    });
   });
 });

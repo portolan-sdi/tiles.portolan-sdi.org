@@ -37,14 +37,31 @@
 # ETS itself) and against Maven Central; no AWS credentials of any kind
 # are used or needed.
 #
-# Test-only override: OGC_ETS_TEST_JAR_SHA256_OVERRIDE, read below, exists
-# solely for scripts/tests/test-ogc-ets-step.sh's offline functional
+# TEST-ONLY ESCAPE HATCH, read below as ETS_JAR_SHA256: OGC_ETS_TEST_JAR_SHA256_OVERRIDE.
+# Exists SOLELY for scripts/tests/test-ogc-ets-step.sh's offline functional
 # coverage of the "checksum matches, now run every collection" path --
 # computing a file whose real SHA-256 equals the pinned constant below is
 # not something a test can do, so the test substitutes its own expected
-# value for a fixture it controls instead. The real workflow
-# (.github/workflows/ogc-ets.yml) never sets this variable, so production
-# always checks against the hardcoded constant.
+# value for a fixture it controls instead.
+#
+# UNREACHABLE FROM THE REAL WORKFLOW -- verified, not just asserted (task
+# 17 review round 1): .github/workflows/ogc-ets.yml's one run: step that
+# calls this script has no env: block at all; the job's only env: block
+# (the separate "Job summary" step) sets an unrelated variable
+# (ETS_EXIT_CODE); workflow_dispatch: {} declares no inputs:; and GitHub
+# Actions never auto-injects repository/organization vars/secrets into a
+# step's process environment without an explicit env:/with: mapping, none
+# of which exists here. A repo variable or secret named
+# OGC_ETS_TEST_JAR_SHA256_OVERRIDE therefore cannot reach this script
+# through ogc-ets.yml as shipped -- production always checks against the
+# hardcoded ETS_JAR_SHA256_PINNED constant below. (Review round 1, Minor:
+# a wrapper/shim that let the test override the checksum from OUTSIDE this
+# file -- e.g. a fake sha256sum-like tool on PATH -- was considered and
+# rejected: sha256_of() below calls python3's hashlib inline, and python3
+# is also used elsewhere in this script for unrelated XML parsing, so
+# shimming it would mean faking an interpreter this script depends on
+# throughout, which is materially uglier than one clearly-documented,
+# proven-unreachable env var.)
 
 set -euo pipefail
 
@@ -279,6 +296,17 @@ run_one_collection() {
 	fi
 	if [ "$failed" -gt 0 ]; then
 		printf '%s\n' "FAIL: $slug: testng-results.xml reports $failed failed test(s)" >&2
+		collection_bad=1
+	fi
+	# Review round 1, Important: a well-formed <testng-results> root with
+	# no attributes and no <test-method> children (e.g. the ETS crashes
+	# mid-write but still exits 0) parses to failed=0/passed=0/total=0 --
+	# no evidence anything ran at all. Zero tests is never a pass: both
+	# the attribute path and the <test-method>-counting fallback inside
+	# parse_testng_results() funnel through this same $total, so one
+	# check here covers both.
+	if [ "$total" -eq 0 ]; then
+		printf '%s\n' "FAIL: $slug: testng-results.xml reports 0 total tests -- no evidence any test ran" >&2
 		collection_bad=1
 	fi
 

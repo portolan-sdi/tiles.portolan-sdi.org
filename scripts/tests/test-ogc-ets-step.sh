@@ -385,6 +385,50 @@ else
 fi
 assert_contains "(e) no testng-results.xml produced: reported as such" "$LAST_OUT" "no testng-results.xml"
 
+# --- (f) fallback path: root has no summary attributes at all, but DOES
+#     have passing <test-method> children -> OK (review round 1: adds
+#     coverage of parse_testng_results()'s per-<test-method>-counting
+#     fallback, which scenarios (a)-(e) above never exercise -- all of
+#     them use a root that already carries passed/failed/skipped/total).
+make_fake_java 'cat > "$outdir/testng-results.xml" <<XML
+<testng-results>
+  <suite>
+    <test>
+      <class name="x">
+        <test-method status="PASS" name="t1"/>
+        <test-method status="PASS" name="t2"/>
+      </class>
+    </test>
+  </suite>
+</testng-results>
+XML
+exit 0'
+JAR_SHA256_OVERRIDE="$FAKE_JAR_SHA256"
+run_ogc_ets "$WORKDIR/out-f"
+assert_eq "(f) fallback path, no root attributes but passing test-method children: exit 0" "0" "$LAST_EXIT_CODE"
+assert_contains "(f) fallback path, passing children: summary reports 0 failures" "$LAST_OUT" "failures: 0 (of 3 collections)"
+
+# --- (g) fallback path: root has no summary attributes AND no
+#     <test-method> children at all -> FAIL. Review round 1, Important:
+#     before this fix, this parsed to failed=0/passed=0/total=0 and the
+#     script reported the collection OK -- zero evidence of any test
+#     having run was treated as a clean pass. A run with total==0 is now
+#     always a failure, in both the attribute path and this fallback
+#     path (the check lives after both paths converge on $total).
+make_fake_java 'cat > "$outdir/testng-results.xml" <<XML
+<testng-results></testng-results>
+XML
+exit 0'
+JAR_SHA256_OVERRIDE="$FAKE_JAR_SHA256"
+run_ogc_ets "$WORKDIR/out-g"
+if [ "$LAST_EXIT_CODE" -ne 0 ]; then
+  ok "(g) fallback path, zero test-method children and no attributes: exit nonzero (a zero-test run is a failure, not a pass)"
+else
+  fail "(g) fallback path, zero test-method children and no attributes: exit nonzero (got 0 -- a zero-test run was reported OK)"
+fi
+assert_contains "(g) zero-test run: all three collections counted as failures" "$LAST_OUT" "failures: 3 (of 3 collections)"
+assert_contains "(g) zero-test run: reported as 0 total tests" "$LAST_OUT" "0 total tests"
+
 # =========================================================================
 echo
 echo "$PASS passed, $FAIL failed"

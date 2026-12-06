@@ -393,6 +393,39 @@ def test_an_unparseable_tileset_record_skips_only_that_layer() -> None:
     assert identifiers == ["trimet/roads"]
 
 
+# I2 (final review): the reviewer's "contains a segment equal to tiles/
+# tileMatrixSets" exclusion (contracts.md §5:363-365) is a rule about the
+# OGC API's own `/ogc/` URL grammar, where `/tiles` is a structural marker
+# routeOgc searches the raw path for. WMTS layers never use that grammar
+# -- their tile/style URLs are `/vector/{id}/...` and
+# `/rendered/{catalog}/{collection path}/...` (`routeVector`/
+# `routeRendered`), both parsed by FIXED SEGMENT COUNT from the right, with
+# no marker search at all -- so a collection-path segment literally named
+# "tiles" or "tileMatrixSets" is not ambiguous there and WMTS deliberately
+# excludes NEITHER (checked explicitly here, since ogcapi.is_eligible's
+# equivalent check -- fixed by this same review round for only checking
+# the first segment, see test_ogcapi.py -- made it worth confirming WMTS
+# never had a parallel bug to begin with, first segment or otherwise).
+def test_a_tiles_or_tileMatrixSets_collection_segment_is_not_excluded_from_wmts() -> None:
+    full = _minimal_full(
+        tilesets={
+            "trimet/tiles": _tileset(collection_id="tiles", styles=["default"]),
+            "trimet/a/tiles": _tileset(collection_id="a/tiles", styles=["default"]),
+            "trimet/tileMatrixSets": _tileset(collection_id="tileMatrixSets", styles=["default"]),
+        },
+        styles={
+            "trimet/tiles/default": _style(tileset_ids=["trimet/tiles"]),
+            "trimet/a/tiles/default": _style(tileset_ids=["trimet/a/tiles"]),
+            "trimet/tileMatrixSets/default": _style(tileset_ids=["trimet/tileMatrixSets"]),
+        },
+    )
+    records = wmts.layer_records(full, "trimet")
+    identifiers = {r["identifier"] for r in records}
+    assert identifiers == {"trimet/tiles", "trimet/a/tiles", "trimet/tileMatrixSets"}
+    reasons = wmts.excluded_reasons(full, "trimet")
+    assert not any("reserved" in reason for reason in reasons)
+
+
 # ---------------------------------------------------------------------------
 # capabilities_xml
 # ---------------------------------------------------------------------------

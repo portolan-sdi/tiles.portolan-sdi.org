@@ -188,11 +188,25 @@ def is_eligible(full: Mapping[str, Any], tileset_id: str) -> tuple[bool, str | N
     if not isinstance(catalog, str):
         return False, f"tileset {tileset_id!r} skipped: record has no catalog"
 
-    segment = wmts._first_collection_segment(tileset_id, catalog)
-    if segment in RESERVED_COLLECTION_SEGMENTS:
+    # I2 (final review): contracts.md §5:363-365 excludes a tileset whose
+    # collection path CONTAINS a segment equal to "tiles"/"tileMatrixSets"
+    # anywhere, not just first -- the edge's routeOgc grammar searches the
+    # RAW `/ogc/` path for "/tiles" at its LAST occurrence, so
+    # `cat/a/tiles/b` is ambiguous regardless of which segment carries the
+    # marker. Checking only the first segment (as
+    # `wmts._first_collection_segment` legitimately does, for WMTS
+    # sharding -- an unrelated purpose, kept as-is) let that tileset's OGC
+    # documents be advertised at a URL the edge itself refuses in its
+    # equivalent decoded form.
+    rest = tileset_id[len(catalog) + 1 :]
+    segments = rest.split("/") if rest else []
+    reserved_segment = next(
+        (segment for segment in segments if segment in RESERVED_COLLECTION_SEGMENTS), None
+    )
+    if reserved_segment is not None:
         return False, (
-            f"tileset {tileset_id!r} skipped: first collection-path segment "
-            f"{segment!r} is reserved"
+            f"tileset {tileset_id!r} skipped: collection-path segment "
+            f"{reserved_segment!r} is reserved"
         )
 
     if record.get("status") not in _ELIGIBLE_STATUSES:

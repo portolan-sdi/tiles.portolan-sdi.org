@@ -12,10 +12,12 @@ record, 2001 collections in one catalog).
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import Any
 
 import pytest
+from test_edge_accepts_our_urls import _route as _route_through_real_edge
 
 from portolan_tiles_sync import ogcapi, siteio, wmts
 
@@ -407,6 +409,41 @@ def test_a_collection_segment_named_tileMatrixSets_is_excluded() -> None:
     assert eligible is False
 
 
+# I2 (final review): contracts.md §5 says "contains a segment", not "whose
+# FIRST segment is" -- the previous implementation checked only the first
+# collection-path segment (reusing wmts._first_collection_segment, which is
+# correct for WMTS sharding but wrong here), so `cat/a/tiles/b` was
+# wrongly advertised even though the edge's routeOgc grammar (which
+# searches the raw /ogc/ path for "/tiles" at its LAST occurrence) refuses
+# the equivalent decoded form -- exactly the ambiguity §5's rule exists to
+# prevent.
+def test_a_collection_segment_named_tiles_is_excluded_even_when_not_first() -> None:
+    full = _minimal_full(
+        tilesets={"trimet/a/tiles": _tileset(collection_id="a/tiles")},
+        styles={},
+    )
+    eligible, reason = ogcapi.is_eligible(full, "trimet/a/tiles")
+    assert eligible is False
+    assert reason is not None and "reserved" in reason
+
+
+def test_a_collection_segment_named_tileMatrixSets_is_excluded_even_when_not_first() -> None:
+    full = _minimal_full(
+        tilesets={"trimet/a/tileMatrixSets": _tileset(collection_id="a/tileMatrixSets")},
+        styles={},
+    )
+    eligible, _reason = ogcapi.is_eligible(full, "trimet/a/tileMatrixSets")
+    assert eligible is False
+
+
+def test_a_non_reserved_multi_segment_collection_path_is_still_eligible() -> None:
+    """Sanity check against the fix above: an ordinary multi-segment
+    collection path with no reserved segment anywhere is unaffected."""
+    full = _minimal_full(tilesets={"trimet/a/roads": _tileset(collection_id="a/roads")})
+    eligible, reason = ogcapi.is_eligible(full, "trimet/a/roads")
+    assert eligible is True, reason
+
+
 def test_a_catalog_named_basemaps_is_excluded() -> None:
     full = _minimal_full(
         catalogs={"basemaps": {"title": "Basemaps"}},
@@ -538,11 +575,20 @@ def test_golden_documents_match_the_fixtures() -> None:
 
 
 # ---------------------------------------------------------------------------
-# §5 round-trip: every advertised /ogc/ href, rewritten by hand the same way
-# the edge rewrites it, must name a key documents_for actually wrote. This
-# is the test class that would have caught fix round 1's C1 (keys were
-# written in encoded/%2F form; the edge decodes %2F before building the key
-# it looks up, so every /tiles and /tiles/WebMercatorQuad document 404ed).
+# §5 round-trip: every advertised /ogc/ href must rewrite, through the REAL
+# edge (edge/viewer-request.js, via edge/test/harness.js -- the same
+# subprocess driver test_edge_accepts_our_urls.py uses), to a key
+# documents_for actually wrote.
+#
+# I1 (final review): this used to re-implement contracts.md §5's rewrite
+# rule BY HAND, in Python (strip PUBLIC_BASE, decode %2F, strip a trailing
+# slash, append /index.json) and assert hrefs against that
+# reimplementation -- which cannot catch, and demonstrably did not catch,
+# a divergence in routeOgc itself: task 14's own C1 (the real edge 404ing
+# every bare-slash-bearing collectionId) was found by a reviewer, not by
+# this test, even though this test was green at the time. Driving the real
+# function closes that gap the same way test_edge_accepts_our_urls.py
+# already does for the rest of the route grammar.
 # ---------------------------------------------------------------------------
 
 def _collect_ogc_hrefs(node: Any, out: list[str]) -> None:
@@ -561,20 +607,8 @@ def _collect_ogc_hrefs(node: Any, out: list[str]) -> None:
             _collect_ogc_hrefs(item, out)
 
 
-def _edge_key_for_ogc_href(href: str) -> str:
-    """contracts.md §5's documented ``/ogc/`` rewrite rule, applied by
-    hand, exactly as the edge applies it: strip ``PUBLIC_BASE``, decode
-    ``%2F``/``%2f`` back to ``/`` (the ONLY percent-encoding an ``/ogc/``
-    path accepts, and the edge does this BEFORE building the key), strip an
-    optional trailing slash (§2: accepted, equivalent to without one), then
-    append ``/index.json`` (§16)."""
-    path = href[len(f"{ogcapi.PUBLIC_BASE}/") :]
-    path = path.replace("%2F", "/").replace("%2f", "/")
-    path = path.rstrip("/")
-    return f"{path}/index.json"
-
-
-def test_every_ogc_href_round_trips_to_a_real_key_per_section_5() -> None:
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_every_ogc_href_round_trips_to_a_real_key_per_section_5(tmp_path: Path) -> None:
     full = _minimal_full(
         tilesets={
             "trimet/roads": _tileset(styles=["default"]),
@@ -594,9 +628,19 @@ def test_every_ogc_href_round_trips_to_a_real_key_per_section_5() -> None:
         _collect_ogc_hrefs(doc, hrefs)
     assert hrefs  # the fixture must actually exercise this path
 
+    base_prefix = f"{ogcapi.PUBLIC_BASE}"
+    paths = [href[len(base_prefix) :] for href in hrefs]
+    assert all(path.startswith("/") for path in paths), paths
+
+    results = _route_through_real_edge(paths, tmp_path)
     checked = 0
-    for href in hrefs:
-        key = _edge_key_for_ogc_href(href)
-        assert key in docs, f"{href!r} rewrites to {key!r}, which documents_for never wrote"
+    for path, result in zip(paths, results, strict=True):
+        assert result["routed"], f"the real edge refused {path!r}: {result['why']}"
+        rewritten_prefix = "rewritten to "
+        assert result["why"].startswith(rewritten_prefix), result
+        rewritten_uri = result["why"][len(rewritten_prefix) :]
+        assert rewritten_uri.startswith("/"), rewritten_uri
+        key = rewritten_uri[1:]
+        assert key in docs, f"{path!r} rewrites to {key!r}, which documents_for never wrote"
         checked += 1
     assert checked > 0

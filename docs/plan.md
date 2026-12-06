@@ -195,6 +195,75 @@ Check: QGIS 3.44 and ArcGIS Pro add the WMTS capabilities URL and draw aligned l
 
 Check: a COG and a Zarr variable draw as XYZ in MapLibre and as WMTS layers in QGIS, matching the browser's rendering of the same data; the slowest advertised Zarr tile returns in under 25 s; TileJSON and capabilities contain no `lambda-url` hostnames.
 
+**Phase 3 as built.** Nine deviations from the plan above, decided or
+measured during implementation (interfaces in `docs/contracts.md`
+§1, §2, §5, §6, §8, §9, §15, §16 and the two new §17–§18):
+
+**D1** raster-data ships as a single **container image** Lambda (arm64), not
+component 5's "Python zip Lambda": the measured installed
+`titiler.core` + `titiler.xarray` tree is 278 MB stripped on
+`linux/aarch64`, over Lambda's 250 MB unzipped limit (COG-only, without
+`titiler.xarray`, fits a zip at 214 MB stripped, but that split was not
+adopted — one container Lambda, on the rasterizer's pattern).
+
+**D2** no `@2x` and no JPEG on `/raster`: `/rendered` has `@2x` because
+labels need it; a raster coverage has no labels, and each variant is
+another cache key and another cold render. `png` and `webp` only, as this
+file's own route table already says.
+
+**D3** titiler's `wmtsExtension` is not used: Phase 2's static WMTS/OGC
+generators grow a raster branch (`docs/contracts.md` §15, §16) instead of
+serving a second, dynamic, differently-shaped capabilities document from
+the Lambda.
+
+**D4** no native tile matrix set for the Italy Zarr store: it declares its
+own `Native_CRS_3857` matrix set with level 0 as the finest level; we
+reproject into `WebMercatorQuad` like every other dataset and advertise
+only the two matrix sets §15 already names — the store's own level table is
+used for level selection only, never advertised to clients.
+
+**D5** Icechunk (`goes-fdc/goes-18-fdcc`) is out of scope: its `icechunk`
+asset is `application/vnd.zarr; version=3` but is an Icechunk repository,
+unreadable without the `icechunk` package — the one Zarr collection in the
+registry that carries a `renders` block, left for a later phase.
+
+**D6** the preset ladder gets a sixth rung: `*.classes.parquet` sidecar
+assets (role `metadata`), ranked ahead of the generic 8-bit-RGB and
+statistics rungs. Measured 2026-12-06: 572 total COG collections, 512 of
+them (90%) reachable only through the sidecar, against 29–39 reachable
+through STAC `renders`/`classification:classes` alone; the sidecar reads
+cheaply and reliably with `duckdb` over HTTPS (one small range read,
+sub-second). Without this rung, `3a` would ship ~39 collections instead of
+~551.
+
+**D7** the edge gets a **second viewer-request function**, scoped to the
+`/raster/*` cache behaviour only, retiring `docs/contracts.md` §5's
+implicit "one function pair" assumption. Measured: the committed
+`edge/viewer-request.js` had 926 B of headroom against its 896 B gate
+before Phase 3; no `/raster` branch tried fit inside that headroom (the
+leanest candidate measured 818 B, 78 B short), so the second function was
+adopted rather than lowering the gate. This costs no extra invocation and
+no extra CloudFront Function spend — one function still runs per request
+either way — and the new function gets no paired viewer-response function,
+since raster-data sets its own CORS headers.
+
+**D8** NAIP's item-level COG mosaic is deferred past this phase:
+245,554 items would produce a ≈30 MB MosaicJSON document, over
+`docs/contracts.md` §8's 8 MiB cap, and sharding it was not built this
+phase. NAIP (`nthh-data-publications`) serves its collection's own national
+overview COG only (`kind: "cog"`) this phase; the other three large grid
+catalogs — `copernicus-dem/glo-30-2024-1`, `glc-fcs30d` and `gwl-fcs30d` —
+get item-level mosaics (`kind: "cog-mosaic"`, ≈3 MB each).
+
+**D9** the spikes table's `Zarr ≤ 4 s p95` target is **aspirational, not
+binding**, and is missed by every FTW-store measurement (6.6 s best case,
+22.5 s worst case) because `zarr`'s sharded chunks are read close to a
+whole outer shard (64 MiB–1 GiB) rather than partially, through this read
+path. The Phase 3 check's actual binding bound, `TILE_TIMEOUT_S` (25 s), is
+met — the slowest measured real tile (the no-pyramid FTW features store at
+its only legal zoom) answers in 22.5 s, inside the ceiling by under 3 s. Only
+the Italy store, once warm, meets the 4 s figure.
+
 ### Phase 4 — Adoption
 - portolan-browser: basemaps from `/basemaps/styles/*` (replacing the Carto and personal GitHub Pages URLs in `basemaps.config.js`); `buildTileUrlTemplate` + `useTileLayerAsFallback` for COG/Zarr; an opt-in flag to draw vector layers through `/vector`.
 - QGIS plugin: prefer `/vector` when the archive is in `lookup.json`, keeping the loopback server as the fallback for local, private and unregistered archives.

@@ -334,4 +334,74 @@ describe("loadConfig", () => {
       expect(nonHomeGatewayRegions(loadTestConfig())).toEqual(["eu-central-1"]);
     });
   });
+
+  describe("rasterizer config", () => {
+    function loadTestConfig(contextOverrides: Record<string, unknown> = {}) {
+      const app = new App({
+        context: {
+          account: "111111111111",
+          domainName: "tiles.portolan-sdi.org",
+          alertEmail: "alerts@example.com",
+          ...contextOverrides,
+        },
+      });
+      return loadConfig(app);
+    }
+
+    it("defaults renderedRouting to off and the breaker to 6 at 1536 MB", () => {
+      const config = loadTestConfig();
+      expect(config.rasterizerImageTag).toBeUndefined();
+      expect(config.renderedRouting).toBe("off");
+      expect(config.rasterizerReservedConcurrency).toBe(6);
+      expect(config.rasterizerMemoryMb).toBe(1536);
+    });
+
+    it.each([["-1"], ["abc"], ["0.5"]])(
+      "rejects rasterizerReservedConcurrency %p",
+      (value) => {
+        expect(() =>
+          loadTestConfig({ rasterizerReservedConcurrency: value }),
+        ).toThrow(/rasterizerReservedConcurrency/);
+      },
+    );
+
+    it("rejects an unknown renderedRouting value", () => {
+      expect(() => loadTestConfig({ renderedRouting: "maybe" })).toThrow(
+        /renderedRouting/,
+      );
+    });
+
+    it("rejects a rasterizerImageTag that is not [A-Za-z0-9._-]{1,128}", () => {
+      expect(() =>
+        loadTestConfig({ rasterizerImageTag: "not a valid tag!" }),
+      ).toThrow(/rasterizerImageTag/);
+    });
+
+    it("accepts a well-formed rasterizerImageTag", () => {
+      expect(
+        loadTestConfig({ rasterizerImageTag: "abc123" }).rasterizerImageTag,
+      ).toBe("abc123");
+    });
+
+    it("treats an empty rasterizerImageTag as absent, not a validation error", () => {
+      expect(
+        loadTestConfig({ rasterizerImageTag: "" }).rasterizerImageTag,
+      ).toBeUndefined();
+    });
+
+    it("honors overrides for rasterizerReservedConcurrency and rasterizerMemoryMb", () => {
+      const config = loadTestConfig({
+        rasterizerReservedConcurrency: 10,
+        rasterizerMemoryMb: 2048,
+      });
+      expect(config.rasterizerReservedConcurrency).toBe(10);
+      expect(config.rasterizerMemoryMb).toBe(2048);
+    });
+
+    it("rejects a rasterizerMemoryMb outside the Lambda range", () => {
+      expect(() => loadTestConfig({ rasterizerMemoryMb: 64 })).toThrow(
+        /rasterizerMemoryMb/,
+      );
+    });
+  });
 });

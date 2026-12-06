@@ -19,7 +19,11 @@ describe("project tag", () => {
     oidc,
     regionProbes,
     regionalGateways,
-  } = buildStacks({ gatewayRegions: ["us-west-2", "eu-central-1"] });
+    rasterizer,
+  } = buildStacks({
+    gatewayRegions: ["us-west-2", "eu-central-1"],
+    rasterizerImageTag: "abc123",
+  });
 
   // CloudFront Distribution does not support CFN-level tags at all via its
   // DistributionConfig; it is tagged through the generic `AWS::CloudFront::Distribution`
@@ -45,6 +49,10 @@ describe("project tag", () => {
     },
     OpsStack: { resourceType: "AWS::SNS::Topic", tagsProperty: "Tags" },
     OidcStack: { resourceType: "AWS::IAM::Role", tagsProperty: "Tags" },
+    RasterizerStack: {
+      resourceType: "AWS::Lambda::Function",
+      tagsProperty: "Tags",
+    },
   };
 
   const stacksByName = {
@@ -55,6 +63,7 @@ describe("project tag", () => {
     CdnStack: cdn,
     OpsStack: ops,
     OidcStack: oidc,
+    RasterizerStack: rasterizer,
   };
 
   it.each(Object.entries(stacksByName))(

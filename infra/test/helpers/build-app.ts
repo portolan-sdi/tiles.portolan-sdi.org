@@ -14,6 +14,10 @@ export interface TestContext {
   readonly gatewayOriginShield?: "on" | "off";
   readonly gatewayRegions?: readonly string[];
   readonly gatewayRouting?: "on" | "off";
+  readonly rasterizerImageTag?: string;
+  readonly renderedRouting?: "on" | "off";
+  readonly rasterizerReservedConcurrency?: number;
+  readonly rasterizerMemoryMb?: number;
 }
 
 const DEFAULT_TEST_CONTEXT: TestContext = {

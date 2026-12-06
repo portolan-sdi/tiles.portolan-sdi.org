@@ -8,6 +8,7 @@ import { DnsStack } from "./dns-stack";
 import { EdgeStack } from "./edge-stack";
 import { OidcStack } from "./oidc-stack";
 import { OpsStack } from "./ops-stack";
+import { RasterizerStack } from "./rasterizer-stack";
 import { RegionalGatewayStack } from "./regional-gateway-stack";
 import { RegionProbeStack } from "./region-probe-stack";
 
@@ -38,6 +39,16 @@ export function buildApp(app: App, config: AppConfig) {
     config,
     env: computeEnv,
     manifestBucket: data.siteBucket,
+  });
+
+  // Dark by default (Task 9): ECR repository always; the Lambda, its
+  // function URL, and its alarms only when `rasterizerImageTag` is set.
+  // Built after compute, before cdn -- Task 10 wires CdnStack to its
+  // `functionUrl`, so this stack must exist (and be free of any
+  // dependency on CdnStack) before that.
+  const rasterizer = new RasterizerStack(app, "RasterizerStack", {
+    config,
+    env: computeEnv,
   });
 
   // One regional gateway stack per non-home gateway region, each reading
@@ -110,5 +121,6 @@ export function buildApp(app: App, config: AppConfig) {
     oidc,
     regionProbes,
     regionalGateways,
+    rasterizer,
   };
 }

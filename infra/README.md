@@ -21,14 +21,19 @@ this task: it is designed to synthesize offline and be covered by
 | `RegionProbeStack-<region>` | every `gatewayRegions` entry   | One per region, **including the home region**: a stdlib-only Lambda the sync job invokes to time reads of archive URLs from that region (multi-region gateway plan, D4)             |
 
 Deploy order (also see "Bootstrap and deploy" below): `DnsStack` →
-`EdgeStack` → `DataStack` → `ComputeStack` → `RasterizerStack` →
-`GatewayStack-<region>` / `RegionProbeStack-<region>` (every region) →
-`CdnStack` → `OpsStack`. `RasterizerStack` has no dependency on anything
-after it in this list (nothing references it back except `CdnStack`, for
+`EdgeStack` → `DataStack` → `ComputeStack` → `GatewayStack-<region>` /
+`RegionProbeStack-<region>` (every region) → `RasterizerStack` →
+`CdnStack` → `OpsStack`. This is also `deploy.yml`'s own step order,
+which deploys the regional gateway and probe stacks BEFORE
+`RasterizerStack` (it builds and pushes the rasterizer image only after
+those regional stacks are up, then deploys `RasterizerStack` with that
+image's tag). `RasterizerStack` has no CDK dependency on anything after
+it in this list (nothing references it back except `CdnStack`, for
 `functionUrl`, and `OidcStack`, for the ECR repository's ARN -- both
-deployed later) so it can equally well run any time before `CdnStack`;
-listed right after `ComputeStack` here only because that mirrors
-`deploy.yml`'s own step order (see "The rasterizer rollout" below).
+deployed later), so it could equally well run any time before
+`CdnStack` -- `deploy.yml`'s particular placement after the regional
+stacks is a workflow-authoring choice, not something a CDK dependency
+requires.
 `GatewayStack-<region>` and `RasterizerStack` must both deploy before
 `CdnStack`: `CdnStack` reads each `GatewayStack-<region>`'s Lambda
 function URL through CDK's cross-region reference machinery to build
@@ -128,16 +133,25 @@ exists to prevent.
 running flat out for a whole month is bounded at roughly:
 
 ```
-6 reservations × 1.5 GB × 2.59 Ms/month × $0.0000133/GB-s ≈ $310/month
+6 reservations × 1.5 GB × 2.59 Ms/month × $0.0000166667/GB-s ≈ $389/month
 ```
 
-i.e. the reserved-concurrency ceiling *is* the spend ceiling for this
-component (`docs/plan.md`, "Phase 2 as built"/cost ceilings) -- it cannot
-cost meaningfully more than that regardless of request volume, because no
-more than 6 renders can ever run at once. The `RenderedRateLimitPerIp` WAF
-rule (600 requests/5 min per IP, `EdgeStack`) and the two hourly spend
-alarms (`OpsStack` -- see `docs/runbook/operations.md`, "Alarms") exist to
-catch a runaway client well before that ceiling is reached in practice.
+using the **x86_64** GB-second price, not the cheaper arm64/Graviton one
+`docs/plan.md`'s own cost-ceiling note uses -- `rasterizer-stack.ts` sets
+`architecture: lambda.Architecture.X86_64` (`linux/amd64`, matching the
+`engines/rasterizer/Dockerfile` base image), unlike the gateway Lambda,
+which is arm64. **This ceiling alone, saturated, would exceed the
+project's $300/month design budget** (`docs/plan.md`, "Budget") -- that
+is the point of stating the honest number here rather than the cheaper
+one: `rasterizerReservedConcurrency = 6` is a safety ceiling against a
+runaway cost incident, not a figure anyone expects to be reached and
+sustained for a full month under normal traffic, and the alarms below are
+what is meant to catch that situation long before the ceiling itself would
+be the only thing standing between the service and a budget breach.
+The `RenderedRateLimitPerIp` WAF rule (600 requests/5 min per IP,
+`EdgeStack`) and the two hourly spend alarms (`OpsStack` -- see
+`docs/runbook/operations.md`, "Alarms") exist to catch a runaway client
+well before that ceiling is reached in practice.
 
 ### Why each regional gateway's invoke permission is scoped to `distribution/*`
 

@@ -154,7 +154,10 @@ publisher's own font files.
   e.g. `/wmts/gaul-geoparquet/1.0.0/WMTSCapabilities.xml`. Each tileset is
   one `<Layer>` (its `ows:Identifier` is the tileset ID verbatim, slashes
   kept), with each of its published styles as a `<Style>`. A catalog over
-  500 layers also gets one document per first collection-path segment
+  500 layers keeps its catalog-level document too — truncated to the
+  first 500 layers, with an XML comment saying so — and **additionally**
+  (never instead) gets one smaller document per first collection-path
+  segment, each holding every layer under that segment in full
   (`docs/contracts.md` §15).
 - **OGC API - Tiles** — a global landing page at `/ogc/` plus one
   conformant root per catalog at `/ogc/{catalog}/`. A tileset's own

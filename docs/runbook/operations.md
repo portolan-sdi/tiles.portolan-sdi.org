@@ -187,6 +187,24 @@ site is a red nightly. The TEAM Engine report (`testng-results.xml`,
 each run's stdout log, and anything else the ETS itself writes) is
 uploaded as the `ogc-ets-results` artifact on every run, pass or fail.
 
+**If the nightly run goes red:** start with the `ogc-ets-results`
+artifact on the failed run (Actions -> the failed `ogc-ets.yml` run ->
+Artifacts) -- `testng-results.xml` names exactly which assertion failed
+for which collection. `scripts/ogc-ets.sh` cannot be reproduced on this
+project's own dev machine: it needs a JRE to run the downloaded
+`ets-ogcapi-tiles10` JAR, and this machine has neither Java nor Docker
+installed (verified 2026-12-05, see `docs/superpowers/plans/2026-12-05-phase-2-compat-layer.md`).
+Reproduce in CI instead, the same `gh` pattern "Force a sync" above uses:
+
+```sh
+gh workflow run ogc-ets.yml --ref main
+```
+
+then read the new run's `ogc-ets-results` artifact the same way. (A
+machine with a JRE available can instead run
+`bash scripts/ogc-ets.sh --out ogc-ets-results` directly against the
+live site, outside CI.)
+
 **Expected to fail until the rollout lands.** Same situation as the
 phase-check job above: until Task 12 (rollout) deploys and a sync
 publishes, every `/ogc/{catalog}/` landing page this hits 404s, so the

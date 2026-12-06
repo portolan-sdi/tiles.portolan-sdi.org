@@ -28,7 +28,7 @@
         },
         {
           "href": "https://tiles.portolan-sdi.org/ogc/trimet/collections/trimet%2Froads/tiles",
-          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiles",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tilesets-vector",
           "title": "Tiles",
           "type": "application/json"
         }

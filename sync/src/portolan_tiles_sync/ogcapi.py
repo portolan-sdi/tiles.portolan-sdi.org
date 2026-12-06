@@ -321,6 +321,21 @@ def _item_links(
 # ---------------------------------------------------------------------------
 
 
+#: ETS triage #1 (ogc-ets-triage.md, OGC API - Tiles 1.0 "GeoData Tilesets"
+#: requirements class, Requirements 13/14): a collection's tiles-resource
+#: link ``rel`` must be one of exactly three ``tilesets-*``-prefixed
+#: values, never the generic ``.../rel/ogc/1.0/tiles`` this module used to
+#: emit -- the ETS's own decompiled check does
+#: ``rel.startswith(".../rel/ogc/1.0/tilesets-")`` against a collection's
+#: links before doing anything else, so the wrong generic value made six
+#: of the ETS's test methods unable to even locate the tileset resource.
+#: Same ``kind == "raster"`` test ``tilesets_document()`` already uses for
+#: its own ``dataType``.
+def _tilesets_link_rel(record: Mapping[str, Any]) -> str:
+    kind = "map" if record.get("kind") == "raster" else "vector"
+    return f"http://www.opengis.net/def/rel/ogc/1.0/tilesets-{kind}"
+
+
 def _collection_entry(tileset_id: str, record: Mapping[str, Any], catalog: str) -> dict[str, Any]:
     """The collection-resource shape shared by one entry of
     ``collections_document``'s ``collections`` list and ``collection_document``
@@ -349,7 +364,7 @@ def _collection_entry(tileset_id: str, record: Mapping[str, Any], catalog: str) 
         "links": [
             {"rel": "self", "type": "application/json", "title": title, "href": base},
             {
-                "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiles",
+                "rel": _tilesets_link_rel(record),
                 "type": "application/json",
                 "title": "Tiles",
                 "href": f"{base}/tiles",
@@ -663,14 +678,46 @@ def conformance_document() -> dict[str, Any]:
     return {"conformsTo": list(CONFORMANCE_CLASSES)}
 
 
+def _catalog_has_any_vector_tileset(full: Mapping[str, Any], catalog: str) -> bool:
+    """Whether ``catalog`` has at least one tileset whose ``kind`` is not
+    ``"raster"`` -- used only to pick ``api_document``'s tile-operation
+    ``operationId`` vector/map suffix (ETS triage #2)."""
+    tilesets = full.get("tilesets", {})
+    if not isinstance(tilesets, Mapping):
+        return False
+    return any(
+        isinstance(record, Mapping)
+        and record.get("catalog") == catalog
+        and record.get("kind") != "raster"
+        for record in tilesets.values()
+    )
+
+
 def api_document(full: Mapping[str, Any], catalog: str) -> dict[str, Any]:
     """``/ogc/{catalog}/api`` (contracts.md §16): ONE small OpenAPI 3.0
     document per catalog with PARAMETERISED paths
     (``/collections/{collectionId}/tiles/{tileMatrixSetId}``), never one
     path per collection -- a catalog with thousands of tilesets must not
-    multiply this document's size by its tileset count."""
+    multiply this document's size by its tileset count.
+
+    ETS triage #2: the two tile-related operations carry a Table-11-
+    conformant ``operationId`` (oas30 Requirement 23, ``.../req/oas30/
+    operation-id``), ending in ``.collection.{vector,map}.getTileSetsList``
+    / ``.getTileSet``. RULING (ets-triage.md implementation notes): since
+    this document is per-catalog with one shared, parameterised path --
+    deliberately, to avoid per-tileset path multiplication -- and a single
+    catalog can mix vector and raster collections, the vector/map segment
+    cannot always be chosen correctly for every collection from a single
+    shared path. We use the vector form whenever the catalog has ANY
+    vector tileset (``mvt`` is the universally-declared class,
+    contracts.md §16's ``conf/mvt``; ``conf/png`` only ever describes
+    rendered raster *output*, never a tileset's own data type), falling
+    back to the map form only for an all-raster catalog. A mixed catalog's
+    raster collections therefore get a vector-suffixed operationId on this
+    shared path -- a known, accepted imprecision, not a per-kind path."""
     title = _catalog_title(full, catalog)
     base = f"{PUBLIC_BASE}/ogc/{catalog}"
+    tile_kind = "vector" if _catalog_has_any_vector_tileset(full, catalog) else "map"
     collection_id_param = {
         "name": "collectionId",
         "in": "path",
@@ -684,13 +731,19 @@ def api_document(full: Mapping[str, Any], catalog: str) -> dict[str, Any]:
         "schema": {"type": "string", "enum": [TILE_MATRIX_SET_ID]},
     }
 
-    def _op(summary: str, parameters: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def _op(
+        summary: str,
+        parameters: list[dict[str, Any]] | None = None,
+        operation_id: str | None = None,
+    ) -> dict[str, Any]:
         op: dict[str, Any] = {
             "summary": summary,
             "responses": {"200": {"description": "Successful response"}},
         }
         if parameters:
             op["parameters"] = parameters
+        if operation_id:
+            op["operationId"] = operation_id
         return op
 
     return {
@@ -703,11 +756,17 @@ def api_document(full: Mapping[str, Any], catalog: str) -> dict[str, Any]:
             "/collections": {"get": _op("Collections")},
             "/collections/{collectionId}": {"get": _op("A collection", [collection_id_param])},
             "/collections/{collectionId}/tiles": {
-                "get": _op("Available tile matrix sets", [collection_id_param])
+                "get": _op(
+                    "Available tile matrix sets",
+                    [collection_id_param],
+                    operation_id=f"{catalog}.collection.{tile_kind}.getTileSetsList",
+                )
             },
             "/collections/{collectionId}/tiles/{tileMatrixSetId}": {
                 "get": _op(
-                    "Tileset metadata", [collection_id_param, tile_matrix_set_param]
+                    "Tileset metadata",
+                    [collection_id_param, tile_matrix_set_param],
+                    operation_id=f"{catalog}.collection.{tile_kind}.getTileSet",
                 )
             },
         },

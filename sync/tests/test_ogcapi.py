@@ -165,6 +165,38 @@ def test_collection_id_is_percent_encoded_in_every_href() -> None:
 
 
 # ---------------------------------------------------------------------------
+# tilesets-vector / tilesets-map link rel (ETS triage #1, contracts.md §16
+# Requirements 13/14: a collection's tiles link rel must be one of the
+# three `tilesets-*`-prefixed values, never the generic `.../rel/ogc/1.0/tiles`)
+# ---------------------------------------------------------------------------
+
+
+def test_a_vector_tilesets_collection_entry_links_tilesets_vector() -> None:
+    full = _minimal_full()
+    doc = ogcapi.collection_document(full, "trimet/roads")
+    tiles_link = next(link for link in doc["links"] if link["rel"] != "self")
+    assert tiles_link["rel"] == "http://www.opengis.net/def/rel/ogc/1.0/tilesets-vector"
+
+
+def test_a_raster_tilesets_collection_entry_links_tilesets_map() -> None:
+    full = _minimal_full(
+        tilesets={
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="png"),
+                vector_layers=[],
+            )
+        },
+        styles={},
+    )
+    doc = ogcapi.collection_document(full, "trimet/imagery")
+    tiles_link = next(link for link in doc["links"] if link["rel"] != "self")
+    assert tiles_link["rel"] == "http://www.opengis.net/def/rel/ogc/1.0/tilesets-map"
+
+
+# ---------------------------------------------------------------------------
 # conformance / landing / root / api
 # ---------------------------------------------------------------------------
 
@@ -224,6 +256,68 @@ def test_api_document_has_parameterised_paths_not_one_per_collection() -> None:
     assert doc["openapi"].startswith("3.0")
     assert "/collections/{collectionId}/tiles/{tileMatrixSetId}" in doc["paths"]
     assert len(doc["paths"]) == 6
+
+
+def test_api_document_tile_operations_have_table_11_operation_ids() -> None:
+    # ETS triage #2 (docs/contracts.md §16 oas30 Requirement 23 /
+    # Table 11): the two tile-related operations must have an
+    # operationId ending in the Table-11 suffix for their resource type.
+    # A catalog with any vector tileset uses the `.vector.` suffix (mvt
+    # is the universally-declared class) -- see api_document()'s own
+    # comment for the known limitation on a mixed vector/raster catalog.
+    full = _minimal_full()
+    doc = ogcapi.api_document(full, "trimet")
+    tiles_op = doc["paths"]["/collections/{collectionId}/tiles"]["get"]
+    tileset_op = doc["paths"]["/collections/{collectionId}/tiles/{tileMatrixSetId}"]["get"]
+    assert tiles_op["operationId"].endswith(".collection.vector.getTileSetsList")
+    assert tileset_op["operationId"].endswith(".collection.vector.getTileSet")
+
+
+def test_api_document_uses_map_suffix_for_an_all_raster_catalog() -> None:
+    # Ruling (ets-triage.md implementation notes): a catalog's api
+    # document is per-catalog with parameterised paths, so a single
+    # shared path can't always pick vector-vs-map correctly for a
+    # catalog that mixes both kinds -- but a catalog with NO vector
+    # tileset at all should get the map suffix, not vector.
+    full = _minimal_full(
+        tilesets={
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="png"),
+                vector_layers=[],
+            )
+        },
+        styles={},
+    )
+    doc = ogcapi.api_document(full, "trimet")
+    tiles_op = doc["paths"]["/collections/{collectionId}/tiles"]["get"]
+    tileset_op = doc["paths"]["/collections/{collectionId}/tiles/{tileMatrixSetId}"]["get"]
+    assert tiles_op["operationId"].endswith(".collection.map.getTileSetsList")
+    assert tileset_op["operationId"].endswith(".collection.map.getTileSet")
+
+
+def test_api_document_uses_vector_suffix_for_a_mixed_catalog() -> None:
+    # Same ruling: a catalog with ANY vector tileset uses the vector
+    # suffix, even when it also has raster tilesets (mvt is the
+    # universally-declared class -- contracts.md §16's conf/mvt is
+    # always declared, conf/png only describes rendered raster output).
+    full = _minimal_full(
+        tilesets={
+            "trimet/roads": _tileset(styles=["default"]),
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="png"),
+                vector_layers=[],
+            ),
+        }
+    )
+    doc = ogcapi.api_document(full, "trimet")
+    tiles_op = doc["paths"]["/collections/{collectionId}/tiles"]["get"]
+    assert tiles_op["operationId"].endswith(".collection.vector.getTileSetsList")
 
 
 # ---------------------------------------------------------------------------

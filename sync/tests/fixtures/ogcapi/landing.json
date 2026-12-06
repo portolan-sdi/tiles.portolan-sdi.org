@@ -1,0 +1,42 @@
+{
+  "description": "OGC API - Tiles for the TriMet catalog.",
+  "links": [
+    {
+      "href": "https://tiles.portolan-sdi.org/ogc/trimet/",
+      "rel": "self",
+      "title": "This document",
+      "type": "application/json"
+    },
+    {
+      "href": "https://tiles.portolan-sdi.org/ogc/trimet/api",
+      "rel": "service-desc",
+      "title": "API definition",
+      "type": "application/vnd.oai.openapi+json;version=3.0"
+    },
+    {
+      "href": "https://tiles.portolan-sdi.org/ogc/trimet/conformance",
+      "rel": "conformance",
+      "title": "Conformance declaration",
+      "type": "application/json"
+    },
+    {
+      "href": "https://tiles.portolan-sdi.org/ogc/trimet/collections",
+      "rel": "data",
+      "title": "Collections",
+      "type": "application/json"
+    },
+    {
+      "href": "https://tiles.portolan-sdi.org/ogc/tileMatrixSets",
+      "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-schemes",
+      "title": "Tiling schemes",
+      "type": "application/json"
+    },
+    {
+      "href": "https://tiles.portolan-sdi.org/catalogs/trimet/",
+      "rel": "alternate",
+      "title": "TriMet catalog page",
+      "type": "text/html"
+    }
+  ],
+  "title": "TriMet"
+}

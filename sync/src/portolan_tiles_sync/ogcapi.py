@@ -1,0 +1,757 @@
+"""OGC API - Tiles documents (contracts.md §16, task-14 brief).
+
+Pure logic, no network and no AWS: every function here takes a slice of
+``manifest/full.json`` (contracts.md §6) and returns a plain ``dict`` ready
+for ``siteio.json_body``. Nothing in this module writes to disk -- that is
+the orchestrator's job, the same split ``documents.py``/``wmts.py`` already
+use.
+
+``WebMercatorQuad`` only (contracts.md §16): one *collection* per eligible
+**tileset** (never per STAC collection -- a collection with two archives is
+two tileset IDs and so two OGC collections, exactly as everywhere else in
+this service). The geometry math -- ``TileMatrixSetLimits``, a tile matrix
+set's per-level scale/size numbers, a rendered tile's ``ResourceURL`` -- is
+never restated here: ``wmts.layer_limits``, ``wmts.matrix_set`` and
+``wmts.rendered_template`` (task-13) are the one implementation, reused and
+only reshaped (TMS 2.0 field names, lowercase ``{tileMatrix}``/``{tileCol}``/
+``{tileRow}`` placeholders instead of WMTS's ``{TileMatrix}``/``{TileCol}``/
+``{TileRow}``) for OGC API - Tiles' own JSON shapes.
+
+A raster PMTiles tileset's single item link reuses ``wmts._raster_mime_type``
+for its ``type`` too (task-13's lesson, generalized here): the brief's own
+wording ("a png item link to vector") assumed every raster archive serves
+PNG, but a raster PMTiles archive's real tile type is one of
+``wmts._RASTER_MIME_TYPES`` (png/jpg/webp/avif) -- the item link's ``type``
+MUST match the archive's own tile type, never a hard-coded ``image/png``,
+exactly like the WMTS ``<Format>``/``ResourceURL@format`` it was fixed to
+match in task-13's review round 1.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from . import documents, ids, sanitize, wmts
+
+# ---------------------------------------------------------------------------
+# constants (contracts.md §16)
+# ---------------------------------------------------------------------------
+
+PUBLIC_BASE = documents.PUBLIC_BASE
+
+TILE_MATRIX_SET_ID = "WebMercatorQuad"
+TILE_MATRIX_SET_URI = "http://www.opengis.net/def/tilematrixset/OGC/1.0/WebMercatorQuad"
+CRS_3857 = "http://www.opengis.net/def/crs/EPSG/0/3857"
+
+#: The OGC API Common default geographic CRS (WGS84, lon/lat order) --
+#: distinct from ``CRS_3857``, which is this service's one TILING CRS. Used
+#: ONLY for a collection's ``extent.spatial.crs`` and a tileset's
+#: ``centerPoint.crs``, both taken straight from the manifest header's own
+#: WGS84 ``bounds``/``center`` (the same values ``build_tilejson`` writes
+#: unconverted) -- never reprojected to EPSG:3857.
+CRS84 = "http://www.opengis.net/def/crs/OGC/1.3/CRS84"
+
+#: contracts.md §16, verified 2026-12-05 against the OGC reference
+#: implementation at https://maps.gnosis.earth/ogcapi/conformance. Exactly
+#: this list -- ``dataset-tilesets`` is deliberately NOT declared
+#: (deviation D4, docs/plan.md): this service never implements the
+#: dataset-wide ``/tiles`` resource that class describes, only the
+#: per-collection one.
+CONFORMANCE_CLASSES: tuple[str, ...] = (
+    "http://www.opengis.net/spec/ogcapi-tiles-1/1.0/conf/core",
+    "http://www.opengis.net/spec/ogcapi-tiles-1/1.0/conf/tileset",
+    "http://www.opengis.net/spec/ogcapi-tiles-1/1.0/conf/tilesets-list",
+    "http://www.opengis.net/spec/ogcapi-tiles-1/1.0/conf/geodata-tilesets",
+    "http://www.opengis.net/spec/ogcapi-tiles-1/1.0/conf/mvt",
+    "http://www.opengis.net/spec/ogcapi-tiles-1/1.0/conf/png",
+    "http://www.opengis.net/spec/ogcapi-tiles-1/1.0/conf/oas30",
+    "http://www.opengis.net/spec/tms/2.0/conf/tilematrixset",
+    "http://www.opengis.net/spec/tms/2.0/conf/tilematrixsetlimits",
+    "http://www.opengis.net/spec/tms/2.0/conf/tilesetmetadata",
+    "http://www.opengis.net/spec/tms/2.0/conf/json-tilematrixset",
+    "http://www.opengis.net/spec/tms/2.0/conf/json-tilematrixsetlimits",
+    "http://www.opengis.net/spec/tms/2.0/conf/json-tilesetmetadata",
+)
+
+#: contracts.md §16: "the document set and key mapping given in §2" -- a
+#: catalog's ``collections`` list is truncated to this many entries (sorted
+#: by tileset ID, like every other truncated list in this package), with the
+#: true count recorded alongside it. Each eligible tileset's OWN three
+#: documents (collection/tiles/tileset) are never truncated away by this --
+#: only the discovery list that names them, the same split
+#: ``documents.truncated_catalog_index`` draws between a catalog's full
+#: per-tileset documents and its own bounded listing.
+MAX_COLLECTIONS_IN_LIST = 2000
+
+#: This task's own reserved words (not spelled out verbatim in contracts.md
+#: §2, which only names ``basemaps`` as a reserved catalog): the first
+#: collection-path segment of a tileset ID (the same segment
+#: ``wmts._first_collection_segment`` groups a sharded WMTS document by) may
+#: never be literally ``tiles`` or ``tileMatrixSets``. Both names are
+#: already load-bearing static path segments one level up in this same
+#: hierarchy (``/ogc/tileMatrixSets``, and ``tiles`` is where OGC API -
+#: Tiles' dataset-wide tileset-list resource would sit, deliberately never
+#: implemented -- D4); reserving them for every catalog now means a future
+#: catalog-scoped mirror of either (a per-catalog ``/ogc/{catalog}/tiles``,
+#: or WMTS-style per-segment sharding under ``/ogc/{catalog}/...``) can
+#: never collide with a real collection ID that happens to start with one of
+#: these words.
+RESERVED_COLLECTION_SEGMENTS = frozenset({"tiles", "tileMatrixSets"})
+
+#: contracts.md §2: a registry catalog literally named this has no `/ogc`
+#: document at all -- same reservation ``wmts.py``'s own
+#: ``_RESERVED_BASEMAPS_CATALOG`` makes, for the same reason (it is reserved
+#: for this service's own basemaps, built separately, never through this
+#: per-catalog path).
+_RESERVED_BASEMAPS_CATALOG = "basemaps"
+
+#: Discovery-document visibility, matching ``documents.ELIGIBLE_TILESET_STATUSES``
+#: (task-6 decisions): a tileset whose gateway keeps answering under
+#: ``unavailable``/``retired`` (contracts.md §7: "they keep answering") is
+#: still a live route, but this service does not ADVERTISE it in a new
+#: discovery document either -- the same choice already made for
+#: ``index.json``/``catalogs/{catalog}/index.json``, applied here for
+#: consistency. (Not one of the three reasons the task-14 brief names for
+#: ``is_eligible`` -- see the task-14 report's concerns.)
+_ELIGIBLE_STATUSES = frozenset({"ok", "degraded"})
+
+#: A style's ``result`` that means it has a published document to link to
+#: (the same vocabulary ``wmts.py``'s and ``documents.py``'s own
+#: ``_PUBLISHED_STYLE_RESULTS`` use -- each module keeps its own copy of
+#: this small constant, matching existing precedent, rather than importing
+#: it across modules).
+_PUBLISHED_STYLE_RESULTS = frozenset({"ok", "ok_with_notes"})
+
+#: TMS 2.0's ``cellSize`` is the ground size of one pixel, in the tile
+#: matrix set's CRS units, at a level's declared ``scaleDenominator``: the
+#: OGC "standardized rendering pixel size" is 0.28 mm (the same constant
+#: ``wmts._LEVEL_0_SCALE_DENOMINATOR``'s own docstring derives its level-0
+#: value from, in the other direction).
+_STANDARD_PIXEL_SIZE_M = 0.00028
+
+
+# ---------------------------------------------------------------------------
+# collection IDs (contracts.md §16)
+# ---------------------------------------------------------------------------
+
+
+def collection_id(tileset_id: str) -> str:
+    """The OGC API ``collectionId`` for ``tileset_id`` (contracts.md §16):
+    the tileset ID, unchanged -- a tileset ID may itself contain ``/``
+    (contracts.md §1: ``{catalog}/{collection path}[/{archive stem}]``),
+    which is kept here and percent-encoded only where it becomes a single
+    URL path segment (``encoded_collection_id``)."""
+    return tileset_id
+
+
+def encoded_collection_id(tileset_id: str) -> str:
+    """``collection_id(tileset_id)`` with every ``/`` percent-encoded as
+    ``%2F`` (contracts.md §16), for use in an ``href`` or a site-bucket key
+    -- never decoded back by anything in this service. Every tileset-ID
+    segment is restricted to RFC 3986 unreserved characters plus ``:``/``-``
+    (contracts.md §1's ``sanitize_segment``), which never includes ``%``, so
+    a plain ``str.replace`` can never produce an ambiguous or
+    double-encoded result."""
+    return tileset_id.replace("/", "%2F")
+
+
+# ---------------------------------------------------------------------------
+# eligibility (contracts.md §16 / §8 "no single item may abort the run")
+# ---------------------------------------------------------------------------
+
+
+def is_eligible(full: Mapping[str, Any], tileset_id: str) -> tuple[bool, str | None]:
+    """Whether ``tileset_id`` gets an OGC API collection at all, and why not
+    when it doesn't (contracts.md §16). Unlike ``wmts.layer_records``, a
+    tileset need not have a published style to be eligible here (a vector
+    tileset with none still gets a collection/tileset document -- just with
+    no rendered-tiles item link, ``_item_links``); only a reserved
+    collection-path segment, the reserved ``basemaps`` catalog, a status
+    this service does not advertise, or a header missing ``bounds`` exclude
+    it."""
+    tilesets = full.get("tilesets", {})
+    record = tilesets.get(tileset_id) if isinstance(tilesets, Mapping) else None
+    if not isinstance(record, Mapping):
+        return False, f"tileset {tileset_id!r} skipped: record is not an object"
+
+    catalog = record.get("catalog")
+    if catalog == _RESERVED_BASEMAPS_CATALOG:
+        return False, (
+            f"tileset {tileset_id!r} skipped: catalog {_RESERVED_BASEMAPS_CATALOG!r} "
+            "has no OGC API document (reserved for the service's own basemaps)"
+        )
+    if not isinstance(catalog, str):
+        return False, f"tileset {tileset_id!r} skipped: record has no catalog"
+
+    segment = wmts._first_collection_segment(tileset_id, catalog)
+    if segment in RESERVED_COLLECTION_SEGMENTS:
+        return False, (
+            f"tileset {tileset_id!r} skipped: first collection-path segment "
+            f"{segment!r} is reserved"
+        )
+
+    if record.get("status") not in _ELIGIBLE_STATUSES:
+        return False, f"tileset {tileset_id!r} skipped: status is not ok/degraded"
+
+    if not wmts._has_bounds(record.get("header")):
+        return False, f"tileset {tileset_id!r} skipped: header missing bounds"
+
+    return True, None
+
+
+# ---------------------------------------------------------------------------
+# item links (contracts.md §16: templated mvt/png item links)
+# ---------------------------------------------------------------------------
+
+
+def _default_published_style_id(record: Mapping[str, Any], full: Mapping[str, Any]) -> str | None:
+    """The one style a vector tileset's rendered-tiles item link points at:
+    the default published style if there is one, else the first published
+    style by ID, else ``None`` (no published style at all -- no png item
+    link, contracts.md §16). The same default-first-then-by-ID ordering
+    ``wmts._style_entries_for_tileset`` sorts its full list by; this needs
+    only the one winner."""
+    catalog = record["catalog"]
+    collection_path = ids.collection_path(record["collection_id"])
+    styles_by_key = full.get("styles", {})
+    if not isinstance(styles_by_key, Mapping):
+        return None
+    candidates: list[tuple[bool, str]] = []
+    for style_id in record.get("styles") or []:
+        if not isinstance(style_id, str):
+            continue
+        style_record = styles_by_key.get(f"{catalog}/{collection_path}/{style_id}")
+        if not isinstance(style_record, Mapping):
+            continue
+        if style_record.get("result") not in _PUBLISHED_STYLE_RESULTS:
+            continue
+        candidates.append((not bool(style_record.get("is_default")), style_id))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][1]
+
+
+def _ogc_placeholders(template: str) -> str:
+    """``wmts.rendered_template``'s WMTS-cased placeholders, renamed to OGC
+    API - Tiles' own lowercase-initial spelling (contracts.md §16:
+    ``{tileMatrix}``/``{tileCol}``/``{tileRow}``) -- the one place this
+    module reshapes rather than restates ``rendered_template``'s URL-
+    building math."""
+    return (
+        template.replace("{TileMatrix}", "{tileMatrix}")
+        .replace("{TileCol}", "{tileCol}")
+        .replace("{TileRow}", "{tileRow}")
+    )
+
+
+def _item_links(
+    tileset_id: str, record: Mapping[str, Any], full: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """Every templated ``item`` link for one tileset's ``tileset_document``
+    (contracts.md §16). A raster PMTiles tileset gets exactly one: its
+    archive's own ``/vector/{id}/...`` route (there is nothing to render),
+    with ``type`` the archive's REAL tile MIME type (``wmts._raster_mime_type``)
+    -- generalized from the brief's "png item link to vector" wording, which
+    assumed every raster archive serves PNG; a raster PMTiles archive's tile
+    type may just as well be jpg/webp/avif (task-13's lesson). A vector
+    tileset always gets the ``mvt`` link, and a ``png`` link to its default
+    published style's rendered tiles ONLY when it has one -- a vector
+    tileset with no published style gets no png item link at all."""
+    if record.get("kind") == "raster":
+        mime = wmts._raster_mime_type(record["header"].get("tile_type"))
+        template = documents.unversioned_tiles_url(tileset_id, record)
+        href = template.format(z="{tileMatrix}", x="{tileCol}", y="{tileRow}")
+        return [
+            {
+                "rel": "item",
+                "type": mime,
+                "title": "Tiles",
+                "href": href,
+                "templated": True,
+            }
+        ]
+
+    links = [
+        {
+            "rel": "item",
+            "type": "application/vnd.mapbox-vector-tile",
+            "title": "Tiles",
+            "href": f"{PUBLIC_BASE}/vector/{tileset_id}/{{tileMatrix}}/{{tileCol}}/{{tileRow}}.mvt",
+            "templated": True,
+        }
+    ]
+    style_id = _default_published_style_id(record, full)
+    if style_id is not None:
+        collection_path = ids.collection_path(record["collection_id"])
+        rendered = wmts.rendered_template(record["catalog"], collection_path, style_id)
+        links.append(
+            {
+                "rel": "item",
+                "type": "image/png",
+                "title": "Rendered tiles",
+                "href": _ogc_placeholders(rendered),
+                "templated": True,
+            }
+        )
+    return links
+
+
+# ---------------------------------------------------------------------------
+# collection documents (contracts.md §16)
+# ---------------------------------------------------------------------------
+
+
+def _collection_entry(tileset_id: str, record: Mapping[str, Any], catalog: str) -> dict[str, Any]:
+    """The collection-resource shape shared by one entry of
+    ``collections_document``'s ``collections`` list and ``collection_document``
+    itself (contracts.md §16: ``id``, ``title``, ``extent.spatial.bbox``,
+    ``crs``, ``links``) -- built once so the two can never disagree."""
+    header = record["header"]
+    bbox = [float(v) for v in header["bounds"]]
+    title = sanitize.display_text(
+        record.get("title") or tileset_id,
+        sanitize.MAX_TITLE_LENGTH,
+        byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+    )
+    description = sanitize.display_text(
+        record.get("description") or "",
+        sanitize.MAX_DESCRIPTION_LENGTH,
+        byte_limit=sanitize.MAX_DESCRIPTION_JSON_BYTES,
+        preserve_newlines=True,
+    )
+    base = f"{PUBLIC_BASE}/ogc/{catalog}/collections/{encoded_collection_id(tileset_id)}"
+    return {
+        "id": collection_id(tileset_id),
+        "title": title,
+        "description": description,
+        "extent": {"spatial": {"bbox": [bbox], "crs": CRS84}},
+        "crs": [CRS_3857],
+        "links": [
+            {"rel": "self", "type": "application/json", "title": title, "href": base},
+            {
+                "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiles",
+                "type": "application/json",
+                "title": "Tiles",
+                "href": f"{base}/tiles",
+            },
+        ],
+    }
+
+
+def collection_document(full: Mapping[str, Any], tileset_id: str) -> dict[str, Any]:
+    """``/ogc/{catalog}/collections/{collectionId}`` (contracts.md §16)."""
+    record = full["tilesets"][tileset_id]
+    return _collection_entry(tileset_id, record, record["catalog"])
+
+
+def collections_document(full: Mapping[str, Any], catalog: str) -> dict[str, Any]:
+    """``/ogc/{catalog}/collections`` (contracts.md §16): every eligible
+    tileset of ``catalog`` as a collection entry, sorted by tileset ID,
+    truncated to ``MAX_COLLECTIONS_IN_LIST`` with the true count recorded as
+    ``numberMatched`` -- each tileset's OWN three documents are generated
+    for all of them regardless (``documents_for``)."""
+    tilesets = full.get("tilesets", {})
+    eligible_ids: list[str] = []
+    if isinstance(tilesets, Mapping):
+        eligible_ids = sorted(
+            tileset_id
+            for tileset_id, record in tilesets.items()
+            if isinstance(record, Mapping)
+            and record.get("catalog") == catalog
+            and is_eligible(full, tileset_id)[0]
+        )
+
+    shown_ids = eligible_ids[:MAX_COLLECTIONS_IN_LIST]
+    collections = [
+        _collection_entry(tileset_id, tilesets[tileset_id], catalog) for tileset_id in shown_ids
+    ]
+    return {
+        "links": [
+            {
+                "rel": "self",
+                "type": "application/json",
+                "title": "Collections",
+                "href": f"{PUBLIC_BASE}/ogc/{catalog}/collections",
+            }
+        ],
+        "collections": collections,
+        "numberMatched": len(eligible_ids),
+        "numberReturned": len(collections),
+    }
+
+
+# ---------------------------------------------------------------------------
+# tiles / tileset metadata documents (contracts.md §16)
+# ---------------------------------------------------------------------------
+
+
+def tilesets_document(full: Mapping[str, Any], tileset_id: str) -> dict[str, Any]:
+    """``/ogc/{catalog}/collections/{collectionId}/tiles`` (contracts.md
+    §16): the one ``WebMercatorQuad`` entry this service ever lists."""
+    record = full["tilesets"][tileset_id]
+    catalog = record["catalog"]
+    base = f"{PUBLIC_BASE}/ogc/{catalog}/collections/{encoded_collection_id(tileset_id)}"
+    data_type = "map" if record.get("kind") == "raster" else "vector"
+    return {
+        "links": [
+            {
+                "rel": "self",
+                "type": "application/json",
+                "title": "Tile matrix sets",
+                "href": f"{base}/tiles",
+            }
+        ],
+        "tilesets": [
+            {
+                "tileMatrixSetId": TILE_MATRIX_SET_ID,
+                "tileMatrixSetURI": TILE_MATRIX_SET_URI,
+                "dataType": data_type,
+                "links": [
+                    {
+                        "rel": "item",
+                        "type": "application/json",
+                        "title": "Tileset metadata",
+                        "href": f"{base}/tiles/{TILE_MATRIX_SET_ID}",
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def tileset_document(full: Mapping[str, Any], tileset_id: str) -> dict[str, Any]:
+    """``/ogc/{catalog}/collections/{collectionId}/tiles/WebMercatorQuad``
+    (contracts.md §16): ``title``, ``tileMatrixSetURI``, ``crs``,
+    ``dataType``, ``tileMatrixSetLimits`` (from ``wmts.layer_limits``,
+    reshaped to TMS 2.0 field names), ``layers``, ``centerPoint``, and the
+    templated ``mvt``/``png`` item links (``_item_links``)."""
+    record = full["tilesets"][tileset_id]
+    header = record["header"]
+    data_type = "map" if record.get("kind") == "raster" else "vector"
+    title = sanitize.display_text(
+        record.get("title") or tileset_id,
+        sanitize.MAX_TITLE_LENGTH,
+        byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+    )
+
+    limits = [
+        {
+            "tileMatrix": str(limit["tile_matrix"]),
+            "minTileRow": limit["min_tile_row"],
+            "maxTileRow": limit["max_tile_row"],
+            "minTileCol": limit["min_tile_col"],
+            "maxTileCol": limit["max_tile_col"],
+        }
+        for limit in wmts.layer_limits(header)
+    ]
+
+    if data_type == "vector":
+        layers = [
+            {"id": vector_layer["id"]}
+            for vector_layer in (record.get("vector_layers") or [])
+            if isinstance(vector_layer, dict) and "id" in vector_layer
+        ]
+    else:
+        layers = []
+
+    center = header.get("center") or [0.0, 0.0, 0]
+    center_point = {
+        "coordinates": [float(center[0]), float(center[1])],
+        "crs": CRS84,
+        "tileMatrix": str(int(center[2])) if len(center) > 2 else "0",
+    }
+
+    return {
+        "title": title,
+        "tileMatrixSetURI": TILE_MATRIX_SET_URI,
+        "crs": CRS_3857,
+        "dataType": data_type,
+        "tileMatrixSetLimits": limits,
+        "layers": layers,
+        "centerPoint": center_point,
+        "links": _item_links(tileset_id, record, full),
+    }
+
+
+# ---------------------------------------------------------------------------
+# tile matrix set documents (contracts.md §16, TMS 2.0 JSON)
+# ---------------------------------------------------------------------------
+
+
+def tile_matrix_sets_document() -> dict[str, Any]:
+    """``/ogc/tileMatrixSets``: the one tile matrix set this service ever
+    declares through OGC API - Tiles."""
+    return {
+        "tileMatrixSets": [
+            {
+                "id": TILE_MATRIX_SET_ID,
+                "uri": TILE_MATRIX_SET_URI,
+                "links": [
+                    {
+                        "rel": "self",
+                        "type": "application/json",
+                        "title": TILE_MATRIX_SET_ID,
+                        "href": f"{PUBLIC_BASE}/ogc/tileMatrixSets/{TILE_MATRIX_SET_ID}",
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def tile_matrix_set_document() -> dict[str, Any]:
+    """``/ogc/tileMatrixSets/WebMercatorQuad``: the TMS 2.0 JSON encoding of
+    ``wmts.matrix_set("WebMercatorQuad")`` -- ids ``"0"``-``"22"``,
+    ``scaleDenominator``/``pointOfOrigin`` taken unchanged, ``cellSize``
+    derived from ``scaleDenominator`` by the one OGC standardized-pixel-size
+    constant (``_STANDARD_PIXEL_SIZE_M``), ``tileWidth``/``tileHeight`` 256,
+    ``matrixWidth``/``matrixHeight`` ``2**z`` -- every number taken from
+    ``wmts.matrix_set`` rather than restated."""
+    definition = wmts.matrix_set(TILE_MATRIX_SET_ID)
+    matrices = [
+        {
+            "id": level["identifier"],
+            "scaleDenominator": level["scale_denominator"],
+            "cellSize": level["scale_denominator"] * _STANDARD_PIXEL_SIZE_M,
+            "pointOfOrigin": list(level["top_left_corner"]),
+            "tileWidth": level["tile_width"],
+            "tileHeight": level["tile_height"],
+            "matrixWidth": level["matrix_width"],
+            "matrixHeight": level["matrix_height"],
+        }
+        for level in definition["levels"]
+    ]
+    return {
+        "id": TILE_MATRIX_SET_ID,
+        "uri": TILE_MATRIX_SET_URI,
+        "crs": CRS_3857,
+        "tileMatrices": matrices,
+    }
+
+
+# ---------------------------------------------------------------------------
+# landing / root / conformance / api documents (contracts.md §16)
+# ---------------------------------------------------------------------------
+
+
+def _catalog_title(full: Mapping[str, Any], catalog: str) -> str:
+    catalogs = full.get("catalogs", {})
+    entry = catalogs.get(catalog) if isinstance(catalogs, Mapping) else None
+    raw = entry.get("title") if isinstance(entry, Mapping) else None
+    return sanitize.display_text(
+        raw or catalog, sanitize.MAX_TITLE_LENGTH, byte_limit=sanitize.MAX_TITLE_JSON_BYTES
+    )
+
+
+def landing_document(full: Mapping[str, Any], catalog: str) -> dict[str, Any]:
+    """``/ogc/{catalog}/`` (contracts.md §16): the CONFORMANT entry point
+    for one catalog -- ``self``, ``service-desc`` (the ``api`` document),
+    ``conformance``, ``data`` (``collections``), the tiling-schemes list,
+    and the catalog's existing human-readable page as ``alternate`` (D3: no
+    HTML representation is generated here, so the page is the only
+    human-readable companion)."""
+    title = _catalog_title(full, catalog)
+    base = f"{PUBLIC_BASE}/ogc/{catalog}"
+    return {
+        "title": title,
+        "description": f"OGC API - Tiles for the {title} catalog.",
+        "links": [
+            {
+                "rel": "self",
+                "type": "application/json",
+                "title": "This document",
+                "href": f"{base}/",
+            },
+            {
+                "rel": "service-desc",
+                "type": "application/vnd.oai.openapi+json;version=3.0",
+                "title": "API definition",
+                "href": f"{base}/api",
+            },
+            {
+                "rel": "conformance",
+                "type": "application/json",
+                "title": "Conformance declaration",
+                "href": f"{base}/conformance",
+            },
+            {
+                "rel": "data",
+                "type": "application/json",
+                "title": "Collections",
+                "href": f"{base}/collections",
+            },
+            {
+                "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-schemes",
+                "type": "application/json",
+                "title": "Tiling schemes",
+                "href": f"{PUBLIC_BASE}/ogc/tileMatrixSets",
+            },
+            {
+                "rel": "alternate",
+                "type": "text/html",
+                "title": f"{title} catalog page",
+                "href": documents.ENDPOINTS["catalog_page"].format(catalog=catalog),
+            },
+        ],
+    }
+
+
+def root_document(full: Mapping[str, Any]) -> dict[str, Any]:
+    """``/ogc/`` (contracts.md §16): a convenience index, NOT itself a
+    conformant landing page -- one link per catalog's own conformant
+    landing document (``landing_document``), plus the tiling-schemes list.
+    The ``basemaps`` catalog is excluded (it has no ``/ogc`` document at
+    all, ``is_eligible``/``_RESERVED_BASEMAPS_CATALOG``)."""
+    catalogs = full.get("catalogs", {})
+    links = [
+        {
+            "rel": "self",
+            "type": "application/json",
+            "title": "This document",
+            "href": f"{PUBLIC_BASE}/ogc/",
+        },
+        {
+            "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-schemes",
+            "type": "application/json",
+            "title": "Tiling schemes",
+            "href": f"{PUBLIC_BASE}/ogc/tileMatrixSets",
+        },
+    ]
+    if isinstance(catalogs, Mapping):
+        for catalog_id in sorted(
+            c for c in catalogs if isinstance(c, str) and c != _RESERVED_BASEMAPS_CATALOG
+        ):
+            links.append(
+                {
+                    "rel": "item",
+                    "type": "application/json",
+                    "title": _catalog_title(full, catalog_id),
+                    "href": f"{PUBLIC_BASE}/ogc/{catalog_id}/",
+                }
+            )
+    return {
+        "title": "OGC API - Tiles",
+        "description": "Index of every catalog's own OGC API - Tiles landing page.",
+        "links": links,
+    }
+
+
+def conformance_document() -> dict[str, Any]:
+    """``/ogc/{catalog}/conformance`` (contracts.md §16): exactly
+    ``CONFORMANCE_CLASSES`` -- catalog-independent, so every catalog shares
+    the identical document."""
+    return {"conformsTo": list(CONFORMANCE_CLASSES)}
+
+
+def api_document(full: Mapping[str, Any], catalog: str) -> dict[str, Any]:
+    """``/ogc/{catalog}/api`` (contracts.md §16): ONE small OpenAPI 3.0
+    document per catalog with PARAMETERISED paths
+    (``/collections/{collectionId}/tiles/{tileMatrixSetId}``), never one
+    path per collection -- a catalog with thousands of tilesets must not
+    multiply this document's size by its tileset count."""
+    title = _catalog_title(full, catalog)
+    base = f"{PUBLIC_BASE}/ogc/{catalog}"
+    collection_id_param = {
+        "name": "collectionId",
+        "in": "path",
+        "required": True,
+        "schema": {"type": "string"},
+    }
+    tile_matrix_set_param = {
+        "name": "tileMatrixSetId",
+        "in": "path",
+        "required": True,
+        "schema": {"type": "string", "enum": [TILE_MATRIX_SET_ID]},
+    }
+
+    def _op(summary: str, parameters: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        op: dict[str, Any] = {
+            "summary": summary,
+            "responses": {"200": {"description": "Successful response"}},
+        }
+        if parameters:
+            op["parameters"] = parameters
+        return op
+
+    return {
+        "openapi": "3.0.3",
+        "info": {"title": f"{title} - OGC API - Tiles", "version": "1.0.0"},
+        "servers": [{"url": base}],
+        "paths": {
+            "/": {"get": _op("Landing page")},
+            "/conformance": {"get": _op("Conformance declaration")},
+            "/collections": {"get": _op("Collections")},
+            "/collections/{collectionId}": {"get": _op("A collection", [collection_id_param])},
+            "/collections/{collectionId}/tiles": {
+                "get": _op("Available tile matrix sets", [collection_id_param])
+            },
+            "/collections/{collectionId}/tiles/{tileMatrixSetId}": {
+                "get": _op(
+                    "Tileset metadata", [collection_id_param, tile_matrix_set_param]
+                )
+            },
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# documents_for (contracts.md §2/§16)
+# ---------------------------------------------------------------------------
+
+
+def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Every OGC API - Tiles document this manifest produces (contracts.md
+    §2/§16): site-bucket key (always ending ``/index.json``, mirroring §2's
+    edge rewrite) -> document.
+
+    Deterministic: catalogs and tileset IDs are both iterated sorted, and
+    every per-document field is built from sorted/bounded helpers, so the
+    same ``full`` always yields byte-identical documents.
+
+    One malformed/unparseable tileset record costs only ITS OWN three
+    documents (collection/tiles/tileset, contracts.md §8) -- never the
+    catalog's landing/conformance/api/collections documents, and never
+    another tileset's."""
+    out: dict[str, dict[str, Any]] = {
+        "ogc/index.json": root_document(full),
+        "ogc/tileMatrixSets/index.json": tile_matrix_sets_document(),
+        f"ogc/tileMatrixSets/{TILE_MATRIX_SET_ID}/index.json": tile_matrix_set_document(),
+    }
+
+    catalogs = full.get("catalogs", {})
+    tilesets = full.get("tilesets", {})
+    if not isinstance(catalogs, Mapping) or not isinstance(tilesets, Mapping):
+        return out
+
+    for catalog in sorted(c for c in catalogs if isinstance(c, str)):
+        if catalog == _RESERVED_BASEMAPS_CATALOG:
+            continue
+
+        out[f"ogc/{catalog}/index.json"] = landing_document(full, catalog)
+        out[f"ogc/{catalog}/conformance/index.json"] = conformance_document()
+        out[f"ogc/{catalog}/api/index.json"] = api_document(full, catalog)
+        out[f"ogc/{catalog}/collections/index.json"] = collections_document(full, catalog)
+
+        tileset_ids = sorted(
+            tileset_id
+            for tileset_id, record in tilesets.items()
+            if isinstance(record, Mapping) and record.get("catalog") == catalog
+        )
+        for tileset_id in tileset_ids:
+            eligible, _reason = is_eligible(full, tileset_id)
+            if not eligible:
+                continue
+            try:
+                collection_doc = collection_document(full, tileset_id)
+                tilesets_doc = tilesets_document(full, tileset_id)
+                tileset_doc = tileset_document(full, tileset_id)
+            except Exception:  # noqa: BLE001 - one bad record skips only itself.
+                continue
+            base_key = f"ogc/{catalog}/collections/{encoded_collection_id(tileset_id)}"
+            out[f"{base_key}/index.json"] = collection_doc
+            out[f"{base_key}/tiles/index.json"] = tilesets_doc
+            out[f"{base_key}/tiles/{TILE_MATRIX_SET_ID}/index.json"] = tileset_doc
+
+    return out

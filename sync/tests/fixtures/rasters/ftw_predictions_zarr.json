@@ -1,0 +1,79 @@
+{
+  "zarr_format": 3,
+  "node_type": "group",
+  "consolidated_metadata": {
+    "metadata": {},
+    "must_understand": false
+  },
+  "attributes": {
+    "spatial_reference": "EPSG:4326",
+    "service_extent": [
+      -180.0,
+      -90.0,
+      180.0,
+      90.0
+    ],
+    "multiscales": [
+      {
+        "datasets": [
+          {
+            "path": ".",
+            "zoom": 14
+          },
+          {
+            "path": "2x",
+            "zoom": 13
+          },
+          {
+            "path": "4x",
+            "zoom": 12
+          },
+          {
+            "path": "8x",
+            "zoom": 11
+          },
+          {
+            "path": "16x",
+            "zoom": 10
+          },
+          {
+            "path": "32x",
+            "zoom": 9
+          },
+          {
+            "path": "64x",
+            "zoom": 8
+          },
+          {
+            "path": "128x",
+            "zoom": 7
+          },
+          {
+            "path": "256x",
+            "zoom": 6
+          },
+          {
+            "path": "512x",
+            "zoom": 5
+          },
+          {
+            "path": "1024x",
+            "zoom": 4
+          },
+          {
+            "path": "2048x",
+            "zoom": 3
+          },
+          {
+            "path": "4096x",
+            "zoom": 2
+          },
+          {
+            "path": "8192x",
+            "zoom": 1
+          }
+        ]
+      }
+    ]
+  }
+}

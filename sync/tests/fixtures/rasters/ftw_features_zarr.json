@@ -1,0 +1,8 @@
+{
+  "zarr_format": 3,
+  "node_type": "group",
+  "attributes": {
+    "proj:code": "EPSG:4326",
+    "raster:zoom": 14
+  }
+}

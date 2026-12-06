@@ -121,3 +121,33 @@ json.dump(sample, open("sync/tests/fixtures/catalogs-sample.json", "w"), indent=
 `karstgrundwasser-v2`, `phl-housing-demo`, `planet-disasterdata` and `catalog`
 are included only because the padding sample above happened to draw
 collections from them; they carry no special case of their own.
+
+## `rasters/` (task 3)
+
+`classes.parquet` (and `classes_lowercase.parquet`, a case-variant sibling
+used to test `rasters.sidecar_column_map`'s case-insensitive matching) are
+small, genuinely real parquet files -- written with `duckdb`'s own `COPY ...
+TO ... (FORMAT parquet)`, not hand-crafted bytes -- shaped like the one real
+`*.classes.parquet` sidecar contracts.md §18 names (Task 1 R6's measured
+sample: columns `Value`/`CLASSNAME`/`Red`/`Green`/`Blue`, 24.5 KB, 2,571
+rows). These fixtures are a handful of rows, not 2,571: they exist to prove
+the column-matching logic and the `duckdb`-reads-a-real-parquet-file path
+work, not to be a realistic class table.
+
+`italy_zarr.json`, `ftw_predictions_zarr.json` and `ftw_features_zarr.json`
+are **not** literal captures of the three live stores contracts.md §18
+names (Italy, FTW predictions, FTW features) -- this task had no concrete
+store URL to fetch them from, and no network access was used in writing
+them. They are synthetic `zarr.json` documents hand-built to match every
+*fact* §18 states as measured: Italy's `level = 18 − z` over z7–z18 (an
+object-form `multiscales` with a `"layout"` key), FTW predictions' `.`→z14 …
+`8192x`→z1 (a list-form, OME-NGFF-shaped `multiscales` with `"datasets"`),
+and FTW features' single level at z14 with no `multiscales` at all. The
+*shape* of `multiscales` (object-with-`layout` vs. list-with-`datasets`) is
+real Zarr v3 / OME-NGFF structure; the explicit per-level `"zoom"` key (and
+the single-level fallback attribute `"raster:zoom"`) is this task's **own**
+invented convention, not a confirmed field of the live documents -- §18
+itself hedges that the sidecar's column schema (and, by the same logic, the
+rest of this provisional corner) may need amending once real samples are
+surveyed. `probe.probe_zarr`'s docstring and `rasters.py`'s module docstring
+both flag this; see `task-3-report.md`'s "concerns" section.

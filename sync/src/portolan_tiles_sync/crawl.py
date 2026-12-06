@@ -358,6 +358,36 @@ def zarr_asset_candidates(original: Mapping[str, Any], collection_href: str) -> 
     return _assets_matching(original, collection_href, lambda t: "zarr" in str(t).lower())
 
 
+#: Task 3 controller ruling (contracts.md §18, preset ladder rung 4): the
+#: classes-sidecar asset is named by its role and its href's own suffix,
+#: not by a ``type``, so it needs its own matcher rather than
+#: ``_assets_matching`` (which keys on ``type``).
+_METADATA_ROLE = "metadata"
+_CLASSES_SIDECAR_SUFFIX = ".classes.parquet"
+
+
+def metadata_asset_candidates(original: Mapping[str, Any], collection_href: str) -> list[AssetRef]:
+    """Assets with role ``metadata`` whose href ends in ``.classes.parquet``
+    (case-insensitive) -- the classes-sidecar rung's input
+    (``probe.classes_sidecar_url``), recorded for later phases exactly as
+    ``raster_asset_candidates``/``zarr_asset_candidates`` are."""
+    refs: list[AssetRef] = []
+    for key, asset in (original.get("assets") or {}).items():
+        if not isinstance(asset, dict):
+            continue
+        roles = asset.get("roles") or []
+        href = asset.get("href")
+        if _METADATA_ROLE not in roles or not href:
+            continue
+        if not str(href).lower().endswith(_CLASSES_SIDECAR_SUFFIX):
+            continue
+        asset_type = asset.get("type")
+        refs.append(
+            AssetRef(key=key, href=_resolve(collection_href, str(href)), type=asset_type)
+        )
+    return refs
+
+
 def attribution_from_providers(original: Mapping[str, Any]) -> str | None:
     """Join provider names (contracts.md §1 tileset fields), or ``None`` if
     there are none.
@@ -544,6 +574,7 @@ def build_collection(catalog: str, row: Mapping[str, Any]) -> tuple[Collection |
         styles=styles,
         raster_assets=tuple(raster_asset_candidates(original, href)),
         zarr_assets=tuple(zarr_asset_candidates(original, href)),
+        metadata_assets=tuple(metadata_asset_candidates(original, href)),
     )
     return collection, warnings
 

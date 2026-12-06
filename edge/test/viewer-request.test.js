@@ -136,6 +136,30 @@ test('the viewer query string is removed on /rendered', () => {
   );
 });
 
+// --- /ogc: query string discarded regardless of ?f=, no KeyValueStore lookup
+
+test('?f=html and ?f=json are both discarded and serve the JSON document', async () => {
+  await expectForward(
+    'GET',
+    '/ogc/gaul-geoparquet/collections/l1',
+    '/ogc/gaul-geoparquet/collections/l1/index.json',
+    { f: { value: 'html' } }
+  );
+  await expectForward(
+    'GET',
+    '/ogc/gaul-geoparquet/collections/l1',
+    '/ogc/gaul-geoparquet/collections/l1/index.json',
+    { f: { value: 'json' } }
+  );
+});
+
+test('an /ogc request does no KeyValueStore lookup', async () => {
+  const { handler: onHandler, getCalls } = loadHandler({ regions: ['us-west-2', 'eu-central-1'], routing: 'on' });
+  const result = await onHandler(makeEvent('GET', '/ogc/gaul-geoparquet/collections/l1/tiles/WebMercatorQuad'));
+  assert.equal(result.statusCode, undefined);
+  assert.equal(getCalls.length, 0, 'expected no KeyValueStore lookups for /ogc');
+});
+
 // --- Request object identity ---------------------------------------------
 
 test('a forwarded request mutates and returns the original request object', async () => {

@@ -67,6 +67,43 @@ describe("viewerRequestCode", () => {
     console.log(`generated edge bytes: ${Buffer.byteLength(code, "utf8")}`);
     expect(Buffer.byteLength(code, "utf8")).toBeLessThan(EDGE_CODE_LIMIT_BYTES);
   });
+
+  // compact()'s whitespace pass (Task 8, added for /wmts and /ogc's size
+  // budget): leading indentation is gone and no line has an internal run
+  // of 2+ spaces, but the regex/string literals the new routes depend on
+  // survive byte-for-byte -- edge-code-generated.test.ts separately proves
+  // this doesn't change behaviour, by replaying every edge/test/cases.js
+  // case (including the /wmts and /ogc ones) through the generated code.
+  describe("compact()'s whitespace pass", () => {
+    const code = viewerRequestCode({ regions: ["us-west-2"], routing: "off" });
+    const lines = code.split("\n");
+
+    it("strips leading indentation from every line", () => {
+      for (const line of lines) {
+        expect(line.startsWith(" ")).toBe(false);
+      }
+    });
+
+    it("collapses internal runs of 2+ spaces outside string/regex literals", () => {
+      for (const line of lines) {
+        // Runs inside a '...'/"..."/ /.../ literal are exempt; strip those
+        // out first so this only checks ordinary code spacing.
+        const withoutLiterals = line.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\/(?:[^/\\]|\\.)*\//g, "x");
+        expect(withoutLiterals).not.toMatch(/ {2,}/);
+      }
+    });
+
+    it("/wmts route regex survives whitespace collapsing byte-for-byte", () => {
+      expect(code).toContain("/^\\/wmts\\/[\\w-]+(\\/[\\w.~:-]+)?\\/1\\.0\\.0\\/WMTSCapabilities\\.xml$/");
+    });
+
+    it("/ogc route regex survives whitespace collapsing byte-for-byte", () => {
+      expect(code).toContain(
+        "/^(?:tileMatrixSets(\\/WebMercatorQuad)?|([\\w-]+)(?:\\/(conformance|api)|\\/(collections)" +
+          "(?:\\/([\\w.~:-]+(?:\\/[\\w.~:-]+)*?)(\\/tiles(?:\\/WebMercatorQuad)?)?)?)?)\\/?$/",
+      );
+    });
+  });
 });
 
 describe("injectRouting", () => {

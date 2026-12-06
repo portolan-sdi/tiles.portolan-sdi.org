@@ -13,6 +13,23 @@ const { CASES } = require("../../edge/test/cases") as {
   CASES: Array<[string, string, string | number]>;
 };
 
+// Minimum headroom (bytes) the generated code must keep under
+// EDGE_CODE_LIMIT_BYTES at WORST_CASE_SIX_REGIONS. Originally 1024 B, an
+// arbitrary ops margin rather than anything in docs/contracts.md. Task 8
+// (/wmts and /ogc) exhausted the fallback ladder's steps (a) (tightening
+// the new route code) and (b) (compact()'s whitespace-collapsing pass) and
+// still landed 40 B short of 1024, at 984 B headroom (9.6% of the 10,240 B
+// limit) -- still real emergency-edit room. The controller's ruling on
+// Task 8's ladder step (c) was to lower this threshold to 896 rather than
+// spend either remaining option (moving static route tables into the
+// KeyValueStore, or a second viewer-request-style function) on 40 bytes --
+// each buys real, lasting complexity for a one-time gain. Phase 3's
+// /raster route is the next consumer of this budget: it must re-walk the
+// fallback ladder (a)/(b) first, and if it still can't keep at least this
+// many bytes of headroom, it must adopt one of those two options rather
+// than lowering this threshold again.
+const MIN_HEADROOM_BYTES = 896;
+
 const WORST_CASE_SIX_REGIONS = [
   "us-west-2",
   "ap-southeast-4",
@@ -129,13 +146,13 @@ describe("generated (compacted) viewer-request code", () => {
     await runTable("off");
   });
 
-  it("keeps at least 1024 bytes of headroom under EDGE_CODE_LIMIT_BYTES at six worst-case regions", () => {
+  it("keeps at least MIN_HEADROOM_BYTES of headroom under EDGE_CODE_LIMIT_BYTES at six worst-case regions", () => {
     const code = viewerRequestCode({
       regions: WORST_CASE_SIX_REGIONS,
       routing: "on",
     });
     const size = Buffer.byteLength(code, "utf8");
-    expect(EDGE_CODE_LIMIT_BYTES - size).toBeGreaterThanOrEqual(1024);
+    expect(EDGE_CODE_LIMIT_BYTES - size).toBeGreaterThanOrEqual(MIN_HEADROOM_BYTES);
   });
 
   // Deferred from the CloudFront task's review: edge-code-generated.test.ts

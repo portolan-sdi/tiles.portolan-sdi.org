@@ -239,6 +239,38 @@ function routeRendered(uri) {
     (segs[0] === 'basemaps' ? n === 5 : n > 5) ? uri : null;
 }
 
+// Fixed left-to-right OGC grammar (contracts §16), as one regex: group 1 is
+// tileMatrixSets' optional /WebMercatorQuad; 2 is the catalog, narrower
+// than the collection-path/collectionId classes below (registry catalog
+// IDs are exactly [a-z0-9-], contracts §1) -- so "/ogc/index.json", the
+// generated key itself, never matches; 3 is conformance|api; 4 marks
+// "collections" was matched at all;
+// 5 is collectionId (lazily repeated, so normal backtracking keeps growing
+// it until a literal "/tiles" lines up right before the end -- "tiles" at
+// its LAST occurrence by construction); 6 is the optional /tiles[/
+// WebMercatorQuad] suffix. A bare (no "/tiles") collectionId with an
+// internal "/" is otherwise indistinguishable from an unrecognised
+// sub-resource, so it is rejected separately below (m[5] has "/" but m[6]
+// is falsy). contracts §5/§16: a trailing slash is accepted and equivalent
+// to the same path without one, via the pattern's own trailing "/?"; every
+// accepted shape maps to "{path}/index.json". %2F/%2f is the only percent
+// sequence ever decoded (a literal replace, not decodeURIComponent, which
+// would accept every percent sequence); no character class here contains
+// "%", so a request with any other percent sequence simply fails to match
+// anywhere and 404s -- no separate check needed.
+function routeOgc(uri) {
+  var rest = uri.replace(/^\/ogc\/?/, '').replace(/%2[Ff]/g, '/'),
+    m = /^(?:tileMatrixSets(\/WebMercatorQuad)?|([\w-]+)(?:\/(conformance|api)|\/(collections)(?:\/([\w.~:-]+(?:\/[\w.~:-]+)*?)(\/tiles(?:\/WebMercatorQuad)?)?)?)?)\/?$/.exec(rest);
+  if (!m) return rest ? null : '/ogc/index.json';
+  var c = m[4] ? m[2] + '/collections' : m[2],
+    key = !m[2] ? 'tileMatrixSets' + (m[1] || '') :
+      m[3] ? m[2] + '/' + m[3] :
+      !m[5] ? c :
+      ~m[5].indexOf('/') && !m[6] ? null :
+      c + '/' + m[5] + (m[6] || '');
+  return key && '/ogc/' + key + '/index.json';
+}
+
 function route(uri) {
   GATEWAY_KEY = null;
   if (uri === '/') return '/index.html';
@@ -251,7 +283,16 @@ function route(uri) {
   if (uri.indexOf('/stats/') === 0) return routeStats(uri);
   if (uri.indexOf('/lookup/') === 0) return /^\/lookup\/[0-9a-f]{2}\.json$/.test(uri) ? uri : null;
   if (uri.indexOf('/rendered/') === 0) return routeRendered(uri);
-  return null;
+  // /wmts/{catalog}/1.0.0/WMTSCapabilities.xml, /wmts/{catalog}/{one extra
+  // segment}/1.0.0/WMTSCapabilities.xml, and the reserved
+  // /wmts/basemaps/... form -- all forwarded unchanged (contracts §2); a
+  // non-matching /wmts/* path falls through to routeOgc, same as every
+  // other route here falls through to the final 404. routeOgc's own
+  // prefix-strip is a no-op on any uri not starting with "/ogc", which
+  // leaves its leading "/" in place -- and "/" is never a valid first
+  // character in its grammar, so a non-/ogc, non-/wmts uri still ends up
+  // null, same as an explicit catch-all would give it.
+  return /^\/wmts\/[\w-]+(\/[\w.~:-]+)?\/1\.0\.0\/WMTSCapabilities\.xml$/.test(uri) ? uri : routeOgc(uri);
 }
 
 // CORS header set directly: viewer-response never runs on a response this

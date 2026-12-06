@@ -54,27 +54,120 @@ export function injectRouting(
 }
 
 /**
+ * True when a `/` at the end of `precedingCode` (the already-emitted code
+ * on the current line, trailing whitespace trimmed) starts a regex literal
+ * rather than a division/modulo operator -- the standard tokenizer
+ * heuristic: a regex can follow the start of input, an operator/punctuator,
+ * or a handful of keywords, but never an identifier, number, `)` or `]`
+ * (those mean division). `edge/viewer-request.js` never actually divides
+ * (checked by `whitespace pass never collapses a run of spaces inside a
+ * string or regex literal` below, which replays every route-table case
+ * through the transformed code), but this is kept principled rather than
+ * assuming that stays true forever.
+ */
+function startsRegex(precedingCode: string): boolean {
+  const trimmed = precedingCode.replace(/\s+$/, "");
+  if (trimmed === "") return true;
+  const lastChar = trimmed[trimmed.length - 1];
+  if ("([{,;:=!&|?+-*%^~<>".includes(lastChar)) return true;
+  const keyword = /[A-Za-z_$][A-Za-z0-9_$]*$/.exec(trimmed);
+  return (
+    keyword !== null &&
+    ["return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "case", "do", "else"].includes(
+      keyword[0],
+    )
+  );
+}
+
+/**
+ * Strips one line's leading indentation and collapses runs of 2+ spaces
+ * down to one, everywhere EXCEPT inside a single- or double-quoted string
+ * or a regex literal (character class and backslash-escape aware, with
+ * `startsRegex` disambiguating a regex literal's leading `/` from
+ * division) -- those are copied through byte-for-byte. `edge/
+ * viewer-request.js` is ES5, single-line strings/regexes only, so a
+ * per-line scan (no multi-line template literals to track) is complete.
+ */
+function collapseWhitespace(line: string): string {
+  const body = line.replace(/^[ \t]+/, "");
+  let out = "";
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i];
+    if (ch === "'" || ch === '"') {
+      let j = i + 1;
+      while (j < body.length && body[j] !== ch) {
+        j += body[j] === "\\" ? 2 : 1;
+      }
+      j = Math.min(j + 1, body.length);
+      out += body.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "/" && startsRegex(out)) {
+      let j = i + 1;
+      let inClass = false;
+      while (j < body.length) {
+        if (body[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (body[j] === "[") inClass = true;
+        else if (body[j] === "]") inClass = false;
+        else if (body[j] === "/" && !inClass) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      while (j < body.length && /[a-z]/i.test(body[j])) j++;
+      out += body.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === " ") {
+      let j = i;
+      while (j < body.length && body[j] === " ") j++;
+      out += " ";
+      i = j;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/**
  * Strips full-line `//` comments and blank lines from `code`, line by
- * line. A line is dropped only when its first non-whitespace characters
- * are `//` (comment) or it has no non-whitespace characters at all
- * (blank) -- nothing cleverer: no regex scanning for `//` mid-line, which
- * could misfire inside a string or regex literal (`edge/viewer-request.js`
- * has several, e.g. `RANGE_RE`). The committed source at
- * `edge/viewer-request.js` is never touched by this -- only the in-memory
- * string this generates for the deployed `FunctionCode.fromInline`.
+ * line, then strips each remaining line's leading indentation and
+ * collapses runs of 2+ spaces outside string/regex literals
+ * (`collapseWhitespace`). A line is dropped only when its first
+ * non-whitespace characters are `//` (comment) or it has no non-whitespace
+ * characters at all (blank) -- nothing cleverer for comment detection: no
+ * regex scanning for `//` mid-line, which could misfire inside a string or
+ * regex literal (`edge/viewer-request.js` has several, e.g. `RANGE_RE`).
+ * The committed source at `edge/viewer-request.js` is never touched by
+ * this -- only the in-memory string this generates for the deployed
+ * `FunctionCode.fromInline`.
  *
  * This exists for headroom under `EDGE_CODE_LIMIT_BYTES`: the generated
  * code at `MAX_GATEWAY_REGIONS` worst-case region names was measured at
- * 9,960 bytes (280 bytes under the 10,240-byte limit) before this
- * compaction -- too little margin for the next small change. Comments and
- * blank lines carry no runtime meaning, so removing them is "free" size.
+ * 9,960 bytes (280 bytes under the 10,240-byte limit) before the
+ * comment/blank-line stripping alone; Task 8's `/wmts` and `/ogc` routes
+ * (contracts §2) needed the indentation/space-run pass added on top of
+ * that to narrow the gap to the required headroom (`edge-code-generated.
+ * test.ts`'s hard gate, `MIN_HEADROOM_BYTES`, lowered from 1024 to 896 by
+ * controller ruling on Task 8's fallback ladder step (c)) -- comments,
+ * blank lines and incidental whitespace all carry no runtime meaning, so
+ * removing them is "free" size.
  */
 function compact(code: string): string {
   const kept: string[] = [];
   for (const line of code.split("\n")) {
     const trimmed = line.trimStart();
     if (trimmed === "" || trimmed.startsWith("//")) continue;
-    kept.push(line);
+    kept.push(collapseWhitespace(line));
   }
   return kept.join("\n");
 }

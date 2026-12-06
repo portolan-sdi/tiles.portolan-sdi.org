@@ -261,6 +261,90 @@ const CASES = [
   ['rendered route rejects a stray % in a segment -> 404', '/rendered/a/b/c/4/8/5.png%00', 404],
   ['bare /rendered/ has no path -> 404', '/rendered/', 404],
 
+  // /wmts/{catalog}/1.0.0/WMTSCapabilities.xml,
+  // /wmts/{catalog}/{first collection segment}/1.0.0/WMTSCapabilities.xml,
+  // /wmts/basemaps/1.0.0/WMTSCapabilities.xml (contracts §2)
+  [
+    'wmts catalog-level capabilities forwarded unchanged',
+    '/wmts/gaul-geoparquet/1.0.0/WMTSCapabilities.xml',
+    '/wmts/gaul-geoparquet/1.0.0/WMTSCapabilities.xml'
+  ],
+  [
+    'wmts catalog + one extra segment forwarded unchanged',
+    '/wmts/berlin-geoportal/wfs/1.0.0/WMTSCapabilities.xml',
+    '/wmts/berlin-geoportal/wfs/1.0.0/WMTSCapabilities.xml'
+  ],
+  [
+    'wmts basemaps capabilities forwarded unchanged',
+    '/wmts/basemaps/1.0.0/WMTSCapabilities.xml',
+    '/wmts/basemaps/1.0.0/WMTSCapabilities.xml'
+  ],
+  ['wmts rejects uppercase .XML extension -> 404', '/wmts/gaul-geoparquet/1.0.0/WMTSCapabilities.XML', 404],
+  ['wmts missing the version segment -> 404', '/wmts/gaul-geoparquet/WMTSCapabilities.xml', 404],
+  ['wmts wrong filename -> 404', '/wmts/gaul-geoparquet/1.0.0/GetCapabilities.xml', 404],
+  ['wmts rejects more than one extra segment -> 404', '/wmts/gaul-geoparquet/a/b/1.0.0/WMTSCapabilities.xml', 404],
+
+  // /ogc/ (contracts §2, §5, §16): every accepted shape maps to the
+  // site-bucket key "{path}/index.json"; %2F/%2f is the only percent
+  // sequence ever decoded, and only inside the collections/{collectionId}
+  // segment run.
+  ['ogc bare path -> landing document', '/ogc', '/ogc/index.json'],
+  ['ogc bare path with trailing slash -> landing document', '/ogc/', '/ogc/index.json'],
+  ['ogc tileMatrixSets list', '/ogc/tileMatrixSets', '/ogc/tileMatrixSets/index.json'],
+  [
+    'ogc tileMatrixSets WebMercatorQuad document',
+    '/ogc/tileMatrixSets/WebMercatorQuad',
+    '/ogc/tileMatrixSets/WebMercatorQuad/index.json'
+  ],
+  ['ogc catalog landing page with trailing slash', '/ogc/gaul-geoparquet/', '/ogc/gaul-geoparquet/index.json'],
+  ['ogc catalog conformance document', '/ogc/gaul-geoparquet/conformance', '/ogc/gaul-geoparquet/conformance/index.json'],
+  ['ogc catalog OpenAPI document', '/ogc/gaul-geoparquet/api', '/ogc/gaul-geoparquet/api/index.json'],
+  ['ogc catalog collections list', '/ogc/gaul-geoparquet/collections', '/ogc/gaul-geoparquet/collections/index.json'],
+  [
+    'ogc single collection document',
+    '/ogc/gaul-geoparquet/collections/l1',
+    '/ogc/gaul-geoparquet/collections/l1/index.json'
+  ],
+  [
+    'ogc collection tiles list',
+    '/ogc/gaul-geoparquet/collections/l1/tiles',
+    '/ogc/gaul-geoparquet/collections/l1/tiles/index.json'
+  ],
+  [
+    'ogc collection tileset metadata (WebMercatorQuad)',
+    '/ogc/gaul-geoparquet/collections/l1/tiles/WebMercatorQuad',
+    '/ogc/gaul-geoparquet/collections/l1/tiles/WebMercatorQuad/index.json'
+  ],
+  [
+    'ogc collectionId with %2F-decoded nested segments, tiles/WebMercatorQuad',
+    '/ogc/fieldmaps-international/collections/cc0%2Fhumanitarian%2Fadm0-polygons/tiles/WebMercatorQuad',
+    '/ogc/fieldmaps-international/collections/cc0/humanitarian/adm0-polygons/tiles/WebMercatorQuad/index.json'
+  ],
+  [
+    'ogc collectionId with %2f (lowercase) decoded nested segments',
+    '/ogc/fieldmaps-international/collections/cc0%2fhumanitarian%2fadm0-polygons/tiles',
+    '/ogc/fieldmaps-international/collections/cc0/humanitarian/adm0-polygons/tiles/index.json'
+  ],
+  [
+    'ogc collectionId with literal nested slashes also works',
+    '/ogc/fieldmaps-international/collections/cc0/humanitarian/adm0-polygons/tiles',
+    '/ogc/fieldmaps-international/collections/cc0/humanitarian/adm0-polygons/tiles/index.json'
+  ],
+  [
+    'ogc tiles route rejects a non-WebMercatorQuad tile matrix set -> 404',
+    '/ogc/gaul-geoparquet/collections/l1/tiles/GoogleMapsCompatible',
+    404
+  ],
+  ['ogc rejects an unrecognized collection sub-resource -> 404', '/ogc/gaul-geoparquet/collections/l1/items', 404],
+  [
+    'ogc rejects a tile coordinate suffix after tiles/WebMercatorQuad -> 404',
+    '/ogc/gaul-geoparquet/collections/l1/tiles/WebMercatorQuad/1/2/3.mvt',
+    404
+  ],
+  ['ogc rejects any percent sequence other than %2F/%2f -> 404', '/ogc/gaul-geoparquet/collections/a%20b/tiles', 404],
+  ['ogc %2F decoding to an empty segment is rejected -> 404', '/ogc/gaul-geoparquet/collections/%2F/tiles', 404],
+  ['ogc /ogc/index.json is the generated key, not a route -> 404', '/ogc/index.json', 404],
+
   // Catch-all
   ['/manifest/* is always 404', '/manifest/gateway.json', 404],
   ['unrelated top-level path -> 404', '/does-not-exist', 404],

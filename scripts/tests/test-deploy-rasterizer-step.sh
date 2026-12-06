@@ -508,22 +508,46 @@ chmod +x "$FAKE_BIN/pnpm"
 
 # C1 round 2 (final review): a fake `aws` standing in for
 # `aws ecr describe-repositories`, the existence guard the repository-only
-# deploy step now runs through -- FAKE_AWS_ECR_EXISTS (0 or 1) controls
-# whether that lookup succeeds (repository already exists, exit 0) or
-# fails (exit non-zero, the real "resource not found" shape), and every
-# invocation is logged so a test can also assert whether the guard ran
-# `aws` at all.
+# deploy step now runs through -- every invocation is logged so a test can
+# also assert whether the guard ran `aws` at all.
+#
+# C1 round 3 (final review, re-review): FAKE_AWS_ECR_MODE has three
+# values, not two, matching the three outcomes the round-3 fail-closed
+# guard distinguishes:
+#   - "exists": the describe call succeeds (exit 0) -- repository present.
+#   - "not_found": the describe call fails with stderr naming
+#     RepositoryNotFoundException -- the one unambiguous "truly absent"
+#     signal the guard treats as safe to deploy against.
+#   - "other_error": the describe call fails with a DIFFERENT error (here,
+#     AccessDeniedException -- the GUARANTEED outcome until an
+#     administrator's OidcStack redeploy grants gha-deploy any ecr:*
+#     action at all) -- the guard must treat this as a hard failure, NOT
+#     as "repository absent", since guessing wrong here would delete the
+#     live rasterizer Lambda.
 cat > "$FAKE_BIN/aws" <<'FAKE_AWS_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-: "${FAKE_AWS_ECR_EXISTS:?FAKE_AWS_ECR_EXISTS must be set by the test (0 or 1)}"
+: "${FAKE_AWS_ECR_MODE:?FAKE_AWS_ECR_MODE must be set by the test (exists|not_found|other_error)}"
 : "${AWS_LOG:?AWS_LOG must be set by the test}"
 printf '%s\n' "$*" >> "$AWS_LOG"
 if [ "$1" = "ecr" ] && [ "$2" = "describe-repositories" ]; then
-  if [ "$FAKE_AWS_ECR_EXISTS" = "1" ]; then
-    exit 0
-  fi
-  exit 254
+  case "$FAKE_AWS_ECR_MODE" in
+    exists)
+      exit 0
+      ;;
+    not_found)
+      echo "An error occurred (RepositoryNotFoundException) when calling the DescribeRepositories operation: The repository with name 'portolan-rasterizer' does not exist in the registry with id '123456789012'" >&2
+      exit 254
+      ;;
+    other_error)
+      echo "An error occurred (AccessDeniedException) when calling the DescribeRepositories operation: User: arn:aws:sts::123456789012:assumed-role/gha-deploy/GitHubActions is not authorized to perform: ecr:DescribeRepositories" >&2
+      exit 255
+      ;;
+    *)
+      echo "fake aws: unknown FAKE_AWS_ECR_MODE: $FAKE_AWS_ECR_MODE" >&2
+      exit 1
+      ;;
+  esac
 fi
 echo "fake aws: unexpected invocation: $*" >&2
 exit 1
@@ -568,7 +592,7 @@ AWS_LOG_0A="$WORKDIR/aws-0a.log"
 : > "$PNPM_LOG_0A"
 : > "$AWS_LOG_0A"
 run_step_script "$REPO_ONLY_STEP (repository does not exist)" "$REPO_ONLY_SCRIPT" \
-  "$REPO_ONLY_ENV PNPM_LOG=$PNPM_LOG_0A AWS_LOG=$AWS_LOG_0A FAKE_AWS_ECR_EXISTS=0"
+  "$REPO_ONLY_ENV PNPM_LOG=$PNPM_LOG_0A AWS_LOG=$AWS_LOG_0A FAKE_AWS_ECR_MODE=not_found"
 assert_eq "(0a) $REPO_ONLY_STEP exits 0 when the repository does not exist" "0" "$LAST_EXIT_CODE"
 if grep -q '^ecr describe-repositories ' "$AWS_LOG_0A"; then
   ok "(0a) $REPO_ONLY_STEP actually checks aws ecr describe-repositories"
@@ -596,13 +620,13 @@ assert_not_contains "(0a) $REPO_ONLY_STEP adds no renderedRouting flag" \
 #     the repository exists -- this is the assertion that would have
 #     been RED against the round-1 (unguarded) shape of this step, since
 #     that shape calls `cdk deploy RasterizerStack` unconditionally
-#     regardless of FAKE_AWS_ECR_EXISTS. ---
+#     regardless of FAKE_AWS_ECR_MODE. ---
 PNPM_LOG_0B="$WORKDIR/pnpm-0b.log"
 AWS_LOG_0B="$WORKDIR/aws-0b.log"
 : > "$PNPM_LOG_0B"
 : > "$AWS_LOG_0B"
 run_step_script "$REPO_ONLY_STEP (repository already exists)" "$REPO_ONLY_SCRIPT" \
-  "$REPO_ONLY_ENV PNPM_LOG=$PNPM_LOG_0B AWS_LOG=$AWS_LOG_0B FAKE_AWS_ECR_EXISTS=1"
+  "$REPO_ONLY_ENV PNPM_LOG=$PNPM_LOG_0B AWS_LOG=$AWS_LOG_0B FAKE_AWS_ECR_MODE=exists"
 assert_eq "(0b) $REPO_ONLY_STEP exits 0 when the repository already exists" "0" "$LAST_EXIT_CODE"
 if grep -q '^ecr describe-repositories ' "$AWS_LOG_0B"; then
   ok "(0b) $REPO_ONLY_STEP actually checks aws ecr describe-repositories"
@@ -614,6 +638,40 @@ if [ -z "$DEPLOY_LINE_0B" ]; then
   ok "(0b) $REPO_ONLY_STEP does NOT redeploy RasterizerStack when the repository already exists (would delete the live Lambda)"
 else
   fail "(0b) $REPO_ONLY_STEP does NOT redeploy RasterizerStack when the repository already exists (would delete the live Lambda) (deployed anyway: $DEPLOY_LINE_0B)"
+fi
+
+# --- (0c) C1 ROUND 3 (final review, re-review): the SAME step, run when
+#     `aws ecr describe-repositories` fails for a reason OTHER than
+#     RepositoryNotFoundException (here, AccessDeniedException -- the
+#     GUARANTEED outcome until an administrator's OidcStack redeploy
+#     grants gha-deploy any ecr:* action at all). The round-2 guard was
+#     FAIL-OPEN: `if aws ...; then skip; else deploy; fi` cannot tell
+#     AccessDenied apart from "repository truly absent" and takes the
+#     destructive deploy branch regardless -- this is the assertion that
+#     is RED against that fail-open shape (it deploys anyway) and GREEN
+#     against the round-3 fail-closed shape (it exits non-zero and never
+#     deploys). ---
+PNPM_LOG_0C="$WORKDIR/pnpm-0c.log"
+AWS_LOG_0C="$WORKDIR/aws-0c.log"
+: > "$PNPM_LOG_0C"
+: > "$AWS_LOG_0C"
+run_step_script "$REPO_ONLY_STEP (describe-repositories fails for another reason)" "$REPO_ONLY_SCRIPT" \
+  "$REPO_ONLY_ENV PNPM_LOG=$PNPM_LOG_0C AWS_LOG=$AWS_LOG_0C FAKE_AWS_ECR_MODE=other_error"
+if [ "$LAST_EXIT_CODE" -ne 0 ]; then
+  ok "(0c) $REPO_ONLY_STEP exits non-zero when describe-repositories fails for another reason"
+else
+  fail "(0c) $REPO_ONLY_STEP exits non-zero when describe-repositories fails for another reason (exited 0)"
+fi
+if grep -q '^ecr describe-repositories ' "$AWS_LOG_0C"; then
+  ok "(0c) $REPO_ONLY_STEP actually checks aws ecr describe-repositories"
+else
+  fail "(0c) $REPO_ONLY_STEP actually checks aws ecr describe-repositories"
+fi
+DEPLOY_LINE_0C="$(grep '^exec cdk deploy RasterizerStack ' "$PNPM_LOG_0C" || true)"
+if [ -z "$DEPLOY_LINE_0C" ]; then
+  ok "(0c) $REPO_ONLY_STEP does NOT deploy RasterizerStack when it cannot tell whether the repository exists (would risk deleting the live Lambda on a wrong guess)"
+else
+  fail "(0c) $REPO_ONLY_STEP does NOT deploy RasterizerStack when it cannot tell whether the repository exists (deployed anyway: $DEPLOY_LINE_0C)"
 fi
 
 # --- (a) Deploy RasterizerStack, image tag set: tag reaches cdk deploy ---

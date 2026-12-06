@@ -275,9 +275,29 @@ jobs:
       # left it. RASTERIZER_ECR_REPOSITORY/RASTERIZER_AWS_REGION (job-level
       # env above) are the one source for the repository name/region this
       # check and the image-push step below both use.
+      #
+      # C1 round 3 (final review, re-review): the round-2 guard was
+      # FAIL-OPEN -- `if aws ... ; then skip; else deploy; fi` treats ANY
+      # non-zero exit (AccessDenied, a throttled/expired-credential API
+      # call, the wrong region) as "repository absent" and takes the
+      # destructive repository-only deploy against a live stack. This is
+      # not a hypothetical: `gha-deploy`'s IAM policy grants no `ecr:*`
+      # action at all until an administrator redeploys `OidcStack` by hand
+      # (see infra/README.md) to add it, so AccessDenied is the
+      # GUARANTEED outcome of this exact `describe-repositories` call
+      # until that happens -- the fail-open guard would hit its "deploy"
+      # branch on every run, the same destructive outcome round 2 set out
+      # to prevent. Fail CLOSED instead: capture stderr, skip ONLY on a
+      # clean success, deploy ONLY when the captured error text names
+      # `RepositoryNotFoundException` (the exact, unambiguous "the
+      # repository truly does not exist" signal), and treat every OTHER
+      # failure (AccessDenied, throttling, a transient API error, wrong
+      # region) as a hard step failure that stops the job rather than
+      # guessing.
       # scripts/tests/test-deploy-rasterizer-step.sh pins this step
       # strictly before "Build and push the rasterizer image", and pins
-      # the guard itself.
+      # all three outcomes of the guard (exists / not-found / any other
+      # error).
       - name: Pre-create the rasterizer ECR repository (RasterizerStack, no image)
         working-directory: infra
         env:
@@ -285,15 +305,18 @@ jobs:
           AWS_REGION: ${{ env.RASTERIZER_AWS_REGION }}
           ECR_REPOSITORY: ${{ env.RASTERIZER_ECR_REPOSITORY }}
         run: |
-          if aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" --region "$AWS_REGION" >/dev/null 2>&1; then
+          if error_output="$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" --region "$AWS_REGION" 2>&1 1>/dev/null)"; then
             echo "ECR repository $ECR_REPOSITORY already exists in $AWS_REGION -- skipping the repository-only RasterizerStack deploy (it would tear the live Lambda back down to repository-only)."
-          else
+          elif printf '%s' "$error_output" | grep -q 'RepositoryNotFoundException'; then
             context_args="$(../scripts/ci-cdk-context.sh)"
             args=()
             while IFS= read -r arg || [ -n "$arg" ]; do
               args+=("$arg")
             done <<< "$context_args"
             pnpm exec cdk deploy RasterizerStack --require-approval never "${args[@]}"
+          else
+            echo "::error::aws ecr describe-repositories failed for a reason other than RepositoryNotFoundException; refusing to guess whether the portolan-rasterizer ECR repository exists, since a wrong guess here would delete the live rasterizer Lambda. Captured output: $error_output"
+            exit 1
           fi
 
       # Task 11: builds engines/rasterizer's container image and pushes it

@@ -764,9 +764,18 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   `endpoints.href_lookup_shard` is
   `"https://tiles.portolan-sdi.org/lookup/{prefix}.json"` — a client fills
   in `{prefix}` itself from `href_shard_prefix`, the same way it fills in
-  the other URL templates.
+  the other URL templates. `endpoints` (task-15 brief, §15/§16) also
+  carries three Phase 2 templates the same way: `wmts_capabilities`
+  (`"https://tiles.portolan-sdi.org/wmts/{catalog}/1.0.0/WMTSCapabilities.xml"`),
+  `ogc_landing` (`"https://tiles.portolan-sdi.org/ogc/{catalog}/"`), and
+  `rendered_tiles`
+  (`"https://tiles.portolan-sdi.org/rendered/{catalog}/{collection_path}/{style_id}/{z}/{x}/{y}.png"`).
 - `catalogs/{catalog}/index.json`: every tileset and style of the catalog with
-  its ready-to-paste URLs and the publisher's source URL.
+  its ready-to-paste URLs and the publisher's source URL. The document
+  itself also carries `wmts_url` (that catalog's WMTS capabilities
+  document, `endpoints.wmts_capabilities` with `{catalog}` filled in) and
+  `ogc_url` (its OGC API - Tiles landing page, `endpoints.ogc_landing`
+  filled in the same way) — task-15 brief, §15/§16.
 - `browser_url` (phase-1 pages brief part 2): an OPTIONAL string on the
   catalog index document itself and on each tileset entry — a deep link to
   that catalog/collection in Portolan Browser
@@ -839,11 +848,21 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 - A tileset entry in `catalogs/{catalog}/index.json` lists at most 100
   `layers`, 100 `default_layers` and 50 `styles` (each list also ≤ 16,384 B)
   and carries the true totals as `layer_count`, `default_layer_count` and
-  `style_count`. The catalog-level `styles` list holds at most 500 entries
-  with the true `style_count`. `browser_url`, where present, counts toward
-  a tileset entry's/the document's existing size budgets like any other
-  field; it is not separately bounded beyond the `collection_href`/
-  `catalog_url` it is built from.
+  `style_count`. The same entry's `rendered_urls` dict (task-15 brief,
+  §15/§16) — one `{PUBLIC_BASE}/rendered/...` URL per style already named
+  in that entry's own `styles` list, so it can never advertise a style
+  `styles` itself dropped — is bounded at the same count as `styles` (at
+  most 50 entries) but its own, separate byte budget: ≤ 12,000 B, not
+  16,384, since one rendered-tile URL (`PUBLIC_BASE` + catalog +
+  collection path + style id) runs far longer than a bare style key. A
+  raster tileset publishes no style record at all (§15: its own route
+  serves real bytes directly, never through `/rendered/`), so both
+  `styles` and `rendered_urls` are empty for one. The catalog-level
+  `styles` list holds at most 500 entries with the true `style_count`.
+  `browser_url`, where present, counts toward a tileset entry's/the
+  document's existing size budgets like any other field; it is not
+  separately bounded beyond the `collection_href`/`catalog_url` it is
+  built from.
 - `catalogs/{catalog}/index.json` is always written. Over 8 MiB it is cut to
   the first entries that fit (possibly none) and carries `"truncated": true`
   with the true `tileset_count` / `style_count`; the catalog page and the

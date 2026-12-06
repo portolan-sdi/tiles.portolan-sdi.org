@@ -77,6 +77,14 @@ jobs:
       - name: sync.yml publish step tests (incl. generic unguarded-tee-pipe guard)
         run: bash scripts/tests/test-sync-publish-step.sh
 
+      # Task 17: ogc-ets.yml's shape (schedule + workflow_dispatch only,
+      # no continue-on-error, pinned JAR version/checksum, exactly three
+      # property files) plus scripts/ogc-ets.sh's own download/checksum/
+      # testng-results.xml logic, exercised offline against a fake
+      # `curl` and `java` on PATH -- no network, no real JRE required.
+      - name: ogc-ets.yml / ogc-ets.sh tests
+        run: bash scripts/tests/test-ogc-ets-step.sh
+
       # Task 16: phase2-check.sh's own --self-test mode runs every
       # assertion (JSON/XML template extraction, placeholder substitution,
       # SHA-256 comparison, the from-scratch PNG colour-count decoder)

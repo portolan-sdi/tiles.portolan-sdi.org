@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE properties SYSTEM "http://java.sun.com/dtd/properties.dtd">
+<properties version="1.0">
+  <comment>
+    Task 17 nightly OGC API - Tiles compliance check, collection 1 of 3:
+    gaul-geoparquet/l1 -- flat two-segment ID, z0-10, worldwide, two
+    published styles. iut is the conformant landing page for this
+    collection's catalog (docs/contracts.md section 16: /ogc/{catalog}/,
+    never /ogc/ itself). tilematrix 1 (mintilerow/maxtilerow,
+    mintilecol/maxtilecol all 0..1 -- WebMercatorQuad's whole 2x2 grid at
+    zoom 1) is inside this collection's z0-10 range and the other two
+    collections' ranges too, so the same four bounds are reused verbatim
+    in all three property files.
+  </comment>
+  <entry key="iut">https://tiles.portolan-sdi.org/ogc/gaul-geoparquet/</entry>
+  <entry key="tilematrixsetdefinitionuri">http://www.opengis.net/def/tilematrixset/OGC/1.0/WebMercatorQuad</entry>
+  <entry key="urltemplatefortiles">https://tiles.portolan-sdi.org/vector/gaul-geoparquet/l1/{tileMatrix}/{tileCol}/{tileRow}.mvt</entry>
+  <entry key="tilematrix">1</entry>
+  <entry key="mintilerow">0</entry>
+  <entry key="maxtilerow">1</entry>
+  <entry key="mintilecol">0</entry>
+  <entry key="maxtilecol">1</entry>
+</properties>

@@ -148,6 +148,62 @@ absent; a double-printed `"000000"` status) were found only by a manual
 non-self-test run during review, with no automated coverage before this.
 Reverting either fix now fails `--self-test`.
 
+## OGC compliance (`ets-ogcapi-tiles10`) nightly run
+
+`.github/workflows/ogc-ets.yml` runs the OGC conformance test suite
+(`org.opengis.cite:ets-ogcapi-tiles10:1.2`, the "aio" -- all-in-one --
+JAR from Maven Central) against three fixed collections' `/ogc/{catalog}/`
+landing pages on the live site, chosen 2026-12-05 to cover each
+structural shape Phase 2 must survive (`docs/contracts.md` section 16):
+
+| Collection | Why this one |
+|---|---|
+| `gaul-geoparquet/l1` | flat two-segment ID, z0-10, worldwide, two published styles |
+| `fieldmaps-international/cc0/humanitarian/adm0-polygons` | four-segment ID -- the `%2F` encoding/decoding path |
+| `hydroatlas-mirror/hydroatlas/basinatlas-pour-points/hybas_pour_lev01_v1` | a multi-archive collection (archive stem in the ID); z0-7, the narrowest zoom range of the three |
+
+Each collection's test-run property file lives at
+`scripts/ogc-ets/*.xml` (exactly three, in the XML `java.util.Properties`
+format `ets-ogcapi-tiles10` itself documents in
+`src/site/asciidoc/how-to-run-the-tests.adoc`). `scripts/ogc-ets.sh`
+downloads the pinned JAR, verifies its SHA-256
+(`037d7ad1056e46426250100fda25ee01b225f2f569bea749fb8ffbe9cd9c5251`,
+computed directly from the downloaded JAR and cross-checked against Maven
+Central's own published `.sha1` for the same artifact) before running it
+at all, runs `java -jar ... -o <outdir> <props>` once per collection, and
+fails if any run either exits nonzero or reports a `FAIL` in its
+`testng-results.xml` -- or produces no `testng-results.xml` at all.
+
+```sh
+bash scripts/ogc-ets.sh --out ogc-ets-results
+```
+
+Runs nightly (`17 7 * * *`) and on `workflow_dispatch` only -- never on a
+pull request, same reasoning as the `phase-check` job in `ci.yml`: this
+drives real traffic at the live service, which a fork's PR must never be
+able to trigger. There is no `continue-on-error` anywhere in this
+workflow or in `scripts/ogc-ets.sh`: an ETS regression against the live
+site is a red nightly. The TEAM Engine report (`testng-results.xml`,
+each run's stdout log, and anything else the ETS itself writes) is
+uploaded as the `ogc-ets-results` artifact on every run, pass or fail.
+
+**Expected to fail until the rollout lands.** Same situation as the
+phase-check job above: until Task 12 (rollout) deploys and a sync
+publishes, every `/ogc/{catalog}/` landing page this hits 404s, so the
+whole suite fails loudly, not silently. Triaging the first real run
+against production is this task's own closing step: amend Task 14's
+document generator for a genuine document bug, or amend
+`docs/contracts.md` section 16's declared conformance classes for a real
+gap -- never silence a finding with `continue-on-error`.
+
+`scripts/tests/test-ogc-ets-step.sh` (run in the `lint-workflows` job on
+every trigger, including pull requests) covers this offline: it checks
+the workflow's shape statically (schedule + workflow_dispatch only, no
+`continue-on-error`, no bare GitHub-expression interpolation in any
+`run:` block) and exercises `scripts/ogc-ets.sh`'s own download/checksum/
+exactly-three-collections/pass-fail-parsing logic for real, against a
+fake `curl` and a fake `java` on `PATH` -- no network, no JRE required.
+
 ## Freshness checks
 
 A build's summary line `Freshness checks: unchanged=… changed=… inconclusive_or_failed=… not_completed_before_deadline=…`

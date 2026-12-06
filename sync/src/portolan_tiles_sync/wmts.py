@@ -1,0 +1,626 @@
+"""WMTS capabilities documents (contracts.md §15, task-13 brief).
+
+Pure logic, no network and no AWS: every function here takes a slice of
+``manifest/full.json`` (contracts.md §6) and returns plain data or an XML
+string. Nothing in this module writes to disk -- that is the orchestrator's
+job (a later task), the same split ``documents.py`` and ``basemaps.py``
+already use.
+
+One ``<Layer>`` per tileset that is "eligible" (``layer_records``): it has
+at least one published style (its own ``styles`` list -- ``styles.py`` only
+ever appends a style id there once that style's document serialized
+successfully, so this list already IS "published styles", never a rejected
+or still-pending one) or it is a raster PMTiles tileset, which gets a single
+synthetic ``default`` style pointing at the plain ``/vector/{id}/...`` tile
+route instead of a rendered PNG (there is nothing to render -- the archive
+already serves images). A catalog literally named ``basemaps`` is excluded
+entirely (contracts.md §2: that site-bucket key is reserved for the
+service's *own* basemap sets' document, built separately by
+``basemap_layer_records``/``documents_for`` below) with a warning, rather
+than silently colliding with it.
+
+The XML is built with ``xml.etree.ElementTree`` only -- never string
+templating -- so every publisher-derived string (a title, an abstract) is
+escaped by the serializer, the same defence-in-depth rule ``styles.py`` and
+``pages.py`` already follow for HTML/JSON.
+"""
+
+from __future__ import annotations
+
+import math
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from . import documents, ids, sanitize
+from .styles import PUBLIC_BASE
+
+# ---------------------------------------------------------------------------
+# constants (contracts.md §15)
+# ---------------------------------------------------------------------------
+
+#: A catalog (or its sharded documents) over this many eligible layers gets
+#: one document per first collection-path segment, plus a catalog-level
+#: document truncated to the first 500 layers by tileset ID.
+MAX_WMTS_LAYERS_PER_DOCUMENT = 500
+
+#: The two tile matrix sets every WMTS document declares, with identical
+#: geometry (contracts.md §15).
+MATRIX_SET_IDS: tuple[str, ...] = ("GoogleMapsCompatible", "WebMercatorQuad")
+
+#: Levels 0-22 only, even though an archive's own header may claim a higher
+#: ``maxzoom`` (contracts.md §15 / §2's ``/rendered`` route caps at 22 too).
+MAX_WMTS_ZOOM = 22
+
+#: contracts.md §15: the standard WebMercator/"Google Maps compatible" well-
+#: known scale set, level 0, 256px tiles. Verified against the published
+#: GoogleMapsCompatible well-known scale set (OGC 07-057r7 Annex E):
+#: 156543.033928041 m/px at level 0, divided by the OGC "standardized
+#: rendering pixel size" of 0.00028 m.
+_LEVEL_0_SCALE_DENOMINATOR = 559082264.028717
+
+#: contracts.md §15: constant across every level of both matrix sets.
+_TOP_LEFT_CORNER = (-20037508.3427892, 20037508.3427892)
+_TILE_SIZE = 256
+_WMTS_LEVEL_COUNT = 23  # levels 0..22 inclusive
+
+#: Both matrix sets this service declares project onto EPSG:3857; the only
+#: difference between them is their identifier (contracts.md §15 names only
+#: one CRS URN, for "GoogleMapsCompatible" -- the "identical geometry"
+#: requirement extends that same CRS to "WebMercatorQuad").
+_MATRIX_SET_CRS = "urn:ogc:def:crs:EPSG::3857"
+
+#: A style result that means it has a published document to link to (the
+#: same vocabulary ``documents.py``'s ``_PUBLISHED_STYLE_RESULTS`` uses).
+_PUBLISHED_STYLE_RESULTS = frozenset({"ok", "ok_with_notes"})
+
+#: contracts.md §2: a registry catalog literally named this collides with
+#: the service's own basemaps WMTS document and gets no WMTS layer at all.
+_RESERVED_BASEMAPS_CATALOG = "basemaps"
+
+NS_WMTS = "http://www.opengis.net/wmts/1.0"
+NS_OWS = "http://www.opengis.net/ows/1.1"
+NS_XLINK = "http://www.w3.org/1999/xlink"
+
+ET.register_namespace("", NS_WMTS)
+ET.register_namespace("ows", NS_OWS)
+ET.register_namespace("xlink", NS_XLINK)
+
+
+def _qn(namespace: str, tag: str) -> str:
+    """A Clark-notation qualified tag name for ``ET.SubElement``."""
+    return f"{{{namespace}}}{tag}"
+
+
+# ---------------------------------------------------------------------------
+# tile matrix sets (contracts.md §15)
+# ---------------------------------------------------------------------------
+
+
+def matrix_set(identifier: str) -> dict[str, Any]:
+    """The full definition of one WMTS tile matrix set: its 23 levels'
+    scale denominators, the constant top-left corner, and 256px tiles
+    (contracts.md §15). ``GoogleMapsCompatible`` and ``WebMercatorQuad``
+    have identical geometry -- only ``identifier``/``crs`` differ."""
+    if identifier not in MATRIX_SET_IDS:
+        raise ValueError(f"unknown WMTS tile matrix set identifier: {identifier!r}")
+    levels = []
+    for level in range(_WMTS_LEVEL_COUNT):
+        matrix_dim = 2**level
+        levels.append(
+            {
+                "identifier": str(level),
+                "scale_denominator": _LEVEL_0_SCALE_DENOMINATOR / matrix_dim,
+                "top_left_corner": _TOP_LEFT_CORNER,
+                "tile_width": _TILE_SIZE,
+                "tile_height": _TILE_SIZE,
+                "matrix_width": matrix_dim,
+                "matrix_height": matrix_dim,
+            }
+        )
+    return {"identifier": identifier, "crs": _MATRIX_SET_CRS, "levels": levels}
+
+
+# ---------------------------------------------------------------------------
+# per-layer TileMatrixSetLimits (contracts.md §15)
+# ---------------------------------------------------------------------------
+
+
+def _clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(high, value))
+
+
+def _lon_to_col(lon: float, matrix_dim: int) -> int:
+    col = math.floor((lon + 180.0) / 360.0 * matrix_dim)
+    return _clamp(col, 0, matrix_dim - 1)
+
+
+#: The WebMercator projection's own latitude limit (where the standard
+#: spherical projection's y coordinate diverges); a header bound past this
+#: is clamped to it before the row calculation, the same way every other
+#: WebMercator tiler does.
+_MAX_WEB_MERCATOR_LATITUDE = 85.0511287798066
+
+
+def _lat_to_row(lat: float, matrix_dim: int) -> int:
+    lat = _clamp(lat, -_MAX_WEB_MERCATOR_LATITUDE, _MAX_WEB_MERCATOR_LATITUDE)
+    lat_rad = math.radians(lat)
+    # WMTS/XYZ tiling counts TileRow from the TOP (north) of the matrix --
+    # the same orientation a slippy map uses, and the opposite of the
+    # bare Web Mercator y coordinate, which increases southward from 0 at
+    # the equator but is unbounded, not matrix-relative.
+    row = math.floor(
+        (1.0 - math.log(math.tan(lat_rad) + 1.0 / math.cos(lat_rad)) / math.pi) / 2.0 * matrix_dim
+    )
+    return _clamp(row, 0, matrix_dim - 1)
+
+
+def layer_limits(header: Mapping[str, Any]) -> list[dict[str, int]]:
+    """Per-level ``TileMatrixSetLimits`` for one tileset, from its header's
+    ``bounds`` and ``[minzoom, maxzoom]`` (contracts.md §15), clamped to
+    ``MAX_WMTS_ZOOM``. WMTS counts ``TileRow`` from the top, so the
+    *northern* edge of ``bounds`` gives the smallest row and the *southern*
+    edge gives the largest."""
+    west, south, east, north = (float(v) for v in header["bounds"])
+    minzoom = _clamp(int(header.get("minzoom", 0)), 0, MAX_WMTS_ZOOM)
+    maxzoom = _clamp(int(header.get("maxzoom", minzoom)), minzoom, MAX_WMTS_ZOOM)
+    limits = []
+    for level in range(minzoom, maxzoom + 1):
+        matrix_dim = 2**level
+        limits.append(
+            {
+                "tile_matrix": level,
+                "min_tile_row": _lat_to_row(north, matrix_dim),
+                "max_tile_row": _lat_to_row(south, matrix_dim),
+                "min_tile_col": _lon_to_col(west, matrix_dim),
+                "max_tile_col": _lon_to_col(east, matrix_dim),
+            }
+        )
+    return limits
+
+
+# ---------------------------------------------------------------------------
+# ResourceURL templates (contracts.md §15)
+# ---------------------------------------------------------------------------
+
+
+def rendered_template(catalog: str, collection_path: str, style_id: str, ext: str = "png") -> str:
+    """The absolute ``ResourceURL`` template for one style's rendered tiles
+    (contracts.md §15): ``{PUBLIC_BASE}/rendered/{catalog}/{collection
+    path}/{style ID}/{TileMatrix}/{TileCol}/{TileRow}.{ext}`` -- column
+    before row; the placeholders are named, so that ordering is this
+    service's own, not WMTS's.
+
+    ``collection_path`` may be empty (the service's own basemaps: contracts
+    §2's ``/rendered/basemaps/{name}/...`` route has no collection-path
+    segment at all), in which case it is omitted rather than leaving a
+    double slash.
+    """
+    segments = [catalog]
+    if collection_path:
+        segments.append(collection_path)
+    segments.append(style_id)
+    path = "/".join(segments)
+    return f"{PUBLIC_BASE}/rendered/{path}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.{ext}"
+
+
+def _raster_resource_url(tileset_id: str, record: Mapping[str, Any]) -> str:
+    """The ``ResourceURL`` template for a raster PMTiles tileset's single
+    ``default`` style (contracts.md §15): the plain, unversioned
+    ``/vector/{id}/{z}/{x}/{y}.{ext}`` tile route
+    (``documents.unversioned_tiles_url``), with its ``{z}``/``{x}``/``{y}``
+    placeholders renamed to WMTS's own ``{TileMatrix}``/``{TileCol}``/
+    ``{TileRow}`` -- the archive already serves images directly, so there is
+    nothing for the rasterizer to render."""
+    template = documents.unversioned_tiles_url(tileset_id, record)
+    return template.format(z="{TileMatrix}", x="{TileCol}", y="{TileRow}")
+
+
+# ---------------------------------------------------------------------------
+# layer eligibility (contracts.md §15 / §8 "no single item may abort the run")
+# ---------------------------------------------------------------------------
+
+
+def _has_bounds(header: Any) -> bool:
+    if not isinstance(header, Mapping):
+        return False
+    bounds = header.get("bounds")
+    if not isinstance(bounds, list | tuple) or len(bounds) != 4:
+        return False
+    return all(
+        isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+        for v in bounds
+    )
+
+
+def _style_entries_for_tileset(
+    tileset_id: str, record: Mapping[str, Any], full: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """Every published style of ``tileset_id``, ordered default first then
+    by style ID (contracts.md §15). ``record["styles"]`` already holds only
+    published style ids (``styles.py`` appends an id there only once that
+    style serialized successfully), but each entry's catalog-wide style
+    record is still consulted -- never assumed still published -- for its
+    ``is_default`` flag and to defend a hand-built/carried-forward manifest
+    naming a style key that is missing or no longer published."""
+    catalog = record["catalog"]
+    collection_path = ids.collection_path(record["collection_id"])
+    styles_by_key = full.get("styles", {})
+    entries = []
+    for style_id in record.get("styles") or []:
+        if not isinstance(style_id, str):
+            continue
+        key = f"{catalog}/{collection_path}/{style_id}"
+        style_record = styles_by_key.get(key)
+        if not isinstance(style_record, Mapping):
+            continue
+        if style_record.get("result") not in _PUBLISHED_STYLE_RESULTS:
+            continue
+        entries.append({"id": style_id, "is_default": bool(style_record.get("is_default"))})
+    entries.sort(key=lambda entry: (not entry["is_default"], entry["id"]))
+    return entries
+
+
+def _layer_record_for_tileset(
+    tileset_id: str, record: Mapping[str, Any], full: Mapping[str, Any]
+) -> tuple[dict[str, Any] | None, str | None]:
+    """One layer record for ``tileset_id``, or ``(None, reason)`` when it is
+    not eligible (contracts.md §15). Never raises on a malformed ``record``
+    -- the caller wraps this so one bad tileset record skips only that
+    layer (contracts.md §8)."""
+    if not isinstance(record, Mapping):
+        return None, f"tileset {tileset_id!r} skipped: record is not an object"
+
+    header = record.get("header")
+    if not _has_bounds(header):
+        return None, f"tileset {tileset_id!r} skipped: header missing bounds"
+
+    catalog = record["catalog"]
+    collection_path = ids.collection_path(record["collection_id"])
+
+    if record.get("kind") == "raster":
+        styles = [{"id": "default", "is_default": True}]
+        resource_urls = {"default": _raster_resource_url(tileset_id, record)}
+    else:
+        styles = _style_entries_for_tileset(tileset_id, record, full)
+        if not styles:
+            return None, f"tileset {tileset_id!r} skipped: no published style"
+        resource_urls = {
+            style["id"]: rendered_template(catalog, collection_path, style["id"])
+            for style in styles
+        }
+
+    layer = {
+        "identifier": tileset_id,
+        "title": sanitize.display_text(
+            record.get("title") or tileset_id,
+            sanitize.MAX_TITLE_LENGTH,
+            byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+        ),
+        "abstract": sanitize.display_text(
+            record.get("description") or "",
+            sanitize.MAX_DESCRIPTION_LENGTH,
+            byte_limit=sanitize.MAX_DESCRIPTION_JSON_BYTES,
+            preserve_newlines=True,
+        ),
+        "bbox": [float(v) for v in header["bounds"]],
+        "limits": layer_limits(header),
+        "styles": styles,
+        "resource_urls": resource_urls,
+    }
+    return layer, None
+
+
+def _eligible_records_and_reasons(
+    full: Mapping[str, Any], catalog: str
+) -> tuple[list[dict[str, Any]], list[str]]:
+    if catalog == _RESERVED_BASEMAPS_CATALOG:
+        return [], [
+            f"catalog named {_RESERVED_BASEMAPS_CATALOG!r} excluded: no WMTS layer "
+            "(that site-bucket key is reserved for the service's own basemaps document)"
+        ]
+
+    tilesets = full.get("tilesets", {})
+    if not isinstance(tilesets, Mapping):
+        return [], []
+
+    tileset_ids = sorted(
+        tileset_id
+        for tileset_id, record in tilesets.items()
+        if isinstance(record, Mapping) and record.get("catalog") == catalog
+    )
+
+    records: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    for tileset_id in tileset_ids:
+        record = tilesets[tileset_id]
+        try:
+            layer, reason = _layer_record_for_tileset(tileset_id, record, full)
+        except Exception as exc:  # noqa: BLE001 - one bad record skips only itself.
+            reasons.append(
+                f"tileset {tileset_id!r} skipped: unexpected {type(exc).__name__} "
+                "while processing it"
+            )
+            continue
+        if reason is not None:
+            reasons.append(reason)
+            continue
+        assert layer is not None
+        records.append(layer)
+    return records, reasons
+
+
+def layer_records(full: Mapping[str, Any], catalog: str) -> list[dict[str, Any]]:
+    """Every eligible layer record of ``catalog``, sorted by tileset ID
+    (contracts.md §15)."""
+    records, _reasons = _eligible_records_and_reasons(full, catalog)
+    return records
+
+
+def excluded_reasons(full: Mapping[str, Any], catalog: str) -> list[str]:
+    """Why some of ``catalog``'s tilesets (or the catalog itself) got no
+    WMTS layer (contracts.md §15/§2): one reason per excluded tileset, or a
+    single reason when the whole catalog is excluded (``catalog`` is
+    literally ``"basemaps"``)."""
+    _records, reasons = _eligible_records_and_reasons(full, catalog)
+    return reasons
+
+
+# ---------------------------------------------------------------------------
+# the service's own basemaps (contracts.md §2 ``/wmts/basemaps/...``)
+# ---------------------------------------------------------------------------
+
+
+def basemap_layer_records(full: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """One layer record per basemap *set* (``full["basemaps"]``, contracts.md
+    §6), sorted by set name. Every style a set lists is rendered through
+    ``/rendered/basemaps/{style name}/...`` (contracts.md §2) -- a basemap
+    set's own built styles have no ``is_default`` flag anywhere in the
+    manifest (unlike a catalog tileset's styles), so they are simply sorted
+    by name."""
+    basemaps = full.get("basemaps", {})
+    if not isinstance(basemaps, Mapping):
+        return []
+
+    records: list[dict[str, Any]] = []
+    for set_name in sorted(name for name in basemaps if isinstance(name, str)):
+        entry = basemaps[set_name]
+        try:
+            if not isinstance(entry, Mapping):
+                continue
+            header = entry.get("header")
+            if not _has_bounds(header):
+                continue
+            style_names = sorted(
+                name for name in (entry.get("styles") or []) if isinstance(name, str)
+            )
+            if not style_names:
+                continue
+            styles = [{"id": name, "is_default": False} for name in style_names]
+            resource_urls = {
+                name: rendered_template(_RESERVED_BASEMAPS_CATALOG, "", name)
+                for name in style_names
+            }
+            records.append(
+                {
+                    "identifier": set_name,
+                    "title": sanitize.display_text(
+                        set_name,
+                        sanitize.MAX_TITLE_LENGTH,
+                        byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+                    ),
+                    "abstract": sanitize.plain_attribution(entry.get("attribution")),
+                    "bbox": [float(v) for v in header["bounds"]],
+                    "limits": layer_limits(header),
+                    "styles": styles,
+                    "resource_urls": resource_urls,
+                }
+            )
+        except Exception:  # noqa: BLE001 - one bad basemap entry skips only itself.
+            continue
+    return records
+
+
+# ---------------------------------------------------------------------------
+# XML (xml.etree.ElementTree only -- never string templating)
+# ---------------------------------------------------------------------------
+
+
+def _add_text_element(parent: ET.Element, namespace: str, tag: str, text: str) -> ET.Element:
+    element = ET.SubElement(parent, _qn(namespace, tag))
+    element.text = text
+    return element
+
+
+def _add_layer(contents: ET.Element, record: Mapping[str, Any]) -> None:
+    layer = ET.SubElement(contents, _qn(NS_WMTS, "Layer"))
+    _add_text_element(layer, NS_OWS, "Title", record["title"])
+    _add_text_element(layer, NS_OWS, "Abstract", record["abstract"])
+    _add_text_element(layer, NS_OWS, "Identifier", record["identifier"])
+
+    west, south, east, north = record["bbox"]
+    bbox_el = ET.SubElement(layer, _qn(NS_OWS, "WGS84BoundingBox"))
+    _add_text_element(bbox_el, NS_OWS, "LowerCorner", f"{west} {south}")
+    _add_text_element(bbox_el, NS_OWS, "UpperCorner", f"{east} {north}")
+
+    for style in record["styles"]:
+        style_el = ET.SubElement(layer, _qn(NS_WMTS, "Style"))
+        if style.get("is_default"):
+            style_el.set("isDefault", "true")
+        _add_text_element(style_el, NS_OWS, "Title", style["id"])
+        _add_text_element(style_el, NS_OWS, "Identifier", style["id"])
+
+    _add_text_element(layer, NS_WMTS, "Format", "image/png")
+
+    for matrix_set_id in MATRIX_SET_IDS:
+        link = ET.SubElement(layer, _qn(NS_WMTS, "TileMatrixSetLink"))
+        _add_text_element(link, NS_WMTS, "TileMatrixSet", matrix_set_id)
+        limits_el = ET.SubElement(link, _qn(NS_WMTS, "TileMatrixSetLimits"))
+        for limit in record["limits"]:
+            limit_el = ET.SubElement(limits_el, _qn(NS_WMTS, "TileMatrixLimits"))
+            _add_text_element(limit_el, NS_WMTS, "TileMatrix", str(limit["tile_matrix"]))
+            _add_text_element(limit_el, NS_WMTS, "MinTileRow", str(limit["min_tile_row"]))
+            _add_text_element(limit_el, NS_WMTS, "MaxTileRow", str(limit["max_tile_row"]))
+            _add_text_element(limit_el, NS_WMTS, "MinTileCol", str(limit["min_tile_col"]))
+            _add_text_element(limit_el, NS_WMTS, "MaxTileCol", str(limit["max_tile_col"]))
+
+    for style in record["styles"]:
+        url = record["resource_urls"].get(style["id"])
+        if url is None:
+            continue
+        resource_el = ET.SubElement(layer, _qn(NS_WMTS, "ResourceURL"))
+        resource_el.set("format", "image/png")
+        resource_el.set("resourceType", "tile")
+        resource_el.set("template", url)
+
+
+def _add_tile_matrix_set(contents: ET.Element, definition: Mapping[str, Any]) -> None:
+    tms = ET.SubElement(contents, _qn(NS_WMTS, "TileMatrixSet"))
+    _add_text_element(tms, NS_OWS, "Identifier", definition["identifier"])
+    _add_text_element(tms, NS_OWS, "SupportedCRS", definition["crs"])
+    for level in definition["levels"]:
+        tm = ET.SubElement(tms, _qn(NS_WMTS, "TileMatrix"))
+        _add_text_element(tm, NS_OWS, "Identifier", level["identifier"])
+        _add_text_element(tm, NS_WMTS, "ScaleDenominator", str(level["scale_denominator"]))
+        top_left = level["top_left_corner"]
+        _add_text_element(tm, NS_WMTS, "TopLeftCorner", f"{top_left[0]} {top_left[1]}")
+        _add_text_element(tm, NS_WMTS, "TileWidth", str(level["tile_width"]))
+        _add_text_element(tm, NS_WMTS, "TileHeight", str(level["tile_height"]))
+        _add_text_element(tm, NS_WMTS, "MatrixWidth", str(level["matrix_width"]))
+        _add_text_element(tm, NS_WMTS, "MatrixHeight", str(level["matrix_height"]))
+
+
+def capabilities_xml(
+    records: Sequence[Mapping[str, Any]], *, title: str, truncated_total: int | None
+) -> str:
+    """One complete WMTS 1.0.0 capabilities document for ``records``
+    (contracts.md §15): a ``<Layer>`` per record, then the two
+    ``GoogleMapsCompatible``/``WebMercatorQuad`` ``<TileMatrixSet>``
+    declarations. Built with ``xml.etree.ElementTree`` only, so every
+    publisher-derived string (``title``, a layer's own title/abstract) is
+    escaped by the serializer -- never string-templated.
+
+    ``truncated_total`` is the true number of eligible layers when
+    ``records`` is a truncated prefix of them (contracts.md §15: a catalog
+    over ``MAX_WMTS_LAYERS_PER_DOCUMENT`` gets a catalog-level document
+    truncated to the first 500 by tileset ID); it adds an XML comment
+    saying so. ``None`` means ``records`` is the complete list.
+
+    A KVP ``GetCapabilities``/``GetTile`` rewrite is explicitly deferred
+    (contracts.md §15); this document carries no ``OperationsMetadata``.
+    """
+    root = ET.Element(_qn(NS_WMTS, "Capabilities"), {"version": "1.0.0"})
+
+    service_id = ET.SubElement(root, _qn(NS_OWS, "ServiceIdentification"))
+    _add_text_element(service_id, NS_OWS, "Title", title)
+    _add_text_element(service_id, NS_OWS, "ServiceType", "OGC WMTS")
+    _add_text_element(service_id, NS_OWS, "ServiceTypeVersion", "1.0.0")
+
+    contents = ET.SubElement(root, _qn(NS_WMTS, "Contents"))
+    if truncated_total is not None:
+        contents.append(
+            ET.Comment(
+                f" truncated to the first {len(records)} of {truncated_total} "
+                "layers by tileset ID (contracts.md §15) "
+            )
+        )
+    for record in records:
+        _add_layer(contents, record)
+    for matrix_set_id in MATRIX_SET_IDS:
+        _add_tile_matrix_set(contents, matrix_set(matrix_set_id))
+
+    return ET.tostring(root, encoding="unicode", xml_declaration=True) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# documents_for (contracts.md §2/§15)
+# ---------------------------------------------------------------------------
+
+
+def _add_document(
+    out: dict[str, str],
+    key: str,
+    records: Sequence[Mapping[str, Any]],
+    *,
+    title: str,
+    truncated_total: int | None = None,
+) -> None:
+    """Build and add one document to ``out``, unless it would exceed
+    ``documents.MAX_DOCUMENT_BYTES`` (contracts.md §15: such a document is
+    not written at all; the run warns -- the warning itself is the
+    orchestrator's job, since this function's return type carries only the
+    documents to write)."""
+    xml_text = capabilities_xml(records, title=title, truncated_total=truncated_total)
+    if len(xml_text.encode("utf-8")) > documents.MAX_DOCUMENT_BYTES:
+        return
+    out[key] = xml_text
+
+
+def _first_collection_segment(tileset_id: str, catalog: str) -> str:
+    """The first ``/``-separated segment of ``tileset_id`` after its
+    catalog -- what a sharded catalog's per-segment WMTS document
+    (contracts.md §15) groups by."""
+    rest = tileset_id[len(catalog) + 1 :]
+    return rest.split("/", 1)[0] if rest else "_"
+
+
+def _add_catalog_documents(
+    out: dict[str, str], catalog: str, records: list[dict[str, Any]]
+) -> None:
+    key = f"wmts/{catalog}/1.0.0/WMTSCapabilities.xml"
+    if len(records) <= MAX_WMTS_LAYERS_PER_DOCUMENT:
+        _add_document(out, key, records, title=catalog)
+        return
+
+    # contracts.md §15: a catalog over the limit gets one document per
+    # first collection-path segment, in addition to (never instead of) a
+    # catalog-level document truncated to the first 500 layers.
+    shards: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        segment = _first_collection_segment(record["identifier"], catalog)
+        shards[segment].append(record)
+    for segment in sorted(shards):
+        shard_key = f"wmts/{catalog}/{segment}/1.0.0/WMTSCapabilities.xml"
+        _add_document(out, shard_key, shards[segment], title=f"{catalog}/{segment}")
+
+    _add_document(
+        out,
+        key,
+        records[:MAX_WMTS_LAYERS_PER_DOCUMENT],
+        title=catalog,
+        truncated_total=len(records),
+    )
+
+
+def documents_for(full: Mapping[str, Any]) -> dict[str, str]:
+    """Every WMTS capabilities document this manifest produces
+    (contracts.md §2/§15): one per catalog (sharded, plus a truncated
+    catalog-level document, over ``MAX_WMTS_LAYERS_PER_DOCUMENT``), and one
+    for the service's own basemaps. A catalog literally named ``basemaps``
+    is skipped entirely (``excluded_reasons``); a document that would
+    exceed ``documents.MAX_DOCUMENT_BYTES`` is left out of the result
+    rather than written (contracts.md §15).
+
+    Deterministic: both the catalog/tileset iteration and every per-layer
+    field are built from sorted keys and bounded sanitizing helpers, so the
+    same ``full`` always yields byte-identical XML.
+    """
+    out: dict[str, str] = {}
+    catalogs = full.get("catalogs", {})
+    if isinstance(catalogs, Mapping):
+        for catalog in sorted(c for c in catalogs if isinstance(c, str)):
+            if catalog == _RESERVED_BASEMAPS_CATALOG:
+                continue
+            records = layer_records(full, catalog)
+            _add_catalog_documents(out, catalog, records)
+
+    basemap_records = basemap_layer_records(full)
+    _add_document(
+        out,
+        f"wmts/{_RESERVED_BASEMAPS_CATALOG}/1.0.0/WMTSCapabilities.xml",
+        basemap_records,
+        title="Basemaps",
+    )
+
+    return out

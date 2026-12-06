@@ -343,7 +343,14 @@ jobs:
           registry="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
           aws ecr get-login-password --region "$AWS_REGION" |
             docker login --username AWS --password-stdin "$registry"
+          # Lambda rejects OCI image indexes (buildx's default output when it
+          # attaches provenance/SBOM attestations): "image manifest, config or
+          # layer media type ... not supported". Force a single-arch,
+          # single-manifest image.
           docker build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
             -t "$registry/$ECR_REPOSITORY:$IMAGE_TAG" \
             -t "$registry/$ECR_REPOSITORY:latest" \
             engines/rasterizer

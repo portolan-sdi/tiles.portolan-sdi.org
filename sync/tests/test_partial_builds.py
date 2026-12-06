@@ -240,6 +240,7 @@ def test_assemble_manifests_marks_a_complete_run_not_partial():
         ["--skip-styles"],
         ["--skip-basemaps"],
         ["--skip-pages"],
+        ["--skip-compat"],
     ],
 )
 def test_build_marks_the_manifest_partial_for_every_limiting_flag(monkeypatch, tmp_path, flags):
@@ -255,6 +256,24 @@ def test_build_without_limiting_flags_marks_the_manifest_complete(monkeypatch, t
     assert cli.main(["build", "--out", str(tmp_path)]) == 0
     full = json.loads((tmp_path / "manifest/full.json").read_text())
     assert full["partial"] is False
+
+
+def test_skip_compat_leaves_the_previous_documents_alone_and_sets_partial(monkeypatch, tmp_path):
+    # task-15 brief: --skip-compat mirrors --skip-styles -- it writes no
+    # new wmts/ogc documents this run and marks the manifest partial,
+    # rather than silently publishing an incomplete compat-document tree.
+    _patch_prepare(monkeypatch, _result_with_two_catalogs())
+    exit_code = cli.main(
+        ["build", "--out", str(tmp_path), "--skip-basemaps", "--skip-styles", "--skip-compat"]
+    )
+    assert exit_code == 0
+    full = json.loads((tmp_path / "manifest/full.json").read_text())
+    assert full["partial"] is True
+    assert not (tmp_path / "wmts").exists()
+    assert not (tmp_path / "ogc").exists()
+    # every other document family is unaffected.
+    assert (tmp_path / "index.json").exists()
+    assert (tmp_path / "catalogs" / "wanted" / "index.json").exists()
 
 
 # ---------------------------------------------------------------------------

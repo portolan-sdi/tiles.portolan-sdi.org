@@ -60,6 +60,20 @@ MAX_LAYERS_BYTES_IN_INDEX_ENTRY = 16_384
 MAX_STYLES_IN_INDEX_ENTRY = 50
 MAX_STYLES_BYTES_IN_INDEX_ENTRY = 16_384
 
+#: task-15 brief: a tileset entry's ``rendered_urls`` dict is capped at
+#: the same count as its ``styles`` list (it is built from that same,
+#: already count-bounded list), but NOT at the same 16,384-byte budget --
+#: measured (never guessed) against the task-13 C7 ceiling
+#: (test_bounds_ceilings.py's `test_c7_catalog_index_entry_stays_under_
+#: 64000_bytes`, the worst-case tileset entry of 500 non-BMP-alphabet
+#: styles): reusing MAX_STYLES_BYTES_IN_INDEX_ENTRY in full pushed that
+#: worst-case entry from comfortably under 64,000 B to 66,613 B, because
+#: a rendered-tile URL is a whole PUBLIC_BASE + catalog + collection path
+#: + style id template, far longer than the bare style key "styles"
+#: budgets for. 12,000 B keeps the same worst case at 61,984 B -- inside
+#: the existing budget, with headroom to spare.
+MAX_RENDERED_URLS_BYTES_IN_INDEX_ENTRY = 12_000
+
 #: And a style entry names at most this many tileset ids, with the true
 #: total as ``tileset_id_count`` -- the mirror of the bound above, and what
 #: keeps "500 styles each referencing 500 tilesets" from multiplying out
@@ -144,6 +158,12 @@ ENDPOINTS = {
     "basemap_tilejson": f"{PUBLIC_BASE}/basemaps/{{set}}.json",
     "basemap_style": f"{PUBLIC_BASE}/basemaps/styles/{{name}}.json",
     "href_lookup_shard": f"{PUBLIC_BASE}/lookup/{{prefix}}.json",
+    # task-15 brief: the three new endpoint families (contracts.md §15/§16).
+    "wmts_capabilities": f"{PUBLIC_BASE}/wmts/{{catalog}}/1.0.0/WMTSCapabilities.xml",
+    "ogc_landing": f"{PUBLIC_BASE}/ogc/{{catalog}}/",
+    "rendered_tiles": (
+        f"{PUBLIC_BASE}/rendered/{{catalog}}/{{collection_path}}/{{style_id}}/{{z}}/{{x}}/{{y}}.png"
+    ),
 }
 
 #: Every ``lookup/{prefix}.json`` shard key (issue #3): the 256 two-lowercase-
@@ -202,6 +222,34 @@ def tilejson_url(tileset_id: str) -> str:
 
 def style_url(catalog: str, collection_id: str, style_id: str) -> str:
     return f"{PUBLIC_BASE}/styles/{catalog}/{collection_path(collection_id)}/{style_id}.json"
+
+
+def wmts_capabilities_url(catalog: str) -> str:
+    """The catalog-level WMTS capabilities document URL (contracts.md
+    §2/§15, task-15 brief): ``ENDPOINTS["wmts_capabilities"]`` with
+    ``catalog`` filled in."""
+    return ENDPOINTS["wmts_capabilities"].format(catalog=catalog)
+
+
+def ogc_landing_url(catalog: str) -> str:
+    """The catalog's OGC API - Tiles landing page URL (contracts.md
+    §2/§16, task-15 brief): ``ENDPOINTS["ogc_landing"]`` with ``catalog``
+    filled in."""
+    return ENDPOINTS["ogc_landing"].format(catalog=catalog)
+
+
+def rendered_tile_url(catalog: str, collection_path_str: str, style_id: str) -> str:
+    """One style's rendered-tile XYZ URL template (contracts.md §2/§15,
+    task-15 brief): catalog/collection path/style id filled in, PNG (the
+    format every rendered style is always available as, contracts.md §2),
+    with ``{z}``/``{x}``/``{y}`` left as literal placeholders for the
+    client to fill in -- the human-paste surface mirror of
+    ``wmts.rendered_template``, which uses WMTS's own
+    ``{TileMatrix}``/``{TileCol}``/``{TileRow}`` spelling instead."""
+    return (
+        f"{PUBLIC_BASE}/rendered/{catalog}/{collection_path_str}/{style_id}"
+        "/{z}/{x}/{y}.png"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -499,6 +547,24 @@ def _catalog_tileset_entry(
         ),
         "style_count": len(style_keys),
     }
+    # task-15 brief: at most MAX_STYLES_IN_INDEX_ENTRY rendered-tile URLs,
+    # one per style already named in `entry["styles"]` (so this can never
+    # advertise a style the "styles" list itself dropped), bounded again
+    # by written bytes since a URL is far longer than a bare style key. A
+    # raster tileset publishes no style record at all (contracts.md §15:
+    # its own route serves real bytes directly, never through
+    # /rendered/), so `entry["styles"]` -- and this -- is empty for one.
+    collection_path_str = collection_path(record["collection_id"])
+    entry["rendered_urls"] = sanitize.bounded_url_dict(
+        [
+            (style_key.rsplit("/", 1)[-1], rendered_tile_url(
+                record["catalog"], collection_path_str, style_key.rsplit("/", 1)[-1]
+            ))
+            for style_key in entry["styles"]
+        ],
+        count_limit=MAX_STYLES_IN_INDEX_ENTRY,
+        total_byte_limit=MAX_RENDERED_URLS_BYTES_IN_INDEX_ENTRY,
+    )
     # pages-brief part 2: an OPTIONAL deep link to this tileset's collection
     # in Portolan Browser, omitted entirely (never written as null) when
     # collection_href is missing or fails the URL-safety check.
@@ -586,6 +652,9 @@ def build_catalog_index(catalog_id: str, full: Mapping[str, Any]) -> dict[str, A
         ),
         "catalog_url": catalog_entry.get("catalog_url"),
         "stac_valid": catalog_entry.get("stac_valid"),
+        # task-15 brief: the catalog-level WMTS/OGC entry points.
+        "wmts_url": wmts_capabilities_url(catalog_id),
+        "ogc_url": ogc_landing_url(catalog_id),
         "tilesets": tilesets_out,
         # contracts.md §8 / task-13 brief C3: at most 500 style entries,
         # with the true total beside them so the page and ``site.js`` can
@@ -782,8 +851,40 @@ def _write_critical(out_dir: Path, key: str, doc: Any, *, keys: list[str]) -> No
     keys.append(key)
 
 
+def _expected_wmts_keys(full: Mapping[str, Any]) -> set[str]:
+    """Every site-bucket key ``wmts.documents_for`` ATTEMPTS to build
+    (contracts.md §15), before its own per-document size filtering
+    (``wmts._add_document``) silently drops anything over
+    ``MAX_DOCUMENT_BYTES``. Diffed in ``write_documents`` against
+    ``wmts.documents_for``'s actual return value, so a document dropped
+    for its size becomes a run warning the same way every other
+    size-refused document already does (task-15 brief), rather than
+    vanishing with no trace."""
+    from . import wmts as wmts_mod  # local import: wmts.py imports this module.
+
+    expected: set[str] = set()
+    catalogs = full.get("catalogs", {})
+    if isinstance(catalogs, Mapping):
+        for catalog in sorted(c for c in catalogs if isinstance(c, str)):
+            if catalog == wmts_mod._RESERVED_BASEMAPS_CATALOG:
+                continue
+            expected.add(f"wmts/{catalog}/1.0.0/WMTSCapabilities.xml")
+            records = wmts_mod.layer_records(full, catalog)
+            if len(records) > wmts_mod.MAX_WMTS_LAYERS_PER_DOCUMENT:
+                segments = {
+                    wmts_mod._first_collection_segment(record["identifier"], catalog)
+                    for record in records
+                }
+                expected.update(
+                    f"wmts/{catalog}/{segment}/1.0.0/WMTSCapabilities.xml"
+                    for segment in segments
+                )
+    expected.add(f"wmts/{wmts_mod._RESERVED_BASEMAPS_CATALOG}/1.0.0/WMTSCapabilities.xml")
+    return expected
+
+
 def write_documents(
-    out_dir: Path, full: Mapping[str, Any], gateway: Mapping[str, Any]
+    out_dir: Path, full: Mapping[str, Any], gateway: Mapping[str, Any], *, skip_compat: bool = False
 ) -> DocumentsWritten:
     """Write every generated JSON document into ``out_dir`` (contracts.md §8),
     through ``siteio``. Returns the keys written and any run-level warnings;
@@ -794,7 +895,14 @@ def write_documents(
     5, ruling 6): they are always written, and ``DocumentTooLargeError`` is
     raised *before anything is written at all* when either is past
     ``MAX_CRITICAL_DOCUMENT_BYTES``, so the build stops with a complete
-    previous site rather than publishing one without its index."""
+    previous site rather than publishing one without its index.
+
+    ``skip_compat`` (task-15 brief, mirroring ``--skip-styles``): when
+    ``True``, the WMTS (contracts.md §15) and OGC API - Tiles (§16)
+    document families are not generated or written at all this run. The
+    caller (``cli.py``) marks the manifest ``partial`` in that case, the
+    same way a ``--skip-styles``/``--skip-basemaps``/``--skip-pages`` run
+    does, so such a build is never published without ``--allow-partial``."""
     now_iso = full["generated"]
     tilesets = full.get("tilesets", {})
     written: list[str] = []
@@ -894,6 +1002,60 @@ def write_documents(
         ):
             _write_catalog_index(out_dir, catalog_id, full, keys=written, warnings=warnings)
     guard.finish_counts(catalog_counts, warnings)
+
+    if not skip_compat:
+        # local imports: wmts.py and ogcapi.py both import this module
+        # (wmts.py for documents.unversioned_tiles_url/MAX_DOCUMENT_BYTES,
+        # ogcapi.py for the same plus wmts.py itself) -- importing them
+        # back here at module load time would be a real import cycle;
+        # deferring to call time (both modules are always fully loaded by
+        # then) sidesteps it entirely.
+        from . import ogcapi as ogcapi_mod
+        from . import wmts as wmts_mod
+
+        # contracts.md §15: wmts.documents_for already drops any document
+        # over MAX_DOCUMENT_BYTES silently, so the keys it attempted but
+        # didn't return are found by diffing against _expected_wmts_keys,
+        # rather than by catching an exception here.
+        wmts_counts: dict[str, int] = {}
+        wmts_docs = wmts_mod.documents_for(full)
+        for key in sorted(wmts_docs):
+            with guard.item_guard(
+                "wmts capabilities document",
+                key,
+                warnings,
+                skipped=skipped,
+                key=key,
+                counts=wmts_counts,
+            ):
+                siteio.write_site_file(out_dir, key, wmts_docs[key])
+                written.append(key)
+        guard.finish_counts(wmts_counts, warnings)
+
+        for missing_key in sorted(_expected_wmts_keys(full) - set(wmts_docs)):
+            warnings.append(
+                f"{missing_key} not written: exceeds the {MAX_DOCUMENT_BYTES}-byte "
+                f"per-document limit"
+            )
+
+        # contracts.md §16: ogcapi.documents_for does no size filtering of
+        # its own, so every document it returns goes through the same
+        # bounded writer (_write_bounded) a tileset TileJSON does -- a
+        # document over MAX_DOCUMENT_BYTES is skipped with a warning here,
+        # never written or raised over.
+        ogc_counts: dict[str, int] = {}
+        for key, doc in sorted(ogcapi_mod.documents_for(full).items()):
+            with guard.item_guard(
+                "ogc api document",
+                key,
+                warnings,
+                reraise=(DocumentTooLargeError,),
+                skipped=skipped,
+                key=key,
+                counts=ogc_counts,
+            ):
+                _write_bounded(out_dir, key, doc, keys=written, warnings=warnings)
+        guard.finish_counts(ogc_counts, warnings)
 
     with guard.item_guard(
         "errors/404.json", "errors/404.json", warnings, skipped=skipped, key="errors/404.json"

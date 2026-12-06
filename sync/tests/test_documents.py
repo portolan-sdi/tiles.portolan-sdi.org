@@ -1043,3 +1043,186 @@ def test_browser_url_omits_an_href_of_2049_characters():
     href = prefix + "a" * (2049 - len(prefix))
     assert len(href) == 2049
     assert documents.browser_url(href) is None
+
+
+# --- task-15: wiring wmts.py/ogcapi.py into write_documents ---------------
+
+
+def test_write_documents_writes_the_wmts_and_ogc_documents(tmp_path):
+    full, gateway = build_full_and_gateway()
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    wmts_path = tmp_path / "wmts" / "trimet" / "1.0.0" / "WMTSCapabilities.xml"
+    assert wmts_path.exists()
+    assert "wmts/trimet/1.0.0/WMTSCapabilities.xml" in result.keys
+    basemaps_wmts = tmp_path / "wmts" / "basemaps" / "1.0.0" / "WMTSCapabilities.xml"
+    assert basemaps_wmts.exists()
+
+    ogc_landing = tmp_path / "ogc" / "trimet" / "index.json"
+    assert ogc_landing.exists()
+    assert "ogc/trimet/index.json" in result.keys
+    assert json.loads(ogc_landing.read_text())["title"] == "TriMet"
+
+    root_ogc = tmp_path / "ogc" / "index.json"
+    assert root_ogc.exists()
+    tms_doc = tmp_path / "ogc" / "tileMatrixSets" / "index.json"
+    assert tms_doc.exists()
+
+    collection_doc = tmp_path / "ogc" / "trimet" / "collections" / "trimet%2Froads" / "index.json"
+    # contracts.md §5 (fix round 1, C1): the site-bucket key uses the plain,
+    # DECODED tileset id, never %2F.
+    assert not collection_doc.exists()
+    decoded_collection_doc = (
+        tmp_path / "ogc" / "trimet" / "collections" / "trimet/roads" / "index.json"
+    )
+    assert decoded_collection_doc.exists()
+
+
+def test_write_documents_wmts_xml_parses(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    full, gateway = build_full_and_gateway()
+    documents.write_documents(tmp_path, full, gateway)
+    path = tmp_path / "wmts" / "trimet" / "1.0.0" / "WMTSCapabilities.xml"
+    ET.parse(path)  # does not raise
+
+
+def test_a_wmts_document_over_8mib_is_skipped_with_a_warning_not_raised(tmp_path, monkeypatch):
+    # wmts.documents_for drops an oversized document silently (contracts.md
+    # §15); write_documents must detect the drop by diffing the keys it
+    # expected against the keys wmts.documents_for actually returned, and
+    # turn it into a run warning rather than letting it vanish with no
+    # trace -- never an exception (contracts.md §8: no single item aborts
+    # the run).
+    monkeypatch.setattr(documents, "MAX_DOCUMENT_BYTES", 1024)
+    full, gateway = build_full_and_gateway()
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    assert not (tmp_path / "wmts" / "trimet" / "1.0.0" / "WMTSCapabilities.xml").exists()
+    assert any(
+        "wmts/trimet/1.0.0/WMTSCapabilities.xml" in warning and "1024" in warning
+        for warning in result.warnings
+    ), result.warnings
+    # the run goes on: other documents are still written.
+    assert (tmp_path / "index.json").exists()
+    assert (tmp_path / "lookup.json").exists()
+
+
+def test_an_ogc_document_over_8mib_is_skipped_with_a_warning_not_raised(tmp_path, monkeypatch):
+    monkeypatch.setattr(documents, "MAX_DOCUMENT_BYTES", 1024)
+    full, gateway = build_full_and_gateway()
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    assert not (tmp_path / "ogc" / "trimet" / "index.json").exists()
+    assert any(
+        "ogc/trimet/index.json" in warning and "1024" in warning for warning in result.warnings
+    ), result.warnings
+    assert (tmp_path / "index.json").exists()
+
+
+def test_one_bad_tileset_does_not_stop_the_wmts_or_ogc_step(tmp_path):
+    # contracts.md §8: a malformed tileset record must cost only its own
+    # layer/collection documents, never abort the whole wmts/ogc step.
+    full, gateway = build_full_and_gateway()
+    full["tilesets"]["trimet/roads"]["header"] = "not a header"
+    documents.write_documents(tmp_path, full, gateway)
+
+    # the basemaps WMTS document and every other catalog's documents are
+    # still written.
+    assert (tmp_path / "wmts" / "basemaps" / "1.0.0" / "WMTSCapabilities.xml").exists()
+    assert (tmp_path / "ogc" / "unosat" / "index.json").exists()
+    assert (tmp_path / "index.json").exists()
+
+
+def test_catalog_index_carries_rendered_urls_wmts_url_and_ogc_url(tmp_path):
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("trimet", full)
+
+    assert doc["wmts_url"] == documents.ENDPOINTS["wmts_capabilities"].format(catalog="trimet")
+    assert doc["ogc_url"] == documents.ENDPOINTS["ogc_landing"].format(catalog="trimet")
+
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    assert set(entry["rendered_urls"]) == {"default", "muted"}
+    assert entry["rendered_urls"]["default"] == (
+        f"{documents.PUBLIC_BASE}/rendered/trimet/roads/default/{{z}}/{{x}}/{{y}}.png"
+    )
+
+
+def test_catalog_index_raster_tileset_has_no_rendered_urls(tmp_path):
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_catalog_index("unosat", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "unosat/imagery")
+    # no published style record for this raster tileset -- nothing to
+    # render through chiitiler (contracts.md §15: a raster tileset's own
+    # route serves its real bytes directly, never /rendered/).
+    assert entry["rendered_urls"] == {}
+
+
+def test_index_json_endpoints_name_the_three_new_templates():
+    assert documents.ENDPOINTS["wmts_capabilities"] == (
+        f"{documents.PUBLIC_BASE}/wmts/{{catalog}}/1.0.0/WMTSCapabilities.xml"
+    )
+    assert documents.ENDPOINTS["ogc_landing"] == f"{documents.PUBLIC_BASE}/ogc/{{catalog}}/"
+    assert documents.ENDPOINTS["rendered_tiles"] == (
+        f"{documents.PUBLIC_BASE}/rendered/{{catalog}}/{{collection_path}}/"
+        "{style_id}/{z}/{x}/{y}.png"
+    )
+    index_doc = documents.build_index({"catalogs": {}, "styles": {}}, NOW_ISO)
+    assert "wmts_capabilities" in index_doc["endpoints"]
+    assert "ogc_landing" in index_doc["endpoints"]
+    assert "rendered_tiles" in index_doc["endpoints"]
+
+
+def test_skipped_keys_are_reported_in_the_run_summary(tmp_path):
+    # the existing "no single item may abort the run" machinery (guard.py)
+    # must cover the new wmts/ogc per-item write loops the same way it
+    # already covers tileset TileJSON and catalog indexes: a key the
+    # writer itself refuses (here, siteio's 240-UTF-8-byte segment limit)
+    # lands in result.skipped, named by its intended site-bucket key, and
+    # the run continues for every other catalog.
+    full, gateway = build_full_and_gateway()
+    huge_catalog = "x" * 300
+    full["catalogs"][huge_catalog] = {
+        "title": "Huge",
+        "source": "registry",
+        "catalog_url": None,
+        "stac_valid": True,
+        "tileset_count": 0,
+        "warnings": [],
+    }
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    wmts_key = f"wmts/{huge_catalog}/1.0.0/WMTSCapabilities.xml"
+    ogc_key = f"ogc/{huge_catalog}/index.json"
+    assert wmts_key in result.skipped, result.skipped
+    assert ogc_key in result.skipped, result.skipped
+    # the run goes on: other catalogs' documents are still written.
+    assert (tmp_path / "wmts" / "trimet" / "1.0.0" / "WMTSCapabilities.xml").exists()
+    assert (tmp_path / "ogc" / "trimet" / "index.json").exists()
+
+
+def test_rendered_urls_byte_budget_is_measured_not_guessed():
+    # task-15 brief: "inside the existing byte budget -- measure, don't
+    # guess". Fifty very long style ids all published on one tileset must
+    # never push catalogs/{catalog}/index.json's rendered_urls field past
+    # MAX_STYLES_BYTES_IN_INDEX_ENTRY, whatever that costs in count.
+    full, _gateway = build_full_and_gateway()
+    long_ids = [f"style-{i:03d}-" + "x" * 150 for i in range(60)]
+    full["styles"] = {
+        f"trimet/roads/{style_id}": {
+            "tileset_ids": ["trimet/roads"],
+            "source_href": "https://trimet.example.org/styles/s.json",
+            "title": style_id,
+            "is_default": style_id == long_ids[0],
+            "result": "ok",
+            "notes": [],
+        }
+        for style_id in long_ids
+    }
+    full["tilesets"]["trimet/roads"]["styles"] = long_ids
+    doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in doc["tilesets"] if t["id"] == "trimet/roads")
+    encoded = json.dumps(entry["rendered_urls"])
+    assert len(encoded) <= documents.MAX_RENDERED_URLS_BYTES_IN_INDEX_ENTRY
+    # measured, not guessed: with URLs this long, far fewer than 50/60 fit.
+    assert 0 < len(entry["rendered_urls"]) < len(long_ids)

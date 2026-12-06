@@ -132,6 +132,13 @@ def _published_uris(full: dict, tree: Path) -> list[str]:
         elif key.endswith("/index.html"):
             # §2 routes the directory URL; the edge rewrites it to index.html.
             uris.append("/" + key[: -len("index.html")])
+        elif key.startswith("ogc/") and key.endswith("/index.json"):
+            # contracts.md §16 / edge routeOgc: a client never requests this
+            # storage key directly -- it requests the resource path (with or
+            # without a trailing slash, both equivalent per §16), and the
+            # edge maps that onto "ogc/<path>/index.json" itself. Mirrors
+            # the "/index.html" directory-URL handling just above.
+            uris.append("/" + key[: -len("index.json")])
         else:
             uris.append("/" + key)
     for tileset_id, record in full["tilesets"].items():

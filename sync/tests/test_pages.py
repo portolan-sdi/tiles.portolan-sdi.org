@@ -332,6 +332,19 @@ def test_catalog_detail_page_shows_publisher_source_url(built_pages):
     assert "https://trimet.example.org/data/roads.pmtiles" in text
 
 
+def test_catalog_page_shows_the_wmts_and_ogc_urls_and_a_rendered_tile_url(built_pages):
+    # task-15 brief: the catalog page advertises the new WMTS/OGC
+    # endpoints and at least one example rendered-tile URL.
+    out_dir, full, _gateway = built_pages
+    text = (out_dir / "catalogs" / "trimet" / "index.html").read_text()
+    assert documents.ENDPOINTS["wmts_capabilities"].format(catalog="trimet") in text
+    assert documents.ENDPOINTS["ogc_landing"].format(catalog="trimet") in text
+    catalog_doc = documents.build_catalog_index("trimet", full)
+    entry = next(t for t in catalog_doc["tilesets"] if t["id"] == "trimet/roads")
+    rendered_url = next(iter(entry["rendered_urls"].values()))
+    assert rendered_url in text
+
+
 def test_catalog_detail_page_truncates_a_long_source_url_as_link_text(tmp_path):
     # review fix round 3, item 1d: a URL longer than 200 characters is
     # shown truncated as link TEXT; the href keeps the full URL so the
@@ -417,6 +430,7 @@ def test_site_js_shows_the_same_facts_as_the_server_rendered_section(built_pages
         "Layers",
         "Tile URL",
         "TileJSON",
+        "Rendered tile URL",
         "Styles",
         "Attribution",
         "License",

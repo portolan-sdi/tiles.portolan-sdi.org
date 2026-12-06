@@ -56,6 +56,7 @@
     LAYERS: "Layers",
     TILE_URL: "Tile URL",
     TILEJSON: "TileJSON",
+    RENDERED_URL: "Rendered tile URL",
     STYLES: "Styles",
     ATTRIBUTION: "Attribution",
     LICENSE: "License",
@@ -757,6 +758,18 @@
       link.textContent = tileset.tilejson_url;
       dd.appendChild(link);
     });
+    // task-15 brief: one example rendered-tile URL, straight from the
+    // fetched catalog-index entry's own (already bounded) rendered_urls
+    // dict -- never rebuilt here, mirroring pages.py's _tileset_section.
+    var renderedUrls = tileset.rendered_urls || {};
+    var renderedUrlKeys = Object.keys(renderedUrls);
+    if (renderedUrlKeys.length) {
+      appendRow(dl, FIELD_LABELS.RENDERED_URL, function (dd) {
+        var code = document.createElement("code");
+        code.textContent = renderedUrls[renderedUrlKeys[0]];
+        dd.appendChild(code);
+      });
+    }
     if (styleLinks.length) {
       appendRow(dl, FIELD_LABELS.STYLES, function (dd) {
         var ul = document.createElement("ul");

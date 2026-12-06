@@ -308,6 +308,44 @@ def bounded_id_list(
     return kept
 
 
+def bounded_url_dict(
+    pairs: object, *, count_limit: int, total_byte_limit: int
+) -> dict[str, str]:
+    """``{key: value}`` built from an iterable of ``(key, value)`` string
+    pairs -- both whole, never cut -- bounded by count and total written
+    size, the dict-shaped twin of ``bounded_id_list`` (task-15 brief: a
+    catalog-index tileset entry's ``rendered_urls``). An entry that would
+    push the dict's encoded size over ``total_byte_limit`` is dropped
+    whole, never truncated, since a cut URL template resolves to nothing;
+    the caller measures the real ``json.dumps`` cost rather than guessing
+    at one, the same "measure, don't guess" rule every other bound in this
+    module follows. Deterministic and order-preserving; anything that
+    isn't a ``(str, str)`` pair is skipped. Not a list -> ``{}``."""
+    if not isinstance(pairs, list):
+        return {}
+    kept: dict[str, str] = {}
+    total = 2  # the enclosing "{}"
+    for item in pairs:
+        if len(kept) >= count_limit:
+            break
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or not isinstance(item[0], str)
+            or not isinstance(item[1], str)
+        ):
+            continue
+        key, value = item
+        if key in kept:
+            continue
+        cost = (0 if not kept else 1) + json_len(key) + 1 + json_len(value)
+        if total + cost > total_byte_limit:
+            break
+        total += cost
+        kept[key] = value
+    return kept
+
+
 #: The exact four entities ``plain_attribution`` introduces, and nothing
 #: else (review fix round 3, item 2).
 _ATTRIBUTION_ENTITY_RE = re.compile(r"&amp;|&lt;|&gt;|&quot;")

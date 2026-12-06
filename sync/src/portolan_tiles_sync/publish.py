@@ -422,6 +422,8 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
     basemap_styles = False
     lookup_shards = False
     stats_docs = False
+    wmts_docs = False
+    ogc_docs = False
     exact_paths: set[str] = set()
 
     for key in changed_keys:
@@ -452,6 +454,19 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         # the same safe collapse -- "stats/" holds nothing else.
         if key.startswith("stats/") and key.endswith(".json"):
             stats_docs = True
+            continue
+        # task-15 brief: a catalog's WMTS document(s) and every one of its
+        # OGC API - Tiles documents (landing/conformance/api/collections
+        # plus one collection/tiles/tileset trio per tileset) can change
+        # together on an ordinary sync -- collapsed to one wildcard per
+        # family (never a per-catalog one) so neither family can approach
+        # the 15-path cap on its own, the same shape lookup/ and stats/
+        # already use above.
+        if key.startswith("wmts/") and key.endswith(".xml"):
+            wmts_docs = True
+            continue
+        if key.startswith("ogc/") and key.endswith(".json"):
+            ogc_docs = True
             continue
         exact_paths.update(_raw_paths_for_key(key))
 
@@ -484,6 +499,10 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         paths.add("/lookup/*")
     if stats_docs:
         paths.add("/stats/*")
+    if wmts_docs:
+        paths.add("/wmts/*")
+    if ogc_docs:
+        paths.add("/ogc/*")
 
     if len(paths) > MAX_INVALIDATION_PATHS:
         return ["/*"]

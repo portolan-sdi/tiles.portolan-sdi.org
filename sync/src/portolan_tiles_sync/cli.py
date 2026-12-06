@@ -118,6 +118,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Skip resolving Protomaps/Overture basemaps (for tests; no network)",
     )
     build.add_argument(
+        "--skip-compat",
+        dest="skip_compat",
+        action="store_true",
+        help=(
+            "Skip generating the WMTS and OGC API - Tiles documents "
+            "(for tests and development)"
+        ),
+    )
+    build.add_argument(
         "--sources",
         type=Path,
         default=DEFAULT_SOURCES_DIR,
@@ -764,7 +773,11 @@ async def _run_build(args: argparse.Namespace) -> int:
         manifest.mark_partial(
             result.full,
             partial=bool(
-                catalog_filter or args.skip_styles or args.skip_basemaps or args.skip_pages
+                catalog_filter
+                or args.skip_styles
+                or args.skip_basemaps
+                or args.skip_pages
+                or args.skip_compat
             ),
         )
 
@@ -850,7 +863,10 @@ async def _run_build(args: argparse.Namespace) -> int:
             document_full, document_gateway = result.full, result.gateway
         try:
             documents = documents_mod.write_documents(
-                out_dir=args.out, full=document_full, gateway=document_gateway
+                out_dir=args.out,
+                full=document_full,
+                gateway=document_gateway,
+                skip_compat=args.skip_compat,
             )
         except documents_mod.DocumentTooLargeError as exc:
             # Review fix round 5, ruling 6: a site without its lookup.json or

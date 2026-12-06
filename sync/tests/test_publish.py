@@ -111,6 +111,23 @@ def test_headers_for_key_requires_a_slash_immediately_before_tilejson_json():
     assert cache_control == publish.JSON_CACHE_CONTROL
 
 
+def test_headers_for_key_wmts_xml():
+    # contracts.md §9: a wmts/ key is application/xml with the ordinary
+    # generated-document cache-control row.
+    content_type, cache_control = publish.headers_for_key(
+        "wmts/acme/1.0.0/WMTSCapabilities.xml"
+    )
+    assert content_type == "application/xml"
+    assert cache_control == publish.JSON_CACHE_CONTROL
+
+
+def test_headers_for_key_ogc_json():
+    # contracts.md §9: an ogc/ key is the ordinary .json row.
+    content_type, cache_control = publish.headers_for_key("ogc/acme/index.json")
+    assert content_type == "application/json"
+    assert cache_control == publish.JSON_CACHE_CONTROL
+
+
 def test_headers_for_key_unknown_suffix_raises():
     with pytest.raises(ValueError, match="unknown suffix"):
         publish.headers_for_key("basemaps/tiles/readme")
@@ -306,6 +323,18 @@ def test_plan_deletions_never_deletes_a_catalog_index_the_run_skipped():
     assert deletions == []
 
 
+def test_wmts_and_ogc_keys_are_ordinary_deletion_candidates():
+    # task-15 brief: unlike lookup/ and stats/, wmts/ and ogc/ documents are
+    # ordinary deletion candidates -- a catalog removed from the registry
+    # must not leave its stale WMTS/OGC documents behind forever.
+    assert not "wmts/acme/1.0.0/WMTSCapabilities.xml".startswith(publish.NEVER_DELETE_PREFIXES)
+    assert not "ogc/acme/index.json".startswith(publish.NEVER_DELETE_PREFIXES)
+    local_keys: set[str] = set()
+    previous_keys = {"wmts/acme/1.0.0/WMTSCapabilities.xml", "ogc/acme/index.json"}
+    deletions = publish.plan_deletions(local_keys, previous_keys)
+    assert deletions == sorted(previous_keys)
+
+
 def test_plan_deletions_removes_a_catalog_index_for_a_catalog_no_longer_in_this_run():
     # A catalog genuinely removed from the registry: not written, not
     # skipped (the per-catalog loop never even considers it, since it
@@ -414,6 +443,38 @@ def test_invalidation_stats_docs_collapse_to_a_shared_wildcard():
     changed = {"stats/summary.json", "stats/datasets.json", "stats/map.json", "stats/edges.json"}
     paths = publish.compute_invalidation_paths(changed)
     assert paths == ["/stats/*"]
+
+
+def test_invalidation_wmts_docs_collapse_to_a_shared_wildcard():
+    changed = {
+        "wmts/acme/1.0.0/WMTSCapabilities.xml",
+        "wmts/other/1.0.0/WMTSCapabilities.xml",
+        "wmts/basemaps/1.0.0/WMTSCapabilities.xml",
+    }
+    paths = publish.compute_invalidation_paths(changed)
+    assert paths == ["/wmts/*"]
+
+
+def test_invalidation_ogc_docs_collapse_to_a_shared_wildcard():
+    changed = {"ogc/acme/index.json", "ogc/acme/collections/acme/foo/index.json"}
+    paths = publish.compute_invalidation_paths(changed)
+    assert paths == ["/ogc/*"]
+
+
+def test_invalidation_collapses_wmts_and_ogc_to_two_paths():
+    changed = {
+        "wmts/acme/1.0.0/WMTSCapabilities.xml",
+        "ogc/acme/index.json",
+    }
+    paths = publish.compute_invalidation_paths(changed)
+    assert paths == ["/ogc/*", "/wmts/*"]
+
+
+def test_adding_20000_new_ogc_keys_does_not_exceed_max_invalidation_paths():
+    changed = {f"ogc/acme/collections/acme/col-{i}/index.json" for i in range(20_000)}
+    paths = publish.compute_invalidation_paths(changed)
+    assert len(paths) <= publish.MAX_INVALIDATION_PATHS
+    assert paths == ["/ogc/*"]
 
 
 def test_invalidation_every_wildcard_path_has_the_star_as_its_final_character():

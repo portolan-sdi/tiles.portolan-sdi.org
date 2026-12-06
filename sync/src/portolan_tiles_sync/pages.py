@@ -401,9 +401,18 @@ def _tileset_section(
         layer_count = len(layers)
     layers_remaining = layer_count - len(layers_shown)
 
+    # task-15 brief: one example rendered-tile URL, from the entry's own
+    # (already bounded) rendered_urls dict -- never rebuilt here, so the
+    # page and the catalog index it comes from can never disagree about
+    # the URL shown. None for a tileset with no published style (an empty
+    # dict, e.g. every raster tileset) -- the template hides the row then.
+    rendered_urls = tileset.get("rendered_urls") or {}
+    rendered_tile_url = next(iter(rendered_urls.values()), None)
+
     return {
         **tileset,
         "style_links": style_links,
+        "rendered_tile_url": rendered_tile_url,
         "styles_remaining": style_count - len(style_links),
         "layers_shown": layers_shown,
         "layers_remaining": layers_remaining,

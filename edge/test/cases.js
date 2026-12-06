@@ -345,6 +345,33 @@ const CASES = [
   ['ogc %2F decoding to an empty segment is rejected -> 404', '/ogc/gaul-geoparquet/collections/%2F/tiles', 404],
   ['ogc /ogc/index.json is the generated key, not a route -> 404', '/ogc/index.json', 404],
 
+  // Review round 1 (C1): routeOgc's prefix-strip must require a boundary
+  // after "/ogc" (either "/" or end of string), not just treat it as an
+  // optional trailing slash -- otherwise any uri whose literal first 4
+  // characters happen to be "/ogc" wrongly enters the grammar.
+  ['ogc rejects a non-/ogc path that merely starts with the letters ogc -> 404', '/ogcfoo', 404],
+  ['ogc rejects a non-/ogc path starting with ogc and a hyphen -> 404', '/ogc-foo', 404],
+  ['ogc rejects another non-/ogc path starting with the letters ogc -> 404', '/ogclub', 404],
+  [
+    'ogc rejects a non-/ogc path starting with ogc immediately followed by a real-looking segment -> 404',
+    '/ogcsomething/collections',
+    404
+  ],
+
+  // Review round 1 (I1): %2F/%2f decoding is scoped to the collectionId
+  // segment only (contracts §5) -- it must not be accepted at the
+  // tileMatrixSets or catalog/sub-resource boundary.
+  [
+    'ogc rejects %2F used at the tileMatrixSets/WebMercatorQuad boundary -> 404',
+    '/ogc/tileMatrixSets%2FWebMercatorQuad',
+    404
+  ],
+  [
+    'ogc rejects %2F used at the catalog/conformance boundary -> 404',
+    '/ogc/basemaps%2Fconformance',
+    404
+  ],
+
   // Catch-all
   ['/manifest/* is always 404', '/manifest/gateway.json', 404],
   ['unrelated top-level path -> 404', '/does-not-exist', 404],

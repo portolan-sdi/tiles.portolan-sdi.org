@@ -97,10 +97,14 @@ describe("viewerRequestCode", () => {
       expect(code).toContain("/^\\/wmts\\/[\\w-]+(\\/[\\w.~:-]+)?\\/1\\.0\\.0\\/WMTSCapabilities\\.xml$/");
     });
 
+    it("/ogc prefix-strip regex (the review round 1 C1 boundary fix) survives whitespace collapsing byte-for-byte", () => {
+      expect(code).toContain("/^\\/ogc(\\/|$)/");
+    });
+
     it("/ogc route regex survives whitespace collapsing byte-for-byte", () => {
       expect(code).toContain(
         "/^(?:tileMatrixSets(\\/WebMercatorQuad)?|([\\w-]+)(?:\\/(conformance|api)|\\/(collections)" +
-          "(?:\\/([\\w.~:-]+(?:\\/[\\w.~:-]+)*?)(\\/tiles(?:\\/WebMercatorQuad)?)?)?)?)\\/?$/",
+          "(?:\\/([\\w.~:-]+(?:(?:\\/|%2[Ff])[\\w.~:-]+)*?)(\\/tiles(?:\\/WebMercatorQuad)?)?)?)?)\\/?$/",
       );
     });
   });

@@ -249,25 +249,31 @@ function routeRendered(uri) {
 // it until a literal "/tiles" lines up right before the end -- "tiles" at
 // its LAST occurrence by construction); 6 is the optional /tiles[/
 // WebMercatorQuad] suffix. A bare (no "/tiles") collectionId with an
-// internal "/" is otherwise indistinguishable from an unrecognised
-// sub-resource, so it is rejected separately below (m[5] has "/" but m[6]
-// is falsy). contracts §5/§16: a trailing slash is accepted and equivalent
-// to the same path without one, via the pattern's own trailing "/?"; every
-// accepted shape maps to "{path}/index.json". %2F/%2f is the only percent
-// sequence ever decoded (a literal replace, not decodeURIComponent, which
-// would accept every percent sequence); no character class here contains
-// "%", so a request with any other percent sequence simply fails to match
-// anywhere and 404s -- no separate check needed.
+// internal "/" (decoded, see below) is otherwise indistinguishable from an
+// unrecognised sub-resource, so it is rejected separately below (decoded id
+// has "/" but m[6] is falsy). contracts §5/§16: a trailing slash is
+// accepted and equivalent to the same path without one, via the pattern's
+// own trailing "/?"; every accepted shape maps to "{path}/index.json".
+// The prefix strip below requires "/ogc" to be followed by "/" or the end
+// of the uri -- never just optional -- so "/ogcfoo" etc. never enters this
+// grammar at all (review round 1, C1). %2F/%2f is the only percent
+// sequence ever decoded, and only inside the collectionId run itself (an
+// extra separator alternative on its repeated group, decoded back to "/"
+// afterwards on the capture alone, not on the whole path) -- never at the
+// tileMatrixSets/WebMercatorQuad or catalog/sub-resource boundary (review
+// round 1, I1). No character class here contains "%", so a request with
+// any other percent sequence simply fails to match anywhere and 404s.
 function routeOgc(uri) {
-  var rest = uri.replace(/^\/ogc\/?/, '').replace(/%2[Ff]/g, '/'),
-    m = /^(?:tileMatrixSets(\/WebMercatorQuad)?|([\w-]+)(?:\/(conformance|api)|\/(collections)(?:\/([\w.~:-]+(?:\/[\w.~:-]+)*?)(\/tiles(?:\/WebMercatorQuad)?)?)?)?)\/?$/.exec(rest);
+  var rest = uri.replace(/^\/ogc(\/|$)/, ''),
+    m = /^(?:tileMatrixSets(\/WebMercatorQuad)?|([\w-]+)(?:\/(conformance|api)|\/(collections)(?:\/([\w.~:-]+(?:(?:\/|%2[Ff])[\w.~:-]+)*?)(\/tiles(?:\/WebMercatorQuad)?)?)?)?)\/?$/.exec(rest);
   if (!m) return rest ? null : '/ogc/index.json';
-  var c = m[4] ? m[2] + '/collections' : m[2],
+  var id = m[5] && m[5].replace(/%2[Ff]/g, '/'),
+    c = m[4] ? m[2] + '/collections' : m[2],
     key = !m[2] ? 'tileMatrixSets' + (m[1] || '') :
       m[3] ? m[2] + '/' + m[3] :
-      !m[5] ? c :
-      ~m[5].indexOf('/') && !m[6] ? null :
-      c + '/' + m[5] + (m[6] || '');
+      !id ? c :
+      ~id.indexOf('/') && !m[6] ? null :
+      c + '/' + id + (m[6] || '');
   return key && '/ogc/' + key + '/index.json';
 }
 

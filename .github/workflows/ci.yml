@@ -4,12 +4,26 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Task 16: the phase-check job below (one tile through XYZ, WMTS and OGC,
+  # docs/contracts.md §2/§15/§16) needs a trigger a fork's pull_request can
+  # never reach, so it cannot be used to drive traffic at the live service.
+  # schedule and workflow_dispatch are workflow-level, not job-level, so
+  # every job below guards itself with `if: github.event_name ==
+  # 'pull_request' || github.event_name == 'push'` to keep running on
+  # exactly its original two triggers -- without that guard, these two new
+  # trigger types would silently re-run the ENTIRE suite (cargo test, the
+  # rasterizer's docker build, …) daily and on every manual dispatch, which
+  # nothing above asked for.
+  schedule:
+    - cron: "47 6 * * *"
+  workflow_dispatch: {}
 
 permissions: {}
 
 jobs:
   lint-workflows:
     name: lint workflows and scripts
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -63,8 +77,20 @@ jobs:
       - name: sync.yml publish step tests (incl. generic unguarded-tee-pipe guard)
         run: bash scripts/tests/test-sync-publish-step.sh
 
+      # Task 16: phase2-check.sh's own --self-test mode runs every
+      # assertion (JSON/XML template extraction, placeholder substitution,
+      # SHA-256 comparison, the from-scratch PNG colour-count decoder)
+      # against the committed fixture tree
+      # (scripts/tests/fixtures/phase2-check/) with no network at all --
+      # this is the offline coverage of that comparison logic; the
+      # phase-check job below is what runs it for real, against the live
+      # service.
+      - name: phase2-check.sh self-test
+        run: bash scripts/phase2-check.sh --self-test
+
   edge:
     name: edge (CloudFront Function tests)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -81,6 +107,7 @@ jobs:
 
   gateway:
     name: gateway (pmtiles-gateway, cargo)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -104,6 +131,7 @@ jobs:
 
   sync:
     name: sync (pytest + ruff)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -123,6 +151,7 @@ jobs:
 
   infra:
     name: infra (jest + cdk synth)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -152,6 +181,7 @@ jobs:
 
   rasterizer:
     name: rasterizer (node --test)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -181,6 +211,7 @@ jobs:
 
   rasterizer-image:
     name: rasterizer (container image + e2e)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -251,9 +282,55 @@ jobs:
         if: always()
         run: docker rm -f rasterizer-ci || true
 
+  # Task 16: one tile through XYZ, WMTS and OGC (docs/contracts.md
+  # §2/§15/§16), plus the labelled-render and foreign-style-URL checks,
+  # against the LIVE service -- never on a pull_request (see the `on:`
+  # block's comment above). Deliberately absent from the `summary` job's
+  # `needs:` below: this is reported on its own, but it never gates a pull
+  # request, and schedule/workflow_dispatch runs skip `summary` entirely
+  # (its own `needs` jobs don't run on those triggers either).
+  #
+  # LIVE RUN STATUS (2026-12-06): expected to fail until Task 12 (rollout,
+  # parked for the project owner) deploys and a sync has published --
+  # scripts/phase2-check.sh's own header comment says so. No
+  # continue-on-error: once Task 12 lands, a real regression here must
+  # turn this job red, not silently pass.
+  phase-check:
+    name: phase 2 end-to-end check (live)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: phase2-check.sh
+        id: check
+        run: |
+          set +e
+          bash scripts/phase2-check.sh >phase2-check.log 2>&1
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Phase 2 end-to-end check"
+            echo
+            echo "exit code: ${{ steps.check.outputs.exit_code }}"
+            echo
+            echo '```'
+            cat phase2-check.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   summary:
     name: CI summary
-    if: always()
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
     needs: [lint-workflows, edge, gateway, sync, infra, rasterizer, rasterizer-image]
     runs-on: ubuntu-latest
     permissions: {}

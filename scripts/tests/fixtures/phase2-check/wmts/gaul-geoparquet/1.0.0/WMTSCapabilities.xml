@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Capabilities xmlns="http://www.opengis.net/wmts/1.0"
+              xmlns:ows="http://www.opengis.net/ows/1.1"
+              xmlns:xlink="http://www.w3.org/1999/xlink"
+              version="1.0.0">
+  <!--
+    Fixture for scripts/phase2-check.sh self-test (docs/contracts.md
+    section 15 shape): one Layer, two Styles ("default" then "style") so
+    the extractor is proven to pick the ResourceURL by STYLE IDENTITY, not
+    simply the first one. The real generator (sync/.../wmts.py) writes one
+    ResourceURL per style, in the same order as the Style elements, with
+    no attribute tying a ResourceURL back to a style identifier.
+  -->
+  <Contents>
+    <Layer>
+      <ows:Title>l1</ows:Title>
+      <ows:Abstract></ows:Abstract>
+      <ows:WGS84BoundingBox>
+        <ows:LowerCorner>-180 -85.0511</ows:LowerCorner>
+        <ows:UpperCorner>180 85.0511</ows:UpperCorner>
+      </ows:WGS84BoundingBox>
+      <ows:Identifier>gaul-geoparquet/l1</ows:Identifier>
+      <Style isDefault="true">
+        <ows:Title>default</ows:Title>
+        <ows:Identifier>default</ows:Identifier>
+      </Style>
+      <Style>
+        <ows:Title>style</ows:Title>
+        <ows:Identifier>style</ows:Identifier>
+      </Style>
+      <Format>image/png</Format>
+      <TileMatrixSetLink>
+        <TileMatrixSet>WebMercatorQuad</TileMatrixSet>
+        <TileMatrixSetLimits>
+          <TileMatrixLimits>
+            <TileMatrix>4</TileMatrix>
+            <MinTileRow>0</MinTileRow>
+            <MaxTileRow>15</MaxTileRow>
+            <MinTileCol>0</MinTileCol>
+            <MaxTileCol>15</MaxTileCol>
+          </TileMatrixLimits>
+        </TileMatrixSetLimits>
+      </TileMatrixSetLink>
+      <ResourceURL format="image/png" resourceType="tile"
+        template="__BASE__/rendered/gaul-geoparquet/l1/default/{TileMatrix}/{TileCol}/{TileRow}.png"/>
+      <ResourceURL format="image/png" resourceType="tile"
+        template="__BASE__/rendered/gaul-geoparquet/l1/style/{TileMatrix}/{TileCol}/{TileRow}.png"/>
+    </Layer>
+  </Contents>
+</Capabilities>

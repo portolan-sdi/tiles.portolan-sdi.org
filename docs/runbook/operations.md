@@ -97,12 +97,56 @@ comparison logic itself.
 (rollout), parked for the project owner. Until Task 12 ships and a sync
 publishes, every route this script hits against the live site 404s, so
 `phase-check` is expected to be red; that is not a regression. There is no
-`continue-on-error` on this job on purpose -- once the rollout has landed,
-a real template-drift regression must turn this job red, and a
-pre-rollout 404 looks exactly the same (each failing URL is printed, so
+`continue-on-error` on this job -- and no other grace mechanism anywhere
+in the script -- on purpose: once the rollout has landed, a real
+template-drift regression must turn this job red, and a pre-rollout 404
+looks exactly the same in the exit code (each failing URL is printed, so
 the two cases are easy to tell apart by eye: a true drift will show
 mismatched SHA-256 hashes on a 200 response; a pre-rollout run will show
 404/000 status instead).
+
+**Validity floor (review round 1, C1).** Every tile body compared by
+SHA-256 is checked first for a minimum size and a cheap PNG-signature /
+MVT-protobuf-plausibility sniff, so a 0-byte HTTP 200 (CDN/cache
+corruption, a stripped Lambda response, …) cannot make `sha256("") ==
+sha256("")` pass every cross-route comparison trivially -- confirmed by
+reproducing the review's own repro (truncating all three compared tile
+bodies to 0 bytes against a local stand-in server) and watching it now
+fail loudly instead of reporting all-green.
+
+**What the "labelled render" check can and cannot prove (review round 1,
+I1).** It is NOT a label detector. It asserts: (a) more than 16 distinct
+colours and not a single uniform colour (proves the tile isn't blank --
+any real basemap tile clears this from anti-aliased polygon/line edges
+alone, labelled or not); and (b) at least one pixel close to one of
+`basemaps/styles/protomaps-light.json`'s own declared symbol-layer
+`text-color` values (fetched live, never hardcoded) -- proves the tile
+contains pixels coloured the way this style's labels are configured to
+draw glyph fills. It deliberately checks `text-color` only, never
+`text-halo-color`: in the real style, halo colours are reused verbatim as
+adjacent fill colours (`earth`'s fill and `places_country`'s halo are
+both `#e2dfda`; `water`'s fill and `water_label_ocean`'s halo are both
+`#80deea`), so matching on halo colour would "find labels" on ordinary
+land/water background with no label anywhere. It does NOT prove the
+matched pixels are glyph shapes rather than a coincidental near-match
+elsewhere, and it does NOT prove a genuinely sparse tile (open ocean, few
+place names) that legitimately shows few or no labels is a regression
+rather than real data. The `>0 matching pixels` threshold has not been
+calibrated against a real chiitiler render -- there has been no live
+access to validate it against pre-rollout -- so treat a failure here as a
+strong signal worth a human look, not an automatic proof the label
+pipeline is broken. **Verify this against a real render once Task 12
+rolls out**, and recalibrate the threshold/tolerance if it proves too
+strict or too loose.
+
+**Self-test regression coverage (review round 1, I2).** `--self-test`
+also runs `http_get()`/`header_value()` directly against the fixture
+server's real "header absent" response and a real "connection refused"
+port -- the two `set -o pipefail` bugs fixed in review round 1 (a `grep`
+pipeline whose whole exit status became 1 when a header was simply
+absent; a double-printed `"000000"` status) were found only by a manual
+non-self-test run during review, with no automated coverage before this.
+Reverting either fix now fails `--self-test`.
 
 ## Freshness checks
 

@@ -2,15 +2,25 @@
 #
 # Tests for Task 11's rasterizer deploy-pipeline changes in
 # .github/workflows/deploy.yml:
-#   - "Pre-create the rasterizer ECR repository (RasterizerStack, no image)": the very first
-#     RasterizerStack deploy, strictly before the image push, with NO
-#     rasterizerImageTag/renderedRouting context -- creates (or,
-#     idempotently, leaves alone) only the portolan-rasterizer ECR
-#     repository. C1 (final review): without this step, the first deploy
-#     after merge pushes to a repository that does not exist yet (ECR
-#     never auto-creates one), failing the push and, because this job's
-#     steps are sequential and fail-fast, never reaching "Deploy CdnStack"
-#     or "Deploy OpsStack" -- where the new route grammar actually lives.
+#   - "Pre-create the rasterizer ECR repository (RasterizerStack, no
+#     image)": the very first RasterizerStack deploy, strictly before the
+#     image push, with NO rasterizerImageTag/renderedRouting context --
+#     creates only the portolan-rasterizer ECR repository. C1 (final
+#     review): without this step, the first deploy after merge pushes to
+#     a repository that does not exist yet (ECR never auto-creates one),
+#     failing the push and, because this job's steps are sequential and
+#     fail-fast, never reaching "Deploy CdnStack" or "Deploy OpsStack" --
+#     where the new route grammar actually lives.
+#     C1 ROUND 2 (final review, re-review): this deploy is NOT idempotent
+#     once the Lambda already exists -- an unguarded `cdk deploy
+#     RasterizerStack` with no image tag converges the live stack back
+#     down to repository-only, DELETING the already-deployed Lambda/
+#     function URL/alarms, and the tag-carrying deploy below then fails
+#     trying to recreate the RETAINED log group (fail-fast leaves CdnStack
+#     pointing at a deleted function URL). The step therefore runs the
+#     deploy ONLY when `aws ecr describe-repositories` says the repository
+#     does not exist yet; every later run (repository already exists)
+#     skips the deploy entirely and leaves the live stack untouched.
 #   - "Build and push the rasterizer image": logs into ECR, builds
 #     engines/rasterizer, tags/pushes BOTH the commit SHA and `latest`,
 #     and exports RASTERIZER_IMAGE_TAG (the SHA) to GITHUB_ENV.
@@ -21,15 +31,22 @@
 #   - The existing "Deploy CdnStack" step gains the same rasterizerImageTag
 #     context flag plus -c renderedRouting.
 #
-# This test asserts (bash 3.2, shellcheck-clean, no network/AWS/docker/cdk
-# ever invoked):
-#   0. C1 (final review): "Pre-create the rasterizer ECR repository (RasterizerStack, no image)"
-#      exists, runs strictly before "Build and push the rasterizer image",
-#      and its own script neither reads nor needs a RASTERIZER_IMAGE_TAG
-#      or RENDERED_ROUTING env entry -- run for real (fake pnpm, the REAL
-#      ci-cdk-context.sh), it deploys RasterizerStack with no
-#      rasterizerImageTag context flag at all, which is config.ts's own
-#      "repository only" mode.
+# This test asserts (bash 3.2, shellcheck-clean; a fake `pnpm`/`cdk` and a
+# fake `aws` stand in for the real tools -- no REAL network/AWS/docker/cdk
+# call is ever made):
+#   0. C1 (final review), guard added in round 2: "Pre-create the
+#      rasterizer ECR repository (RasterizerStack, no image)" exists, runs
+#      strictly before "Build and push the rasterizer image", and its own
+#      script neither reads nor needs a RASTERIZER_IMAGE_TAG or
+#      RENDERED_ROUTING env entry. Run for real against a fake `aws`/
+#      `pnpm` (the REAL ci-cdk-context.sh): (0a) when the ECR repository
+#      does NOT exist, it deploys RasterizerStack with no
+#      rasterizerImageTag context flag at all (config.ts's own
+#      "repository only" mode); (0b) when the repository ALREADY exists
+#      (the steady-state case, true on every push after the first), it
+#      checks and then skips the deploy entirely -- pinning the exact
+#      destructive bug the round-2 re-review found (an unguarded deploy
+#      here would delete the live Lambda on every run after the first).
 #   1. all three steps exist, in the required order (build-push step
 #      strictly before "Deploy RasterizerStack", strictly before
 #      "Deploy CdnStack").
@@ -411,6 +428,13 @@ assert_contains "$REPO_ONLY_STEP calls ci-cdk-context.sh" "$REPO_ONLY_SCRIPT" "c
 assert_contains "$REPO_ONLY_STEP deploys RasterizerStack" "$REPO_ONLY_SCRIPT" "cdk deploy RasterizerStack"
 assert_not_contains "$REPO_ONLY_STEP script never mentions latest" "$REPO_ONLY_SCRIPT" "latest"
 
+# C1 round 2 (final review, re-review): the step must actually run the
+# existence guard, not just the deploy -- a plain `cdk deploy
+# RasterizerStack` with no image tag is destructive once the Lambda
+# already exists (see the functional (0a)/(0b) checks below).
+assert_contains "$REPO_ONLY_STEP checks whether the ECR repository already exists" \
+  "$REPO_ONLY_SCRIPT" "aws ecr describe-repositories"
+
 # =========================================================================
 # 5. STRUCTURAL (review round 1, C1): every `cdk deploy` step found AFTER
 #    "Build and push the rasterizer image" in document order -- parsed
@@ -482,6 +506,30 @@ exit 1
 FAKE_PNPM_EOF
 chmod +x "$FAKE_BIN/pnpm"
 
+# C1 round 2 (final review): a fake `aws` standing in for
+# `aws ecr describe-repositories`, the existence guard the repository-only
+# deploy step now runs through -- FAKE_AWS_ECR_EXISTS (0 or 1) controls
+# whether that lookup succeeds (repository already exists, exit 0) or
+# fails (exit non-zero, the real "resource not found" shape), and every
+# invocation is logged so a test can also assert whether the guard ran
+# `aws` at all.
+cat > "$FAKE_BIN/aws" <<'FAKE_AWS_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+: "${FAKE_AWS_ECR_EXISTS:?FAKE_AWS_ECR_EXISTS must be set by the test (0 or 1)}"
+: "${AWS_LOG:?AWS_LOG must be set by the test}"
+printf '%s\n' "$*" >> "$AWS_LOG"
+if [ "$1" = "ecr" ] && [ "$2" = "describe-repositories" ]; then
+  if [ "$FAKE_AWS_ECR_EXISTS" = "1" ]; then
+    exit 0
+  fi
+  exit 254
+fi
+echo "fake aws: unexpected invocation: $*" >&2
+exit 1
+FAKE_AWS_EOF
+chmod +x "$FAKE_BIN/aws"
+
 # Runs extracted script $2 (named $1, for messages) with cwd=infra/ (so its
 # own relative ../scripts/ci-cdk-context.sh resolves to the REAL script)
 # and a PATH reduced to the fake bin dir plus the standard system
@@ -507,27 +555,66 @@ run_step_script() {
 }
 
 BASE_ENV='AWS_ACCOUNT_ID=123456789012 ALERT_EMAIL=ops@example.org GATEWAY_ASSET_PATH=y'
+REPO_ONLY_ENV="$BASE_ENV AWS_REGION=us-west-2 ECR_REPOSITORY=portolan-rasterizer"
 
-# --- (0) C1 (final review): the ECR-repository-only deploy, run with no
-#     rasterizer context at all (the state on the very first deploy ever,
-#     and on every later run before the image push) -- must succeed and
-#     must add no rasterizerImageTag flag, i.e. config.ts's own
-#     "repository only" mode. ---
-PNPM_LOG_0="$WORKDIR/pnpm-0.log"
-: > "$PNPM_LOG_0"
-run_step_script "$REPO_ONLY_STEP" "$REPO_ONLY_SCRIPT" \
-  "$BASE_ENV PNPM_LOG=$PNPM_LOG_0"
-assert_eq "(0) $REPO_ONLY_STEP exits 0 with no rasterizer context at all" "0" "$LAST_EXIT_CODE"
-DEPLOY_LINE_0="$(grep '^exec cdk deploy RasterizerStack ' "$PNPM_LOG_0" || true)"
-if [ -n "$DEPLOY_LINE_0" ]; then
-  ok "(0) $REPO_ONLY_STEP actually calls cdk deploy RasterizerStack"
+# --- (0a) C1 (final review): the ECR-repository-only deploy, run on a
+#     repository that does NOT exist yet (the true "first run ever" case)
+#     -- must succeed, must actually call `aws ecr describe-repositories`
+#     first, and (since the repository doesn't exist) must then run
+#     `cdk deploy RasterizerStack` with no rasterizerImageTag flag, i.e.
+#     config.ts's own "repository only" mode. ---
+PNPM_LOG_0A="$WORKDIR/pnpm-0a.log"
+AWS_LOG_0A="$WORKDIR/aws-0a.log"
+: > "$PNPM_LOG_0A"
+: > "$AWS_LOG_0A"
+run_step_script "$REPO_ONLY_STEP (repository does not exist)" "$REPO_ONLY_SCRIPT" \
+  "$REPO_ONLY_ENV PNPM_LOG=$PNPM_LOG_0A AWS_LOG=$AWS_LOG_0A FAKE_AWS_ECR_EXISTS=0"
+assert_eq "(0a) $REPO_ONLY_STEP exits 0 when the repository does not exist" "0" "$LAST_EXIT_CODE"
+if grep -q '^ecr describe-repositories ' "$AWS_LOG_0A"; then
+  ok "(0a) $REPO_ONLY_STEP actually checks aws ecr describe-repositories"
 else
-  fail "(0) $REPO_ONLY_STEP actually calls cdk deploy RasterizerStack"
+  fail "(0a) $REPO_ONLY_STEP actually checks aws ecr describe-repositories"
 fi
-assert_not_contains "(0) $REPO_ONLY_STEP adds no rasterizerImageTag flag" \
-  "$DEPLOY_LINE_0" "rasterizerImageTag"
-assert_not_contains "(0) $REPO_ONLY_STEP adds no renderedRouting flag" \
-  "$DEPLOY_LINE_0" "renderedRouting"
+DEPLOY_LINE_0A="$(grep '^exec cdk deploy RasterizerStack ' "$PNPM_LOG_0A" || true)"
+if [ -n "$DEPLOY_LINE_0A" ]; then
+  ok "(0a) $REPO_ONLY_STEP deploys RasterizerStack when the repository does not exist"
+else
+  fail "(0a) $REPO_ONLY_STEP deploys RasterizerStack when the repository does not exist"
+fi
+assert_not_contains "(0a) $REPO_ONLY_STEP adds no rasterizerImageTag flag" \
+  "$DEPLOY_LINE_0A" "rasterizerImageTag"
+assert_not_contains "(0a) $REPO_ONLY_STEP adds no renderedRouting flag" \
+  "$DEPLOY_LINE_0A" "renderedRouting"
+
+# --- (0b) C1 ROUND 2 (final review, re-review): the SAME step, run on a
+#     repository that ALREADY exists -- the steady-state case, true on
+#     every ordinary push once the first deploy has landed. A plain,
+#     unguarded `cdk deploy RasterizerStack` with no rasterizerImageTag
+#     here is destructive: it converges the live stack back down to
+#     repository-only, deleting the already-deployed Lambda/function
+#     URL/alarms. The guard must therefore skip the deploy entirely once
+#     the repository exists -- this is the assertion that would have
+#     been RED against the round-1 (unguarded) shape of this step, since
+#     that shape calls `cdk deploy RasterizerStack` unconditionally
+#     regardless of FAKE_AWS_ECR_EXISTS. ---
+PNPM_LOG_0B="$WORKDIR/pnpm-0b.log"
+AWS_LOG_0B="$WORKDIR/aws-0b.log"
+: > "$PNPM_LOG_0B"
+: > "$AWS_LOG_0B"
+run_step_script "$REPO_ONLY_STEP (repository already exists)" "$REPO_ONLY_SCRIPT" \
+  "$REPO_ONLY_ENV PNPM_LOG=$PNPM_LOG_0B AWS_LOG=$AWS_LOG_0B FAKE_AWS_ECR_EXISTS=1"
+assert_eq "(0b) $REPO_ONLY_STEP exits 0 when the repository already exists" "0" "$LAST_EXIT_CODE"
+if grep -q '^ecr describe-repositories ' "$AWS_LOG_0B"; then
+  ok "(0b) $REPO_ONLY_STEP actually checks aws ecr describe-repositories"
+else
+  fail "(0b) $REPO_ONLY_STEP actually checks aws ecr describe-repositories"
+fi
+DEPLOY_LINE_0B="$(grep '^exec cdk deploy RasterizerStack ' "$PNPM_LOG_0B" || true)"
+if [ -z "$DEPLOY_LINE_0B" ]; then
+  ok "(0b) $REPO_ONLY_STEP does NOT redeploy RasterizerStack when the repository already exists (would delete the live Lambda)"
+else
+  fail "(0b) $REPO_ONLY_STEP does NOT redeploy RasterizerStack when the repository already exists (would delete the live Lambda) (deployed anyway: $DEPLOY_LINE_0B)"
+fi
 
 # --- (a) Deploy RasterizerStack, image tag set: tag reaches cdk deploy ---
 PNPM_LOG_A="$WORKDIR/pnpm-a.log"

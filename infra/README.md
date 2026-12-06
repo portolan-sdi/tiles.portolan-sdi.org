@@ -24,15 +24,24 @@ Deploy order (also see "Bootstrap and deploy" below): `DnsStack` →
 `EdgeStack` → `DataStack` → `ComputeStack` → `GatewayStack-<region>` /
 `RegionProbeStack-<region>` (every region) → `RasterizerStack` →
 `CdnStack` → `OpsStack`. This is also `deploy.yml`'s own step order,
-which deploys the regional gateway and probe stacks, THEN `RasterizerStack`
-a FIRST time with no image tag at all ("Pre-create the rasterizer ECR
-repository", C1 final review) -- so the `portolan-rasterizer` ECR
-repository exists before anything tries to push to it, which matters on
-the very first run after this stack is ever merged, since ECR never
-auto-creates a repository on `docker push` -- THEN builds and pushes the
-rasterizer image, THEN deploys `RasterizerStack` a SECOND time with that
-image's tag (this is the deploy that actually creates/updates the
-Lambda). `RasterizerStack` has no CDK dependency on anything after it in
+which deploys the regional gateway and probe stacks, THEN, ONLY WHEN THE
+`portolan-rasterizer` ECR REPOSITORY DOES NOT YET EXIST (an
+`aws ecr describe-repositories` check guards it -- C1 round 2, final
+review), deploys `RasterizerStack` a FIRST time with no image tag at all
+("Pre-create the rasterizer ECR repository") so the repository exists
+before anything tries to push to it (ECR never auto-creates one on
+`docker push`) -- THEN builds and pushes the rasterizer image, THEN
+deploys `RasterizerStack` a SECOND time with that image's tag (this is
+the deploy that actually creates/updates the Lambda).
+**The guard on the first deploy is load-bearing, not an optimization:**
+once the Lambda exists, `cdk deploy RasterizerStack` with no image tag is
+NOT a no-op -- CloudFormation converges the live stack down to whatever
+that bare template describes (repository only, no Lambda/function URL/
+alarms), which would delete the already-deployed Lambda on every single
+push after the first one if this step ran unconditionally. Skipping the
+first deploy once the repository already exists leaves the live stack
+exactly as the second (tag-carrying) deploy last left it.
+`RasterizerStack` has no CDK dependency on anything after it in
 this list (nothing references it back except `CdnStack`, for
 `functionUrl`, and `OidcStack`, for the ECR repository's ARN -- both
 deployed later), so either of its two deploys could equally well run any

@@ -54,6 +54,15 @@ jobs:
       # switch"). Unset means cdk.json's own default ("on") wins (see
       # scripts/ci-cdk-context.sh).
       GATEWAY_ROUTING: ${{ vars.GATEWAY_ROUTING }}
+      # C1 round 2 (final review): the ONE source for the rasterizer ECR
+      # repository's name/region, read by BOTH "Pre-create the rasterizer
+      # ECR repository" (the existence guard) and "Build and push the
+      # rasterizer image" below, so the two steps can never drift onto two
+      # different repositories/regions. Must match
+      # `RASTERIZER_REPOSITORY_NAME` (infra/lib/rasterizer-stack.ts) and
+      # `COMPUTE_REGION` (infra/lib/config.ts).
+      RASTERIZER_ECR_REPOSITORY: portolan-rasterizer
+      RASTERIZER_AWS_REGION: us-west-2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -235,54 +244,77 @@ jobs:
             [ -n "$stack" ] || continue
             pnpm exec cdk deploy "$stack" --require-approval never "${args[@]}"
           done <<< "$stacks"
-      # C1 (final review): on the very first deploy after this branch
-      # merges, the `portolan-rasterizer` ECR repository does not exist
-      # yet -- it is created BY `RasterizerStack` (rasterizer-stack.ts),
-      # never auto-created by `docker push`. Pushing the image first (as
-      # this file used to) would fail that push with "name unknown" on
-      # the very first run, and this job's steps are sequential and
-      # fail-fast, so `Deploy CdnStack` and `Deploy OpsStack` below --
-      # where the new /wmts, /ogc route grammar actually lives, via the
-      # viewer-request CloudFront Function -- would never run at all.
-      # Deploying RasterizerStack here, with NO rasterizerImageTag/
-      # renderedRouting context, creates (or, every later run,
-      # idempotently leaves alone) only the ECR repository -- no
-      # function, no function URL, no alarms -- which `rasterizer-stack.ts`
-      # documents as always safe to run before any image has ever been
-      # pushed. The SAME stack is deployed again, below, once the image
-      # has actually been pushed and RASTERIZER_IMAGE_TAG is known --
-      # that second deploy is what creates/updates the Lambda itself.
+      # C1 (final review), GUARDED since round 2: on the very first deploy
+      # after this branch merges, the `portolan-rasterizer` ECR repository
+      # does not exist yet -- it is created BY `RasterizerStack`
+      # (rasterizer-stack.ts), never auto-created by `docker push`.
+      # Pushing the image first (as this file used to) would fail that
+      # push with "name unknown" on the very first run, and this job's
+      # steps are sequential and fail-fast, so `Deploy CdnStack` and
+      # `Deploy OpsStack` below -- where the new /wmts, /ogc route grammar
+      # actually lives, via the viewer-request CloudFront Function --
+      # would never run at all.
+      #
+      # C1 round 2 (final review, re-review): a plain, UNGUARDED
+      # `cdk deploy RasterizerStack` with no rasterizerImageTag is NOT a
+      # no-op once the Lambda already exists -- CloudFormation converges
+      # the live stack to whatever THIS deploy's template describes, and
+      # with no tag that template has no Lambda/function URL/alarms at
+      # all (rasterizer-stack.ts:81-83 returns early). Run unconditionally
+      # on every ordinary push, it would DELETE the already-deployed
+      # Lambda/function URL/alarms on run #2 and every run after, the
+      # very next "Deploy RasterizerStack" step below would then fail
+      # trying to recreate the RETAINED log group
+      # `/aws/lambda/portolan-rasterizer` ("already exists"), and
+      # fail-fast means CdnStack keeps pointing at a now-deleted function
+      # URL -- /rendered hard down on every single deploy. So this step
+      # only runs the repository-only deploy when the ECR repository does
+      # NOT already exist (the true "first run ever" case); once it
+      # exists, every later run skips this deploy entirely and leaves the
+      # live Lambda stack exactly as the tag-carrying deploy below last
+      # left it. RASTERIZER_ECR_REPOSITORY/RASTERIZER_AWS_REGION (job-level
+      # env above) are the one source for the repository name/region this
+      # check and the image-push step below both use.
       # scripts/tests/test-deploy-rasterizer-step.sh pins this step
-      # strictly before "Build and push the rasterizer image".
+      # strictly before "Build and push the rasterizer image", and pins
+      # the guard itself.
       - name: Pre-create the rasterizer ECR repository (RasterizerStack, no image)
         working-directory: infra
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          AWS_REGION: ${{ env.RASTERIZER_AWS_REGION }}
+          ECR_REPOSITORY: ${{ env.RASTERIZER_ECR_REPOSITORY }}
         run: |
-          context_args="$(../scripts/ci-cdk-context.sh)"
-          args=()
-          while IFS= read -r arg || [ -n "$arg" ]; do
-            args+=("$arg")
-          done <<< "$context_args"
-          pnpm exec cdk deploy RasterizerStack --require-approval never "${args[@]}"
+          if aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" --region "$AWS_REGION" >/dev/null 2>&1; then
+            echo "ECR repository $ECR_REPOSITORY already exists in $AWS_REGION -- skipping the repository-only RasterizerStack deploy (it would tear the live Lambda back down to repository-only)."
+          else
+            context_args="$(../scripts/ci-cdk-context.sh)"
+            args=()
+            while IFS= read -r arg || [ -n "$arg" ]; do
+              args+=("$arg")
+            done <<< "$context_args"
+            pnpm exec cdk deploy RasterizerStack --require-approval never "${args[@]}"
+          fi
 
       # Task 11: builds engines/rasterizer's container image and pushes it
-      # to the portolan-rasterizer ECR repository (created by the
-      # "Pre-create the rasterizer ECR repository" step above, so this
-      # push can never race a repository that does not exist yet) under
-      # two tags: the commit SHA -- the one RASTERIZER_IMAGE_TAG carries
-      # into every `cdk deploy` step below, through
-      # scripts/ci-cdk-context.sh like everything else -- and `latest`,
-      # for a human to `docker pull` without hunting down a SHA. `latest`
-      # is pushed for convenience only and is NEVER the tag any `cdk
-      # deploy` call below receives (scripts/tests/test-deploy-rasterizer-step.sh
-      # asserts this). No GitHub expression is interpolated directly into
-      # this (or any) run: body below -- every value crosses an `env:`
-      # block first, same discipline as every other step in this file.
+      # to the portolan-rasterizer ECR repository (guaranteed to exist by
+      # the "Pre-create the rasterizer ECR repository" step above -- on
+      # the first run it just created it, on every later run it already
+      # existed -- so this push can never race a repository that does not
+      # exist yet) under two tags: the commit SHA -- the one
+      # RASTERIZER_IMAGE_TAG carries into every `cdk deploy` step below,
+      # through scripts/ci-cdk-context.sh like everything else -- and
+      # `latest`, for a human to `docker pull` without hunting down a
+      # SHA. `latest` is pushed for convenience only and is NEVER the tag
+      # any `cdk deploy` call below receives
+      # (scripts/tests/test-deploy-rasterizer-step.sh asserts this). No
+      # GitHub expression is interpolated directly into this (or any)
+      # run: body below -- every value crosses an `env:` block first,
+      # same discipline as every other step in this file.
       - name: Build and push the rasterizer image
         env:
-          AWS_REGION: us-west-2
-          ECR_REPOSITORY: portolan-rasterizer
+          AWS_REGION: ${{ env.RASTERIZER_AWS_REGION }}
+          ECR_REPOSITORY: ${{ env.RASTERIZER_ECR_REPOSITORY }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
           registry="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"

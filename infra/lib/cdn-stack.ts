@@ -38,6 +38,14 @@ export interface CdnStackProps extends StackProps {
     readonly region: string;
     readonly functionUrl: lambda.IFunctionUrl;
   }>;
+  /**
+   * From RasterizerStack (Task 9, same region): the real FunctionUrl
+   * object, only when `rasterizerImageTag` was set. Undefined otherwise --
+   * see the module comment and the `/rendered/*` behaviour below for why
+   * that, and `config.renderedRouting`, both gate whether this stack
+   * builds anything from it.
+   */
+  readonly rasterizerFunctionUrl?: lambda.IFunctionUrl;
 }
 
 /**
@@ -109,6 +117,7 @@ export class CdnStack extends Stack {
       logBucket,
       gatewayFunctionUrl,
       regionalGatewayFunctionUrls,
+      rasterizerFunctionUrl,
     } = props;
 
     const importedSiteBucket = s3.Bucket.fromBucketAttributes(
@@ -139,6 +148,31 @@ export class CdnStack extends Stack {
           : {}),
       },
     );
+
+    // The `/rendered/*` behaviour (Task 10) only exists when BOTH switches
+    // are "on": `renderedRouting` (read here) and `rasterizerImageTag`
+    // (read by RasterizerStack, which is what makes `rasterizerFunctionUrl`
+    // defined at all -- config.ts already rejects renderedRouting=on with
+    // no image tag, so "on" here always implies the prop is defined, but we
+    // still check both explicitly rather than trust that invariant blindly).
+    // Same-region function (Task 9's RasterizerStack deploys into
+    // COMPUTE_REGION, same as this stack), so `FunctionUrlOrigin.
+    // withOriginAccessControl()`'s in-stack permissions are correct -- see
+    // the module comment at the top of this file. `readTimeout` 25s matches
+    // the rasterizer Lambda's own 25s timeout (rasterizer-stack.ts); no
+    // Origin Shield (no measurement exists for this origin, unlike the
+    // gateway's).
+    const rasterizerOrigin =
+      config.renderedRouting === "on" && rasterizerFunctionUrl !== undefined
+        ? origins.FunctionUrlOrigin.withOriginAccessControl(
+            rasterizerFunctionUrl,
+            {
+              originId: "rasterizer",
+              readTimeout: Duration.seconds(25),
+              keepaliveTimeout: Duration.seconds(60),
+            },
+          )
+        : undefined;
 
     // Ships EMPTY -- no `importSource` -- which is what keeps the multi-
     // region routing feature dark until a later task writes to it (an
@@ -316,6 +350,21 @@ export class CdnStack extends Stack {
           origin: gatewayOrigin,
           ...commonBehaviorOptions,
         },
+        // Task 10: present only when rasterizerOrigin exists (both
+        // switches "on" -- see where rasterizerOrigin is built above).
+        // No origin-request policy: the rasterizer validates and forwards
+        // the URI unchanged (contracts.md §4/§14) and never needs a query
+        // string. No viewer-response function: like the gateway
+        // behaviours, the rasterizer sets its own CORS headers on every
+        // response (contracts.md §14).
+        ...(rasterizerOrigin
+          ? {
+              "/rendered/*": {
+                origin: rasterizerOrigin,
+                ...commonBehaviorOptions,
+              },
+            }
+          : {}),
         ...originDeclarationBehaviors,
       },
       errorResponses: [

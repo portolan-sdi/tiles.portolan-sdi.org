@@ -80,6 +80,10 @@ export function buildApp(app: App, config: AppConfig) {
       region: stack.gatewayRegion,
       functionUrl: stack.gatewayFunctionUrl,
     })),
+    // Task 10: same-region (both COMPUTE_REGION), so this is a plain
+    // same-stack-set reference, not a cross-region one -- RasterizerStack
+    // already exists above, so this is not a cycle.
+    rasterizerFunctionUrl: rasterizer.functionUrl,
   });
 
   const ops = new OpsStack(app, "OpsStack", {

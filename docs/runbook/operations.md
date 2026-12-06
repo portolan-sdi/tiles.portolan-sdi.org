@@ -204,6 +204,189 @@ the workflow's shape statically (schedule + workflow_dispatch only, no
 exactly-three-collections/pass-fail-parsing logic for real, against a
 fake `curl` and a fake `java` on `PATH` -- no network, no JRE required.
 
+## Pull the rasterizer breaker (`/rendered` panic switch)
+
+Two independent switches can stop the rasterizer, the same two `infra/`
+wires for the staged rollout (`infra/README.md`, "The rasterizer rollout:
+two independent switches"; docs/contracts.md §14). They differ in what a
+viewer sees and in how durable the change is -- pick based on which you
+need.
+
+- **`renderedRouting=off`** -- removes CloudFront's `/rendered/*` behaviour
+  entirely (`CdnStack` redeploy). This is the clean, durable choice: once
+  set as the `RENDERED_ROUTING` repository variable, every future
+  `deploy.yml` run (it reads that variable on both the `RasterizerStack`
+  and `CdnStack` steps) keeps the route off until someone changes it back
+  -- no need to repeat anything.
+
+  ```sh
+  gh variable set RENDERED_ROUTING --body off
+  gh workflow run deploy.yml --ref main
+  ```
+
+  or immediately from a workstation (needs the complete context --
+  `infra/README.md`, "Every stack deploy must carry the same, complete
+  context"):
+
+  ```sh
+  scripts/cdk.sh deploy CdnStack --exclusively -c alertEmail=<ADDR> -c renderedRouting=off
+  ```
+
+  **What a viewer sees:** once `CdnStack` finishes deploying, a
+  `/rendered/*` request has no matching CloudFront behaviour, so it falls
+  through to the default (site-bucket) behaviour; the site bucket has no
+  object at that key, so S3 answers 403, and `CdnStack`'s own remap turns
+  that into a clean, cacheable `404` (`/errors/404.json`'s body,
+  `cache-control: public, max-age=300` -- `infra/README.md`, "403 to
+  404") -- not the rasterizer's own 404 shape (docs/contracts.md §14). No
+  request reaches the Lambda at all.
+
+- **`rasterizerReservedConcurrency=0`** -- throttles the Lambda itself to
+  zero concurrent executions (`RasterizerStack` redeploy, or the same
+  plain Lambda API call the gateway's own kill switch below uses, for an
+  immediate stopgap):
+
+  ```sh
+  aws lambda put-function-concurrency --profile portolan-tiles --region us-west-2 \
+    --function-name portolan-rasterizer --reserved-concurrent-executions 0
+  ```
+
+  **Caveat, unlike the gateway's kill switch below: this one does not
+  stick.** `RasterizerStack` always sets `reservedConcurrentExecutions`
+  from `config.rasterizerReservedConcurrency` (default 6) whenever the
+  function exists -- it is not left unmanaged the way the gateway's own
+  reservation is. `deploy.yml` redeploys `RasterizerStack` on every push
+  touching `infra/**`/`edge/**`/`engines/**` (the image-push and
+  `RasterizerStack` steps run every time, independent of
+  `RENDERED_ROUTING`), and passes no `rasterizerReservedConcurrency`
+  context at all -- there is no repository variable for it, and
+  `scripts/ci-cdk-context.sh` does not read one. The very next such
+  deploy reconciles the Lambda straight back to 6, silently undoing the
+  CLI override above. To make it durable you must either repeat the CLI
+  call after every later `RasterizerStack` deploy, or redeploy with the
+  context value set by hand (needs the current image tag too -- see "Roll
+  the rasterizer image back" below for finding it):
+
+  ```sh
+  scripts/cdk.sh deploy RasterizerStack --exclusively -c alertEmail=<ADDR> \
+    -c rasterizerImageTag=<TAG> -c rasterizerReservedConcurrency=0
+  ```
+
+  and that, too, is reverted by the next ordinary `deploy.yml` run unless
+  repeated again. For anything meant to outlast a single incident, prefer
+  `renderedRouting=off` above.
+
+  **What a viewer sees:** CloudFront still has the `/rendered/*`
+  behaviour and still forwards every request to the rasterizer's function
+  URL; every invocation is now throttled by Lambda itself, so the viewer
+  gets whatever status that throttle returns -- not the clean, cacheable
+  404 `renderedRouting=off` gives, and not one of the codes `CdnStack`'s
+  `errorResponses` remaps (403, 500, 502, 503, 504), so it passes straight
+  through, uncached.
+
+This is the control Review Focus 5 (a crawler discovering `/rendered` and
+collapsing the cache hit ratio) exists for, alongside the
+`RenderedRateLimitPerIp` WAF rule (600 requests/5 min per IP, scoped to
+`/rendered/` only, `infra/lib/edge-stack.ts`) and two CloudWatch alarms
+that email `alertEmail` (`OpsStack`): `HourlyRasterizerInvocationsAlarm`
+(> 20,000 invocations/hour) and `RasterizerThrottlesSpendAlarm` (any
+`Throttles` for 3 consecutive 5-minute periods) -- see "Alarms" below.
+`RasterizerStack`'s own `RasterizerErrorsAlarm`/`RasterizerThrottlesAlarm`/
+`RasterizerP99DurationAlarm` are self-contained (CloudWatch only, no SNS
+action) and are a health check, not a spend guardrail.
+
+## Roll the rasterizer image back
+
+The rasterizer Lambda runs whatever image `RasterizerStack`'s
+`rasterizerImageTag` context names (an ECR tag or digest in the
+`portolan-rasterizer` repository, `infra/lib/rasterizer-stack.ts`).
+`deploy.yml` always tags a freshly built image with both the triggering
+commit's SHA and `latest`, and always passes the SHA (never `latest`) to
+every `cdk deploy` step as `RASTERIZER_IMAGE_TAG` -- so the tag actually
+running in production is some commit SHA, not `latest`.
+
+To roll back to a previously-pushed image: find a known-good SHA (the
+commit history of `infra/**`/`edge/**`/`engines/**`, or
+`aws ecr describe-images --profile portolan-tiles --repository-name
+portolan-rasterizer --region us-west-2` to list what ECR still has --
+the repository's lifecycle rule keeps only the 10 most recently pushed
+images, so an older rollback target may already be gone), then redeploy
+`RasterizerStack` with that tag by hand:
+
+```sh
+scripts/cdk.sh deploy RasterizerStack --exclusively -c alertEmail=<ADDR> \
+  -c rasterizerImageTag=<KNOWN_GOOD_SHA>
+```
+
+If `renderedRouting` is also `on` at the time, `CdnStack` does not need a
+redeploy of its own: the `/rendered/*` behaviour already points at
+`RasterizerStack`'s function URL by reference, so swapping the Lambda's
+own image under it takes effect immediately, with no distribution change.
+**This workstation rollback is temporary**: the next ordinary `deploy.yml`
+run (any push touching `infra/**`/`edge/**`/`engines/**`) builds and
+pushes a new image from whatever is on `main` at that time and redeploys
+`RasterizerStack` with that SHA, overwriting the manual rollback -- fix
+the underlying regression on `main` rather than relying on the rollback
+to hold.
+
+## WMTS and OGC API - Tiles documents: staleness, invalidation, and forcing a rebuild
+
+Both families are generated by the sync job's documents step
+(`sync/src/portolan_tiles_sync/wmts.py`, `ogcapi.py`, called from
+`documents.write_documents`) on every ordinary `build`, from the same
+`manifest/full.json` every other generated document reads -- there is no
+separate "WMTS sync" or "OGC sync" step, and no way to refresh just these
+two families without running the whole build.
+
+- **Invalidation.** A changed WMTS or OGC key collapses to a single
+  wildcard per family, never a per-catalog path
+  (`publish.compute_invalidation_paths`, docs/contracts.md §9): any WMTS
+  document change invalidates `/wmts/*`; any OGC document change
+  invalidates `/ogc/*`. Both count toward the same 15-path cap and the
+  monthly invalidation budget as every other change in the run.
+- **Forcing a rebuild of one catalog.** `build --catalog <ID>` (repeatable)
+  limits the run to the named catalog(s) and marks the manifest `partial:
+  true` (docs/contracts.md §6); `sync.yml`'s own `workflow_dispatch` does
+  **not** expose this (it always builds every catalog), so a single-catalog
+  rebuild is a manual, workstation step using the `gha-sync` role's
+  credentials (or an admin's own, if separately permitted):
+
+  ```sh
+  aws s3 cp s3://<SITE_BUCKET_NAME>/manifest/full.json /tmp/previous-full.json --profile portolan-tiles
+  uv run --project sync portolan-tiles-sync build --out /tmp/rebuild \
+    --previous /tmp/previous-full.json --catalog <ID>
+  uv run --project sync portolan-tiles-sync publish --site /tmp/rebuild \
+    --bucket <SITE_BUCKET_NAME> --distribution <DISTRIBUTION_ID> --allow-partial
+  ```
+
+  `--allow-partial` is required (a `partial: true` tree is otherwise
+  refused) and never combines with `--delete` -- a partial tree must not
+  delete what it does not contain, so nothing outside the named catalog is
+  touched.
+- **`incomplete_compat_catalogs`** (`manifest/full.json`,
+  docs/contracts.md §6): `{"wmts": [...], "ogc": [...]}`, the catalogs
+  whose WMTS or OGC document *build* (not a single document's write, which
+  is already covered by `skipped`) raised and was caught this run --
+  almost always a genuine bug in the generator (`wmts.py`/`ogcapi.py`),
+  since every other per-item failure in the documents step is caught and
+  skipped rather than allowed to abort a whole catalog's build. When it is
+  non-empty:
+  1. Read that run's `warnings` for the underlying exception -- the same
+     item-guard machinery that names the catalog here also records the
+     exception there.
+  2. `publish` keeps that catalog's whole `wmts/{catalog}/` and
+     `ogc/{catalog}/` key prefixes out of deletion candidates for this run
+     specifically so a guarded build failure is never mistaken for a
+     genuine catalog removal and deleted the same night -- so nothing
+     breaks for a viewer immediately; that catalog's WMTS/OGC documents
+     are simply **stale**, still serving whatever the last successful
+     build wrote.
+  3. Fix the root cause (almost certainly a `wmts.py`/`ogcapi.py` bug for
+     some shape of catalog data the generator did not anticipate -- a code
+     fix, never a `continue-on-error` or a config workaround) and re-run
+     a normal sync; the catalog rejoins the rest of the fleet once its
+     build succeeds again.
+
 ## Freshness checks
 
 A build's summary line `Freshness checks: unchanged=… changed=… inconclusive_or_failed=… not_completed_before_deadline=…`
@@ -805,6 +988,8 @@ the same full context on every stack.
 | `RequestVolume4xxAlarm` | `Requests` (Sum) × `4xxErrorRate` (Average) ÷ 100, both 5 min | > 3,000 per period, 2 consecutive periods | request **volume**, not rate, so scanner noise on a quiet site (a high rate over a handful of requests) doesn't alarm; `treatMissingData: notBreaching`. `CdnStack` remaps every origin 403 (OAC/WAF) to a cached 404, which hides them from the 5xx alarm above — this is what catches a flood of them instead (an unknown-key scan, or the WAF rate rule itself once `rateLimitAction` is `block`) |
 | `HourlyRequestsAlarm` | `Requests` (Sum, 1 hr) | > 2,000,000 | spend tripwire |
 | `HourlyBytesDownloadedAlarm` | `BytesDownloaded` (Sum, 1 hr) | > 100 GB | spend tripwire |
+| `HourlyRasterizerInvocationsAlarm` | `AWS/Lambda` `Invocations` (Sum, 1 hr, `portolan-rasterizer`) | > 20,000 | rasterizer spend tripwire (Review Focus 5's crawler scenario) -- see "Pull the rasterizer breaker" above |
+| `RasterizerThrottlesSpendAlarm` | `AWS/Lambda` `Throttles` (Sum, 5 min, `portolan-rasterizer`) | ≥ 1, 3 consecutive periods | the rasterizer is being throttled (its own concurrency ceiling, or the panic switch above) for long enough to be worth a look |
 
 ## Where costs show up
 

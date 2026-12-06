@@ -14,19 +14,29 @@ this task: it is designed to synthesize offline and be covered by
 | `DataStack`                 | us-west-2                      | Site bucket (retained, versioned), log bucket (retained)                                                                                                                            |
 | `ComputeStack`              | us-west-2                      | `pmtiles-gateway` Lambda (home region), its function URL, log group, alarms                                                                                                         |
 | `GatewayStack-<region>`     | each non-home `gatewayRegions` | One per non-home region: the same `pmtiles-gateway` Lambda/function URL, reading the gateway manifest cross-region from the home-region site bucket (multi-region gateway plan, D1) |
-| `CdnStack`                  | us-west-2                      | The one CloudFront distribution, OAC grants, viewer-request and viewer-response Functions, the routing KeyValueStore, DNS aliases                                                   |
-| `OpsStack`                  | us-west-2                      | Alerts SNS topic, AWS Budget, distribution-level CloudWatch alarms                                                                                                                  |
+| `RasterizerStack`           | us-west-2                      | `portolan-rasterizer` ECR repository (always, so it's safe to deploy with no image ever pushed); the chiitiler+shim Lambda, its function URL and three self-contained alarms, added only once `rasterizerImageTag` is set (Phase 2 `/rendered`, Task 9) |
+| `CdnStack`                  | us-west-2                      | The one CloudFront distribution, OAC grants, viewer-request and viewer-response Functions, the routing KeyValueStore, DNS aliases, and (only once BOTH `renderedRouting=on` and `rasterizerImageTag` is set) the `/rendered/*` behaviour routing at `RasterizerStack`'s function URL |
+| `OpsStack`                  | us-west-2                      | Alerts SNS topic, AWS Budget, distribution-level CloudWatch alarms (including two rasterizer spend tripwires -- docs/runbook/operations.md, "Alarms")                              |
 | `OidcStack`                 | us-west-2                      | GitHub OIDC provider + `gha-deploy` / `gha-sync` / `gha-plan` roles                                                                                                                 |
 | `RegionProbeStack-<region>` | every `gatewayRegions` entry   | One per region, **including the home region**: a stdlib-only Lambda the sync job invokes to time reads of archive URLs from that region (multi-region gateway plan, D4)             |
 
 Deploy order (also see "Bootstrap and deploy" below): `DnsStack` →
-`EdgeStack` → `DataStack` → `ComputeStack` → `GatewayStack-<region>` /
-`RegionProbeStack-<region>` (every region) → `CdnStack` → `OpsStack`.
-`GatewayStack-<region>` must deploy before `CdnStack`: `CdnStack` reads
-each one's Lambda function URL through CDK's cross-region reference
-machinery to build that region's origin. `RegionProbeStack-<region>` has
-no such dependency (nothing references it back) but is deployed in the
-same step for simplicity. `OidcStack` is deployed separately, by hand (see
+`EdgeStack` → `DataStack` → `ComputeStack` → `RasterizerStack` →
+`GatewayStack-<region>` / `RegionProbeStack-<region>` (every region) →
+`CdnStack` → `OpsStack`. `RasterizerStack` has no dependency on anything
+after it in this list (nothing references it back except `CdnStack`, for
+`functionUrl`, and `OidcStack`, for the ECR repository's ARN -- both
+deployed later) so it can equally well run any time before `CdnStack`;
+listed right after `ComputeStack` here only because that mirrors
+`deploy.yml`'s own step order (see "The rasterizer rollout" below).
+`GatewayStack-<region>` and `RasterizerStack` must both deploy before
+`CdnStack`: `CdnStack` reads each `GatewayStack-<region>`'s Lambda
+function URL through CDK's cross-region reference machinery to build
+that region's origin, and reads `RasterizerStack`'s function URL as a
+plain, same-region reference (both deploy into `COMPUTE_REGION`) to
+build the `/rendered/*` origin. `RegionProbeStack-<region>` has no such
+dependency (nothing references it back) but is deployed in the same step
+for simplicity. `OidcStack` is deployed separately, by hand (see
 below) -- never by `deploy.yml`.
 
 ### Why the A/AAAA records and the gateway function URL live where they do
@@ -71,8 +81,63 @@ full reasoning):
 | `gatewayOriginShield`        | `on`                                                            | Whether CloudFront Origin Shield (`CdnStack`, in `COMPUTE_REGION` i.e. `us-west-2`) sits in front of the gateway's Function URL origin. Issue #4 measured ~480ms on every cold-tile request from a distant edge that is not Lambda time, while a request over an already-open connection to the same Function URL costs one round trip; the likely cause is CloudFront opening a fresh TCP+TLS connection to that origin (its keep-alive defaults to 5s); this is paired with a 60s origin keep-alive (CloudFront's maximum without a quota increase, always on regardless of this key). Origin Shield bills per request that reaches the shield from a different region: $0.0075 per 10,000 HTTPS requests for the United States shield region, which covers `us-west-2` (see [CloudFront pricing](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/), checked 2026-12-02). `-c gatewayOriginShield=off` on a workstation deploy turns it off without a code change; `deploy.yml` does not read a repository variable for it yet (one can be added through `scripts/ci-cdk-context.sh` once that script is on `main`). Never applied to the S3 site origin. Any other value is a synth error. Applied per-region to the regional gateway origins too, but only when the region also appears in `lib/origin-shield-regions.ts`'s measured support table -- a `gatewayRegions` entry outside that table (e.g. `af-south-1`) simply gets no Origin Shield, never a synth error. |
 | `gatewayRegions`             | `["us-west-2", "eu-central-1"]`                                 | **D1 of the multi-region gateway plan: the single ordered list everything else derives from, and (review fix round 1, R1) its ONLY source -- there is no repository variable for it.** `[0]` is the home region and must equal `COMPUTE_REGION` (`us-west-2`); every other entry gets its own `GatewayStack-<region>` and a `gateway-<region>` CloudFront origin. At most 6 entries total (`MAX_GATEWAY_REGIONS` in `lib/config.ts` -- the viewer-request Function must stay under its 10 KB code-size limit). Accepts a JSON array (`cdk.json`'s own form, the only form ever used in practice -- `deploy.yml` passes no `-c gatewayRegions=...` of its own) or a comma-separated string (the `-c gatewayRegions=us-west-2,eu-central-1` CLI form, useful for an ad hoc workstation synth/diff only). `sync.yml` reads this exact committed file directly (`.context.gatewayRegions`, via `jq`) for its own `--gateway-regions` build argument, so a deploy and a sync run always read the one committed list, never two values that could drift apart. See `docs/runbook/operations.md`, "Adding a gateway region" / "Removing a gateway region".                                                                                                                                                                                                                                                                                                                                  |
 | `gatewayRouting`             | `on`                                                            | Kill switch for the viewer-request Function's KeyValueStore lookup (multi-region gateway plan, D4): `on` consults the store and may route a `/vector/*` or `/basemaps/tiles/*` request to a non-home region; `off` skips the lookup entirely and every request goes to the home region, which serves every tileset correctly (D2) -- just without the latency win. Does not affect which regions get stacks, only which one serves a request. `-c gatewayRouting=off`, or `GATEWAY_ROUTING=off` as a `deploy.yml` repository variable (read by `scripts/ci-cdk-context.sh`). Emptying the KeyValueStore has the same effect without a redeploy -- see `docs/runbook/operations.md`, "Routing kill switch". Any other value is a synth error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `rasterizerImageTag`         | unset                                                           | **The first of the two rollout switches (Phase 2 `/rendered`, Task 9/12).** Tag (or digest) of the image in the `portolan-rasterizer` ECR repository to deploy as the rasterizer Lambda. Unset/empty (the default): `RasterizerStack` creates the ECR repository only -- no function, no function URL, no alarms -- safe to deploy at any time, even with no image ever pushed. `deploy.yml` always sets this to the commit SHA of the image it just built and pushed (`RASTERIZER_IMAGE_TAG`, never `latest`) on every run, independent of `renderedRouting` -- see "The rasterizer rollout" below. Must match `/^[A-Za-z0-9._-]{1,128}$/` or synth fails.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `renderedRouting`            | `off`                                                           | **The second rollout switch.** Whether `CdnStack` routes `/rendered/*` at the rasterizer's function URL (`on`) or not at all (`off`, the default -- no behaviour is added to the distribution, see "RasterizerStack"/"CdnStack" in the Stacks table above). Independent of `rasterizerImageTag`: together they let the image be deployed and smoke-tested (direct `aws lambda invoke`, never through CloudFront) before any real traffic reaches it. `-c renderedRouting=on` requires `rasterizerImageTag` to also be set (routing at an image that was never deployed is a synth error); `-c renderedRouting=off`, or the `RENDERED_ROUTING` `deploy.yml` repository variable, is the documented panic switch -- see `docs/runbook/operations.md`, "Pull the rasterizer breaker". Any other value is a synth error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `rasterizerReservedConcurrency` | `6`                                                          | Reserved concurrency ceiling for the rasterizer Lambda, unconditionally set whenever the function exists (unlike the gateway's own `gatewayReservedConcurrency`, which is only set when explicitly passed). `0` throttles every invocation to nothing -- the tighter, cost-focused half of the panic switch above, but NOT durable across an ordinary `deploy.yml` run, since no repository variable passes this context value through `scripts/ci-cdk-context.sh` today (see `docs/runbook/operations.md`, "Pull the rasterizer breaker" for the exact caveat and commands).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `rasterizerMemoryMb`         | `1536`                                                          | Memory, in MB, for the rasterizer Lambda (must be an integer 128-10,240). Paired with `rasterizerReservedConcurrency` in the cost ceiling below ("The rasterizer rollout").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 Every resource is tagged `project=portolan-tiles` (applied once, at the `App` level, in `lib/build-app.ts`).
+
+### The rasterizer rollout: two independent switches, and its cost ceiling
+
+Phase 2's `/rendered` route ships behind two independent CDK context
+switches, not one, so the image can be built, pushed and smoke-tested
+(direct `aws lambda invoke` against the function URL, bypassing
+CloudFront entirely) before any real viewer traffic can reach it:
+
+1. **`rasterizerImageTag`** (read by `RasterizerStack`) -- unset/empty
+   means the stack creates only the `portolan-rasterizer` ECR repository;
+   set, it also creates the Lambda, its function URL (`AuthType
+   AWS_IAM`, reachable only through CloudFront OAC -- `docs/contracts.md`
+   §14) and three self-contained CloudWatch alarms. `deploy.yml` sets
+   this on every run (the commit SHA of the image it just built and
+   pushed), so in practice the image is redeployed -- dark, with no route
+   pointing at it -- on every ordinary `infra/`/`edge/`/`engines/` change.
+2. **`renderedRouting`** (read by `CdnStack`) -- `off` (the default) means
+   `CdnStack` adds no `/rendered/*` behaviour at all, even once the
+   function exists; `on` wires it to `RasterizerStack`'s function URL.
+   `config.ts` refuses `renderedRouting=on` with no `rasterizerImageTag`
+   at synth time, so the pair can never go live half-wired.
+
+Rolling `/rendered` out for the first time is therefore: deploy with the
+image tag set and routing still `off` (confirm the function renders
+correctly when invoked directly, and that it answers 403 when the
+function URL is called directly without CloudFront's signature), THEN
+flip `renderedRouting=on` and redeploy `CdnStack` (see Task 12's own
+rollout evidence log,
+`.superpowers/sdd/2026-12-05-phase-2-compat-layer/rollout-rendered.md`
+-- not yet written as of this writing; Task 12 is controller-run and
+parked, see `docs/runbook/operations.md`'s "Phase 2 end-to-end check" --
+for the exact gate-by-gate verification this project plans to record).
+Reversing that order -- wiring the route before the image has been
+smoke-tested -- is exactly what the independence of the two switches
+exists to prevent.
+
+**Cost ceiling.** The rasterizer ships with `rasterizerReservedConcurrency
+= 6` at `rasterizerMemoryMb = 1536` (1.5 GB), so a saturated renderer
+running flat out for a whole month is bounded at roughly:
+
+```
+6 reservations × 1.5 GB × 2.59 Ms/month × $0.0000133/GB-s ≈ $310/month
+```
+
+i.e. the reserved-concurrency ceiling *is* the spend ceiling for this
+component (`docs/plan.md`, "Phase 2 as built"/cost ceilings) -- it cannot
+cost meaningfully more than that regardless of request volume, because no
+more than 6 renders can ever run at once. The `RenderedRateLimitPerIp` WAF
+rule (600 requests/5 min per IP, `EdgeStack`) and the two hourly spend
+alarms (`OpsStack` -- see `docs/runbook/operations.md`, "Alarms") exist to
+catch a runaway client well before that ceiling is reached in practice.
 
 ### Why each regional gateway's invoke permission is scoped to `distribution/*`
 

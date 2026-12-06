@@ -225,3 +225,27 @@ image, runs it with `-p 8080:8080`, waits for `/healthz`, then runs
 actually resolved chiitiler's native renderer for `linux/amd64` and
 renders real tiles end to end. That is deferred to CI: there is no
 Docker on the machine this file was authored on.
+
+## Production deployment
+
+`.github/workflows/deploy.yml` builds this directory's image, pushes it
+to the `portolan-rasterizer` ECR repository (tagged with the triggering
+commit's SHA, and separately with `latest` for a human to `docker pull`),
+and deploys it as the `portolan-rasterizer` Lambda behind Lambda Web
+Adapter -- `infra/lib/rasterizer-stack.ts`. The route in front of it,
+`/rendered/*`, and the production rollout/rollback/panic-switch
+procedures live outside this directory:
+
+- `infra/README.md`, "The rasterizer rollout" -- the two independent CDK
+  context switches (`rasterizerImageTag`, `renderedRouting`) that keep
+  the image dark until both are on, and the reserved-concurrency cost
+  ceiling.
+- `docs/runbook/operations.md`, "Pull the rasterizer breaker" and "Roll
+  the rasterizer image back" -- what to do in an incident, and exactly
+  what a viewer sees for each switch.
+- `docs/contracts.md` §14 -- the HTTP contract this shim implements
+  (status codes, headers, size/timeout limits) once it is live.
+
+As of this writing `/rendered` is built and tested but **not yet routed
+in production** -- see `README.md` (repository root), "Rendered tiles,
+WMTS and OGC API - Tiles".

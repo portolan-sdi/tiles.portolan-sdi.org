@@ -102,6 +102,38 @@ export class EdgeStack extends Stack {
             metricName: "AmazonIpReputationList",
           },
         },
+        // Task 10: tighter than RateLimitPerIp above (600 vs 3,000 per 5
+        // minutes per IP) because a rendered tile is far more expensive to
+        // produce than a cached gateway tile -- scoped to `/rendered/*`
+        // only via the byte-match scope-down statement, so it never
+        // throttles any other route. Same rateLimitAction switch as
+        // RateLimitPerIp (count vs block with the same 429 custom
+        // response) -- deliberately not a separate knob.
+        {
+          name: "RenderedRateLimitPerIp",
+          priority: 2,
+          action: rateLimitAction,
+          statement: {
+            rateBasedStatement: {
+              limit: 600,
+              evaluationWindowSec: 300,
+              aggregateKeyType: "IP",
+              scopeDownStatement: {
+                byteMatchStatement: {
+                  fieldToMatch: { uriPath: {} },
+                  positionalConstraint: "STARTS_WITH",
+                  searchString: "/rendered/",
+                  textTransformations: [{ priority: 0, type: "NONE" }],
+                },
+              },
+            },
+          },
+          visibilityConfig: {
+            sampledRequestsEnabled: true,
+            cloudWatchMetricsEnabled: true,
+            metricName: "RenderedRateLimitPerIp",
+          },
+        },
       ],
     });
   }

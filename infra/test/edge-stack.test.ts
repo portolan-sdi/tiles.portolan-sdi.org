@@ -112,4 +112,74 @@ describe("EdgeStack", () => {
       }),
     );
   });
+
+  describe("/rendered-scoped rate rule (Task 10)", () => {
+    it("adds a /rendered-scoped rate rule at priority 2, tighter than the global one", () => {
+      template.hasResourceProperties(
+        "AWS::WAFv2::WebACL",
+        Match.objectLike({
+          Rules: Match.arrayWith([
+            Match.objectLike({
+              Name: "RenderedRateLimitPerIp",
+              Priority: 2,
+              Action: {
+                Block: {
+                  CustomResponse: {
+                    ResponseCode: 429,
+                    CustomResponseBodyKey: "rateLimited",
+                  },
+                },
+              },
+              Statement: {
+                RateBasedStatement: Match.objectLike({
+                  Limit: 600,
+                  EvaluationWindowSec: 300,
+                  AggregateKeyType: "IP",
+                  ScopeDownStatement: {
+                    ByteMatchStatement: Match.objectLike({
+                      FieldToMatch: { UriPath: {} },
+                      PositionalConstraint: "STARTS_WITH",
+                      SearchString: "/rendered/",
+                    }),
+                  },
+                }),
+              },
+              VisibilityConfig: Match.objectLike({
+                MetricName: "RenderedRateLimitPerIp",
+              }),
+            }),
+          ]),
+        }),
+      );
+    });
+
+    it("switches the /rendered-scoped rate rule to count-only mode via -c rateLimitAction=count, same as the global rule", () => {
+      const countTemplate = Template.fromStack(
+        buildStacks({ rateLimitAction: "count" }).edge,
+      );
+      countTemplate.hasResourceProperties(
+        "AWS::WAFv2::WebACL",
+        Match.objectLike({
+          Rules: Match.arrayWith([
+            Match.objectLike({
+              Name: "RenderedRateLimitPerIp",
+              Action: { Count: {} },
+            }),
+          ]),
+        }),
+      );
+    });
+
+    it("leaves the two existing rules and their priorities unchanged", () => {
+      template.hasResourceProperties(
+        "AWS::WAFv2::WebACL",
+        Match.objectLike({
+          Rules: Match.arrayWith([
+            Match.objectLike({ Name: "RateLimitPerIp", Priority: 0 }),
+            Match.objectLike({ Name: "AmazonIpReputationList", Priority: 1 }),
+          ]),
+        }),
+      );
+    });
+  });
 });

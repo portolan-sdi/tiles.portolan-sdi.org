@@ -399,9 +399,7 @@ describe("CdnStack", () => {
       ...distribution.Properties.DistributionConfig.CacheBehaviors,
     ];
     for (const behavior of behaviors) {
-      const eventTypes = behavior.FunctionAssociations.map(
-        (a) => a.EventType,
-      );
+      const eventTypes = behavior.FunctionAssociations.map((a) => a.EventType);
       expect(eventTypes).toContain("viewer-request");
     }
 
@@ -529,12 +527,14 @@ describe("CdnStack", () => {
       expect(fn.Properties.FunctionConfig.Runtime).toBe("cloudfront-js-2.0");
     }
     const withKvs = functions.filter(
-      (fn) => (fn.Properties.FunctionConfig.KeyValueStoreAssociations ?? [])
-        .length > 0,
+      (fn) =>
+        (fn.Properties.FunctionConfig.KeyValueStoreAssociations ?? []).length >
+        0,
     );
     expect(withKvs).toHaveLength(1);
-    expect(withKvs[0].Properties.FunctionConfig.KeyValueStoreAssociations)
-      .toHaveLength(1);
+    expect(
+      withKvs[0].Properties.FunctionConfig.KeyValueStoreAssociations,
+    ).toHaveLength(1);
   });
 
   it("attaches each regional origin to its own /__origin/<region>/* behaviour so CloudFront declares it", () => {
@@ -649,6 +649,182 @@ describe("CdnStack", () => {
     // bucket policy per bucket, so a second one in another stack would
     // silently replace this one (or vice versa) on whichever deploys last.
     template.resourceCountIs("AWS::S3::BucketPolicy", 1);
+  });
+
+  describe("/rendered/* behaviour (Task 10)", () => {
+    it("adds no rasterizer origin or behaviour when renderedRouting is off", () => {
+      // DEFAULT_TEST_CONTEXT's renderedRouting default is "off" (config.ts).
+      const distributions = template.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            Origins: Array<{ Id?: string }>;
+            CacheBehaviors: Array<{ PathPattern: string }>;
+          };
+        };
+      }>;
+      const { Origins, CacheBehaviors } =
+        distribution.Properties.DistributionConfig;
+      expect(CacheBehaviors.some((b) => b.PathPattern === "/rendered/*")).toBe(
+        false,
+      );
+      expect(Origins.some((o) => o.Id === "rasterizer")).toBe(false);
+    });
+
+    it("keeps today's origin ids unchanged when renderedRouting is on", () => {
+      const { cdn: onCdn } = buildStacks({
+        rasterizerImageTag: "abc123",
+        renderedRouting: "on",
+      });
+      const onTemplate = Template.fromStack(onCdn);
+      const distributions = onTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: { Origins: Array<{ Id?: string }> };
+        };
+      }>;
+      const ids = distribution.Properties.DistributionConfig.Origins.map(
+        (o) => o.Id,
+      );
+      // The two site/gateway ids (regression-pinned above) and the
+      // non-home regional gateway origin are untouched; "rasterizer" is
+      // simply appended.
+      expect(ids.slice(0, 2)).toEqual([
+        "CdnStackDistributionOrigin1486778D3",
+        "CdnStackDistributionOrigin29874163D",
+      ]);
+      expect(ids).toContain("gateway-eu-central-1");
+      expect(ids).toContain("rasterizer");
+    });
+
+    it("declares the /rendered/* behaviour after /basemaps/tiles/* and before /__origin/...", () => {
+      const { cdn: onCdn } = buildStacks({
+        rasterizerImageTag: "abc123",
+        renderedRouting: "on",
+      });
+      const onTemplate = Template.fromStack(onCdn);
+      const distributions = onTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            CacheBehaviors: Array<{ PathPattern: string }>;
+          };
+        };
+      }>;
+      const pathPatterns =
+        distribution.Properties.DistributionConfig.CacheBehaviors.map(
+          (b) => b.PathPattern,
+        );
+      expect(pathPatterns).toEqual([
+        "*.json",
+        "/vector/*",
+        "/basemaps/tiles/*",
+        "/rendered/*",
+        "/__origin/eu-central-1/*",
+      ]);
+    });
+
+    it("uses CachingOptimized and forwards no query string to the rasterizer", () => {
+      const { cdn: onCdn } = buildStacks({
+        rasterizerImageTag: "abc123",
+        renderedRouting: "on",
+      });
+      const onTemplate = Template.fromStack(onCdn);
+      const distributions = onTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            CacheBehaviors: Array<{
+              PathPattern: string;
+              CachePolicyId?: string;
+              OriginRequestPolicyId?: string;
+            }>;
+          };
+        };
+      }>;
+      const renderedBehavior =
+        distribution.Properties.DistributionConfig.CacheBehaviors.find(
+          (b) => b.PathPattern === "/rendered/*",
+        );
+      expect(renderedBehavior).toBeDefined();
+      expect(renderedBehavior?.CachePolicyId).toBe(CACHING_OPTIMIZED_POLICY_ID);
+      expect(renderedBehavior?.OriginRequestPolicyId).toBeUndefined();
+    });
+
+    it("signs the rasterizer origin with OAC and a 30s read timeout", () => {
+      const { cdn: onCdn } = buildStacks({
+        rasterizerImageTag: "abc123",
+        renderedRouting: "on",
+      });
+      const onTemplate = Template.fromStack(onCdn);
+      const distributions = onTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            Origins: Array<{
+              Id?: string;
+              OriginAccessControlId?: unknown;
+              CustomOriginConfig?: {
+                OriginReadTimeout?: number;
+                OriginKeepaliveTimeout?: number;
+              };
+            }>;
+          };
+        };
+      }>;
+      const rasterizerOrigin =
+        distribution.Properties.DistributionConfig.Origins.find(
+          (o) => o.Id === "rasterizer",
+        );
+      expect(rasterizerOrigin).toBeDefined();
+      expect(rasterizerOrigin?.OriginAccessControlId).toBeDefined();
+      // must exceed the Lambda's 25s timeout
+      expect(rasterizerOrigin?.CustomOriginConfig?.OriginReadTimeout).toBe(30);
+      expect(rasterizerOrigin?.CustomOriginConfig?.OriginKeepaliveTimeout).toBe(
+        60,
+      );
+    });
+
+    it("attaches the viewer-request function but not the viewer-response function", () => {
+      const { cdn: onCdn } = buildStacks({
+        rasterizerImageTag: "abc123",
+        renderedRouting: "on",
+      });
+      const onTemplate = Template.fromStack(onCdn);
+      const distributions = onTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            CacheBehaviors: Array<{
+              PathPattern: string;
+              FunctionAssociations: Array<{ EventType: string }>;
+            }>;
+          };
+        };
+      }>;
+      const renderedBehavior =
+        distribution.Properties.DistributionConfig.CacheBehaviors.find(
+          (b) => b.PathPattern === "/rendered/*",
+        );
+      expect(renderedBehavior).toBeDefined();
+      const eventTypes = renderedBehavior!.FunctionAssociations.map(
+        (a) => a.EventType,
+      );
+      expect(eventTypes).toContain("viewer-request");
+      expect(eventTypes).not.toContain("viewer-response");
+    });
   });
 
   describe("regression pin: nothing the viewer sees changes (Task 7)", () => {

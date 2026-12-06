@@ -1,4 +1,5 @@
 import { Match, Template } from "aws-cdk-lib/assertions";
+import { RASTERIZER_FUNCTION_NAME } from "../lib/rasterizer-stack";
 import { buildStacks } from "./helpers/build-app";
 
 describe("OpsStack", () => {
@@ -151,5 +152,72 @@ describe("OpsStack", () => {
     );
     expect(rate?.MetricStat?.Stat).toBe("Average");
     expect(rate?.MetricStat?.Period).toBe(300);
+  });
+
+  describe("rasterizer alarms (Task 10)", () => {
+    it("alarms when the rasterizer exceeds 20000 invocations in an hour", () => {
+      const alarms = Object.values(
+        template.findResources("AWS::CloudWatch::Alarm"),
+      ) as Array<{
+        Properties: {
+          MetricName?: string;
+          Namespace?: string;
+          Dimensions?: Array<{ Name: string; Value: string }>;
+          Threshold: number;
+          Period?: number;
+          ComparisonOperator: string;
+        };
+      }>;
+      const invocationAlarm = alarms.find(
+        (a) =>
+          a.Properties.MetricName === "Invocations" &&
+          a.Properties.Namespace === "AWS/Lambda" &&
+          a.Properties.Dimensions?.some(
+            (d) =>
+              d.Name === "FunctionName" && d.Value === RASTERIZER_FUNCTION_NAME,
+          ),
+      );
+      expect(invocationAlarm).toBeDefined();
+      expect(invocationAlarm?.Properties.Threshold).toBe(20000);
+      expect(invocationAlarm?.Properties.Period).toBe(3600);
+      expect(invocationAlarm?.Properties.ComparisonOperator).toBe(
+        "GreaterThanThreshold",
+      );
+    });
+
+    it("alarms on rasterizer throttling, with the SNS action", () => {
+      const alarmsJson = template.toJSON().Resources as Record<
+        string,
+        {
+          Type: string;
+          Properties: {
+            MetricName?: string;
+            Namespace?: string;
+            Dimensions?: Array<{ Name: string; Value: string }>;
+            AlarmActions?: unknown[];
+          };
+        }
+      >;
+      const throttleAlarm = Object.values(alarmsJson).find(
+        (r) =>
+          r.Type === "AWS::CloudWatch::Alarm" &&
+          r.Properties.MetricName === "Throttles" &&
+          r.Properties.Namespace === "AWS/Lambda" &&
+          r.Properties.Dimensions?.some(
+            (d) =>
+              d.Name === "FunctionName" && d.Value === RASTERIZER_FUNCTION_NAME,
+          ),
+      );
+      expect(throttleAlarm).toBeDefined();
+      expect(throttleAlarm?.Properties.AlarmActions).toBeDefined();
+      expect(throttleAlarm?.Properties.AlarmActions?.length).toBeGreaterThan(0);
+    });
+
+    it("does not add a cross-stack dependency on RasterizerStack", () => {
+      // RASTERIZER_FUNCTION_NAME is a string constant import, not a stack
+      // reference -- OpsStack must not depend on RasterizerStack at all.
+      const { ops, rasterizer } = buildStacks();
+      expect(ops.dependencies).not.toContain(rasterizer);
+    });
   });
 });

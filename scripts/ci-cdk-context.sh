@@ -29,7 +29,19 @@
 #
 # Optional (added only when set to a non-empty value; omitted entirely
 # otherwise, which keeps infra/lib/config.ts's own default for that key):
-# GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION, GATEWAY_ROUTING.
+# GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION, GATEWAY_ROUTING,
+# RASTERIZER_IMAGE_TAG, RENDERED_ROUTING.
+#
+# Task 11: RASTERIZER_IMAGE_TAG and RENDERED_ROUTING are deliberately a
+# CONSISTENT PAIR wherever either is passed -- deploy.yml's "Deploy
+# RasterizerStack" and "Deploy CdnStack" steps pass both or neither,
+# never one without the other, because infra/lib/config.ts's own
+# validation throws when renderedRouting="on" and rasterizerImageTag is
+# unset (routing /rendered/* at an image that was never deployed). This
+# script does not enforce that pairing itself -- it is the one place that
+# would make every OTHER step (DnsStack, EdgeStack, ...) silently start
+# receiving one of the two as well, which is exactly the resynthesis
+# hazard this script's own header comment exists to prevent.
 #
 # Review fix round 1, R1 (controller ruling): `gatewayRegions` has exactly
 # ONE source, the committed infra/cdk.json -- this script does NOT read a
@@ -46,7 +58,8 @@ usage() {
 Usage: scripts/ci-cdk-context.sh
 
 Reads AWS_ACCOUNT_ID, ALERT_EMAIL, GATEWAY_ASSET_PATH (required) and
-GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION, GATEWAY_ROUTING
+GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION, GATEWAY_ROUTING,
+RASTERIZER_IMAGE_TAG, RENDERED_ROUTING
 (optional, added only when non-empty) from the
 environment, and prints the `cdk -c key=value`
 arguments every `cdk deploy` step in deploy.yml must pass, one argument
@@ -119,6 +132,14 @@ if [ -n "${GATEWAY_ROUTING:-}" ]; then
   reject_newline GATEWAY_ROUTING "${GATEWAY_ROUTING}"
 fi
 
+if [ -n "${RASTERIZER_IMAGE_TAG:-}" ]; then
+  reject_newline RASTERIZER_IMAGE_TAG "${RASTERIZER_IMAGE_TAG}"
+fi
+
+if [ -n "${RENDERED_ROUTING:-}" ]; then
+  reject_newline RENDERED_ROUTING "${RENDERED_ROUTING}"
+fi
+
 # --- everything validated: now print ---
 printf '%s\n' -c "account=${AWS_ACCOUNT_ID}"
 printf '%s\n' -c "alertEmail=${ALERT_EMAIL}"
@@ -134,4 +155,12 @@ fi
 
 if [ -n "${GATEWAY_ROUTING:-}" ]; then
   printf '%s\n' -c "gatewayRouting=${GATEWAY_ROUTING}"
+fi
+
+if [ -n "${RASTERIZER_IMAGE_TAG:-}" ]; then
+  printf '%s\n' -c "rasterizerImageTag=${RASTERIZER_IMAGE_TAG}"
+fi
+
+if [ -n "${RENDERED_ROUTING:-}" ]; then
+  printf '%s\n' -c "renderedRouting=${RENDERED_ROUTING}"
 fi

@@ -8,6 +8,7 @@ import { DnsStack } from "./dns-stack";
 import { EdgeStack } from "./edge-stack";
 import { OidcStack } from "./oidc-stack";
 import { OpsStack } from "./ops-stack";
+import { RasterizerStack } from "./rasterizer-stack";
 import { RegionalGatewayStack } from "./regional-gateway-stack";
 import { RegionProbeStack } from "./region-probe-stack";
 
@@ -40,6 +41,16 @@ export function buildApp(app: App, config: AppConfig) {
     manifestBucket: data.siteBucket,
   });
 
+  // Dark by default (Task 9): ECR repository always; the Lambda, its
+  // function URL, and its alarms only when `rasterizerImageTag` is set.
+  // Built after compute, before cdn -- Task 10 wires CdnStack to its
+  // `functionUrl`, so this stack must exist (and be free of any
+  // dependency on CdnStack) before that.
+  const rasterizer = new RasterizerStack(app, "RasterizerStack", {
+    config,
+    env: computeEnv,
+  });
+
   // One regional gateway stack per non-home gateway region, each reading
   // the gateway manifest cross-region from the home-region site bucket
   // (D1: Task 4).
@@ -69,6 +80,10 @@ export function buildApp(app: App, config: AppConfig) {
       region: stack.gatewayRegion,
       functionUrl: stack.gatewayFunctionUrl,
     })),
+    // Task 10: same-region (both COMPUTE_REGION), so this is a plain
+    // same-stack-set reference, not a cross-region one -- RasterizerStack
+    // already exists above, so this is not a cycle.
+    rasterizerFunctionUrl: rasterizer.functionUrl,
   });
 
   const ops = new OpsStack(app, "OpsStack", {
@@ -85,6 +100,9 @@ export function buildApp(app: App, config: AppConfig) {
     distribution: cdn.distribution,
     // Task 10: CdnStack already exists above, so this is not a cycle.
     routingKeyValueStoreArn: cdn.routingKeyValueStore.keyValueStoreArn,
+    // Task 11: RasterizerStack already exists above, so this is not a
+    // cycle either.
+    rasterizerRepositoryArn: rasterizer.repository.repositoryArn,
   });
 
   // One probe stack per gateway region, home region included (D1: Task 5).
@@ -110,5 +128,6 @@ export function buildApp(app: App, config: AppConfig) {
     oidc,
     regionProbes,
     regionalGateways,
+    rasterizer,
   };
 }

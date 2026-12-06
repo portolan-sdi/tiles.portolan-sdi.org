@@ -1,0 +1,92 @@
+name: OGC compliance (ets-ogcapi-tiles10)
+
+# Task 17: a nightly run of the OGC ets-ogcapi-tiles10 conformance test
+# suite against three fixed collections (docs/contracts.md section 16),
+# chosen 2026-12-05 to cover each structural shape Phase 2 must survive --
+# see scripts/ogc-ets/*.xml's own comments for which collection and why.
+#
+# schedule + workflow_dispatch only, same reasoning as the `phase-check`
+# job in ci.yml: this drives real traffic at the live service, which a
+# fork's pull_request must never be able to trigger, so there is
+# deliberately no `pull_request` trigger here at all.
+#
+# LIVE RUN STATUS (2026-12-06): expected to FAIL until Task 12 (rollout,
+# parked for the project owner) deploys and a sync has published -- every
+# /ogc/{catalog}/ landing page this hits 404s until then, same situation
+# `ci.yml`'s own `phase-check` job documents. No continue-on-error, here or
+# anywhere else in this workflow: once Task 12 lands, triaging the first
+# real run against production is this task's own closing step (amend
+# Task 14's generator for a document bug, or amend docs/contracts.md
+# section 16's declared conformance classes for a genuine gap -- never
+# silence the finding with continue-on-error).
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  ogc-ets:
+    name: ets-ogcapi-tiles10 against three fixed collections (live)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # This machine has no JRE at all -- scripts/ogc-ets.sh is CI-only by
+      # construction; Temurin 17 (an LTS release) is the only JRE this job
+      # ever installs.
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # No continue-on-error: an ETS regression against the live site is a
+      # red nightly, full stop. scripts/ogc-ets.sh itself downloads the
+      # pinned ets-ogcapi-tiles10 JAR, verifies its SHA-256 before running
+      # it, runs it once per scripts/ogc-ets/*.xml (exactly three), and
+      # fails on a nonzero ETS exit or a FAIL in any testng-results.xml.
+      - name: ets-ogcapi-tiles10 against three fixed collections
+        id: ets
+        run: |
+          set +e
+          bash scripts/ogc-ets.sh --out ogc-ets-results
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      # Uploaded even when the run fails -- the TEAM Engine output
+      # (testng-results.xml, ets-stdout.log, and whatever else the ETS
+      # itself writes under each collection's own subdirectory) is exactly
+      # what a human needs to triage a failure.
+      - name: Upload TEAM Engine report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ogc-ets-results
+          path: ogc-ets-results
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Job summary
+        if: always()
+        env:
+          ETS_EXIT_CODE: ${{ steps.ets.outputs.exit_code }}
+        run: |
+          {
+            echo "## ets-ogcapi-tiles10 nightly compliance run"
+            echo
+            echo "exit code: $ETS_EXIT_CODE"
+            echo
+            echo "Three collections checked (docs/contracts.md section 16):"
+            echo "- gaul-geoparquet/l1"
+            echo "- fieldmaps-international/cc0/humanitarian/adm0-polygons"
+            echo "- hydroatlas-mirror/hydroatlas/basinatlas-pour-points/hybas_pour_lev01_v1"
+            echo
+            echo "See the uploaded \`ogc-ets-results\` artifact for the full TEAM Engine report."
+          } >> "$GITHUB_STEP_SUMMARY"

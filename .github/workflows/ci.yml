@@ -4,12 +4,26 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Task 16: the phase-check job below (one tile through XYZ, WMTS and OGC,
+  # docs/contracts.md §2/§15/§16) needs a trigger a fork's pull_request can
+  # never reach, so it cannot be used to drive traffic at the live service.
+  # schedule and workflow_dispatch are workflow-level, not job-level, so
+  # every job below guards itself with `if: github.event_name ==
+  # 'pull_request' || github.event_name == 'push'` to keep running on
+  # exactly its original two triggers -- without that guard, these two new
+  # trigger types would silently re-run the ENTIRE suite (cargo test, the
+  # rasterizer's docker build, …) daily and on every manual dispatch, which
+  # nothing above asked for.
+  schedule:
+    - cron: "47 6 * * *"
+  workflow_dispatch: {}
 
 permissions: {}
 
 jobs:
   lint-workflows:
     name: lint workflows and scripts
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -57,11 +71,34 @@ jobs:
       - name: deploy.yml regional-stacks step tests
         run: bash scripts/tests/test-deploy-regional-stacks.sh
 
+      - name: deploy.yml rasterizer-step tests
+        run: bash scripts/tests/test-deploy-rasterizer-step.sh
+
       - name: sync.yml publish step tests (incl. generic unguarded-tee-pipe guard)
         run: bash scripts/tests/test-sync-publish-step.sh
 
+      # Task 17: ogc-ets.yml's shape (schedule + workflow_dispatch only,
+      # no continue-on-error, pinned JAR version/checksum, exactly three
+      # property files) plus scripts/ogc-ets.sh's own download/checksum/
+      # testng-results.xml logic, exercised offline against a fake
+      # `curl` and `java` on PATH -- no network, no real JRE required.
+      - name: ogc-ets.yml / ogc-ets.sh tests
+        run: bash scripts/tests/test-ogc-ets-step.sh
+
+      # Task 16: phase2-check.sh's own --self-test mode runs every
+      # assertion (JSON/XML template extraction, placeholder substitution,
+      # SHA-256 comparison, the from-scratch PNG colour-count decoder)
+      # against the committed fixture tree
+      # (scripts/tests/fixtures/phase2-check/) with no network at all --
+      # this is the offline coverage of that comparison logic; the
+      # phase-check job below is what runs it for real, against the live
+      # service.
+      - name: phase2-check.sh self-test
+        run: bash scripts/phase2-check.sh --self-test
+
   edge:
     name: edge (CloudFront Function tests)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -78,6 +115,7 @@ jobs:
 
   gateway:
     name: gateway (pmtiles-gateway, cargo)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -101,6 +139,7 @@ jobs:
 
   sync:
     name: sync (pytest + ruff)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -120,6 +159,7 @@ jobs:
 
   infra:
     name: infra (jest + cdk synth)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -147,10 +187,159 @@ jobs:
         working-directory: infra
         run: pnpm exec cdk synth -c account=111111111111 -c alertEmail=alerts@example.org
 
+  rasterizer:
+    name: rasterizer (node --test)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # engines/rasterizer's one real dependency (chiitiler) is locked with
+      # its own pnpm-lock.yaml (Task 5, matching basemaps/ and infra/'s own
+      # convention) -- there is no package-lock.json to run `npm ci`
+      # against, so this installs with pnpm, then runs the package's own
+      # `npm test` (plain `node --test`, package-manager-agnostic).
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "12.26.0"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: engines/rasterizer/pnpm-lock.yaml
+      - name: pnpm install
+        working-directory: engines/rasterizer
+        run: pnpm install --frozen-lockfile
+      - name: npm test
+        working-directory: engines/rasterizer
+        run: npm test
+
+  rasterizer-image:
+    name: rasterizer (container image + e2e)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      # test/e2e.test.js checks magic bytes and distinct-colour counts via
+      # Pillow (same tool, same reasoning as scripts/local-render.sh's own
+      # check_image) -- not a new dependency of the package itself, only
+      # of this CI job. --break-system-packages: ubuntu-latest's system
+      # Python is externally managed (PEP 668); there is no venv to lose
+      # here.
+      - name: pip install Pillow
+        run: python3 -m pip install --quiet --break-system-packages Pillow
+
+      - name: docker build
+        working-directory: engines/rasterizer
+        run: docker build -t rasterizer-ci .
+
+      # Port 3000 (chiitiler's own CHIITILER_PORT default) is mapped, and
+      # host.docker.internal wired up, for this job's own use only: Review
+      # Focus 4 in test/e2e.test.js renders directly through chiitiler,
+      # bypassing the shim, against a style this job serves from the
+      # runner itself -- see that file's own header comment. Production
+      # never maps chiitiler's port; docs/contracts.md §14's security
+      # invariant (Task 6) is unaffected by a disposable CI container
+      # reachable only from the runner that started it.
+      - name: docker run
+        run: |
+          set -euo pipefail
+          docker run -d --name rasterizer-ci \
+            -p 8080:8080 -p 3000:3000 \
+            --add-host=host.docker.internal:host-gateway \
+            rasterizer-ci
+
+      - name: wait for /healthz
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 60); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz || true)"
+            if [ "$code" = "200" ]; then
+              echo "ready (healthz=200)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "rasterizer-ci never answered 200 on /healthz" >&2
+          docker logs rasterizer-ci >&2 || true
+          exit 1
+
+      - name: npm run e2e
+        working-directory: engines/rasterizer
+        env:
+          E2E_BASE: http://127.0.0.1:8080
+          CHIITILER_DIRECT_BASE: http://127.0.0.1:3000
+        run: npm run e2e
+
+      - name: container logs (on failure)
+        if: failure()
+        run: docker logs rasterizer-ci || true
+
+      - name: stop container
+        if: always()
+        run: docker rm -f rasterizer-ci || true
+
+  # Task 16: one tile through XYZ, WMTS and OGC (docs/contracts.md
+  # §2/§15/§16), plus the labelled-render and foreign-style-URL checks,
+  # against the LIVE service -- never on a pull_request (see the `on:`
+  # block's comment above). Deliberately absent from the `summary` job's
+  # `needs:` below: this is reported on its own, but it never gates a pull
+  # request, and schedule/workflow_dispatch runs skip `summary` entirely
+  # (its own `needs` jobs don't run on those triggers either).
+  #
+  # LIVE RUN STATUS (2026-12-06): expected to fail until Task 12 (rollout,
+  # parked for the project owner) deploys and a sync has published --
+  # scripts/phase2-check.sh's own header comment says so. No
+  # continue-on-error: once Task 12 lands, a real regression here must
+  # turn this job red, not silently pass.
+  phase-check:
+    name: phase 2 end-to-end check (live)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: phase2-check.sh
+        id: check
+        run: |
+          set +e
+          bash scripts/phase2-check.sh >phase2-check.log 2>&1
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Phase 2 end-to-end check"
+            echo
+            echo "exit code: ${{ steps.check.outputs.exit_code }}"
+            echo
+            echo '```'
+            cat phase2-check.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   summary:
     name: CI summary
-    if: always()
-    needs: [lint-workflows, edge, gateway, sync, infra]
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
+    needs: [lint-workflows, edge, gateway, sync, infra, rasterizer, rasterizer-image]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -166,8 +355,10 @@ jobs:
             echo "| gateway | ${{ needs.gateway.result }} |"
             echo "| sync | ${{ needs.sync.result }} |"
             echo "| infra | ${{ needs.infra.result }} |"
+            echo "| rasterizer | ${{ needs.rasterizer.result }} |"
+            echo "| rasterizer-image | ${{ needs.rasterizer-image.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
-          for result in "${{ needs.lint-workflows.result }}" "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}"; do
+          for result in "${{ needs.lint-workflows.result }}" "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}" "${{ needs.rasterizer.result }}" "${{ needs.rasterizer-image.result }}"; do
             if [ "$result" != "success" ]; then
               echo "At least one component job did not succeed." >&2
               exit 1

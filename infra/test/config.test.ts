@@ -334,4 +334,122 @@ describe("loadConfig", () => {
       expect(nonHomeGatewayRegions(loadTestConfig())).toEqual(["eu-central-1"]);
     });
   });
+
+  describe("rasterizer config", () => {
+    function loadTestConfig(contextOverrides: Record<string, unknown> = {}) {
+      const app = new App({
+        context: {
+          account: "111111111111",
+          domainName: "tiles.portolan-sdi.org",
+          alertEmail: "alerts@example.com",
+          ...contextOverrides,
+        },
+      });
+      return loadConfig(app);
+    }
+
+    it("defaults renderedRouting to off, the breaker to unset (no ceiling), at 1536 MB", () => {
+      const config = loadTestConfig();
+      expect(config.rasterizerImageTag).toBeUndefined();
+      expect(config.renderedRouting).toBe("off");
+      expect(config.rasterizerReservedConcurrency).toBeUndefined();
+      expect(config.rasterizerMemoryMb).toBe(1536);
+    });
+
+    // C2 (final review): mirrors gatewayReservedConcurrency exactly -- the
+    // account's Lambda concurrency quota is still 10, and a reservation
+    // needs 10 unreserved, so the default must be "omitted", never a
+    // number that would make every RasterizerStack deploy fail once
+    // rasterizerImageTag is set.
+    describe("rasterizerReservedConcurrency", () => {
+      it("accepts 0 as an explicit kill switch", () => {
+        expect(
+          loadTestConfig({ rasterizerReservedConcurrency: 0 })
+            .rasterizerReservedConcurrency,
+        ).toBe(0);
+      });
+
+      it("accepts 0 passed as a string (the -c command-line form)", () => {
+        expect(
+          loadTestConfig({ rasterizerReservedConcurrency: "0" })
+            .rasterizerReservedConcurrency,
+        ).toBe(0);
+      });
+
+      it.each([["-1"], ["abc"], ["0.5"], [""], ["   "]])(
+        "rejects rasterizerReservedConcurrency %p",
+        (value) => {
+          expect(() =>
+            loadTestConfig({ rasterizerReservedConcurrency: value }),
+          ).toThrow(/rasterizerReservedConcurrency/);
+        },
+      );
+    });
+
+    it("rejects an unknown renderedRouting value", () => {
+      expect(() => loadTestConfig({ renderedRouting: "maybe" })).toThrow(
+        /renderedRouting/,
+      );
+    });
+
+    it("rejects a rasterizerImageTag that is not [A-Za-z0-9._-]{1,128}", () => {
+      expect(() =>
+        loadTestConfig({ rasterizerImageTag: "not a valid tag!" }),
+      ).toThrow(/rasterizerImageTag/);
+    });
+
+    it("accepts a well-formed rasterizerImageTag", () => {
+      expect(
+        loadTestConfig({ rasterizerImageTag: "abc123" }).rasterizerImageTag,
+      ).toBe("abc123");
+    });
+
+    it("treats an empty rasterizerImageTag as absent, not a validation error", () => {
+      expect(
+        loadTestConfig({ rasterizerImageTag: "" }).rasterizerImageTag,
+      ).toBeUndefined();
+    });
+
+    it("honors overrides for rasterizerReservedConcurrency and rasterizerMemoryMb", () => {
+      const config = loadTestConfig({
+        rasterizerReservedConcurrency: 10,
+        rasterizerMemoryMb: 2048,
+      });
+      expect(config.rasterizerReservedConcurrency).toBe(10);
+      expect(config.rasterizerMemoryMb).toBe(2048);
+    });
+
+    it("rejects a rasterizerMemoryMb outside the Lambda range", () => {
+      expect(() => loadTestConfig({ rasterizerMemoryMb: 64 })).toThrow(
+        /rasterizerMemoryMb/,
+      );
+    });
+
+    // Review round 1: renderedRouting=on with no rasterizerImageTag would
+    // have CdnStack (Task 10) wire /rendered/* at a function that was
+    // never deployed -- reject this combination here, pre-synth, rather
+    // than letting it surface as a missing-origin failure downstream.
+    it("rejects renderedRouting=on when rasterizerImageTag is unset", () => {
+      expect(() => loadTestConfig({ renderedRouting: "on" })).toThrow(
+        /renderedRouting.*rasterizerImageTag|rasterizerImageTag.*renderedRouting/,
+      );
+    });
+
+    it("rejects renderedRouting=on when rasterizerImageTag is an empty string", () => {
+      expect(() =>
+        loadTestConfig({ renderedRouting: "on", rasterizerImageTag: "" }),
+      ).toThrow(
+        /renderedRouting.*rasterizerImageTag|rasterizerImageTag.*renderedRouting/,
+      );
+    });
+
+    it("accepts renderedRouting=on when rasterizerImageTag is set", () => {
+      const config = loadTestConfig({
+        renderedRouting: "on",
+        rasterizerImageTag: "abc123",
+      });
+      expect(config.renderedRouting).toBe("on");
+      expect(config.rasterizerImageTag).toBe("abc123");
+    });
+  });
 });

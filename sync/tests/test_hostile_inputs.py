@@ -16,6 +16,7 @@ from __future__ import annotations
 import html.parser
 import json
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 from _hostile_fixtures import (
@@ -223,7 +224,12 @@ def test_hostile_inputs_never_raise_and_stay_within_every_limit(tmp_path):
 
     for key in written.keys:
         body = (tmp_path / key).read_bytes()
-        json.loads(body)
+        # task-15: the one non-JSON document family -- WMTS capabilities,
+        # contracts.md §15 -- is XML; every other written key is JSON.
+        if key.endswith(".xml"):
+            ElementTree.fromstring(body)
+        else:
+            json.loads(body)
         if key in ("lookup.json", "index.json"):
             assert len(body) <= documents.MAX_CRITICAL_DOCUMENT_BYTES, key
         else:

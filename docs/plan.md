@@ -176,6 +176,18 @@ Check: a MapLibre page and QGIS (vector tile layer + style URL) draw a Protomaps
 
 Check: QGIS 3.44 and ArcGIS Pro add the WMTS capabilities URL and draw aligned layers over their own basemap; OpenLayers `OGCVectorTile` / `OGCMapTile` draw from the OGC documents; a CI test fetches one tile through the XYZ, WMTS and OGC templates and asserts identical bytes; a labelled style renders with labels; a request carrying a foreign style URL never reaches chiitiler.
 
+**Phase 2 as built.** Five deviations from the plan above, decided or discovered during implementation (interfaces in `docs/contracts.md` §14–§16):
+
+**D1** the shim, not the CloudFront Function, constructs the style URL (the invariant is kept — the URL still comes from the path alone and the viewer's query string is still discarded — but the edge byte budget and `/rendered`'s lack of any rewrite make the shim the right place, and it is the layer that must re-check anyway).
+
+**D2** `/rendered` has no named presets because there are no raster parameters to name: `@2x` and the extension are the whole parameter space (named presets remain Phase 3's `/raster` mechanism).
+
+**D3** no HTML representations of OGC documents in Phase 2, and no `Accept`-based negotiation: implementing either would spend bytes against the edge function's already-tight 10,240-byte budget (contracts.md §5), and would add roughly 22,000 HTML objects that give nothing the catalog pages do not already give. `Accept`-based negotiation was considered and dropped for those same two costs — not because it would break the path-only cache key (a viewer-request rewrite of `Accept` into the path would keep the cache key path-only just fine).
+
+**D4** `dataset-tilesets` is not declared: a dataset-level tileset means rendering a whole catalog's collections into one tile, which this architecture does not do.
+
+**D5** chiitiler 2.0.5 has no `background`/`bgcolor` parameter and always composites transparent areas onto black, never white: decision 6 above is amended accordingly — JPEG tiles composite transparent areas onto black (a chiitiler limitation); styles with a background layer — all basemaps — are unaffected; clients wanting transparency use png or webp.
+
 ### Phase 3 — Raster data (requirement 3)
 - **3a** COG: collection-level COGs with presets.
 - **3b** Zarr: the stores registered today (three distinct stores).

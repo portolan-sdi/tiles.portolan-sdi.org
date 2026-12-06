@@ -103,6 +103,12 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
 | `/lookup/{prefix}.json` | site bucket | `{prefix}` is exactly 2 lowercase hex characters (`[0-9a-f]{2}`); never a tile route, never `GATEWAY_KEY`-bearing |
 | `/stats/`, `/stats/index.html` | site bucket `stats/index.html` | the usage-stats dashboard page (§13) |
 | `/stats/{doc}.json` | site bucket | `{doc}` is exactly one of `summary`, `datasets`, `map`, `edges` (§13) |
+| `/rendered/{catalog}/{collection path}/{style ID}/{z}/{x}/{y}.{ext}` and `…/{y}@2x.{ext}` | rasterizer | `{ext}` is exactly one of `png`, `webp`, `jpg` (never `jpeg`: one cache key per image). Parsed from the right: last three segments are `{z}/{x}/{y}[@2x].{ext}`, the one before is the style ID, everything between `/rendered/` and that is `{catalog}/{collection path}` — at least two segments. `0 ≤ z ≤ 22` (tighter than §2's 30: no style is rendered past 22), `0 ≤ x,y < 2^z` |
+| `/rendered/basemaps/{name}/{z}/{x}/{y}[@2x].{ext}` | rasterizer | `basemaps` is a **reserved first segment** under `/rendered/`: a registry catalog whose ID is literally `basemaps` gets no `/rendered` route, no WMTS layer and no OGC document, and the sync run records a warning (its `/vector`, TileJSON, styles and pages are unaffected) |
+| `/wmts/{catalog}/1.0.0/WMTSCapabilities.xml` | site bucket | |
+| `/wmts/{catalog}/{first collection segment}/1.0.0/WMTSCapabilities.xml` | site bucket | only for a catalog over `MAX_WMTS_LAYERS_PER_DOCUMENT` (500) layers (§15) |
+| `/wmts/basemaps/1.0.0/WMTSCapabilities.xml` | site bucket | |
+| `/ogc/`, `/ogc/tileMatrixSets`, `/ogc/tileMatrixSets/WebMercatorQuad`, `/ogc/{catalog}/`, `/ogc/{catalog}/conformance`, `/ogc/{catalog}/api`, `/ogc/{catalog}/collections`, `/ogc/{catalog}/collections/{collectionId}`, `/ogc/{catalog}/collections/{collectionId}/tiles`, `/ogc/{catalog}/collections/{collectionId}/tiles/WebMercatorQuad` | site bucket | every one maps to the site-bucket key `{path without leading slash, without trailing slash}/index.json`; a trailing slash is accepted and means the same document (§16) |
 | anything else | 404 generated at the edge | includes `/manifest/*` |
 
 Site-bucket keys equal the URL path without the leading slash
@@ -149,13 +155,14 @@ gateway, which is the only place that decides -- and, since PR #19 review
 ruling A, serves it under the mutable policy rather than 404ing (§4).
 
 CloudFront cache behaviors, in order: `*.json` → site bucket; `/vector/*` →
-gateway; `/basemaps/tiles/*` → gateway; default → site bucket. The cache key is
+gateway; `/basemaps/tiles/*` → gateway; `/rendered/*` → rasterizer; default →
+site bucket. The cache key is
 the path only: no query strings, headers or cookies anywhere, except the
 normalised `Accept-Encoding` the CachingOptimized policy adds (needed for
 compression).
 
 The distribution also declares one `/__origin/{region}/*` behaviour per
-non-home `gatewayRegions` entry, appended after the three behaviours above.
+non-home `gatewayRegions` entry, appended after the four behaviours above.
 These exist only so CloudFront declares the per-region gateway origin at all
 (`cf.selectRequestOriginById()`, §11, requires the target origin to already be
 declared on the distribution, and CloudFront only declares an origin a
@@ -347,12 +354,23 @@ re-fetched by each.
 - URI longer than 1,024 characters, containing `//`, `..`, a backslash or a
   control character → 404.
 - Percent-encoding is rejected (404) everywhere except in the `{fontstack}`
-  segment of the fonts route.
+  segment of the fonts route and `%2F`/`%2f` inside the `{collectionId}`
+  segment of an `/ogc/` path, which is decoded to `/` before the segment
+  character check and before the key is built. No other percent sequence is
+  accepted on an `/ogc/` path.
+- An `/ogc/` path's `{collectionId}` may therefore contain `/`; the path is
+  parsed **from the left** against §16's fixed grammar, and `/tiles` is
+  recognised at its **last** occurrence. A tileset whose collection path
+  contains a segment equal to `tiles` or `tileMatrixSets` is left out of the
+  OGC documents entirely (§16), so the ambiguous form is never advertised.
 - Every segment must match `[A-Za-z0-9._~:@-]+` (after decoding, for fontstack:
   letters, digits, space, comma, `.`, `_`, `-`).
 - The route table of section 2 is the allowlist. No match → 404 response from
   the edge with `cache-control: public, max-age=300` and a short JSON body.
-- A path ending in `/` that matches a page route is rewritten to `…/index.html`.
+- A path ending in `/` that matches a page route is rewritten to
+  `…/index.html`, except an `/ogc/` path, whose own trailing-slash rule is
+  given in §2: it resolves to `…/index.json` per §16, trailing slash accepted
+  and equivalent to the same path without one.
 - The viewer's query string is always removed.
 - Fonts: `{range}` must be `{start}-{end}` with `start` a multiple of 256,
   `end = start + 255`, `end ≤ 65535`. The fontstack is split on `,`; the first
@@ -363,6 +381,11 @@ re-fetched by each.
 - Source file `edge/viewer-request.js` must stay under 10,240 bytes; the
   generated code (§11's region set injected into the committed source)
   must also stay under 10,240 bytes, checked at the maximum region count.
+- `/rendered/*` is validated and forwarded **unchanged**; the edge builds no
+  style URL and performs no rewrite on it (see the deviation note in §14 on
+  why the shim, not the edge, constructs the style URL). The query string is
+  discarded here exactly as everywhere else.
+- `/wmts/*` accepts only the exact shapes in §2 and is forwarded unchanged.
 - For `/vector/*` and `/basemaps/tiles/*` only, and only when routing is
   enabled, the function looks the gateway-manifest key up in the
   KeyValueStore (§11) and calls `cf.selectRequestOriginById("gateway-" +
@@ -458,6 +481,8 @@ Authority for generated documents; never read by a Lambda.
                            "previous_version": "…", "previous_header": {},
                            "previous_since": "…", "previous_vector_layers": [] } },
   "partial": false,
+  "skipped": [], "skipped_count": 0,
+  "incomplete_compat_catalogs": { "wmts": [], "ogc": [] },
   "warnings": [],
   "gateway_routing": {
     "schema": 1,
@@ -546,6 +571,17 @@ abort the run") are listed by site-bucket key in `"skipped": []` (at most
 of `warnings`. `publish` never deletes a key listed in `skipped`. If more than
 50 keys, or more than 1% of the keys the run set out to write, were skipped,
 the run fails without writing the manifests.
+
+A catalog whose WMTS or OGC API - Tiles document *build* fails (§8, §15, §16
+-- as opposed to a single document's write, which is an exact key and is
+listed in `skipped` as above) is named, by catalog and family, in
+`"incomplete_compat_catalogs": {"wmts": [], "ogc": []}`. There is no exact
+previously-written key list for a catalog-level build failure to put in
+`skipped`, so `publish` instead keeps that catalog's whole `wmts/{catalog}/`
+and/or `ogc/{catalog}/` key prefix out of deletion candidates -- otherwise a
+guarded build failure would look, to `publish --delete`, exactly like the
+catalog's genuine removal, and delete its still-live documents the same
+night.
 
 `build` exit codes: 0 complete; 2 circuit breaker tripped; 3 previous manifest
 unusable; 4 `lookup.json` or `index.json` over its hard limit; 5 too many
@@ -728,9 +764,18 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   `endpoints.href_lookup_shard` is
   `"https://tiles.portolan-sdi.org/lookup/{prefix}.json"` — a client fills
   in `{prefix}` itself from `href_shard_prefix`, the same way it fills in
-  the other URL templates.
+  the other URL templates. `endpoints` (task-15 brief, §15/§16) also
+  carries three Phase 2 templates the same way: `wmts_capabilities`
+  (`"https://tiles.portolan-sdi.org/wmts/{catalog}/1.0.0/WMTSCapabilities.xml"`),
+  `ogc_landing` (`"https://tiles.portolan-sdi.org/ogc/{catalog}/"`), and
+  `rendered_tiles`
+  (`"https://tiles.portolan-sdi.org/rendered/{catalog}/{collection_path}/{style_id}/{z}/{x}/{y}.png"`).
 - `catalogs/{catalog}/index.json`: every tileset and style of the catalog with
-  its ready-to-paste URLs and the publisher's source URL.
+  its ready-to-paste URLs and the publisher's source URL. The document
+  itself also carries `wmts_url` (that catalog's WMTS capabilities
+  document, `endpoints.wmts_capabilities` with `{catalog}` filled in) and
+  `ogc_url` (its OGC API - Tiles landing page, `endpoints.ogc_landing`
+  filled in the same way) — task-15 brief, §15/§16.
 - `browser_url` (phase-1 pages brief part 2): an OPTIONAL string on the
   catalog index document itself and on each tileset entry — a deep link to
   that catalog/collection in Portolan Browser
@@ -803,11 +848,21 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 - A tileset entry in `catalogs/{catalog}/index.json` lists at most 100
   `layers`, 100 `default_layers` and 50 `styles` (each list also ≤ 16,384 B)
   and carries the true totals as `layer_count`, `default_layer_count` and
-  `style_count`. The catalog-level `styles` list holds at most 500 entries
-  with the true `style_count`. `browser_url`, where present, counts toward
-  a tileset entry's/the document's existing size budgets like any other
-  field; it is not separately bounded beyond the `collection_href`/
-  `catalog_url` it is built from.
+  `style_count`. The same entry's `rendered_urls` dict (task-15 brief,
+  §15/§16) — one `{PUBLIC_BASE}/rendered/...` URL per style already named
+  in that entry's own `styles` list, so it can never advertise a style
+  `styles` itself dropped — is bounded at the same count as `styles` (at
+  most 50 entries) but its own, separate byte budget: ≤ 12,000 B, not
+  16,384, since one rendered-tile URL (`PUBLIC_BASE` + catalog +
+  collection path + style id) runs far longer than a bare style key. A
+  raster tileset publishes no style record at all (§15: its own route
+  serves real bytes directly, never through `/rendered/`), so both
+  `styles` and `rendered_urls` are empty for one. The catalog-level
+  `styles` list holds at most 500 entries with the true `style_count`.
+  `browser_url`, where present, counts toward a tileset entry's/the
+  document's existing size budgets like any other field; it is not
+  separately bounded beyond the `collection_href`/`catalog_url` it is
+  built from.
 - `catalogs/{catalog}/index.json` is always written. Over 8 MiB it is cut to
   the first entries that fit (possibly none) and carries `"truncated": true`
   with the true `tileset_count` / `style_count`; the catalog page and the
@@ -863,6 +918,8 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 | `.pbf` (fonts) | `application/protobuf` | `public, max-age=31536000, immutable` |
 | `.png` | `image/png` | `public, max-age=86400` |
 | `.css`, `.js` | `text/css`, `text/javascript` | `public, max-age=86400` |
+| `.xml` (prefix `wmts/`) | `application/xml` | `public, max-age=300, s-maxage=3600, stale-while-revalidate=86400` (the ordinary generated-document row) |
+| prefix `ogc/` (always `.json`) | `application/json` | the ordinary `.json` row |
 
 `manifest/*` objects are private (the edge never routes to them).
 
@@ -1073,3 +1130,93 @@ preference); when none of those has been built it keeps a plain dark
 canvas and draws its own graticule rather than falling back to the light
 style. The privacy/operator-testing note above stays on the page, as a
 footnote under the charts.
+
+## 14. Rasterizer HTTP behaviour
+
+Methods `GET`, `HEAD`, `OPTIONS`; anything else 405.
+
+The style URL is `{PUBLIC_BASE}/styles/{catalog}/{collection path}/{style ID}.json`,
+or `{PUBLIC_BASE}/basemaps/styles/{name}.json` for the reserved `basemaps`
+segment, built **from the request path only**. The shim never reads the request's
+query string, never forwards it, and re-checks the constructed URL by parsing:
+scheme `https`, host exactly the host of `PUBLIC_BASE`, no userinfo, no port,
+path starting `/styles/` or `/basemaps/styles/`, no `%`, no `..`. (Deviation
+D1: the shim, not the CloudFront Function, builds this URL -- see
+`docs/plan.md`'s Phase 2 as-built note.)
+
+| Case | Status | Body | `Cache-Control` |
+|---|---|---|---|
+| rendered | 200 | image bytes | `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800` |
+| `If-None-Match` matches | 304 | empty | same |
+| path not matching §2, `z > 22`, bad coordinates, unsupported extension, constructed style URL failing the re-check, or the style URL answering 403/404 | 404 | short JSON | `public, max-age=300` |
+| style fetch error, chiitiler error, render exceeding `RENDER_TIMEOUT_MS` (20,000), image over `MAX_IMAGE_BYTES` (4 MiB) | 502 | short JSON | `no-store` |
+| chiitiler not ready | 503 | short JSON | `no-store` |
+
+- `Content-Type`: `image/png`, `image/webp`, `image/jpeg`. `Content-Length` on
+  every response with a body; omitted on the `OPTIONS` 204 below and on 304
+  (the rasterizer has no other 204 case: it either renders bytes or errors).
+- `ETag`: strong, quoted, first 128 bits of SHA-256 of the body, hex (as §4).
+- Every response carries `Access-Control-Allow-Origin: *`,
+  `Access-Control-Expose-Headers: ETag, Content-Length, Content-Type, X-Portolan-Renderer`,
+  `Timing-Allow-Origin: *`, `X-Content-Type-Options: nosniff`,
+  `X-Portolan-Renderer: chiitiler/{version}`, and `Server-Timing` with `style`,
+  `render` and `total` entries -- fixed tokens and numbers only, never a URL, host,
+  style ID or error text.
+- `OPTIONS` → 204 with `Access-Control-Allow-Methods: GET, HEAD, OPTIONS`,
+  `Access-Control-Allow-Headers: If-None-Match`, `Access-Control-Max-Age: 86400`.
+- Base tile size is 256; `@2x` doubles it. PNG and WebP are transparent; JPEG
+  tiles composite transparent areas onto black (a chiitiler limitation);
+  styles with a background layer -- all basemaps -- are unaffected; clients
+  wanting transparency use png or webp (`docs/plan.md` decision 6, amended by
+  deviation D5).
+- The rasterizer holds no manifest and emits no `X-Portolan-Build`.
+- **Security invariant (container image, Task 6):** chiitiler has no
+  bind-address option (confirmed against chiitiler 2.0.5) -- inside the
+  container it listens on every interface, not loopback only. What keeps
+  it unreachable from anything but the shim is not a bind address: it is
+  that the Lambda execution environment's own network sandbox exposes no
+  inbound path to chiitiler's port from outside that sandbox. Lambda Web
+  Adapter is the only thing AWS ever hands a request to, and it is
+  configured to forward to the shim's port, never chiitiler's.
+
+## 15. WMTS capabilities documents
+
+One `<Layer>` per tileset that has at least one published style (`result` in
+`ok`/`ok_with_notes`), or that is a raster PMTiles tileset (`kind: raster`,
+which gets the single style `default` and a `ResourceURL` pointing at
+`/vector/{id}/{z}/{x}/{y}.{ext}`). `ows:Identifier` is the tileset ID
+verbatim, slashes kept. Each published style is one `<Style>`, whose
+`ResourceURL` `template` is the absolute
+`{PUBLIC_BASE}/rendered/{catalog}/{collection path}/{style ID}/{TileMatrix}/{TileCol}/{TileRow}.png`
+(column before row -- the placeholders are named, so the order in the URL is
+ours). Two `<TileMatrixSet>`s with identical geometry, `GoogleMapsCompatible`
+(`urn:ogc:def:crs:EPSG::3857`) and `WebMercatorQuad`, levels 0–22, with a
+per-layer `<TileMatrixSetLimits>` from the archive header's bounds and zooms.
+`MAX_WMTS_LAYERS_PER_DOCUMENT = 500`: a catalog over that gets one document per
+first collection-path segment **and** a catalog-level document truncated to the
+first 500 layers by tileset ID with an XML comment saying so. A document over
+`documents.MAX_DOCUMENT_BYTES` (8 MiB) is not written and the run warns. A KVP
+`GetCapabilities`/`GetTile` rewrite is **explicitly deferred** (Task 19 decides).
+
+## 16. OGC API - Tiles documents
+
+The document set and key mapping given in §2; `WebMercatorQuad` only; one
+*collection* per **tileset** (`collectionId` is the tileset ID, advertised
+with `/` percent-encoded as `%2F`); conformance classes declared, exactly:
+`http://www.opengis.net/spec/ogcapi-tiles-1/1.0/conf/{core,tileset,tilesets-list,geodata-tilesets,mvt,png,oas30}`
+and `http://www.opengis.net/spec/tms/2.0/conf/{tilematrixset,tilematrixsetlimits,tilesetmetadata,json-tilematrixset,json-tilematrixsetlimits,json-tilesetmetadata}`
+(URIs verified 2026-12-05 against the OGC reference implementation at
+`https://maps.gnosis.earth/ogcapi/conformance`). `dataset-tilesets` is **not**
+declared (deviation D4, `docs/plan.md`). `/ogc/` itself is a convenience
+index, not a conformant landing page; the conformant entry point is
+`/ogc/{catalog}/`. Tileset metadata carries `title`, `tileMatrixSetURI`
+(`http://www.opengis.net/def/tilematrixset/OGC/1.0/WebMercatorQuad`), `crs`
+(`http://www.opengis.net/def/crs/EPSG/0/3857`), `dataType` (`vector` or `map`),
+`tileMatrixSetLimits`, `layers`, `centerPoint`, and templated `item` links with
+`type` `application/vnd.mapbox-vector-tile` → `/vector/{id}/{tileMatrix}/{tileCol}/{tileRow}.mvt`
+and `image/png` → `/rendered/…/{tileMatrix}/{tileCol}/{tileRow}.png`. **HTML
+representations are not generated in Phase 2** (deviation D3, `docs/plan.md`):
+the query string is discarded at the edge, so `?f=json` and `?f=html` both
+return the JSON document, no `html` conformance class is declared, and the
+catalog's existing `/catalogs/{catalog}/` page is linked from the landing
+document as its human-readable companion.

@@ -85,6 +85,37 @@ export interface AppConfig {
    * affect which regions get stacks, only which one serves a request.
    */
   readonly gatewayRouting: "on" | "off";
+  /**
+   * Tag (or digest) of the image in the `portolan-rasterizer` ECR
+   * repository to deploy as the rasterizer Lambda (Task 9/12's first
+   * switch). Undefined (context unset or empty) means "repository only,
+   * no function" -- the stack stays dark by default.
+   */
+  readonly rasterizerImageTag?: string;
+  /**
+   * Whether CdnStack (Task 10) routes `/rendered/*` at the rasterizer
+   * function URL ("on") or not at all ("off", the default). A second,
+   * independent switch from `rasterizerImageTag`: together they let the
+   * image be deployed and warmed up before any traffic reaches it.
+   */
+  readonly renderedRouting: "on" | "off";
+  /**
+   * Optional reserved concurrency ceiling for the rasterizer Lambda.
+   * Omitted by default -- mirrors `gatewayReservedConcurrency` exactly,
+   * for the same reason: the account's Lambda concurrent-executions quota
+   * is still 10 (as of this writing), and any reservation needs 10
+   * unreserved, so a default here would fail every `RasterizerStack`
+   * deploy once `rasterizerImageTag` is set. Until the quota is raised,
+   * the active controls against a runaway rasterizer are the
+   * `RenderedRateLimitPerIp` WAF rule (`EdgeStack`) and the
+   * `HourlyRasterizerInvocationsAlarm`/`RasterizerErrorsAlarm`/
+   * `RasterizerThrottlesAlarm`/`RasterizerP99DurationAlarm` alarms
+   * (`OpsStack`/`RasterizerStack`), not this ceiling -- see
+   * `infra/README.md`, "The rasterizer rollout".
+   */
+  readonly rasterizerReservedConcurrency?: number;
+  /** Memory, in MB, for the rasterizer Lambda. Default 1536. */
+  readonly rasterizerMemoryMb: number;
 }
 
 /** review C1b: anything else is a synth error. */
@@ -95,6 +126,16 @@ const GATEWAY_ORIGIN_SHIELD_VALUES = ["on", "off"] as const;
 
 /** Mirrors RATE_LIMIT_ACTIONS: anything else is a synth error. */
 const GATEWAY_ROUTING_VALUES = ["on", "off"] as const;
+
+/** Mirrors RATE_LIMIT_ACTIONS: anything else is a synth error. */
+const RENDERED_ROUTING_VALUES = ["on", "off"] as const;
+
+/**
+ * ECR/Docker image tag shape -- matches what `docker push`/`docker tag`
+ * accept, and what Task 9's CI job (`rasterizer-image`) actually tags
+ * images with (e.g. a git SHA).
+ */
+const RASTERIZER_IMAGE_TAG_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 /** AWS region name shape, e.g. `us-west-2` or `eu-central-1`. */
 const GATEWAY_REGION_RE = /^[a-z]{2}(-[a-z]+)+-\d$/;
@@ -292,6 +333,88 @@ export function loadConfig(app: App): AppConfig {
     );
   }
 
+  // Empty string and absent are both "no function yet" -- the documented
+  // dark-by-default state (Task 9/12) -- so neither is validated against
+  // the tag shape below; anything else must look like a real tag.
+  const rasterizerImageTagRaw = app.node.tryGetContext("rasterizerImageTag");
+  const rasterizerImageTag =
+    rasterizerImageTagRaw === undefined || rasterizerImageTagRaw === ""
+      ? undefined
+      : String(rasterizerImageTagRaw);
+  if (
+    rasterizerImageTag !== undefined &&
+    !RASTERIZER_IMAGE_TAG_RE.test(rasterizerImageTag)
+  ) {
+    throw new Error(
+      `CDK context "rasterizerImageTag" must match ${RASTERIZER_IMAGE_TAG_RE}, got: ` +
+        `${JSON.stringify(rasterizerImageTagRaw)}`,
+    );
+  }
+
+  const renderedRoutingRaw = app.node.tryGetContext("renderedRouting");
+  const renderedRouting = renderedRoutingRaw ?? "off";
+  if (!RENDERED_ROUTING_VALUES.includes(renderedRouting)) {
+    throw new Error(
+      `CDK context "renderedRouting" must be one of ${RENDERED_ROUTING_VALUES.join(", ")}, got: ` +
+        `${JSON.stringify(renderedRoutingRaw)}`,
+    );
+  }
+
+  // Review round 1: "on" with no image deployed would have CdnStack
+  // (Task 10) wire /rendered/* at a rasterizer function that RasterizerStack
+  // (Task 9) never actually created -- reject the combination here, at
+  // config load, rather than letting it surface downstream as a missing
+  // origin.
+  if (renderedRouting === "on" && rasterizerImageTag === undefined) {
+    throw new Error(
+      'CDK context "renderedRouting" is "on" but "rasterizerImageTag" is unset: ' +
+        "routing /rendered/* at a rasterizer image that was never deployed. " +
+        "Set rasterizerImageTag to the pushed image tag, or leave renderedRouting " +
+        "unset/off until it is.",
+    );
+  }
+
+  // C2 (final review): mirrors gatewayReservedConcurrency exactly --
+  // omitted (undefined) is the only way to mean "no ceiling", because the
+  // account's Lambda concurrency limit is still 10 while a quota increase
+  // is pending and AWS refuses any reservation that leaves fewer than 10
+  // unreserved. infra/cdk.json must never set a default here either.
+  const rasterizerReservedConcurrencyRaw = app.node.tryGetContext(
+    "rasterizerReservedConcurrency",
+  );
+  let rasterizerReservedConcurrency: number | undefined;
+  if (rasterizerReservedConcurrencyRaw !== undefined) {
+    const trimmed = String(rasterizerReservedConcurrencyRaw).trim();
+    const parsed = Number(trimmed);
+    if (trimmed === "" || !Number.isInteger(parsed) || parsed < 0) {
+      throw new Error(
+        'CDK context "rasterizerReservedConcurrency" must be a non-negative integer when set ' +
+          "(omit it entirely for \"no ceiling\"), got: " +
+          `${JSON.stringify(rasterizerReservedConcurrencyRaw)}`,
+      );
+    }
+    rasterizerReservedConcurrency = parsed;
+  }
+
+  const rasterizerMemoryMbRaw = app.node.tryGetContext("rasterizerMemoryMb");
+  let rasterizerMemoryMb = 1536;
+  if (rasterizerMemoryMbRaw !== undefined) {
+    const trimmed = String(rasterizerMemoryMbRaw).trim();
+    const parsed = Number(trimmed);
+    if (
+      trimmed === "" ||
+      !Number.isInteger(parsed) ||
+      parsed < 128 ||
+      parsed > 10240
+    ) {
+      throw new Error(
+        'CDK context "rasterizerMemoryMb" must be an integer between 128 and 10240, got: ' +
+          `${JSON.stringify(rasterizerMemoryMbRaw)}`,
+      );
+    }
+    rasterizerMemoryMb = parsed;
+  }
+
   return {
     account,
     domainName,
@@ -304,6 +427,10 @@ export function loadConfig(app: App): AppConfig {
     gatewayOriginShield,
     gatewayRegions,
     gatewayRouting,
+    rasterizerImageTag,
+    renderedRouting,
+    rasterizerReservedConcurrency,
+    rasterizerMemoryMb,
   };
 }
 

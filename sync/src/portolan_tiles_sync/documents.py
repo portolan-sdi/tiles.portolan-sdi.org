@@ -60,6 +60,20 @@ MAX_LAYERS_BYTES_IN_INDEX_ENTRY = 16_384
 MAX_STYLES_IN_INDEX_ENTRY = 50
 MAX_STYLES_BYTES_IN_INDEX_ENTRY = 16_384
 
+#: task-15 brief: a tileset entry's ``rendered_urls`` dict is capped at
+#: the same count as its ``styles`` list (it is built from that same,
+#: already count-bounded list), but NOT at the same 16,384-byte budget --
+#: measured (never guessed) against the task-13 C7 ceiling
+#: (test_bounds_ceilings.py's `test_c7_catalog_index_entry_stays_under_
+#: 64000_bytes`, the worst-case tileset entry of 500 non-BMP-alphabet
+#: styles): reusing MAX_STYLES_BYTES_IN_INDEX_ENTRY in full pushed that
+#: worst-case entry from comfortably under 64,000 B to 66,613 B, because
+#: a rendered-tile URL is a whole PUBLIC_BASE + catalog + collection path
+#: + style id template, far longer than the bare style key "styles"
+#: budgets for. 12,000 B keeps the same worst case at 61,984 B -- inside
+#: the existing budget, with headroom to spare.
+MAX_RENDERED_URLS_BYTES_IN_INDEX_ENTRY = 12_000
+
 #: And a style entry names at most this many tileset ids, with the true
 #: total as ``tileset_id_count`` -- the mirror of the bound above, and what
 #: keeps "500 styles each referencing 500 tilesets" from multiplying out
@@ -144,6 +158,12 @@ ENDPOINTS = {
     "basemap_tilejson": f"{PUBLIC_BASE}/basemaps/{{set}}.json",
     "basemap_style": f"{PUBLIC_BASE}/basemaps/styles/{{name}}.json",
     "href_lookup_shard": f"{PUBLIC_BASE}/lookup/{{prefix}}.json",
+    # task-15 brief: the three new endpoint families (contracts.md §15/§16).
+    "wmts_capabilities": f"{PUBLIC_BASE}/wmts/{{catalog}}/1.0.0/WMTSCapabilities.xml",
+    "ogc_landing": f"{PUBLIC_BASE}/ogc/{{catalog}}/",
+    "rendered_tiles": (
+        f"{PUBLIC_BASE}/rendered/{{catalog}}/{{collection_path}}/{{style_id}}/{{z}}/{{x}}/{{y}}.png"
+    ),
 }
 
 #: Every ``lookup/{prefix}.json`` shard key (issue #3): the 256 two-lowercase-
@@ -202,6 +222,34 @@ def tilejson_url(tileset_id: str) -> str:
 
 def style_url(catalog: str, collection_id: str, style_id: str) -> str:
     return f"{PUBLIC_BASE}/styles/{catalog}/{collection_path(collection_id)}/{style_id}.json"
+
+
+def wmts_capabilities_url(catalog: str) -> str:
+    """The catalog-level WMTS capabilities document URL (contracts.md
+    §2/§15, task-15 brief): ``ENDPOINTS["wmts_capabilities"]`` with
+    ``catalog`` filled in."""
+    return ENDPOINTS["wmts_capabilities"].format(catalog=catalog)
+
+
+def ogc_landing_url(catalog: str) -> str:
+    """The catalog's OGC API - Tiles landing page URL (contracts.md
+    §2/§16, task-15 brief): ``ENDPOINTS["ogc_landing"]`` with ``catalog``
+    filled in."""
+    return ENDPOINTS["ogc_landing"].format(catalog=catalog)
+
+
+def rendered_tile_url(catalog: str, collection_path_str: str, style_id: str) -> str:
+    """One style's rendered-tile XYZ URL template (contracts.md §2/§15,
+    task-15 brief): catalog/collection path/style id filled in, PNG (the
+    format every rendered style is always available as, contracts.md §2),
+    with ``{z}``/``{x}``/``{y}`` left as literal placeholders for the
+    client to fill in -- the human-paste surface mirror of
+    ``wmts.rendered_template``, which uses WMTS's own
+    ``{TileMatrix}``/``{TileCol}``/``{TileRow}`` spelling instead."""
+    return (
+        f"{PUBLIC_BASE}/rendered/{catalog}/{collection_path_str}/{style_id}"
+        "/{z}/{x}/{y}.png"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -499,6 +547,24 @@ def _catalog_tileset_entry(
         ),
         "style_count": len(style_keys),
     }
+    # task-15 brief: at most MAX_STYLES_IN_INDEX_ENTRY rendered-tile URLs,
+    # one per style already named in `entry["styles"]` (so this can never
+    # advertise a style the "styles" list itself dropped), bounded again
+    # by written bytes since a URL is far longer than a bare style key. A
+    # raster tileset publishes no style record at all (contracts.md §15:
+    # its own route serves real bytes directly, never through
+    # /rendered/), so `entry["styles"]` -- and this -- is empty for one.
+    collection_path_str = collection_path(record["collection_id"])
+    entry["rendered_urls"] = sanitize.bounded_url_dict(
+        [
+            (style_key.rsplit("/", 1)[-1], rendered_tile_url(
+                record["catalog"], collection_path_str, style_key.rsplit("/", 1)[-1]
+            ))
+            for style_key in entry["styles"]
+        ],
+        count_limit=MAX_STYLES_IN_INDEX_ENTRY,
+        total_byte_limit=MAX_RENDERED_URLS_BYTES_IN_INDEX_ENTRY,
+    )
     # pages-brief part 2: an OPTIONAL deep link to this tileset's collection
     # in Portolan Browser, omitted entirely (never written as null) when
     # collection_href is missing or fails the URL-safety check.
@@ -586,6 +652,9 @@ def build_catalog_index(catalog_id: str, full: Mapping[str, Any]) -> dict[str, A
         ),
         "catalog_url": catalog_entry.get("catalog_url"),
         "stac_valid": catalog_entry.get("stac_valid"),
+        # task-15 brief: the catalog-level WMTS/OGC entry points.
+        "wmts_url": wmts_capabilities_url(catalog_id),
+        "ogc_url": ogc_landing_url(catalog_id),
         "tilesets": tilesets_out,
         # contracts.md §8 / task-13 brief C3: at most 500 style entries,
         # with the true total beside them so the page and ``site.js`` can
@@ -649,11 +718,25 @@ class DocumentsWritten:
     and the keys it INTENDED to write but could not (contracts.md §6
     ``"skipped"``, fix round 2 M2) -- a guarded per-item failure, not a
     document refused for its size (that is bounded and reported
-    separately, never a crash)."""
+    separately, never a crash).
+
+    ``incomplete_compat_catalogs`` (task-15 review round 2, F2):
+    ``{"wmts": [...], "ogc": [...]}``, the catalogs (per family) whose
+    compat-document BUILD -- not a single key's write -- raised and was
+    caught this run. There is no exact previously-written key list for a
+    BUILD failure to name in ``skipped``, so it is named by catalog here
+    instead; ``cli.py`` carries this into
+    ``full["incomplete_compat_catalogs"]``, which ``publish.py`` reads to
+    keep that catalog's whole ``wmts/``/``ogc/`` key prefix out of
+    deletion candidates, the same way ``skipped`` already protects an
+    exact key."""
 
     keys: list[str]
     warnings: list[str]
     skipped: list[str] = field(default_factory=list)
+    incomplete_compat_catalogs: dict[str, list[str]] = field(
+        default_factory=lambda: {"wmts": [], "ogc": []}
+    )
 
 
 #: How much indentation one entry of the ``tilesets``/``styles`` array
@@ -783,7 +866,7 @@ def _write_critical(out_dir: Path, key: str, doc: Any, *, keys: list[str]) -> No
 
 
 def write_documents(
-    out_dir: Path, full: Mapping[str, Any], gateway: Mapping[str, Any]
+    out_dir: Path, full: Mapping[str, Any], gateway: Mapping[str, Any], *, skip_compat: bool = False
 ) -> DocumentsWritten:
     """Write every generated JSON document into ``out_dir`` (contracts.md §8),
     through ``siteio``. Returns the keys written and any run-level warnings;
@@ -794,7 +877,14 @@ def write_documents(
     5, ruling 6): they are always written, and ``DocumentTooLargeError`` is
     raised *before anything is written at all* when either is past
     ``MAX_CRITICAL_DOCUMENT_BYTES``, so the build stops with a complete
-    previous site rather than publishing one without its index."""
+    previous site rather than publishing one without its index.
+
+    ``skip_compat`` (task-15 brief, mirroring ``--skip-styles``): when
+    ``True``, the WMTS (contracts.md §15) and OGC API - Tiles (§16)
+    document families are not generated or written at all this run. The
+    caller (``cli.py``) marks the manifest ``partial`` in that case, the
+    same way a ``--skip-styles``/``--skip-basemaps``/``--skip-pages`` run
+    does, so such a build is never published without ``--allow-partial``."""
     now_iso = full["generated"]
     tilesets = full.get("tilesets", {})
     written: list[str] = []
@@ -895,12 +985,233 @@ def write_documents(
             _write_catalog_index(out_dir, catalog_id, full, keys=written, warnings=warnings)
     guard.finish_counts(catalog_counts, warnings)
 
+    #: task-15 review round 2, F2: the catalogs (per family) whose
+    #: wmts/ogc BUILD failed this run -- empty when ``skip_compat`` is
+    #: True, same as every other compat-family output.
+    incomplete_wmts_catalogs: list[str] = []
+    incomplete_ogc_catalogs: list[str] = []
+
+    if not skip_compat:
+        # local imports: wmts.py and ogcapi.py both import this module
+        # (wmts.py for documents.unversioned_tiles_url/MAX_DOCUMENT_BYTES,
+        # ogcapi.py for the same plus wmts.py itself) -- importing them
+        # back here at module load time would be a real import cycle;
+        # deferring to call time (both modules are always fully loaded by
+        # then) sidesteps it entirely.
+        from . import ogcapi as ogcapi_mod
+        from . import wmts as wmts_mod
+
+        catalog_entries = full.get("catalogs", {})
+        compat_catalog_ids = (
+            sorted(c for c in catalog_entries if isinstance(c, str))
+            if isinstance(catalog_entries, Mapping)
+            else []
+        )
+
+        # task-15 review round 1, I1: a catalog's WMTS documents, and
+        # separately its OGC documents, are each their own guarded unit of
+        # BUILD-plus-write -- mirroring the one-guard-per-catalog shape
+        # the ordinary catalog index already has above -- so a catalog
+        # whose manifest shape makes ogcapi's landing/api/collections
+        # builders (or a future wmts change) raise costs only that one
+        # catalog's documents in that ONE family: never another catalog,
+        # never the sibling family for the SAME catalog (wmts and ogc are
+        # guarded independently below), and never the whole step
+        # (contracts.md §8). Before this fix, `wmts_mod.documents_for(full)`/
+        # `ogcapi_mod.documents_for(full)` were each called once for every
+        # catalog at once, with `guard.item_guard` wrapping only the
+        # per-key WRITE that followed -- an exception from the BUILD itself
+        # (e.g. a future change to a catalog-level OGC builder) would have
+        # propagated out of this whole function uncaught, taking down every
+        # catalog's compat documents and the rest of the build with it.
+        #
+        # Build and write happen inside the SAME guard for each catalog
+        # (unlike the per-key loops above, which build everything up front
+        # and then guard each write alone) because one catalog's wmts/ogc
+        # output is many keys, not one -- there is no single ``key`` a
+        # catalog-level BUILD failure could be attributed to. A write
+        # failure reaching INTO this guard (a key siteio itself refuses,
+        # same as any other family) is still caught at its own, inner,
+        # per-key granularity by the nested guard around each write below,
+        # which still records that one key in ``skipped`` exactly as
+        # before this fix.
+        wmts_build_counts: dict[str, int] = {}
+        wmts_write_counts: dict[str, int] = {}
+        ogc_build_counts: dict[str, int] = {}
+        ogc_write_counts: dict[str, int] = {}
+        # task-15 review round 2, F2: a catalog-level BUILD failure (the
+        # outer guard below catching) has no exact previously-written key
+        # list to name in ``skipped`` -- unlike a per-key WRITE failure,
+        # which still does and is still recorded there exactly as before.
+        # Left unrecorded anywhere, that catalog's previously published
+        # wmts/ogc documents would be indistinguishable, to ``publish``,
+        # from a genuine removal: production's nightly publish runs
+        # ``--delete`` unconditionally, so a guarded build failure would
+        # delete that catalog's live documents the same night. Recorded
+        # instead by CATALOG (not by key) in ``incomplete_compat_catalogs``,
+        # which ``manifest.py``/``cli.py`` carry into
+        # ``full["incomplete_compat_catalogs"]`` and ``publish.py`` reads
+        # to exclude that catalog's whole ``wmts/{catalog}/``/
+        # ``ogc/{catalog}/`` prefix from deletion candidates -- the same
+        # prefix-based shape ``compute_invalidation_paths`` already uses
+        # for these two families, chosen because the exact-key
+        # ``skipped`` list cannot express "every key this catalog ever
+        # published, most of which this run never even attempted to
+        # rebuild."
+        for catalog in compat_catalog_ids:
+            if catalog == wmts_mod._RESERVED_BASEMAPS_CATALOG:
+                continue
+
+            wmts_build_ok = False
+            with guard.item_guard(
+                "wmts catalog documents",
+                catalog,
+                warnings,
+                counts=wmts_build_counts,
+            ):
+                wmts_docs, wmts_dropped = wmts_mod.documents_for_catalog(full, catalog)
+                for key in sorted(wmts_docs):
+                    with guard.item_guard(
+                        "wmts capabilities document",
+                        key,
+                        warnings,
+                        skipped=skipped,
+                        key=key,
+                        counts=wmts_write_counts,
+                    ):
+                        siteio.write_site_file(out_dir, key, wmts_docs[key])
+                        written.append(key)
+                # contracts.md §15: wmts.documents_for_catalog already drops
+                # any document over MAX_DOCUMENT_BYTES silently (returning
+                # it in its own dropped-key list instead of re-deriving the
+                # keys it attempted independently, task-15 review round 1,
+                # M1), so each is reported here as a plain warning, not an
+                # exception -- there is nothing to guard against.
+                for dropped_key in sorted(wmts_dropped):
+                    warnings.append(
+                        f"{dropped_key} not written: exceeds the "
+                        f"{MAX_DOCUMENT_BYTES}-byte per-document limit"
+                    )
+                wmts_build_ok = True
+            if not wmts_build_ok:
+                incomplete_wmts_catalogs.append(catalog)
+
+            ogc_build_ok = False
+            with guard.item_guard(
+                "ogc catalog documents",
+                catalog,
+                warnings,
+                counts=ogc_build_counts,
+            ):
+                # contracts.md §16: ogcapi.documents_for_catalog does no
+                # size filtering of its own, so every document it returns
+                # goes through the same bounded writer (_write_bounded) a
+                # tileset TileJSON does -- a document over
+                # MAX_DOCUMENT_BYTES is skipped with a warning here, never
+                # written or raised over.
+                for key, doc in sorted(
+                    ogcapi_mod.documents_for_catalog(full, catalog).items()
+                ):
+                    with guard.item_guard(
+                        "ogc api document",
+                        key,
+                        warnings,
+                        reraise=(DocumentTooLargeError,),
+                        skipped=skipped,
+                        key=key,
+                        counts=ogc_write_counts,
+                    ):
+                        _write_bounded(out_dir, key, doc, keys=written, warnings=warnings)
+                ogc_build_ok = True
+            if not ogc_build_ok:
+                incomplete_ogc_catalogs.append(catalog)
+        guard.finish_counts(wmts_build_counts, warnings)
+        guard.finish_counts(wmts_write_counts, warnings)
+        guard.finish_counts(ogc_build_counts, warnings)
+        guard.finish_counts(ogc_write_counts, warnings)
+
+        # Catalog-independent documents: the one basemaps WMTS capabilities
+        # document, and OGC's /ogc/ and /ogc/tileMatrixSets[...] documents.
+        # Each gets its own guard too, same "no single item may abort the
+        # run" rule -- they are no longer built inside the same call that
+        # also built every real catalog's documents, so nothing upstream
+        # protects them otherwise.
+        with guard.item_guard(
+            "wmts basemaps document",
+            wmts_mod._RESERVED_BASEMAPS_CATALOG,
+            warnings,
+            skipped=skipped,
+            key=f"wmts/{wmts_mod._RESERVED_BASEMAPS_CATALOG}/1.0.0/WMTSCapabilities.xml",
+        ):
+            basemap_docs, basemap_dropped = wmts_mod.basemaps_documents(full)
+            for key in sorted(basemap_docs):
+                siteio.write_site_file(out_dir, key, basemap_docs[key])
+                written.append(key)
+            for dropped_key in sorted(basemap_dropped):
+                warnings.append(
+                    f"{dropped_key} not written: exceeds the "
+                    f"{MAX_DOCUMENT_BYTES}-byte per-document limit"
+                )
+
+        # task-15 review round 2, F1: ``ogcapi_mod.root_documents(full)``
+        # must be built INSIDE a guard, not as part of this loop's own
+        # ``sorted(...)`` header -- evaluated there, a build-time exception
+        # (``root_document`` iterates every catalog and calls
+        # ``_catalog_title`` for each) would still propagate straight out
+        # of ``write_documents`` uncaught, reproducing I1's exact failure
+        # mode scoped to these 3 keys.
+        #
+        # task-15 review round 3: these 3 keys are catalog-INDEPENDENT, so
+        # ``incomplete_compat_catalogs`` (keyed by catalog, F2 above) cannot
+        # protect them from the same unconditional-nightly-``--delete``
+        # risk F2 fixed for a per-catalog build failure -- a build failure
+        # here left all 3 global OGC entry points absent from both the
+        # local tree and ``skipped``, so they would be deleted the same
+        # night. Unlike a per-catalog build (whose keys are not known ahead
+        # of a successful build), this one's key set IS statically known
+        # (``ogcapi.ROOT_DOCUMENT_KEYS``) independently of ``full``'s
+        # content, so on a BUILD failure here all 3 are added to
+        # ``skipped`` directly -- the same real protection the single,
+        # always-one-key basemaps WMTS document below already has via its
+        # own guard's ``skipped=``/``key=``.
+        ogc_root_counts: dict[str, int] = {}
+        ogc_root_build_ok = False
+        with guard.item_guard(
+            "ogc root documents",
+            "ogc/*",
+            warnings,
+            counts=ogc_root_counts,
+        ):
+            root_docs = ogcapi_mod.root_documents(full)
+            for key, doc in sorted(root_docs.items()):
+                with guard.item_guard(
+                    "ogc root document",
+                    key,
+                    warnings,
+                    reraise=(DocumentTooLargeError,),
+                    skipped=skipped,
+                    key=key,
+                ):
+                    _write_bounded(out_dir, key, doc, keys=written, warnings=warnings)
+            ogc_root_build_ok = True
+        if not ogc_root_build_ok:
+            skipped.extend(ogcapi_mod.ROOT_DOCUMENT_KEYS)
+        guard.finish_counts(ogc_root_counts, warnings)
+
     with guard.item_guard(
         "errors/404.json", "errors/404.json", warnings, skipped=skipped, key="errors/404.json"
     ):
         _write_bounded(out_dir, "errors/404.json", errors_404(), keys=written, warnings=warnings)
 
-    return DocumentsWritten(keys=written, warnings=warnings, skipped=skipped)
+    return DocumentsWritten(
+        keys=written,
+        warnings=warnings,
+        skipped=skipped,
+        incomplete_compat_catalogs={
+            "wmts": sorted(incomplete_wmts_catalogs),
+            "ogc": sorted(incomplete_ogc_catalogs),
+        },
+    )
 
 
 def _write_catalog_index(

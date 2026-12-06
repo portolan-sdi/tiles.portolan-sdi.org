@@ -23,6 +23,7 @@
     "gatewayAssetPath": "../engines/pmtiles-gateway/target/lambda/lambda/bootstrap.zip",
     "gatewayRegions": ["us-west-2", "eu-central-1"],
     "gatewayRouting": "on",
+    "renderedRouting": "off",
     "@aws-cdk/aws-lambda:recognizeLayerVersion": true,
     "@aws-cdk/core:checkSecretUsage": true,
     "@aws-cdk/core:target-partitions": ["aws"],

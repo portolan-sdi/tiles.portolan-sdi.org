@@ -13,6 +13,9 @@
 </dd>
 <dt>Tile URL</dt><dd><code>{{ s.tiles_url }}</code></dd>
 <dt>TileJSON</dt><dd><a href="{{ s.tilejson_url }}">{{ s.tilejson_url }}</a></dd>
+{% if s.rendered_tile_url %}
+<dt>Rendered tile URL</dt><dd><code>{{ s.rendered_tile_url }}</code></dd>
+{% endif %}
 {% if s.style_links %}
 <dt>Styles</dt>
 <dd>

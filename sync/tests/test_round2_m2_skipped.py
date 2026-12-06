@@ -17,8 +17,16 @@ exit-5 threshold lives alongside the CLI tests.
 
 from __future__ import annotations
 
-from portolan_tiles_sync import guard
-from portolan_tiles_sync.publish import plan_deletions, skipped_keys_of
+import json
+
+from _manifest_fixtures import build_full_and_gateway
+
+from portolan_tiles_sync import documents, guard, manifest, ogcapi
+from portolan_tiles_sync.publish import (
+    incomplete_compat_catalog_prefixes_of,
+    plan_deletions,
+    skipped_keys_of,
+)
 
 # ---------------------------------------------------------------------------
 # guard.item_guard: skipped / key
@@ -163,3 +171,141 @@ def test_skipped_keys_of_is_empty_for_an_unparseable_manifest(tmp_path):
     (tmp_path / "manifest").mkdir()
     (tmp_path / "manifest" / "full.json").write_text("not json")
     assert skipped_keys_of(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# task-15 review round 2, F2: a catalog-level compat BUILD failure has no
+# exact previously-written key list for ``skipped`` -- protect its whole
+# wmts/ogc key prefix from deletion instead.
+# ---------------------------------------------------------------------------
+
+
+def test_plan_deletions_protects_a_failed_catalogs_compat_keys_but_not_others():
+    # The failed catalog's previously published wmts/ogc keys must not be
+    # deletion candidates; a genuinely stale OTHER catalog's still are.
+    local_keys: set[str] = set()
+    previous_keys = {
+        "wmts/foo/1.0.0/WMTSCapabilities.xml",
+        "ogc/foo/index.json",
+        "wmts/bar/1.0.0/WMTSCapabilities.xml",
+        "ogc/bar/index.json",
+    }
+    deletions = plan_deletions(
+        local_keys,
+        previous_keys,
+        incomplete_compat_prefixes=["wmts/foo/", "ogc/foo/"],
+    )
+    assert deletions == sorted(
+        {"wmts/bar/1.0.0/WMTSCapabilities.xml", "ogc/bar/index.json"}
+    )
+
+
+def test_plan_deletions_default_incomplete_compat_prefixes_is_empty():
+    local_keys: set[str] = set()
+    previous_keys = {"wmts/foo/1.0.0/WMTSCapabilities.xml"}
+    assert plan_deletions(local_keys, previous_keys) == [
+        "wmts/foo/1.0.0/WMTSCapabilities.xml"
+    ]
+
+
+def test_incomplete_compat_catalog_prefixes_of_reads_the_manifest(tmp_path):
+    (tmp_path / "manifest").mkdir()
+    (tmp_path / "manifest" / "full.json").write_text(
+        '{"schema": 1, "incomplete_compat_catalogs": '
+        '{"wmts": ["foo"], "ogc": ["foo", "baz"]}}'
+    )
+    assert sorted(incomplete_compat_catalog_prefixes_of(tmp_path)) == [
+        "ogc/baz/",
+        "ogc/foo/",
+        "wmts/foo/",
+    ]
+
+
+def test_incomplete_compat_catalog_prefixes_of_is_empty_when_the_manifest_is_missing(
+    tmp_path,
+):
+    assert incomplete_compat_catalog_prefixes_of(tmp_path) == []
+
+
+def test_incomplete_compat_catalog_prefixes_of_is_empty_for_an_unparseable_manifest(
+    tmp_path,
+):
+    (tmp_path / "manifest").mkdir()
+    (tmp_path / "manifest" / "full.json").write_text("not json")
+    assert incomplete_compat_catalog_prefixes_of(tmp_path) == []
+
+
+def test_a_catalogs_failed_compat_build_protects_its_keys_from_deletion_end_to_end(
+    tmp_path, monkeypatch
+):
+    # The test that matters (task-15 review round 2, F2): simulate a real
+    # catalog whose OGC build raises, run it through write_documents, carry
+    # the result into manifest/full.json the way cli.py does, then run the
+    # actual publish-side deletion-candidate computation -- that catalog's
+    # wmts/ogc keys must not be candidates, while another, genuinely stale
+    # catalog's still are.
+    full, gateway = build_full_and_gateway()
+    real_landing_document = ogcapi.landing_document
+
+    def flaky_landing_document(full_arg, catalog):
+        if catalog == "unosat":
+            raise RuntimeError("boom")
+        return real_landing_document(full_arg, catalog)
+
+    monkeypatch.setattr(ogcapi, "landing_document", flaky_landing_document)
+    result = documents.write_documents(tmp_path, full, gateway)
+    assert result.incomplete_compat_catalogs["ogc"] == ["unosat"]
+
+    manifest.set_incomplete_compat_catalogs(full, result.incomplete_compat_catalogs)
+    (tmp_path / "manifest").mkdir(exist_ok=True)
+    (tmp_path / "manifest" / "full.json").write_text(json.dumps(full))
+
+    previous_keys = {
+        "ogc/unosat/index.json",  # the failed catalog's stale PREVIOUS copy.
+        "ogc/retired-catalog-not-in-this-run/index.json",  # genuinely stale.
+    }
+    local_keys: set[str] = set()
+    deletions = plan_deletions(
+        local_keys,
+        previous_keys,
+        skipped_keys=skipped_keys_of(tmp_path),
+        incomplete_compat_prefixes=incomplete_compat_catalog_prefixes_of(tmp_path),
+    )
+    assert deletions == ["ogc/retired-catalog-not-in-this-run/index.json"]
+
+
+def test_a_failed_ogc_root_build_protects_its_three_keys_from_deletion_end_to_end(
+    tmp_path, monkeypatch
+):
+    # task-15 review round 3: the 3 OGC root documents (ogc/index.json,
+    # ogc/tileMatrixSets/index.json, ogc/tileMatrixSets/WebMercatorQuad/
+    # index.json) are catalog-INDEPENDENT -- incomplete_compat_catalogs
+    # (keyed by catalog) cannot protect them. They must land directly in
+    # `skipped` instead, the same real pipeline as the F2 test above:
+    # write_documents -> manifest.set_skipped -> a real full.json on disk
+    # -> publish.plan_deletions.
+    full, gateway = build_full_and_gateway()
+
+    def flaky_root_document(full_arg):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ogcapi, "root_document", flaky_root_document)
+    result = documents.write_documents(tmp_path, full, gateway)
+    assert set(ogcapi.ROOT_DOCUMENT_KEYS) <= set(result.skipped)
+
+    manifest.set_skipped(full, result.skipped)
+    (tmp_path / "manifest").mkdir(exist_ok=True)
+    (tmp_path / "manifest" / "full.json").write_text(json.dumps(full))
+
+    previous_keys = {
+        *ogcapi.ROOT_DOCUMENT_KEYS,  # the failed build's stale PREVIOUS copies.
+        "ogc/retired-catalog-not-in-this-run/index.json",  # genuinely stale.
+    }
+    local_keys: set[str] = set()
+    deletions = plan_deletions(
+        local_keys,
+        previous_keys,
+        skipped_keys=skipped_keys_of(tmp_path),
+        incomplete_compat_prefixes=incomplete_compat_catalog_prefixes_of(tmp_path),
+    )
+    assert deletions == ["ogc/retired-catalog-not-in-this-run/index.json"]

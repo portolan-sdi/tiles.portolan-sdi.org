@@ -114,6 +114,52 @@ test(`table covers at least 60 cases (has ${CASES.length})`, () => {
   assert.ok(CASES.length >= 60, `expected at least 60 table cases, found ${CASES.length}`);
 });
 
+// --- /rendered: no KeyValueStore lookup, query string removal ---------------
+//
+// /rendered forwards straight to the rasterizer (contracts.md §5); it is
+// never a gateway tile route, so it must never touch GATEWAY_KEY or the
+// KeyValueStore, even with routing enabled.
+
+test('a /rendered request does no KeyValueStore lookup', async () => {
+  const { handler: onHandler, getCalls } = loadHandler({ regions: ['us-west-2', 'eu-central-1'], routing: 'on' });
+  const result = await onHandler(makeEvent('GET', '/rendered/gaul-geoparquet/l1/style/4/8/5.png'));
+  assert.equal(result.statusCode, undefined);
+  assert.equal(getCalls.length, 0, 'expected no KeyValueStore lookups for /rendered');
+});
+
+test('the viewer query string is removed on /rendered', () => {
+  return expectForward(
+    'GET',
+    '/rendered/gaul-geoparquet/l1/style/4/8/5.png',
+    '/rendered/gaul-geoparquet/l1/style/4/8/5.png',
+    { x: { value: '1' } }
+  );
+});
+
+// --- /ogc: query string discarded regardless of ?f=, no KeyValueStore lookup
+
+test('?f=html and ?f=json are both discarded and serve the JSON document', async () => {
+  await expectForward(
+    'GET',
+    '/ogc/gaul-geoparquet/collections/l1',
+    '/ogc/gaul-geoparquet/collections/l1/index.json',
+    { f: { value: 'html' } }
+  );
+  await expectForward(
+    'GET',
+    '/ogc/gaul-geoparquet/collections/l1',
+    '/ogc/gaul-geoparquet/collections/l1/index.json',
+    { f: { value: 'json' } }
+  );
+});
+
+test('an /ogc request does no KeyValueStore lookup', async () => {
+  const { handler: onHandler, getCalls } = loadHandler({ regions: ['us-west-2', 'eu-central-1'], routing: 'on' });
+  const result = await onHandler(makeEvent('GET', '/ogc/gaul-geoparquet/collections/l1/tiles/WebMercatorQuad'));
+  assert.equal(result.statusCode, undefined);
+  assert.equal(getCalls.length, 0, 'expected no KeyValueStore lookups for /ogc');
+});
+
 // --- Request object identity ---------------------------------------------
 
 test('a forwarded request mutates and returns the original request object', async () => {

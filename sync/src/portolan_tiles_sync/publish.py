@@ -317,6 +317,7 @@ def plan_deletions(
     previous_keys: Iterable[str],
     *,
     skipped_keys: Iterable[str] = (),
+    incomplete_compat_prefixes: Iterable[str] = (),
 ) -> list[str]:
     """Keys present previously but absent from the local tree now, excluding
     ``basemaps/fonts/``, ``basemaps/sprites/`` (task-9 brief), the runtime
@@ -325,12 +326,24 @@ def plan_deletions(
     build INTENDED to write and could not. Without that exclusion, a
     transient per-item write failure -- the key is simply absent from the
     local tree, exactly like a real removal -- would delete the previously
-    published copy from the bucket."""
+    published copy from the bucket.
+
+    ``incomplete_compat_prefixes`` (task-15 review round 2, F2): one key
+    PREFIX per catalog whose wmts or ogc compat-document BUILD failed
+    this run -- ``wmts/{catalog}/`` or ``ogc/{catalog}/`` -- excluded from
+    deletion candidates the same way, for the same reason, but at prefix
+    granularity rather than exact-key: a catalog-level BUILD failure has
+    no exact previously-written key list to name in ``skipped_keys``
+    (unlike a per-key write failure, which still does and is still
+    excluded by ``skipped_keys`` alone)."""
     candidates = set(previous_keys) - set(local_keys) - set(skipped_keys)
+    prefixes = tuple(incomplete_compat_prefixes)
     return sorted(
         key
         for key in candidates
-        if key not in NEVER_DELETE_KEYS and not key.startswith(NEVER_DELETE_PREFIXES)
+        if key not in NEVER_DELETE_KEYS
+        and not key.startswith(NEVER_DELETE_PREFIXES)
+        and not key.startswith(prefixes)
     )
 
 
@@ -351,6 +364,36 @@ def skipped_keys_of(site_dir: Path) -> list[str]:
     if not isinstance(skipped, list):
         return []
     return [key for key in skipped if isinstance(key, str)]
+
+
+def incomplete_compat_catalog_prefixes_of(site_dir: Path) -> list[str]:
+    """Every ``wmts/{catalog}/``/``ogc/{catalog}/`` key prefix
+    ``manifest/full.json`` says this build's compat-document BUILD step
+    failed for (contracts.md §6, task-15 review round 2 F2:
+    ``full["incomplete_compat_catalogs"]``) -- passed to
+    ``plan_deletions`` so that catalog's previously published wmts/ogc
+    documents are never treated as a genuine removal just because a
+    guarded catalog-level exception kept this run from rebuilding them.
+    Empty on any read/parse problem, same defensive shape as
+    ``skipped_keys_of``."""
+    full_path = site_dir / FULL_MANIFEST_KEY
+    try:
+        document = json.loads(full_path.read_bytes())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(document, dict):
+        return []
+    incomplete = document.get("incomplete_compat_catalogs")
+    if not isinstance(incomplete, Mapping):
+        return []
+    prefixes: list[str] = []
+    for family in ("wmts", "ogc"):
+        catalogs = incomplete.get(family)
+        if isinstance(catalogs, list):
+            prefixes.extend(
+                f"{family}/{catalog}/" for catalog in catalogs if isinstance(catalog, str)
+            )
+    return prefixes
 
 
 def check_delete_guard(deletions: Sequence[str], index_size: int, *, force: bool) -> bool:
@@ -422,6 +465,8 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
     basemap_styles = False
     lookup_shards = False
     stats_docs = False
+    wmts_docs = False
+    ogc_docs = False
     exact_paths: set[str] = set()
 
     for key in changed_keys:
@@ -452,6 +497,19 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         # the same safe collapse -- "stats/" holds nothing else.
         if key.startswith("stats/") and key.endswith(".json"):
             stats_docs = True
+            continue
+        # task-15 brief: a catalog's WMTS document(s) and every one of its
+        # OGC API - Tiles documents (landing/conformance/api/collections
+        # plus one collection/tiles/tileset trio per tileset) can change
+        # together on an ordinary sync -- collapsed to one wildcard per
+        # family (never a per-catalog one) so neither family can approach
+        # the 15-path cap on its own, the same shape lookup/ and stats/
+        # already use above.
+        if key.startswith("wmts/") and key.endswith(".xml"):
+            wmts_docs = True
+            continue
+        if key.startswith("ogc/") and key.endswith(".json"):
+            ogc_docs = True
             continue
         exact_paths.update(_raw_paths_for_key(key))
 
@@ -484,6 +542,10 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         paths.add("/lookup/*")
     if stats_docs:
         paths.add("/stats/*")
+    if wmts_docs:
+        paths.add("/wmts/*")
+    if ogc_docs:
+        paths.add("/ogc/*")
 
     if len(paths) > MAX_INVALIDATION_PATHS:
         return ["/*"]
@@ -748,7 +810,10 @@ def run_publish(
     if delete:
         index_size = len(previous_keys)
         deletions = plan_deletions(
-            local_hashes, previous_keys, skipped_keys=skipped_keys_of(site_dir)
+            local_hashes,
+            previous_keys,
+            skipped_keys=skipped_keys_of(site_dir),
+            incomplete_compat_prefixes=incomplete_compat_catalog_prefixes_of(site_dir),
         )
         guard_refused = not check_delete_guard(deletions, index_size, force=force)
     deletions_to_apply = deletions if (delete and not guard_refused) else []

@@ -286,6 +286,60 @@ describe("OidcStack", () => {
     );
   });
 
+  it("grants ECR push on the rasterizer repository only", () => {
+    // Task 11: gha-deploy builds and pushes the rasterizer image before
+    // deploying RasterizerStack, so it needs ECR push -- scoped to the
+    // one portolan-rasterizer repository, never "*" -- plus
+    // ecr:GetAuthorizationToken on "*" (the ECR API itself has no
+    // narrower resource to scope that action to: `aws ecr
+    // get-login-password` always calls it unscoped).
+    const [policy] = Object.values(
+      template.findResources("AWS::IAM::Policy", {
+        Properties: Match.objectLike({
+          PolicyName: Match.stringLikeRegexp("GhaDeployRole"),
+        }),
+      }),
+    ) as Array<{
+      Properties: {
+        PolicyDocument: { Statement: Array<Record<string, unknown>> };
+      };
+    }>;
+    const statements = policy.Properties.PolicyDocument.Statement;
+
+    const pushStatement = statements.find(
+      (s) => s.Action === "ecr:*" || JSON.stringify(s.Action) === '"ecr:*"',
+    );
+    expect(pushStatement).toMatchObject({ Effect: "Allow", Action: "ecr:*" });
+    expect(pushStatement?.Resource).not.toBe("*");
+    expect(JSON.stringify(pushStatement?.Resource)).not.toBe('"*"');
+
+    const tokenStatement = statements.find(
+      (s) => s.Action === "ecr:GetAuthorizationToken",
+    );
+    expect(tokenStatement).toMatchObject({
+      Effect: "Allow",
+      Action: "ecr:GetAuthorizationToken",
+      Resource: "*",
+    });
+
+    // Exactly the AssumeCdkBootstrapRolesOnly statement from before, plus
+    // these two new ones -- no other new resource.
+    expect(statements).toHaveLength(3);
+    const assumeStatement = statements.find(
+      (s) => s.Action === "sts:AssumeRole",
+    );
+    expect(assumeStatement).toBeDefined();
+
+    // No other ECR action anywhere -- the grant is exactly these two
+    // actions, nothing broader.
+    const ecrActions = statements
+      .flatMap((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]))
+      .filter((a) => typeof a === "string" && a.startsWith("ecr:"));
+    expect(new Set(ecrActions)).toEqual(
+      new Set(["ecr:*", "ecr:GetAuthorizationToken"]),
+    );
+  });
+
   it("still accepts an explicit owner/name githubRepo override (a repository without immutable subject claims)", () => {
     const { oidc: plainOidc } = buildStacks({
       githubRepo: "portolan-sdi/tiles.portolan-sdi.org",

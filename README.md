@@ -7,6 +7,15 @@ spatial data infrastructure. **Live** at `https://tiles.portolan-sdi.org`
 (phase 1: vector tiles and basemaps — about 5,000 vector tilesets from
 about 100 catalogs, plus 7 basemap tilesets).
 
+Phase 2 (rendered PNG/WebP/JPEG tiles, WMTS, and OGC API - Tiles — see
+"Rendered tiles, WMTS and OGC API - Tiles" below) is built and tested but
+**not yet live**: the rasterizer and the `/rendered`/`/wmts`/`/ogc` routes
+ship behind two dark-by-default switches (`infra/README.md`, "The
+rasterizer rollout") and go live in a separate, controller-run rollout
+step that has not happened yet (`docs/runbook/operations.md`, "Phase 2
+end-to-end check" — every example URL below 404s against the live site
+until then).
+
 ## What this is
 
 [Portolan](https://www.portolan-sdi.org/) publishes geospatial catalogs as
@@ -120,6 +129,87 @@ like this one.
   [`/basemaps/styles/protomaps-light.json`](https://tiles.portolan-sdi.org/basemaps/styles/protomaps-light.json).
   Current basemap style names: `protomaps-{light,dark,white,grayscale,black}`
   and `overture-{default,dark,positron}`.
+
+### Rendered tiles, WMTS and OGC API - Tiles
+
+Three more endpoint families for a client that wants rendered raster
+images, or that only speaks WMTS or OGC API - Tiles instead of a raw XYZ
+vector tile (`docs/contracts.md` §14-§16; **not yet live** — see the
+rollout note at the top of this file). Rendered tiles substitute
+[Noto Sans](https://fonts.google.com/noto/specimen/Noto+Sans) for fonts
+this service does not host, since the rasterizer never fetches a
+publisher's own font files.
+
+- **`/rendered`** — a PNG/WebP/JPEG raster of a published vector or
+  raster style, rendered on demand and cached like any other tile:
+  `https://tiles.portolan-sdi.org/rendered/{catalog}/{collection path}/{style ID}/{z}/{x}/{y}.{png,webp,jpg}`
+  (also `…/{y}@2x.{ext}` for a double-resolution tile). For example,
+  `/rendered/gaul-geoparquet/l1/style/4/8/5.png`. PNG and WebP are
+  transparent; JPEG composites transparent areas onto black (a chiitiler
+  limitation, `docs/contracts.md` §14) — use PNG or WebP if you need
+  transparency. A basemap style renders at
+  `/rendered/basemaps/{name}/{z}/{x}/{y}.{ext}`.
+- **WMTS** — one RESTful capabilities document per catalog:
+  `https://tiles.portolan-sdi.org/wmts/{catalog}/1.0.0/WMTSCapabilities.xml`,
+  e.g. `/wmts/gaul-geoparquet/1.0.0/WMTSCapabilities.xml`. Each tileset is
+  one `<Layer>` (its `ows:Identifier` is the tileset ID verbatim, slashes
+  kept), with each of its published styles as a `<Style>`. A catalog over
+  500 layers keeps its catalog-level document too — truncated to the
+  first 500 layers, with an XML comment saying so — and **additionally**
+  (never instead) gets one smaller document per first collection-path
+  segment, each holding every layer under that segment in full
+  (`docs/contracts.md` §15).
+- **OGC API - Tiles** — a global landing page at `/ogc/` plus one
+  conformant root per catalog at `/ogc/{catalog}/`. A tileset's own
+  metadata document is
+  `/ogc/{catalog}/collections/{collectionId}/tiles/WebMercatorQuad`,
+  where `{collectionId}` **is the tileset ID itself** (`docs/contracts.md`
+  §16) — so the catalog name appears twice in the URL whenever the
+  tileset ID starts with its own catalog name, which it always does, e.g.
+  `/ogc/gaul-geoparquet/collections/gaul-geoparquet/l1/tiles/WebMercatorQuad`.
+  That document is JSON metadata, not a tile: it carries templated `item`
+  links — `application/vnd.mapbox-vector-tile` pointing at the ordinary
+  `/vector/…/{tileMatrix}/{tileCol}/{tileRow}.mvt` route and `image/png`
+  pointing at `/rendered/…/{tileMatrix}/{tileCol}/{tileRow}.png` — which
+  is where actual tile bytes come from; a client library like OpenLayers'
+  `OGCVectorTile`/`OGCMapTile` reads those templates for you. Only
+  `WebMercatorQuad` is supported; there are no HTML representations in
+  Phase 2 (`docs/plan.md`, deviation D3) — `?f=json`/`?f=html` both return
+  the same JSON, since the query string is discarded at the edge.
+
+#### Client HOWTOs (UNVERIFIED — pending desktop-client testing)
+
+The snippets below have not been exercised against a desktop GIS client
+or a browser; they follow the route grammar in `docs/contracts.md`
+§2/§15/§16 and the Task 19 plan
+(`.superpowers/sdd/2026-12-05-phase-2-compat-layer/task-19-brief.md`),
+but Task 19 (QGIS, ArcGIS Pro, OpenLayers — run by a human at a desktop)
+has not happened yet. In particular, ArcGIS Pro's handling of a
+slash-bearing WMTS layer identifier is explicitly the step most likely to
+fail (see that task's brief); treat both snippets as a starting point to
+verify, not a confirmed-working recipe.
+
+- **QGIS / ArcGIS Pro — WMTS.** Add a new WMTS connection with the URL
+  `https://tiles.portolan-sdi.org/wmts/gaul-geoparquet/1.0.0/WMTSCapabilities.xml`;
+  the layer list should include `gaul-geoparquet/l1` with its style(s).
+- **OpenLayers — OGC API - Tiles.**
+
+  ```js
+  import MVT from "ol/format/MVT.js";
+  import OGCVectorTile from "ol/source/OGCVectorTile.js";
+  import VectorTileLayer from "ol/layer/VectorTile.js";
+
+  const vectorTileLayer = new VectorTileLayer({
+    source: new OGCVectorTile({
+      url: "https://tiles.portolan-sdi.org/ogc/gaul-geoparquet/collections/gaul-geoparquet/l1/tiles/WebMercatorQuad",
+      format: new MVT(),
+      mediaType: "application/vnd.mapbox-vector-tile",
+    }),
+  });
+  ```
+
+  `OGCMapTile` (from `ol/source/OGCMapTile.js`) works the same way against
+  the same tileset URL and draws the rendered PNG instead.
 
 ### Usage terms
 
@@ -235,13 +325,14 @@ served correctly, just without that latency win.
 | `docs/` | `plan.md` (design), `contracts.md` (binding interfaces) and `runbook/` (operations) |
 | `edge/` | The CloudFront Function (`viewer-request.js`) that routes every request, plus its tests |
 | `engines/pmtiles-gateway/` | The Rust Lambda that serves vector (and some raster) tiles out of remote PMTiles archives |
+| `engines/rasterizer/` | The chiitiler+shim container Lambda behind `/rendered` (phase 2, not yet live — see "Rendered tiles, WMTS and OGC API - Tiles" above) |
 | `infra/` | The AWS CDK (TypeScript) app defining every stack |
 | `schema/` | JSON Schemas for the `sources/` allowlist files and the two manifests |
 | `scripts/` | Account bootstrap, the `cdk` wrapper, and local end-to-end test scripts |
 | `sources/` | The git-backed admin allowlist: added sources, denials, overrides, basemap config |
 | `sync/` | The Python package that crawls the registry and `sources/`, builds the manifest and every generated document, and publishes to S3 |
 
-### URL scheme (phases 0-1)
+### URL scheme (phases 0-2)
 
 `{catalog}` is the registry ID (`x-{stem}` for admin-added sources).
 `{collection path}` is the STAC collection ID with its slashes kept.
@@ -269,6 +360,10 @@ assigned and kept stable across runs.
 | `/lookup/{prefix}.json` | site bucket | `{prefix}` is 2 lowercase hex chars of `sha256(href)` |
 | `/stats/`, `/stats/index.html` | site bucket | usage-stats dashboard |
 | `/stats/{doc}.json` | site bucket | `{doc}` is one of `summary`, `datasets`, `map`, `edges` |
+| `/rendered/{catalog}/{collection path}/{style ID}/{z}/{x}/{y}.{ext}` (also `…/{y}@2x.{ext}`) | rasterizer | phase 2, **not yet live** (see the rollout note above); `{ext}` is one of `png`, `webp`, `jpg` |
+| `/rendered/basemaps/{name}/{z}/{x}/{y}[@2x].{ext}` | rasterizer | phase 2, not yet live; `basemaps` is reserved under `/rendered` |
+| `/wmts/{catalog}/1.0.0/WMTSCapabilities.xml` (+ one per first collection-path segment over 500 layers), `/wmts/basemaps/1.0.0/WMTSCapabilities.xml` | site bucket | phase 2, not yet live |
+| `/ogc/`, `/ogc/tileMatrixSets`, `/ogc/tileMatrixSets/WebMercatorQuad`, `/ogc/{catalog}/`, `/ogc/{catalog}/conformance`, `/ogc/{catalog}/api`, `/ogc/{catalog}/collections`, `/ogc/{catalog}/collections/{collectionId}`, `/ogc/{catalog}/collections/{collectionId}/tiles`, `/ogc/{catalog}/collections/{collectionId}/tiles/WebMercatorQuad` | site bucket | phase 2, not yet live; `{collectionId}` is the tileset ID itself |
 | anything else | 404 generated at the edge | includes `/manifest/*` |
 
 ### Running each component locally
@@ -277,12 +372,13 @@ assigned and kept stable across runs.
 |---|---|---|
 | `edge/` | `cd edge && npm test` | — (loaded by CloudFront, see `edge/viewer-request.js`) |
 | `engines/pmtiles-gateway/` | `cd engines/pmtiles-gateway && cargo test && cargo clippy --all-targets --all-features -- -D warnings && cargo fmt --check` | `MANIFEST_PATH=./gateway.json PORT=8080 cargo run --features local-server --bin local`, then `curl -i http://localhost:8080/vector/<tileset-id>/5/9/12.mvt` |
+| `engines/rasterizer/` | `cd engines/rasterizer && npm test` | `npm start` (chiitiler + the shim, until Ctrl-C), or `npm run demo` for a read-only render demo against the live service — see `engines/rasterizer/README.md` |
 | `sync/` | `cd sync && uv run pytest && uv run ruff check .` | `uv run --project sync portolan-tiles-sync build --out build/site` (from the repo root; `--out` must be empty or hold a previous build of this job -- pass `--overwrite` to empty it first; see `sync/` for `validate-sources` and `publish`) |
 | `infra/` | `cd infra && pnpm install && pnpm test` | `pnpm exec cdk synth -c account=111111111111 -c alertEmail=alerts@example.org` (dry run; nothing here is deployed by this repository's own tooling) |
 
 See each component's own README (`engines/pmtiles-gateway/README.md`,
-`infra/README.md`) for details, including environment variables and the
-reasoning behind stack boundaries.
+`engines/rasterizer/README.md`, `infra/README.md`) for details, including
+environment variables and the reasoning behind stack boundaries.
 
 ### `build` exit codes (docs/contracts.md §6)
 
@@ -301,14 +397,24 @@ breaker, but sharing the same number by `argparse` convention.
 
 ## CI/CD
 
-Four workflows under `.github/workflows/`:
+Five workflows under `.github/workflows/`:
 
 | Workflow | Trigger | Does |
 |---|---|---|
-| `ci.yml` | every pull request, push to `main` | edge, gateway, sync and infra tests in parallel; a `summary` job always reports and is the required check |
+| `ci.yml` | every pull request, push to `main`, plus a daily `phase-check` job (below) | edge, gateway, sync and infra tests in parallel; a `summary` job always reports and is the required check |
 | `validate-sources.yml` | pull requests touching `sources/**` | `validate-sources --probe`, report in the job summary; no secrets, no AWS access |
 | `sync.yml` | nightly cron, `repository_dispatch` (`registry-export-updated`), push to `main` touching `sources/**`/`sync/**`, manual | rebuilds the manifest and generated documents and publishes them to the site bucket, by assuming `gha-sync`; also runs a `Stats` step (aggregates CloudFront access logs into `stats/`, docs/contracts.md §13) when the `STATS_ENABLED` repository variable is `true` |
-| `deploy.yml` | push to `main` touching `infra/**`/`edge/**`/`engines/**`, manual | builds the gateway Lambda artifact and runs `cdk deploy` for every stack except `OidcStack`, by assuming `gha-deploy` under the `production` GitHub environment (must exist and be restricted to `main` — see `docs/runbook/phase-0-account.md`) |
+| `deploy.yml` | push to `main` touching `infra/**`/`edge/**`/`engines/**`, manual | builds the gateway Lambda artifact, builds and pushes the rasterizer container image to ECR, and runs `cdk deploy` for every stack except `OidcStack`, by assuming `gha-deploy` under the `production` GitHub environment (must exist and be restricted to `main` — see `docs/runbook/phase-0-account.md`) |
+| `ogc-ets.yml` | nightly cron, manual — never on a pull request | runs the OGC conformance test suite (`ets-ogcapi-tiles10`) against three fixed catalogs' `/ogc/{catalog}/` landing pages on the live site (`docs/runbook/operations.md`, "OGC compliance") |
+
+`ci.yml`'s `phase-check` job (daily cron, manual, and on push to `main` —
+never on a pull request) runs `scripts/phase2-check.sh` against the live
+site: one tile fetched through the plain XYZ, WMTS and OGC URL forms,
+asserting byte-identical bytes, plus a labelled-render sanity check and
+the foreign-style-URL (SSRF) guard. Like `ogc-ets.yml` above, it is
+**expected to fail until Phase 2's rollout lands** — see the rollout note
+near the top of this file and `docs/runbook/operations.md`, "Phase 2
+end-to-end check".
 
 `gha-sync` and `gha-deploy` are GitHub OIDC roles defined in
 `infra/lib/oidc-stack.ts` (no long-lived AWS credentials are stored in
@@ -340,6 +446,7 @@ stored:
 | `GATEWAY_RESERVED_CONCURRENCY` | `deploy.yml` | optional; CDK context `gatewayReservedConcurrency` on the `ComputeStack` deploy, only passed when this variable is non-empty. With no value, the gateway Lambda has no concurrency ceiling of its own, and it **cannot be set at all while the account's Lambda concurrency limit is 10** (any reservation needs 10 unreserved). Set to `50` as a named pre-launch step once a quota increase is granted (see `infra/README.md`). `0` is the documented kill switch. |
 | `RATE_LIMIT_ACTION` | `deploy.yml` | optional; CDK context `rateLimitAction` on the `EdgeStack` deploy, only passed when this variable is non-empty. Default (when unset, same as the CDK default) is `block`: the WAF per-IP rate rule (3,000 requests/5 min) returns a 429. Set to `count` to switch to observing only (blocks nothing). |
 | `GATEWAY_ROUTING` | `deploy.yml` | optional; CDK context `gatewayRouting` (`on`/`off`) on every stack deploy — the routing kill switch. Unset keeps the default (`on`). See `docs/runbook/operations.md`, "Routing kill switch". |
+| `RENDERED_ROUTING` | `deploy.yml` | optional; CDK context `renderedRouting` (`on`/`off`) on the `RasterizerStack` and `CdnStack` deploys — the second of Phase 2's two rollout switches (`infra/README.md`, "The rasterizer rollout"), and the panic switch's durable half. Unset keeps the default (`off`, dark). See `docs/runbook/operations.md`, "Pull the rasterizer breaker". |
 | `ROUTING_KVS_ARN` | `sync.yml` | the routing KeyValueStore's ARN (`CdnStack`'s `routingKeyValueStore`), passed as `--kvs-arn` so the sync job can publish the measured routing table, and the gate on whether it reads `infra/cdk.json`'s `gatewayRegions` and measures at all. Unset means exactly today's behaviour: the sync job still runs, it just never measures or publishes the routing table. See `docs/runbook/operations.md`, "Adding a gateway region". |
 
 There is no `GATEWAY_REGIONS` repository variable. `gatewayRegions` has
@@ -410,10 +517,13 @@ catalog metadata, so re-publishing the metadata will not change them.
 
 ## Roadmap
 
-Phase 1 (this release) covers vector tiles and basemaps only. Raster
-tiles (COG, Zarr), a rasterized/rendered endpoint, WMTS and OGC API -
-Tiles are planned for later phases but not implemented yet — see
-`docs/plan.md`, "Phases", for the full sequence.
+Phase 1 is live: vector tiles and basemaps. Phase 2 — a rendered
+PNG/WebP/JPEG endpoint, WMTS and OGC API - Tiles (`docs/plan.md`'s
+"Phase 2 as built", `docs/contracts.md` §14-§16) — is built and tested
+but not yet rolled out to production; see the rollout note near the top
+of this file and `infra/README.md`, "The rasterizer rollout". Raster
+tiles from COG and Zarr (`/raster`) are planned for Phase 3 and not
+implemented yet — see `docs/plan.md`, "Phases", for the full sequence.
 
 ## License
 

@@ -75,6 +75,7 @@ def test_build_parser_defaults():
     assert args.probe_deadline_seconds == probe.DEFAULT_PROBE_DEADLINE_SECONDS
     assert args.basemaps_config == DEFAULT_BASEMAPS_CONFIG
     assert args.skip_basemaps is False
+    assert args.skip_compat is False
     assert args.sources == Path("sources")
 
 
@@ -94,6 +95,12 @@ def test_build_parser_accepts_skip_pages_flag():
     parser = cli._build_arg_parser()
     args = parser.parse_args(["build", "--out", "x", "--skip-pages"])
     assert args.skip_pages is True
+
+
+def test_build_parser_accepts_skip_compat_flag():
+    parser = cli._build_arg_parser()
+    args = parser.parse_args(["build", "--out", "x", "--skip-compat"])
+    assert args.skip_compat is True
 
 
 def test_build_parser_accepts_repeated_catalog_flag():
@@ -394,6 +401,7 @@ def test_main_build_calls_write_documents_and_write_pages(tmp_path, monkeypatch)
     assert len(_fake_write_pages.calls) == 1
     assert _fake_write_pages.calls[0]["out_dir"] == tmp_path
     assert _fake_write_pages.calls[0]["full"] is result.full
+    assert _fake_write_documents.calls[0]["skip_compat"] is False
     # review fix round 1, item 5: write_pages dropped its unused gateway arg.
     assert "gateway" not in _fake_write_pages.calls[0]
 
@@ -567,6 +575,25 @@ def test_main_build_skip_pages_skips_only_pages(tmp_path, monkeypatch):
     assert exit_code == 0
     assert len(_fake_write_documents.calls) == 1
     assert _fake_write_pages.calls == []
+
+
+def test_main_build_skip_compat_passes_skip_compat_to_write_documents(tmp_path, monkeypatch):
+    result = make_result()
+    _fake_prepare.result = result
+    monkeypatch.setattr(manifest, "prepare_manifests", _fake_prepare)
+
+    _fake_build_styles.calls = []
+    _fake_build_styles.files = {}
+    monkeypatch.setattr(styles_mod, "build_styles", _fake_build_styles)
+
+    _fake_write_documents.calls = []
+    monkeypatch.setattr(documents_mod, "write_documents", _fake_write_documents)
+
+    exit_code = cli.main(["build", "--skip-basemaps", "--out", str(tmp_path), "--skip-compat"])
+
+    assert exit_code == 0
+    assert len(_fake_write_documents.calls) == 1
+    assert _fake_write_documents.calls[0]["skip_compat"] is True
 
 
 def test_main_build_breaker_tripped_never_calls_write_documents_or_pages(tmp_path, monkeypatch):

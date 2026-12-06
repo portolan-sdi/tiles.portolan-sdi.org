@@ -71,10 +71,12 @@ function validTileSuffix(zs, xs, yext, exts) {
   return y !== null && validTile(zs, xs, y);
 }
 
-function validTile(zs, xs, ys) {
+// maxZ defaults to 30 (contracts §2); routeRendered passes 22, its own
+// tighter ceiling (contracts §2's /rendered rows).
+function validTile(zs, xs, ys, maxZ) {
   if (!isValidCoord(zs) || !isValidCoord(xs) || !isValidCoord(ys)) return false;
   var z = parseInt(zs, 10);
-  if (z < 0 || z > 30) return false;
+  if (z < 0 || z > (maxZ || 30)) return false;
   var x = parseInt(xs, 10);
   var y = parseInt(ys, 10);
   var max = Math.pow(2, z);
@@ -216,6 +218,76 @@ function routeBasemaps(uri) {
   return setId !== null && setId.indexOf('/') === -1 && SEG_RE.test(setId) ? uri : null;
 }
 
+// /rendered/* is forwarded unchanged to the rasterizer (contracts §2, §5):
+// no rewrite, no GATEWAY_KEY, no KeyValueStore lookup.
+//   - 10 === '/rendered/'.length.
+//   - allValid(segs) char-checks every segment at once, catalog/collection/
+//     style AND the trailing z/x/y[@2x].ext segment alike -- the latter is
+//     pure digits/dot/"@", always inside SEG_RE's class when well-formed,
+//     so one pass replaces a separate per-branch SEG_RE.test.
+//   - y: stripExt leaves an optional trailing "@2x" on a match; the
+//     ".replace" drops it. A failed stripExt (null) becomes '' via "||",
+//     which isValidCoord (inside validTile) then rejects on its own --
+//     no separate null check needed.
+//   - n === 5 with segs[0] === 'basemaps' is exactly {basemaps}/{name}/z/x/y;
+//     n > 5 otherwise is {catalog}/{collection path, >=1 seg}/{style ID}/z/x/y.
+//   - validTile's 4th arg tightens its z ceiling from 30 to this route's 22.
+function routeRendered(uri) {
+  var segs = uri.slice(10).split('/'), n = segs.length;
+  var y = (stripExt(segs[n - 1], ['.png', '.webp', '.jpg']) || '').replace(/@2x$/, '');
+  return allValid(segs) && validTile(segs[n - 3], segs[n - 2], y, 22) &&
+    (segs[0] === 'basemaps' ? n === 5 : n > 5) ? uri : null;
+}
+
+// Fixed left-to-right OGC grammar (contracts §16), as one regex plus a
+// second, JS-side pass over its group 5: group 1 is tileMatrixSets'
+// optional /WebMercatorQuad; 2 is the catalog, narrower than the
+// collection-path/collectionId classes below (registry catalog IDs are
+// exactly [a-z0-9-], contracts §1) -- so "/ogc/index.json", the generated
+// key itself, never matches; 3 is conformance|api; 4 marks "collections"
+// was matched at all; 5 is the ENTIRE remainder after "collections/" (one
+// greedy capture, not split into id/suffix here) -- a collectionId is the
+// tileset ID (contracts §16) and is routinely multi-segment itself (task
+// 14 review C2), so any SEG-valid, non-empty run of segments is a
+// structurally legitimate bare collectionId on its own, with no
+// "sub-resource" concept to reject. What distinguishes a genuine /tiles
+// request from more collectionId text is done below with plain string
+// ops, not in this regex: find w's LAST "/tiles[/WebMercatorQuad]" ending
+// (the /^(.*).../ exec anchors at $, which can only land on the true last
+// occurrence, matching contracts' "recognised at its last occurrence");
+// if found, that's the suffix and everything before it is the id; if w
+// has no such ending AT ALL, treat it as a bare id (GoogleMapsCompatible,
+// a tile-coordinate suffix after WebMercatorQuad, etc. all contain
+// "/tiles" SOMEWHERE but don't end validly with it, so they still 404).
+// contracts §5/§16: a trailing slash is accepted and equivalent to the
+// same path without one, via the pattern's own trailing "/?" (a lone
+// trailing "/" can't start group 5 -- it needs 1+ segment chars -- so it's
+// absorbed there instead, same as the bare-collections-list case). The
+// prefix strip below requires "/ogc" to be followed by "/" or the end of
+// the uri -- never just optional -- so "/ogcfoo" etc. never enters this
+// grammar at all (review round 1, C1). %2F/%2f is the only percent
+// sequence ever decoded, and only on the id portion of group 5 -- found
+// by searching w itself (RAW, undecoded) for "/tiles", so an escaped
+// "%2Ftiles" inside a real collectionId is never mistaken for the marker
+// -- never at the tileMatrixSets/WebMercatorQuad or catalog/sub-resource
+// boundary (review round 1, I1). No character class here contains "%",
+// so a request with any other percent sequence simply fails to match
+// anywhere and 404s.
+function routeOgc(uri) {
+  var rest = uri.replace(/^\/ogc(\/|$)/, ''),
+    m = /^(?:tileMatrixSets(\/WebMercatorQuad)?|([\w-]+)(?:\/(conformance|api)|\/(collections)(?:\/([\w.~:-]+(?:(?:\/|%2[Ff])[\w.~:-]+)*))?)?)\/?$/.exec(rest);
+  if (!m) return rest ? null : '/ogc/index.json';
+  var w = m[5],
+    s = w && /^(.*)(\/tiles(?:\/WebMercatorQuad)?)$/.exec(w),
+    c = m[4] ? m[2] + '/collections' : m[2],
+    key = !m[2] ? 'tileMatrixSets' + (m[1] || '') :
+      m[3] ? m[2] + '/' + m[3] :
+      !w ? c :
+      !s && ~w.indexOf('/tiles') ? null :
+      c + '/' + (s ? s[1] : w).replace(/%2[Ff]/g, '/') + (s ? s[2] : '');
+  return key && '/ogc/' + key + '/index.json';
+}
+
 function route(uri) {
   GATEWAY_KEY = null;
   if (uri === '/') return '/index.html';
@@ -227,7 +299,17 @@ function route(uri) {
   if (uri.indexOf('/basemaps/') === 0) return routeBasemaps(uri);
   if (uri.indexOf('/stats/') === 0) return routeStats(uri);
   if (uri.indexOf('/lookup/') === 0) return /^\/lookup\/[0-9a-f]{2}\.json$/.test(uri) ? uri : null;
-  return null;
+  if (uri.indexOf('/rendered/') === 0) return routeRendered(uri);
+  // /wmts/{catalog}/1.0.0/WMTSCapabilities.xml, /wmts/{catalog}/{one extra
+  // segment}/1.0.0/WMTSCapabilities.xml, and the reserved
+  // /wmts/basemaps/... form -- all forwarded unchanged (contracts §2); a
+  // non-matching /wmts/* path falls through to routeOgc, same as every
+  // other route here falls through to the final 404. routeOgc's own
+  // prefix-strip is a no-op on any uri not starting with "/ogc", which
+  // leaves its leading "/" in place -- and "/" is never a valid first
+  // character in its grammar, so a non-/ogc, non-/wmts uri still ends up
+  // null, same as an explicit catch-all would give it.
+  return /^\/wmts\/[\w-]+(\/[\w.~:-]+)?\/1\.0\.0\/WMTSCapabilities\.xml$/.test(uri) ? uri : routeOgc(uri);
 }
 
 // CORS header set directly: viewer-response never runs on a response this

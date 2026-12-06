@@ -1,0 +1,36 @@
+{
+  "_comment": "Trimmed fixture for scripts/phase2-check.sh self-test (review round 1, I1). Not the real basemaps/styles/protomaps-light.json (268KB, every layer) -- just enough symbol layers, with their REAL text-color values copied verbatim from that file, to exercise the style-grounded label-colour extraction/matching logic end to end.",
+  "version": 8,
+  "layers": [
+    {
+      "id": "places_country",
+      "type": "symbol",
+      "paint": { "text-color": "#a3a3a3", "text-halo-color": "#e2dfda" }
+    },
+    {
+      "id": "places_region",
+      "type": "symbol",
+      "paint": { "text-color": "#b3b3b3", "text-halo-color": "#e0e0e0" }
+    },
+    {
+      "id": "places_locality",
+      "type": "symbol",
+      "paint": { "text-color": "#5c5c5c", "text-halo-color": "#e0e0e0" }
+    },
+    {
+      "id": "water_label_ocean",
+      "type": "symbol",
+      "paint": { "text-color": "#728dd4", "text-halo-color": "#80deea" }
+    },
+    {
+      "id": "earth",
+      "type": "fill",
+      "paint": { "fill-color": "#e2dfda" }
+    },
+    {
+      "id": "water",
+      "type": "fill",
+      "paint": { "fill-color": "#80deea" }
+    }
+  ]
+}

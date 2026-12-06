@@ -14,6 +14,12 @@ Catalog ID: <code>{{ catalog.catalog }}</code>
 &middot; <a href="{{ catalog.browser_url }}" rel="noopener noreferrer nofollow">Open in Portolan Browser</a>
 {% endif %}
 &middot; <a href="/catalogs/{{ catalog.catalog }}/index.json">catalog index (JSON)</a>
+{% if catalog.wmts_url %}
+&middot; <a href="{{ catalog.wmts_url }}">WMTS capabilities (XML)</a>
+{% endif %}
+{% if catalog.ogc_url %}
+&middot; <a href="{{ catalog.ogc_url }}">OGC API - Tiles</a>
+{% endif %}
 </p>
 {% if truncation_notice %}
 <p class="notice" id="truncated-notice">{{ truncation_notice }}</p>

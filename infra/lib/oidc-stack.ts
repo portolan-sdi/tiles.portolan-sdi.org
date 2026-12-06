@@ -23,6 +23,14 @@ export interface OidcStackProps extends StackProps {
    * (build-app.ts), so taking this ARN here is not a cycle.
    */
   readonly routingKeyValueStoreArn: string;
+  /**
+   * From RasterizerStack (same region): `rasterizer.repository.repositoryArn`
+   * (Task 11). RasterizerStack already exists before OidcStack is built
+   * (build-app.ts), so taking this ARN here is not a cycle. gha-deploy
+   * builds and pushes the rasterizer image to exactly this repository
+   * before deploying RasterizerStack itself.
+   */
+  readonly rasterizerRepositoryArn: string;
 }
 
 const GITHUB_OIDC_URL = "https://token.actions.githubusercontent.com";
@@ -45,6 +53,7 @@ export class OidcStack extends Stack {
       logBucket,
       distribution,
       routingKeyValueStoreArn,
+      rasterizerRepositoryArn,
     } = props;
 
     const provider = new iam.OpenIdConnectProvider(this, "GithubOidcProvider", {
@@ -87,6 +96,30 @@ export class OidcStack extends Stack {
         sid: "AssumeCdkBootstrapRolesOnly",
         actions: ["sts:AssumeRole"],
         resources: [`arn:aws:iam::${config.account}:role/cdk-*`],
+      }),
+    );
+
+    // Task 11: deploy.yml's "Build and push the rasterizer image" step
+    // runs as gha-deploy, before RasterizerStack is deployed -- so this
+    // role (not a CDK bootstrap role) needs ECR push itself.
+    // GetAuthorizationToken has no narrower resource to scope to (the ECR
+    // API requires "*" for it; `aws ecr get-login-password` always calls
+    // it unscoped). Push access is scoped to exactly the one
+    // portolan-rasterizer repository ARN -- never "*" -- via
+    // RasterizerStack's own repository (built before OidcStack in
+    // build-app.ts, so this is not a cycle).
+    deployRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "EcrGetAuthorizationToken",
+        actions: ["ecr:GetAuthorizationToken"],
+        resources: ["*"],
+      }),
+    );
+    deployRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "PushRasterizerImage",
+        actions: ["ecr:*"],
+        resources: [rasterizerRepositoryArn],
       }),
     );
 

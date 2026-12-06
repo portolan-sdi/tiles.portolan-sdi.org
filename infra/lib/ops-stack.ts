@@ -7,6 +7,7 @@ import * as sns from "aws-cdk-lib/aws-sns";
 import * as subscriptions from "aws-cdk-lib/aws-sns-subscriptions";
 import type { Construct } from "constructs";
 import type { AppConfig } from "./config";
+import { RASTERIZER_FUNCTION_NAME } from "./rasterizer-stack";
 
 export interface OpsStackProps extends StackProps {
   readonly config: AppConfig;
@@ -175,6 +176,61 @@ export class OpsStack extends Stack {
       },
     );
     hourlyBytesDownloadedAlarm.addAlarmAction(
+      new cwActions.SnsAction(this.alertsTopic),
+    );
+
+    // Task 10: a spend guardrail on the rasterizer, not a health check
+    // (RasterizerStack's own RasterizerErrorsAlarm/RasterizerThrottlesAlarm/
+    // RasterizerP99DurationAlarm already cover that, self-contained, no
+    // SNS action -- see that file's module comment). `RASTERIZER_FUNCTION_NAME`
+    // is a plain string constant import, not a stack reference: OpsStack
+    // must not gain a new cross-stack dependency on RasterizerStack to
+    // watch it, since nothing else here depends on that stack at all.
+    const rasterizerInvocationsMetric = new cloudwatch.Metric({
+      namespace: "AWS/Lambda",
+      metricName: "Invocations",
+      dimensionsMap: { FunctionName: RASTERIZER_FUNCTION_NAME },
+      period: Duration.hours(1),
+      statistic: "Sum",
+    });
+    const hourlyRasterizerInvocationsAlarm = new cloudwatch.Alarm(
+      this,
+      "HourlyRasterizerInvocationsAlarm",
+      {
+        alarmDescription:
+          "portolan-rasterizer: more than 20,000 invocations in an hour.",
+        metric: rasterizerInvocationsMetric,
+        threshold: 20000,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      },
+    );
+    hourlyRasterizerInvocationsAlarm.addAlarmAction(
+      new cwActions.SnsAction(this.alertsTopic),
+    );
+
+    const rasterizerThrottlesMetric = new cloudwatch.Metric({
+      namespace: "AWS/Lambda",
+      metricName: "Throttles",
+      dimensionsMap: { FunctionName: RASTERIZER_FUNCTION_NAME },
+      period: Duration.minutes(5),
+      statistic: "Sum",
+    });
+    const rasterizerThrottlesAlarm = new cloudwatch.Alarm(
+      this,
+      "RasterizerThrottlesSpendAlarm",
+      {
+        alarmDescription:
+          "portolan-rasterizer invocations are being throttled.",
+        metric: rasterizerThrottlesMetric,
+        threshold: 1,
+        evaluationPeriods: 3,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      },
+    );
+    rasterizerThrottlesAlarm.addAlarmAction(
       new cwActions.SnsAction(this.alertsTopic),
     );
   }

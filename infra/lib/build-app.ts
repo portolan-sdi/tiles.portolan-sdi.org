@@ -100,6 +100,9 @@ export function buildApp(app: App, config: AppConfig) {
     distribution: cdn.distribution,
     // Task 10: CdnStack already exists above, so this is not a cycle.
     routingKeyValueStoreArn: cdn.routingKeyValueStore.keyValueStoreArn,
+    // Task 11: RasterizerStack already exists above, so this is not a
+    // cycle either.
+    rasterizerRepositoryArn: rasterizer.repository.repositoryArn,
   });
 
   // One probe stack per gateway region, home region included (D1: Task 5).

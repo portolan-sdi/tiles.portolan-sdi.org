@@ -272,3 +272,40 @@ def test_a_catalogs_failed_compat_build_protects_its_keys_from_deletion_end_to_e
         incomplete_compat_prefixes=incomplete_compat_catalog_prefixes_of(tmp_path),
     )
     assert deletions == ["ogc/retired-catalog-not-in-this-run/index.json"]
+
+
+def test_a_failed_ogc_root_build_protects_its_three_keys_from_deletion_end_to_end(
+    tmp_path, monkeypatch
+):
+    # task-15 review round 3: the 3 OGC root documents (ogc/index.json,
+    # ogc/tileMatrixSets/index.json, ogc/tileMatrixSets/WebMercatorQuad/
+    # index.json) are catalog-INDEPENDENT -- incomplete_compat_catalogs
+    # (keyed by catalog) cannot protect them. They must land directly in
+    # `skipped` instead, the same real pipeline as the F2 test above:
+    # write_documents -> manifest.set_skipped -> a real full.json on disk
+    # -> publish.plan_deletions.
+    full, gateway = build_full_and_gateway()
+
+    def flaky_root_document(full_arg):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ogcapi, "root_document", flaky_root_document)
+    result = documents.write_documents(tmp_path, full, gateway)
+    assert set(ogcapi.ROOT_DOCUMENT_KEYS) <= set(result.skipped)
+
+    manifest.set_skipped(full, result.skipped)
+    (tmp_path / "manifest").mkdir(exist_ok=True)
+    (tmp_path / "manifest" / "full.json").write_text(json.dumps(full))
+
+    previous_keys = {
+        *ogcapi.ROOT_DOCUMENT_KEYS,  # the failed build's stale PREVIOUS copies.
+        "ogc/retired-catalog-not-in-this-run/index.json",  # genuinely stale.
+    }
+    local_keys: set[str] = set()
+    deletions = plan_deletions(
+        local_keys,
+        previous_keys,
+        skipped_keys=skipped_keys_of(tmp_path),
+        incomplete_compat_prefixes=incomplete_compat_catalog_prefixes_of(tmp_path),
+    )
+    assert deletions == ["ogc/retired-catalog-not-in-this-run/index.json"]

@@ -1215,6 +1215,39 @@ def test_a_bad_ogc_root_document_build_does_not_crash_write_documents(tmp_path, 
     assert (tmp_path / "wmts" / "trimet" / "1.0.0" / "WMTSCapabilities.xml").exists()
     assert any("ogc root document" in warning for warning in result.warnings), result.warnings
     assert (tmp_path / "index.json").exists()
+    # task-15 review round 3: the 3 root keys are catalog-INDEPENDENT, so
+    # incomplete_compat_catalogs (keyed by catalog) cannot protect them --
+    # they must land in `skipped` directly, the same way the single
+    # basemaps WMTS document already protects itself, or an unconditional
+    # nightly `--delete` would remove all 3 global OGC entry points.
+    assert set(ogcapi.ROOT_DOCUMENT_KEYS) <= set(result.skipped), result.skipped
+
+
+def test_a_bad_basemaps_wmts_build_already_protects_its_one_key_from_deletion(
+    tmp_path, monkeypatch
+):
+    # task-15 review round 3: checked whether the single basemaps WMTS
+    # document has the same gap the 3 OGC root documents did. It does
+    # not -- its own outer guard already passes skipped=/key= with the
+    # one, statically-known key basemaps_documents always produces (it
+    # never shards, unlike a real catalog over MAX_WMTS_LAYERS_PER_DOCUMENT),
+    # so a build failure here was already correctly protected before this
+    # round. Pinned directly so a future regression is caught.
+    full, gateway = build_full_and_gateway()
+
+    def flaky_basemap_layer_records(full_arg):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(wmts, "basemap_layer_records", flaky_basemap_layer_records)
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    basemaps_key = "wmts/basemaps/1.0.0/WMTSCapabilities.xml"
+    assert not (tmp_path / "wmts" / "basemaps").exists()
+    assert basemaps_key in result.skipped, result.skipped
+    # every catalog's own documents are still written -- the whole step
+    # survives, as it already did since round 1.
+    assert (tmp_path / "ogc" / "trimet" / "index.json").exists()
+    assert (tmp_path / "wmts" / "trimet" / "1.0.0" / "WMTSCapabilities.xml").exists()
 
 
 def test_catalog_index_carries_rendered_urls_wmts_url_and_ogc_url(tmp_path):

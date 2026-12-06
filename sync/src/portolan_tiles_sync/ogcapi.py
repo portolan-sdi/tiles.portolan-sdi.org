@@ -765,6 +765,21 @@ def documents_for_catalog(full: Mapping[str, Any], catalog: str) -> dict[str, di
     return out
 
 
+#: The exact, statically-known key set ``root_documents`` returns --
+#: computable with no risk of raising (contracts.md §16, task-15 review
+#: round 3) unlike ``root_documents`` itself, since it names no document
+#: body. The ONE place that names these three keys: ``root_documents``
+#: below builds its return dict from this tuple instead of restating the
+#: strings, and ``write_documents`` uses it to protect all three from
+#: deletion when the BUILD itself raises (there is no other way to learn
+#: which keys a failed build would have produced).
+ROOT_DOCUMENT_KEYS: tuple[str, str, str] = (
+    "ogc/index.json",
+    "ogc/tileMatrixSets/index.json",
+    f"ogc/tileMatrixSets/{TILE_MATRIX_SET_ID}/index.json",
+)
+
+
 def root_documents(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """The three catalog-independent OGC documents (contracts.md §16):
     the ``/ogc/`` convenience index and the two tiling-scheme documents --
@@ -773,9 +788,9 @@ def root_documents(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     §8), now that they are no longer built inside the same call that also
     builds every catalog's own documents."""
     return {
-        "ogc/index.json": root_document(full),
-        "ogc/tileMatrixSets/index.json": tile_matrix_sets_document(),
-        f"ogc/tileMatrixSets/{TILE_MATRIX_SET_ID}/index.json": tile_matrix_set_document(),
+        ROOT_DOCUMENT_KEYS[0]: root_document(full),
+        ROOT_DOCUMENT_KEYS[1]: tile_matrix_sets_document(),
+        ROOT_DOCUMENT_KEYS[2]: tile_matrix_set_document(),
     }
 
 

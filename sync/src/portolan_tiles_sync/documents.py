@@ -1159,12 +1159,23 @@ def write_documents(
         # (``root_document`` iterates every catalog and calls
         # ``_catalog_title`` for each) would still propagate straight out
         # of ``write_documents`` uncaught, reproducing I1's exact failure
-        # mode scoped to these 3 keys. No single key to attribute a BUILD
-        # failure to, so ``counts=`` only here, same reasoning as the
-        # per-catalog guards above; the per-key write guard below is
-        # unaffected and still records an individual write failure in
-        # ``skipped`` as before.
+        # mode scoped to these 3 keys.
+        #
+        # task-15 review round 3: these 3 keys are catalog-INDEPENDENT, so
+        # ``incomplete_compat_catalogs`` (keyed by catalog, F2 above) cannot
+        # protect them from the same unconditional-nightly-``--delete``
+        # risk F2 fixed for a per-catalog build failure -- a build failure
+        # here left all 3 global OGC entry points absent from both the
+        # local tree and ``skipped``, so they would be deleted the same
+        # night. Unlike a per-catalog build (whose keys are not known ahead
+        # of a successful build), this one's key set IS statically known
+        # (``ogcapi.ROOT_DOCUMENT_KEYS``) independently of ``full``'s
+        # content, so on a BUILD failure here all 3 are added to
+        # ``skipped`` directly -- the same real protection the single,
+        # always-one-key basemaps WMTS document below already has via its
+        # own guard's ``skipped=``/``key=``.
         ogc_root_counts: dict[str, int] = {}
+        ogc_root_build_ok = False
         with guard.item_guard(
             "ogc root documents",
             "ogc/*",
@@ -1182,6 +1193,9 @@ def write_documents(
                     key=key,
                 ):
                     _write_bounded(out_dir, key, doc, keys=written, warnings=warnings)
+            ogc_root_build_ok = True
+        if not ogc_root_build_ok:
+            skipped.extend(ogcapi_mod.ROOT_DOCUMENT_KEYS)
         guard.finish_counts(ogc_root_counts, warnings)
 
     with guard.item_guard(

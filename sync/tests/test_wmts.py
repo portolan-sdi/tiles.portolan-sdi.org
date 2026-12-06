@@ -27,10 +27,14 @@ NS = {
 
 
 def _header(
-    *, minzoom: int = 0, maxzoom: int = 12, bounds: list[float] | None = None
+    *,
+    tile_type: str = "mvt",
+    minzoom: int = 0,
+    maxzoom: int = 12,
+    bounds: list[float] | None = None,
 ) -> dict[str, Any]:
     return {
-        "tile_type": "mvt",
+        "tile_type": tile_type,
         "tile_compression": "gzip",
         "minzoom": minzoom,
         "maxzoom": maxzoom,
@@ -233,7 +237,10 @@ def test_a_raster_pmtiles_tileset_gets_a_default_style_pointing_at_vector() -> N
     full = _minimal_full(
         tilesets={
             "trimet/imagery": _tileset(
-                collection_id="imagery", kind="raster", styles=[]
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="png"),
             )
         },
         styles={},
@@ -243,11 +250,67 @@ def test_a_raster_pmtiles_tileset_gets_a_default_style_pointing_at_vector() -> N
     record = records[0]
     assert [s["id"] for s in record["styles"]] == ["default"]
     assert record["styles"][0]["is_default"] is True
+    assert record["styles"][0]["format"] == "image/png"
     url = record["resource_urls"]["default"]
     assert url.startswith("https://tiles.portolan-sdi.org/vector/trimet/imagery/")
     assert "{TileMatrix}" in url and "{TileCol}" in url and "{TileRow}" in url
     # column before row.
     assert url.index("{TileCol}") < url.index("{TileRow}")
+
+
+def test_raster_tileset_format_matches_real_tile_type() -> None:
+    # fix round 1, I1: a raster PMTiles tileset's declared Format/
+    # ResourceURL@format must match its own tile type, not be hard-coded
+    # to image/png -- webp here, never rasterized, so the mismatch would
+    # be a lie about what the URL actually serves.
+    full = _minimal_full(
+        tilesets={
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="webp"),
+            )
+        },
+        styles={},
+    )
+    records = wmts.layer_records(full, "trimet")
+    assert len(records) == 1
+    record = records[0]
+    assert record["styles"][0]["format"] == "image/webp"
+
+    xml_text = wmts.capabilities_xml(records, title="TriMet", truncated_total=None)
+    root = ET.fromstring(xml_text)
+    layer_el = root.find(f".//{{{NS['wmts']}}}Layer")
+    assert layer_el is not None
+
+    format_el = layer_el.find(f"{{{NS['wmts']}}}Format")
+    assert format_el is not None
+    assert format_el.text == "image/webp"
+
+    resource_el = layer_el.find(f"{{{NS['wmts']}}}ResourceURL")
+    assert resource_el is not None
+    assert resource_el.get("format") == "image/webp"
+    assert resource_el.get("template", "").endswith(".webp")
+
+
+def test_an_unknown_raster_tile_type_skips_only_that_layer() -> None:
+    full = _minimal_full(
+        tilesets={
+            "trimet/roads": _tileset(styles=["default"]),
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="bogus"),
+            ),
+        },
+    )
+    records = wmts.layer_records(full, "trimet")
+    identifiers = [r["identifier"] for r in records]
+    assert identifiers == ["trimet/roads"]
+    reasons = wmts.excluded_reasons(full, "trimet")
+    assert any("imagery" in reason for reason in reasons)
 
 
 def test_styles_are_ordered_default_first_then_by_id() -> None:
@@ -357,6 +420,44 @@ def test_capabilities_xml_escapes_every_publisher_string() -> None:
     title_el = root.find(f".//{{{NS['wmts']}}}Layer/{{{NS['ows']}}}Title")
     assert title_el is not None
     assert title_el.text == "<script>alert(1)</script>"
+
+
+def test_layer_element_order_matches_ows_schema() -> None:
+    # fix round 1, C1: OWS Common 1.1's DatasetDescriptionSummaryBaseType
+    # (which WMTS's LayerType extends) requires WGS84BoundingBox before
+    # Identifier -- confirmed against the live schema
+    # (schemas.opengis.net/ows/1.1.0/owsContents.xsd). A schema-validating
+    # client can reject a document that gets this backwards, even though
+    # bare xml.etree.ElementTree (and a count-only test) never notices.
+    full = _minimal_full()
+    records = wmts.layer_records(full, "trimet")
+    xml_text = wmts.capabilities_xml(records, title="TriMet", truncated_total=None)
+    root = ET.fromstring(xml_text)
+    layer_el = root.find(f".//{{{NS['wmts']}}}Layer")
+    assert layer_el is not None
+    tags = [child.tag for child in layer_el]
+
+    def wmts_tag(tag: str) -> str:
+        return f"{{{NS['wmts']}}}{tag}"
+
+    def ows_tag(tag: str) -> str:
+        return f"{{{NS['ows']}}}{tag}"
+
+    assert tags[0] == ows_tag("Title")
+    assert tags[1] == ows_tag("Abstract")
+    assert tags[2] == ows_tag("WGS84BoundingBox")
+    assert tags[3] == ows_tag("Identifier")
+
+    style_indices = [i for i, t in enumerate(tags) if t == wmts_tag("Style")]
+    format_indices = [i for i, t in enumerate(tags) if t == wmts_tag("Format")]
+    link_indices = [i for i, t in enumerate(tags) if t == wmts_tag("TileMatrixSetLink")]
+    resource_indices = [i for i, t in enumerate(tags) if t == wmts_tag("ResourceURL")]
+    assert style_indices and format_indices and link_indices and resource_indices
+    # every Style, then every Format, then every TileMatrixSetLink, then
+    # every ResourceURL -- contiguous blocks, in that order, no interleaving.
+    assert max(style_indices) < min(format_indices)
+    assert max(format_indices) < min(link_indices)
+    assert max(link_indices) < min(resource_indices)
 
 
 def test_capabilities_xml_parses_and_has_the_expected_element_counts() -> None:

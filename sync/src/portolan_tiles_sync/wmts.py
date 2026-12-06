@@ -75,6 +75,41 @@ _MATRIX_SET_CRS = "urn:ogc:def:crs:EPSG::3857"
 #: same vocabulary ``documents.py``'s ``_PUBLISHED_STYLE_RESULTS`` uses).
 _PUBLISHED_STYLE_RESULTS = frozenset({"ok", "ok_with_notes"})
 
+#: contracts.md §15: a published catalog style is always rendered through
+#: ``/rendered/...``, which rasterizes to PNG regardless of the underlying
+#: archive's own tile type -- never the archive's own format.
+_RENDERED_STYLE_FORMAT = "image/png"
+
+#: Fix round 1, I1: a raster PMTiles tileset's single ``default`` style
+#: points straight at the archive's own ``/vector/{id}/...`` route
+#: (``_raster_resource_url``), which serves the archive's real bytes
+#: unrasterized -- so its declared ``Format``/``ResourceURL@format`` must
+#: match the archive's own tile type, not always ``image/png``. Keyed on
+#: the same ``pmtiles.TILE_EXTENSIONS`` vocabulary (``mvt`` excluded: a
+#: ``kind: raster`` tileset's ``tile_type`` is never ``mvt``,
+#: ``manifest.py``'s ``tile_type_to_kind`` assigns ``raster`` for exactly
+#: the tile types below).
+_RASTER_MIME_TYPES = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "webp": "image/webp",
+    "avif": "image/avif",
+}
+
+
+def _raster_mime_type(tile_type: Any) -> str:
+    """The MIME type a raster PMTiles tileset's ``default`` style's
+    ``Format``/``ResourceURL@format`` must declare, from its header's own
+    ``tile_type`` (fix round 1, I1). Raises ``ValueError`` for anything
+    outside ``_RASTER_MIME_TYPES`` -- a ``kind: raster`` record came from
+    this run's own validated manifest, so an unknown tile type here is a
+    bug, never silently ``image/png`` (the same stance
+    ``documents._tile_extension`` takes for the route extension)."""
+    try:
+        return _RASTER_MIME_TYPES[tile_type]
+    except KeyError:
+        raise ValueError(f"unknown raster tile type: {tile_type!r}") from None
+
 #: contracts.md §2: a registry catalog literally named this collides with
 #: the service's own basemaps WMTS document and gets no WMTS layer at all.
 _RESERVED_BASEMAPS_CATALOG = "basemaps"
@@ -257,7 +292,13 @@ def _style_entries_for_tileset(
             continue
         if style_record.get("result") not in _PUBLISHED_STYLE_RESULTS:
             continue
-        entries.append({"id": style_id, "is_default": bool(style_record.get("is_default"))})
+        entries.append(
+            {
+                "id": style_id,
+                "is_default": bool(style_record.get("is_default")),
+                "format": _RENDERED_STYLE_FORMAT,
+            }
+        )
     entries.sort(key=lambda entry: (not entry["is_default"], entry["id"]))
     return entries
 
@@ -280,7 +321,8 @@ def _layer_record_for_tileset(
     collection_path = ids.collection_path(record["collection_id"])
 
     if record.get("kind") == "raster":
-        styles = [{"id": "default", "is_default": True}]
+        raster_format = _raster_mime_type(header.get("tile_type"))
+        styles = [{"id": "default", "is_default": True, "format": raster_format}]
         resource_urls = {"default": _raster_resource_url(tileset_id, record)}
     else:
         styles = _style_entries_for_tileset(tileset_id, record, full)
@@ -397,7 +439,10 @@ def basemap_layer_records(full: Mapping[str, Any]) -> list[dict[str, Any]]:
             )
             if not style_names:
                 continue
-            styles = [{"id": name, "is_default": False} for name in style_names]
+            styles = [
+                {"id": name, "is_default": False, "format": _RENDERED_STYLE_FORMAT}
+                for name in style_names
+            ]
             resource_urls = {
                 name: rendered_template(_RESERVED_BASEMAPS_CATALOG, "", name)
                 for name in style_names
@@ -434,15 +479,23 @@ def _add_text_element(parent: ET.Element, namespace: str, tag: str, text: str) -
 
 
 def _add_layer(contents: ET.Element, record: Mapping[str, Any]) -> None:
+    """One ``<Layer>``, with its children in the exact order OWS Common
+    1.1's ``DatasetDescriptionSummaryBaseType`` (which ``LayerType``
+    extends) requires -- confirmed against the live schema (fix round 1,
+    C1): ``Title*, Abstract*, WGS84BoundingBox*, Identifier``, then WMTS's
+    own ``Style+, Format+, TileMatrixSetLink+, ResourceURL*``.
+    ``WGS84BoundingBox`` MUST precede ``Identifier``; the original
+    implementation had that backwards."""
     layer = ET.SubElement(contents, _qn(NS_WMTS, "Layer"))
     _add_text_element(layer, NS_OWS, "Title", record["title"])
     _add_text_element(layer, NS_OWS, "Abstract", record["abstract"])
-    _add_text_element(layer, NS_OWS, "Identifier", record["identifier"])
 
     west, south, east, north = record["bbox"]
     bbox_el = ET.SubElement(layer, _qn(NS_OWS, "WGS84BoundingBox"))
     _add_text_element(bbox_el, NS_OWS, "LowerCorner", f"{west} {south}")
     _add_text_element(bbox_el, NS_OWS, "UpperCorner", f"{east} {north}")
+
+    _add_text_element(layer, NS_OWS, "Identifier", record["identifier"])
 
     for style in record["styles"]:
         style_el = ET.SubElement(layer, _qn(NS_WMTS, "Style"))
@@ -451,7 +504,18 @@ def _add_layer(contents: ET.Element, record: Mapping[str, Any]) -> None:
         _add_text_element(style_el, NS_OWS, "Title", style["id"])
         _add_text_element(style_el, NS_OWS, "Identifier", style["id"])
 
-    _add_text_element(layer, NS_WMTS, "Format", "image/png")
+    # Fix round 1, I1: one <Format> per distinct MIME type among this
+    # layer's styles (almost always one -- a vector/rendered layer's
+    # styles are all "image/png"; a raster layer has exactly one style),
+    # in order of first appearance, deduplicated -- never a single
+    # hard-coded "image/png" regardless of what the styles actually serve.
+    seen_formats: list[str] = []
+    for style in record["styles"]:
+        style_format = style.get("format", _RENDERED_STYLE_FORMAT)
+        if style_format not in seen_formats:
+            seen_formats.append(style_format)
+    for style_format in seen_formats:
+        _add_text_element(layer, NS_WMTS, "Format", style_format)
 
     for matrix_set_id in MATRIX_SET_IDS:
         link = ET.SubElement(layer, _qn(NS_WMTS, "TileMatrixSetLink"))
@@ -470,7 +534,7 @@ def _add_layer(contents: ET.Element, record: Mapping[str, Any]) -> None:
         if url is None:
             continue
         resource_el = ET.SubElement(layer, _qn(NS_WMTS, "ResourceURL"))
-        resource_el.set("format", "image/png")
+        resource_el.set("format", style.get("format", _RENDERED_STYLE_FORMAT))
         resource_el.set("resourceType", "tile")
         resource_el.set("template", url)
 

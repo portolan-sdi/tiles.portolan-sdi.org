@@ -609,14 +609,19 @@ def _add_document(
     *,
     title: str,
     truncated_total: int | None = None,
+    dropped: list[str] | None = None,
 ) -> None:
     """Build and add one document to ``out``, unless it would exceed
     ``documents.MAX_DOCUMENT_BYTES`` (contracts.md §15: such a document is
-    not written at all; the run warns -- the warning itself is the
-    orchestrator's job, since this function's return type carries only the
-    documents to write)."""
+    not written at all). When given, ``dropped`` collects ``key`` in that
+    case -- the run warning itself is still the orchestrator's job, but
+    task-15 review round 1, M1: this is now the ONE place that decides a
+    document was dropped for its size, so a caller no longer needs to
+    independently re-derive which keys were attempted to find out."""
     xml_text = capabilities_xml(records, title=title, truncated_total=truncated_total)
     if len(xml_text.encode("utf-8")) > documents.MAX_DOCUMENT_BYTES:
+        if dropped is not None:
+            dropped.append(key)
         return
     out[key] = xml_text
 
@@ -630,11 +635,15 @@ def _first_collection_segment(tileset_id: str, catalog: str) -> str:
 
 
 def _add_catalog_documents(
-    out: dict[str, str], catalog: str, records: list[dict[str, Any]]
+    out: dict[str, str],
+    catalog: str,
+    records: list[dict[str, Any]],
+    *,
+    dropped: list[str] | None = None,
 ) -> None:
     key = f"wmts/{catalog}/1.0.0/WMTSCapabilities.xml"
     if len(records) <= MAX_WMTS_LAYERS_PER_DOCUMENT:
-        _add_document(out, key, records, title=catalog)
+        _add_document(out, key, records, title=catalog, dropped=dropped)
         return
 
     # contracts.md §15: a catalog over the limit gets one document per
@@ -646,7 +655,9 @@ def _add_catalog_documents(
         shards[segment].append(record)
     for segment in sorted(shards):
         shard_key = f"wmts/{catalog}/{segment}/1.0.0/WMTSCapabilities.xml"
-        _add_document(out, shard_key, shards[segment], title=f"{catalog}/{segment}")
+        _add_document(
+            out, shard_key, shards[segment], title=f"{catalog}/{segment}", dropped=dropped
+        )
 
     _add_document(
         out,
@@ -654,7 +665,45 @@ def _add_catalog_documents(
         records[:MAX_WMTS_LAYERS_PER_DOCUMENT],
         title=catalog,
         truncated_total=len(records),
+        dropped=dropped,
     )
+
+
+def documents_for_catalog(
+    full: Mapping[str, Any], catalog: str
+) -> tuple[dict[str, str], list[str]]:
+    """One (non-basemaps) catalog's WMTS capabilities document(s)
+    (contracts.md §15) -- the per-catalog unit of work ``write_documents``
+    guards individually (task-15 review round 1, I1) -- plus the keys
+    ``_add_document`` attempted but dropped for exceeding
+    ``documents.MAX_DOCUMENT_BYTES``. That second value is the sole source
+    of truth for which keys were dropped (task-15 review round 1, M1):
+    replaces an earlier, independently re-derived diff against a separate
+    "expected keys" helper in ``documents.py``, which had to track this
+    function's own sharding decision by hand."""
+    out: dict[str, str] = {}
+    dropped: list[str] = []
+    records = layer_records(full, catalog)
+    _add_catalog_documents(out, catalog, records, dropped=dropped)
+    return out, dropped
+
+
+def basemaps_documents(full: Mapping[str, Any]) -> tuple[dict[str, str], list[str]]:
+    """The one, catalog-independent, basemaps WMTS capabilities document
+    (contracts.md §15), plus its own dropped-key list (empty unless it
+    alone exceeds ``documents.MAX_DOCUMENT_BYTES``) -- guarded on its own
+    by ``write_documents``, the same "no single item may abort the run"
+    rule every other document family gets (contracts.md §8)."""
+    out: dict[str, str] = {}
+    dropped: list[str] = []
+    _add_document(
+        out,
+        f"wmts/{_RESERVED_BASEMAPS_CATALOG}/1.0.0/WMTSCapabilities.xml",
+        basemap_layer_records(full),
+        title="Basemaps",
+        dropped=dropped,
+    )
+    return out, dropped
 
 
 def documents_for(full: Mapping[str, Any]) -> dict[str, str]:
@@ -668,7 +717,12 @@ def documents_for(full: Mapping[str, Any]) -> dict[str, str]:
 
     Deterministic: both the catalog/tileset iteration and every per-layer
     field are built from sorted keys and bounded sanitizing helpers, so the
-    same ``full`` always yields byte-identical XML.
+    same ``full`` always yields byte-identical XML. A convenience that
+    merges ``documents_for_catalog``/``basemaps_documents`` for every
+    catalog at once; ``write_documents`` calls those two directly instead,
+    so one catalog's compat-document BUILD failure can be guarded on its
+    own (task-15 review round 1, I1) -- this function itself still has no
+    such protection, as before.
     """
     out: dict[str, str] = {}
     catalogs = full.get("catalogs", {})
@@ -676,15 +730,10 @@ def documents_for(full: Mapping[str, Any]) -> dict[str, str]:
         for catalog in sorted(c for c in catalogs if isinstance(c, str)):
             if catalog == _RESERVED_BASEMAPS_CATALOG:
                 continue
-            records = layer_records(full, catalog)
-            _add_catalog_documents(out, catalog, records)
+            docs, _dropped = documents_for_catalog(full, catalog)
+            out.update(docs)
 
-    basemap_records = basemap_layer_records(full)
-    _add_document(
-        out,
-        f"wmts/{_RESERVED_BASEMAPS_CATALOG}/1.0.0/WMTSCapabilities.xml",
-        basemap_records,
-        title="Basemaps",
-    )
+    basemap_docs, _dropped = basemaps_documents(full)
+    out.update(basemap_docs)
 
     return out

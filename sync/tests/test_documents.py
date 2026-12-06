@@ -14,7 +14,7 @@ import json
 import pytest
 from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, _tileset, build_full_and_gateway
 
-from portolan_tiles_sync import documents
+from portolan_tiles_sync import documents, ogcapi, wmts
 
 # --- build_tilejson -----------------------------------------------------------
 
@@ -1131,6 +1131,63 @@ def test_one_bad_tileset_does_not_stop_the_wmts_or_ogc_step(tmp_path):
     # still written.
     assert (tmp_path / "wmts" / "basemaps" / "1.0.0" / "WMTSCapabilities.xml").exists()
     assert (tmp_path / "ogc" / "unosat" / "index.json").exists()
+    assert (tmp_path / "index.json").exists()
+
+
+def test_one_bad_catalog_does_not_stop_the_ogc_step_for_other_catalogs(tmp_path, monkeypatch):
+    # task-15 review round 1, I1: a catalog-level OGC builder (landing/
+    # conformance/api/collections) raising must cost only that catalog's
+    # own OGC documents, never another catalog's, never the whole step
+    # (contracts.md §8) -- unlike the per-key WRITE guard alone, which
+    # never protected the BUILD call itself.
+    full, gateway = build_full_and_gateway()
+    real_landing_document = ogcapi.landing_document
+
+    def flaky_landing_document(full_arg, catalog):
+        if catalog == "unosat":
+            raise RuntimeError("boom")
+        return real_landing_document(full_arg, catalog)
+
+    monkeypatch.setattr(ogcapi, "landing_document", flaky_landing_document)
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    # the bad catalog's OGC documents are not written at all.
+    assert not (tmp_path / "ogc" / "unosat").exists()
+    # every OTHER catalog's OGC documents still get written.
+    assert (tmp_path / "ogc" / "trimet" / "index.json").exists()
+    assert (tmp_path / "ogc" / "bad-catalog" / "index.json").exists()
+    # the sibling family (WMTS) for the SAME catalog is unaffected -- the
+    # two families are guarded independently.
+    assert (tmp_path / "wmts" / "unosat" / "1.0.0" / "WMTSCapabilities.xml").exists()
+    # the run records the one failure and keeps going: index.json (and
+    # every other document family) still gets written.
+    assert any("unosat" in warning for warning in result.warnings), result.warnings
+    assert (tmp_path / "index.json").exists()
+
+
+def test_one_bad_catalog_does_not_stop_the_wmts_step_for_other_catalogs(tmp_path, monkeypatch):
+    # Same shape as the OGC test above, for WMTS's own per-catalog build
+    # (wmts.documents_for_catalog -> layer_records), which today is well
+    # protected at the per-TILESET level but -- before this fix -- had no
+    # guard around the catalog-level call itself.
+    full, gateway = build_full_and_gateway()
+    real_layer_records = wmts.layer_records
+
+    def flaky_layer_records(full_arg, catalog):
+        if catalog == "unosat":
+            raise RuntimeError("boom")
+        return real_layer_records(full_arg, catalog)
+
+    monkeypatch.setattr(wmts, "layer_records", flaky_layer_records)
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    assert not (tmp_path / "wmts" / "unosat").exists()
+    assert (tmp_path / "wmts" / "trimet" / "1.0.0" / "WMTSCapabilities.xml").exists()
+    assert (tmp_path / "wmts" / "bad-catalog" / "1.0.0" / "WMTSCapabilities.xml").exists()
+    assert (tmp_path / "wmts" / "basemaps" / "1.0.0" / "WMTSCapabilities.xml").exists()
+    # the sibling family (OGC) for the SAME catalog is unaffected.
+    assert (tmp_path / "ogc" / "unosat" / "index.json").exists()
+    assert any("unosat" in warning for warning in result.warnings), result.warnings
     assert (tmp_path / "index.json").exists()
 
 

@@ -851,38 +851,6 @@ def _write_critical(out_dir: Path, key: str, doc: Any, *, keys: list[str]) -> No
     keys.append(key)
 
 
-def _expected_wmts_keys(full: Mapping[str, Any]) -> set[str]:
-    """Every site-bucket key ``wmts.documents_for`` ATTEMPTS to build
-    (contracts.md §15), before its own per-document size filtering
-    (``wmts._add_document``) silently drops anything over
-    ``MAX_DOCUMENT_BYTES``. Diffed in ``write_documents`` against
-    ``wmts.documents_for``'s actual return value, so a document dropped
-    for its size becomes a run warning the same way every other
-    size-refused document already does (task-15 brief), rather than
-    vanishing with no trace."""
-    from . import wmts as wmts_mod  # local import: wmts.py imports this module.
-
-    expected: set[str] = set()
-    catalogs = full.get("catalogs", {})
-    if isinstance(catalogs, Mapping):
-        for catalog in sorted(c for c in catalogs if isinstance(c, str)):
-            if catalog == wmts_mod._RESERVED_BASEMAPS_CATALOG:
-                continue
-            expected.add(f"wmts/{catalog}/1.0.0/WMTSCapabilities.xml")
-            records = wmts_mod.layer_records(full, catalog)
-            if len(records) > wmts_mod.MAX_WMTS_LAYERS_PER_DOCUMENT:
-                segments = {
-                    wmts_mod._first_collection_segment(record["identifier"], catalog)
-                    for record in records
-                }
-                expected.update(
-                    f"wmts/{catalog}/{segment}/1.0.0/WMTSCapabilities.xml"
-                    for segment in segments
-                )
-    expected.add(f"wmts/{wmts_mod._RESERVED_BASEMAPS_CATALOG}/1.0.0/WMTSCapabilities.xml")
-    return expected
-
-
 def write_documents(
     out_dir: Path, full: Mapping[str, Any], gateway: Mapping[str, Any], *, skip_compat: bool = False
 ) -> DocumentsWritten:
@@ -1013,49 +981,141 @@ def write_documents(
         from . import ogcapi as ogcapi_mod
         from . import wmts as wmts_mod
 
-        # contracts.md §15: wmts.documents_for already drops any document
-        # over MAX_DOCUMENT_BYTES silently, so the keys it attempted but
-        # didn't return are found by diffing against _expected_wmts_keys,
-        # rather than by catching an exception here.
-        wmts_counts: dict[str, int] = {}
-        wmts_docs = wmts_mod.documents_for(full)
-        for key in sorted(wmts_docs):
+        catalog_entries = full.get("catalogs", {})
+        compat_catalog_ids = (
+            sorted(c for c in catalog_entries if isinstance(c, str))
+            if isinstance(catalog_entries, Mapping)
+            else []
+        )
+
+        # task-15 review round 1, I1: a catalog's WMTS documents, and
+        # separately its OGC documents, are each their own guarded unit of
+        # BUILD-plus-write -- mirroring the one-guard-per-catalog shape
+        # the ordinary catalog index already has above -- so a catalog
+        # whose manifest shape makes ogcapi's landing/api/collections
+        # builders (or a future wmts change) raise costs only that one
+        # catalog's documents in that ONE family: never another catalog,
+        # never the sibling family for the SAME catalog (wmts and ogc are
+        # guarded independently below), and never the whole step
+        # (contracts.md §8). Before this fix, `wmts_mod.documents_for(full)`/
+        # `ogcapi_mod.documents_for(full)` were each called once for every
+        # catalog at once, with `guard.item_guard` wrapping only the
+        # per-key WRITE that followed -- an exception from the BUILD itself
+        # (e.g. a future change to a catalog-level OGC builder) would have
+        # propagated out of this whole function uncaught, taking down every
+        # catalog's compat documents and the rest of the build with it.
+        #
+        # Build and write happen inside the SAME guard for each catalog
+        # (unlike the per-key loops above, which build everything up front
+        # and then guard each write alone) because one catalog's wmts/ogc
+        # output is many keys, not one -- there is no single ``key`` a
+        # catalog-level BUILD failure could be attributed to. A write
+        # failure reaching INTO this guard (a key siteio itself refuses,
+        # same as any other family) is still caught at its own, inner,
+        # per-key granularity by the nested guard around each write below,
+        # which still records that one key in ``skipped`` exactly as
+        # before this fix.
+        wmts_build_counts: dict[str, int] = {}
+        wmts_write_counts: dict[str, int] = {}
+        ogc_build_counts: dict[str, int] = {}
+        ogc_write_counts: dict[str, int] = {}
+        for catalog in compat_catalog_ids:
+            if catalog == wmts_mod._RESERVED_BASEMAPS_CATALOG:
+                continue
+
             with guard.item_guard(
-                "wmts capabilities document",
-                key,
+                "wmts catalog documents",
+                catalog,
                 warnings,
-                skipped=skipped,
-                key=key,
-                counts=wmts_counts,
+                counts=wmts_build_counts,
             ):
-                siteio.write_site_file(out_dir, key, wmts_docs[key])
-                written.append(key)
-        guard.finish_counts(wmts_counts, warnings)
+                wmts_docs, wmts_dropped = wmts_mod.documents_for_catalog(full, catalog)
+                for key in sorted(wmts_docs):
+                    with guard.item_guard(
+                        "wmts capabilities document",
+                        key,
+                        warnings,
+                        skipped=skipped,
+                        key=key,
+                        counts=wmts_write_counts,
+                    ):
+                        siteio.write_site_file(out_dir, key, wmts_docs[key])
+                        written.append(key)
+                # contracts.md §15: wmts.documents_for_catalog already drops
+                # any document over MAX_DOCUMENT_BYTES silently (returning
+                # it in its own dropped-key list instead of re-deriving the
+                # keys it attempted independently, task-15 review round 1,
+                # M1), so each is reported here as a plain warning, not an
+                # exception -- there is nothing to guard against.
+                for dropped_key in sorted(wmts_dropped):
+                    warnings.append(
+                        f"{dropped_key} not written: exceeds the "
+                        f"{MAX_DOCUMENT_BYTES}-byte per-document limit"
+                    )
 
-        for missing_key in sorted(_expected_wmts_keys(full) - set(wmts_docs)):
-            warnings.append(
-                f"{missing_key} not written: exceeds the {MAX_DOCUMENT_BYTES}-byte "
-                f"per-document limit"
-            )
-
-        # contracts.md §16: ogcapi.documents_for does no size filtering of
-        # its own, so every document it returns goes through the same
-        # bounded writer (_write_bounded) a tileset TileJSON does -- a
-        # document over MAX_DOCUMENT_BYTES is skipped with a warning here,
-        # never written or raised over.
-        ogc_counts: dict[str, int] = {}
-        for key, doc in sorted(ogcapi_mod.documents_for(full).items()):
             with guard.item_guard(
-                "ogc api document",
+                "ogc catalog documents",
+                catalog,
+                warnings,
+                counts=ogc_build_counts,
+            ):
+                # contracts.md §16: ogcapi.documents_for_catalog does no
+                # size filtering of its own, so every document it returns
+                # goes through the same bounded writer (_write_bounded) a
+                # tileset TileJSON does -- a document over
+                # MAX_DOCUMENT_BYTES is skipped with a warning here, never
+                # written or raised over.
+                for key, doc in sorted(
+                    ogcapi_mod.documents_for_catalog(full, catalog).items()
+                ):
+                    with guard.item_guard(
+                        "ogc api document",
+                        key,
+                        warnings,
+                        reraise=(DocumentTooLargeError,),
+                        skipped=skipped,
+                        key=key,
+                        counts=ogc_write_counts,
+                    ):
+                        _write_bounded(out_dir, key, doc, keys=written, warnings=warnings)
+        guard.finish_counts(wmts_build_counts, warnings)
+        guard.finish_counts(wmts_write_counts, warnings)
+        guard.finish_counts(ogc_build_counts, warnings)
+        guard.finish_counts(ogc_write_counts, warnings)
+
+        # Catalog-independent documents: the one basemaps WMTS capabilities
+        # document, and OGC's /ogc/ and /ogc/tileMatrixSets[...] documents.
+        # Each gets its own guard too, same "no single item may abort the
+        # run" rule -- they are no longer built inside the same call that
+        # also built every real catalog's documents, so nothing upstream
+        # protects them otherwise.
+        with guard.item_guard(
+            "wmts basemaps document",
+            wmts_mod._RESERVED_BASEMAPS_CATALOG,
+            warnings,
+            skipped=skipped,
+            key=f"wmts/{wmts_mod._RESERVED_BASEMAPS_CATALOG}/1.0.0/WMTSCapabilities.xml",
+        ):
+            basemap_docs, basemap_dropped = wmts_mod.basemaps_documents(full)
+            for key in sorted(basemap_docs):
+                siteio.write_site_file(out_dir, key, basemap_docs[key])
+                written.append(key)
+            for dropped_key in sorted(basemap_dropped):
+                warnings.append(
+                    f"{dropped_key} not written: exceeds the "
+                    f"{MAX_DOCUMENT_BYTES}-byte per-document limit"
+                )
+
+        for key, doc in sorted(ogcapi_mod.root_documents(full).items()):
+            with guard.item_guard(
+                "ogc root document",
                 key,
                 warnings,
                 reraise=(DocumentTooLargeError,),
                 skipped=skipped,
                 key=key,
-                counts=ogc_counts,
             ):
                 _write_bounded(out_dir, key, doc, keys=written, warnings=warnings)
-        guard.finish_counts(ogc_counts, warnings)
 
     with guard.item_guard(
         "errors/404.json", "errors/404.json", warnings, skipped=skipped, key="errors/404.json"

@@ -705,6 +705,80 @@ def api_document(full: Mapping[str, Any], catalog: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def documents_for_catalog(full: Mapping[str, Any], catalog: str) -> dict[str, dict[str, Any]]:
+    """One catalog's OGC API - Tiles documents (contracts.md §16): its
+    landing/conformance/api/collections documents, plus the three
+    per-tileset documents for each of its eligible tilesets.
+
+    The catalog-level documents are built directly here, with no
+    try/except of their own: ``write_documents`` wraps this entire call
+    in its own per-catalog guard (task-15 review round 1, I1), so a
+    catalog whose manifest shape makes ``landing_document``/
+    ``api_document``/``collections_document`` raise costs only that
+    catalog's own documents, never another catalog's. A bad TILESET
+    record is unaffected by that change and still costs only its own
+    three documents (contracts.md §8), via the unchanged inner
+    try/except below."""
+    out: dict[str, dict[str, Any]] = {}
+    tilesets = full.get("tilesets", {})
+    if not isinstance(tilesets, Mapping):
+        return out
+
+    out[f"ogc/{catalog}/index.json"] = landing_document(full, catalog)
+    out[f"ogc/{catalog}/conformance/index.json"] = conformance_document()
+    out[f"ogc/{catalog}/api/index.json"] = api_document(full, catalog)
+    out[f"ogc/{catalog}/collections/index.json"] = collections_document(full, catalog)
+
+    tileset_ids = sorted(
+        tileset_id
+        for tileset_id, record in tilesets.items()
+        if isinstance(record, Mapping) and record.get("catalog") == catalog
+    )
+    for tileset_id in tileset_ids:
+        eligible, _reason = is_eligible(full, tileset_id)
+        if not eligible:
+            continue
+        try:
+            collection_doc = collection_document(full, tileset_id)
+            tilesets_doc = tilesets_document(full, tileset_id)
+            tileset_doc = tileset_document(full, tileset_id)
+        except Exception:  # noqa: BLE001 - one bad record skips only itself.
+            continue
+        # contracts.md §5 (fix round 1, C1): "%2F/%2f inside the
+        # {collectionId} segment of an /ogc/ path...is decoded to /
+        # before the segment character check and before the key is
+        # built" -- so the SITE-BUCKET KEY must use the plain,
+        # undecoded tileset ID (real slashes, repeating the catalog
+        # segment: collectionId is the whole tileset ID, which always
+        # starts with "{catalog}/", contracts.md §1), never
+        # ``encoded_collection_id``. The encoded (%2F) form stays
+        # correct for every ``href`` string INSIDE a document body
+        # (``_collection_entry``, ``tilesets_document``) -- those are
+        # what a client requests, and the edge is the one that decodes
+        # them; only the key this module writes under must already be
+        # in decoded form to match what the edge looks up.
+        base_key = f"ogc/{catalog}/collections/{collection_id(tileset_id)}"
+        out[f"{base_key}/index.json"] = collection_doc
+        out[f"{base_key}/tiles/index.json"] = tilesets_doc
+        out[f"{base_key}/tiles/{TILE_MATRIX_SET_ID}/index.json"] = tileset_doc
+
+    return out
+
+
+def root_documents(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """The three catalog-independent OGC documents (contracts.md §16):
+    the ``/ogc/`` convenience index and the two tiling-scheme documents --
+    guarded individually by ``write_documents``, the same "no single item
+    may abort the run" rule every other document family gets (contracts.md
+    §8), now that they are no longer built inside the same call that also
+    builds every catalog's own documents."""
+    return {
+        "ogc/index.json": root_document(full),
+        "ogc/tileMatrixSets/index.json": tile_matrix_sets_document(),
+        f"ogc/tileMatrixSets/{TILE_MATRIX_SET_ID}/index.json": tile_matrix_set_document(),
+    }
+
+
 def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Every OGC API - Tiles document this manifest produces (contracts.md
     §2/§16): site-bucket key (always ending ``/index.json``, mirroring §2's
@@ -717,12 +791,13 @@ def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     One malformed/unparseable tileset record costs only ITS OWN three
     documents (collection/tiles/tileset, contracts.md §8) -- never the
     catalog's landing/conformance/api/collections documents, and never
-    another tileset's."""
-    out: dict[str, dict[str, Any]] = {
-        "ogc/index.json": root_document(full),
-        "ogc/tileMatrixSets/index.json": tile_matrix_sets_document(),
-        f"ogc/tileMatrixSets/{TILE_MATRIX_SET_ID}/index.json": tile_matrix_set_document(),
-    }
+    another tileset's. A convenience that merges ``root_documents``/
+    ``documents_for_catalog`` for every catalog at once;
+    ``write_documents`` calls those two directly instead, so one
+    catalog's own landing/api/collections BUILD failure can be guarded on
+    its own (task-15 review round 1, I1) -- this function itself still has
+    no such protection, as before."""
+    out: dict[str, dict[str, Any]] = dict(root_documents(full))
 
     catalogs = full.get("catalogs", {})
     tilesets = full.get("tilesets", {})
@@ -732,43 +807,6 @@ def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     for catalog in sorted(c for c in catalogs if isinstance(c, str)):
         if catalog == _RESERVED_BASEMAPS_CATALOG:
             continue
-
-        out[f"ogc/{catalog}/index.json"] = landing_document(full, catalog)
-        out[f"ogc/{catalog}/conformance/index.json"] = conformance_document()
-        out[f"ogc/{catalog}/api/index.json"] = api_document(full, catalog)
-        out[f"ogc/{catalog}/collections/index.json"] = collections_document(full, catalog)
-
-        tileset_ids = sorted(
-            tileset_id
-            for tileset_id, record in tilesets.items()
-            if isinstance(record, Mapping) and record.get("catalog") == catalog
-        )
-        for tileset_id in tileset_ids:
-            eligible, _reason = is_eligible(full, tileset_id)
-            if not eligible:
-                continue
-            try:
-                collection_doc = collection_document(full, tileset_id)
-                tilesets_doc = tilesets_document(full, tileset_id)
-                tileset_doc = tileset_document(full, tileset_id)
-            except Exception:  # noqa: BLE001 - one bad record skips only itself.
-                continue
-            # contracts.md §5 (fix round 1, C1): "%2F/%2f inside the
-            # {collectionId} segment of an /ogc/ path...is decoded to /
-            # before the segment character check and before the key is
-            # built" -- so the SITE-BUCKET KEY must use the plain,
-            # undecoded tileset ID (real slashes, repeating the catalog
-            # segment: collectionId is the whole tileset ID, which always
-            # starts with "{catalog}/", contracts.md §1), never
-            # ``encoded_collection_id``. The encoded (%2F) form stays
-            # correct for every ``href`` string INSIDE a document body
-            # (``_collection_entry``, ``tilesets_document``) -- those are
-            # what a client requests, and the edge is the one that decodes
-            # them; only the key this module writes under must already be
-            # in decoded form to match what the edge looks up.
-            base_key = f"ogc/{catalog}/collections/{collection_id(tileset_id)}"
-            out[f"{base_key}/index.json"] = collection_doc
-            out[f"{base_key}/tiles/index.json"] = tilesets_doc
-            out[f"{base_key}/tiles/{TILE_MATRIX_SET_ID}/index.json"] = tileset_doc
+        out.update(documents_for_catalog(full, catalog))
 
     return out

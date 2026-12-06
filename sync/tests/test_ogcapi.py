@@ -12,7 +12,6 @@ record, 2001 collections in one catalog).
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any
 
@@ -546,23 +545,6 @@ def test_golden_documents_match_the_fixtures() -> None:
 # it looks up, so every /tiles and /tiles/WebMercatorQuad document 404ed).
 # ---------------------------------------------------------------------------
 
-#: C2 (task-14 review round 1): the real edge's ``routeOgc`` rejects (404)
-#: a bare ``.../collections/{collectionId}`` request outright whenever the
-#: decoded ``collectionId`` contains ``/`` -- true for EVERY collectionId in
-#: this service, since one always repeats the catalog prefix (contracts.md
-#: §1). That is a defect in ``edge/viewer-request.js`` (a different
-#: component), being fixed separately, not something this module's own key
-#: construction can paper over: the key this module writes for that route
-#: IS correct and present, but a real client can never reach it today. This
-#: regex names exactly that one route shape (catalog/collections/{id}, no
-#: further segment) so it can be excluded from the round-trip assertion
-#: below; delete this constant and its one use once C2 lands, and the same
-#: round-trip test will then cover that route too.
-_C2_UNREACHABLE_BARE_COLLECTION_HREF_RE = re.compile(
-    re.escape(ogcapi.PUBLIC_BASE) + r"/ogc/[^/]+/collections/[^/]+$"
-)
-
-
 def _collect_ogc_hrefs(node: Any, out: list[str]) -> None:
     """Every ``href`` string anywhere in ``node`` that points at an
     ``/ogc/`` path -- a tile-route href (``/vector/...``, ``/rendered/...``)
@@ -614,8 +596,6 @@ def test_every_ogc_href_round_trips_to_a_real_key_per_section_5() -> None:
 
     checked = 0
     for href in hrefs:
-        if _C2_UNREACHABLE_BARE_COLLECTION_HREF_RE.fullmatch(href):
-            continue
         key = _edge_key_for_ogc_href(href)
         assert key in docs, f"{href!r} rewrites to {key!r}, which documents_for never wrote"
         checked += 1

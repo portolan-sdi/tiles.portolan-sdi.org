@@ -335,7 +335,16 @@ const CASES = [
     '/ogc/gaul-geoparquet/collections/l1/tiles/GoogleMapsCompatible',
     404
   ],
-  ['ogc rejects an unrecognized collection sub-resource -> 404', '/ogc/gaul-geoparquet/collections/l1/items', 404],
+  [
+    // Was a 404 case before task-14's C2 fix: collectionId is the tileset
+    // ID (contracts §16), which is routinely multi-segment and has no
+    // "sub-resource" concept of its own in this profile -- "items" here is
+    // simply the second segment of a legitimate 2-segment collectionId
+    // "l1/items", not an attempt at an unsupported OGC endpoint.
+    'ogc accepts a bare multi-segment collectionId with no /tiles suffix',
+    '/ogc/gaul-geoparquet/collections/l1/items',
+    '/ogc/gaul-geoparquet/collections/l1/items/index.json'
+  ],
   [
     'ogc rejects a tile coordinate suffix after tiles/WebMercatorQuad -> 404',
     '/ogc/gaul-geoparquet/collections/l1/tiles/WebMercatorQuad/1/2/3.mvt',
@@ -369,6 +378,40 @@ const CASES = [
   [
     'ogc rejects %2F used at the catalog/conformance boundary -> 404',
     '/ogc/basemaps%2Fconformance',
+    404
+  ],
+
+  // Task 14 review C2: a bare /ogc/{catalog}/collections/{collectionId}
+  // document request (no /tiles suffix) must not 404 just because the
+  // decoded collectionId contains "/" -- that's every real tileset, since
+  // collectionId is the tileset ID and starts with "{catalog}/" (contracts
+  // §2, §16). Only an id whose text contains an unresolved "/tiles"
+  // (one that doesn't cleanly close the match at the true end) is
+  // rejected -- that's still covered by the GoogleMapsCompatible and tile-
+  // coordinate-suffix cases above, unchanged.
+  [
+    'ogc accepts a bare collectionId that is %2F-decoded to multiple segments',
+    '/ogc/trimet/collections/trimet%2Froads',
+    '/ogc/trimet/collections/trimet/roads/index.json'
+  ],
+  [
+    'ogc accepts a bare collectionId with literal multiple segments',
+    '/ogc/fieldmaps-international/collections/cc0/humanitarian/adm0-polygons',
+    '/ogc/fieldmaps-international/collections/cc0/humanitarian/adm0-polygons/index.json'
+  ],
+  [
+    // Trailing slash on the bare collections list is already accepted and
+    // equivalent (contracts §2/§16, same rule as the catalog-landing-page
+    // case above) -- confirming task-14's fix doesn't disturb this: a
+    // lone trailing "/" still can't start a collectionId segment (1+
+    // chars required), so the optional id-group simply doesn't fire.
+    'ogc collections list with trailing slash is still just the collections list',
+    '/ogc/cat/collections/',
+    '/ogc/cat/collections/index.json'
+  ],
+  [
+    'ogc rejects %2F decoding to an empty collectionId segment -> 404',
+    '/ogc/cat/collections/%2F',
     404
   ],
 

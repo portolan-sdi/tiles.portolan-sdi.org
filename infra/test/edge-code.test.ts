@@ -104,8 +104,12 @@ describe("viewerRequestCode", () => {
     it("/ogc route regex survives whitespace collapsing byte-for-byte", () => {
       expect(code).toContain(
         "/^(?:tileMatrixSets(\\/WebMercatorQuad)?|([\\w-]+)(?:\\/(conformance|api)|\\/(collections)" +
-          "(?:\\/([\\w.~:-]+(?:(?:\\/|%2[Ff])[\\w.~:-]+)*?)(\\/tiles(?:\\/WebMercatorQuad)?)?)?)?)\\/?$/",
+          "(?:\\/([\\w.~:-]+(?:(?:\\/|%2[Ff])[\\w.~:-]+)*))?)?)\\/?$/",
       );
+    });
+
+    it("/ogc collectionId last-/tiles-occurrence regex (task-14 review C2 fix) survives whitespace collapsing byte-for-byte", () => {
+      expect(code).toContain("/^(.*)(\\/tiles(?:\\/WebMercatorQuad)?)$/");
     });
   });
 });

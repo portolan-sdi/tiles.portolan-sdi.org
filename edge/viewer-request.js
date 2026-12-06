@@ -239,41 +239,52 @@ function routeRendered(uri) {
     (segs[0] === 'basemaps' ? n === 5 : n > 5) ? uri : null;
 }
 
-// Fixed left-to-right OGC grammar (contracts §16), as one regex: group 1 is
-// tileMatrixSets' optional /WebMercatorQuad; 2 is the catalog, narrower
-// than the collection-path/collectionId classes below (registry catalog
-// IDs are exactly [a-z0-9-], contracts §1) -- so "/ogc/index.json", the
-// generated key itself, never matches; 3 is conformance|api; 4 marks
-// "collections" was matched at all;
-// 5 is collectionId (lazily repeated, so normal backtracking keeps growing
-// it until a literal "/tiles" lines up right before the end -- "tiles" at
-// its LAST occurrence by construction); 6 is the optional /tiles[/
-// WebMercatorQuad] suffix. A bare (no "/tiles") collectionId with an
-// internal "/" (decoded, see below) is otherwise indistinguishable from an
-// unrecognised sub-resource, so it is rejected separately below (decoded id
-// has "/" but m[6] is falsy). contracts §5/§16: a trailing slash is
-// accepted and equivalent to the same path without one, via the pattern's
-// own trailing "/?"; every accepted shape maps to "{path}/index.json".
-// The prefix strip below requires "/ogc" to be followed by "/" or the end
-// of the uri -- never just optional -- so "/ogcfoo" etc. never enters this
+// Fixed left-to-right OGC grammar (contracts §16), as one regex plus a
+// second, JS-side pass over its group 5: group 1 is tileMatrixSets'
+// optional /WebMercatorQuad; 2 is the catalog, narrower than the
+// collection-path/collectionId classes below (registry catalog IDs are
+// exactly [a-z0-9-], contracts §1) -- so "/ogc/index.json", the generated
+// key itself, never matches; 3 is conformance|api; 4 marks "collections"
+// was matched at all; 5 is the ENTIRE remainder after "collections/" (one
+// greedy capture, not split into id/suffix here) -- a collectionId is the
+// tileset ID (contracts §16) and is routinely multi-segment itself (task
+// 14 review C2), so any SEG-valid, non-empty run of segments is a
+// structurally legitimate bare collectionId on its own, with no
+// "sub-resource" concept to reject. What distinguishes a genuine /tiles
+// request from more collectionId text is done below with plain string
+// ops, not in this regex: find w's LAST "/tiles[/WebMercatorQuad]" ending
+// (the /^(.*).../ exec anchors at $, which can only land on the true last
+// occurrence, matching contracts' "recognised at its last occurrence");
+// if found, that's the suffix and everything before it is the id; if w
+// has no such ending AT ALL, treat it as a bare id (GoogleMapsCompatible,
+// a tile-coordinate suffix after WebMercatorQuad, etc. all contain
+// "/tiles" SOMEWHERE but don't end validly with it, so they still 404).
+// contracts §5/§16: a trailing slash is accepted and equivalent to the
+// same path without one, via the pattern's own trailing "/?" (a lone
+// trailing "/" can't start group 5 -- it needs 1+ segment chars -- so it's
+// absorbed there instead, same as the bare-collections-list case). The
+// prefix strip below requires "/ogc" to be followed by "/" or the end of
+// the uri -- never just optional -- so "/ogcfoo" etc. never enters this
 // grammar at all (review round 1, C1). %2F/%2f is the only percent
-// sequence ever decoded, and only inside the collectionId run itself (an
-// extra separator alternative on its repeated group, decoded back to "/"
-// afterwards on the capture alone, not on the whole path) -- never at the
-// tileMatrixSets/WebMercatorQuad or catalog/sub-resource boundary (review
-// round 1, I1). No character class here contains "%", so a request with
-// any other percent sequence simply fails to match anywhere and 404s.
+// sequence ever decoded, and only on the id portion of group 5 -- found
+// by searching w itself (RAW, undecoded) for "/tiles", so an escaped
+// "%2Ftiles" inside a real collectionId is never mistaken for the marker
+// -- never at the tileMatrixSets/WebMercatorQuad or catalog/sub-resource
+// boundary (review round 1, I1). No character class here contains "%",
+// so a request with any other percent sequence simply fails to match
+// anywhere and 404s.
 function routeOgc(uri) {
   var rest = uri.replace(/^\/ogc(\/|$)/, ''),
-    m = /^(?:tileMatrixSets(\/WebMercatorQuad)?|([\w-]+)(?:\/(conformance|api)|\/(collections)(?:\/([\w.~:-]+(?:(?:\/|%2[Ff])[\w.~:-]+)*?)(\/tiles(?:\/WebMercatorQuad)?)?)?)?)\/?$/.exec(rest);
+    m = /^(?:tileMatrixSets(\/WebMercatorQuad)?|([\w-]+)(?:\/(conformance|api)|\/(collections)(?:\/([\w.~:-]+(?:(?:\/|%2[Ff])[\w.~:-]+)*))?)?)\/?$/.exec(rest);
   if (!m) return rest ? null : '/ogc/index.json';
-  var id = m[5] && m[5].replace(/%2[Ff]/g, '/'),
+  var w = m[5],
+    s = w && /^(.*)(\/tiles(?:\/WebMercatorQuad)?)$/.exec(w),
     c = m[4] ? m[2] + '/collections' : m[2],
     key = !m[2] ? 'tileMatrixSets' + (m[1] || '') :
       m[3] ? m[2] + '/' + m[3] :
-      !id ? c :
-      ~id.indexOf('/') && !m[6] ? null :
-      c + '/' + id + (m[6] || '');
+      !w ? c :
+      !s && ~w.indexOf('/tiles') ? null :
+      c + '/' + (s ? s[1] : w).replace(/%2[Ff]/g, '/') + (s ? s[2] : '');
   return key && '/ogc/' + key + '/index.json';
 }
 

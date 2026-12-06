@@ -759,7 +759,7 @@ describe("CdnStack", () => {
       expect(renderedBehavior?.OriginRequestPolicyId).toBeUndefined();
     });
 
-    it("signs the rasterizer origin with OAC and a 25s read timeout", () => {
+    it("signs the rasterizer origin with OAC and a 30s read timeout", () => {
       const { cdn: onCdn } = buildStacks({
         rasterizerImageTag: "abc123",
         renderedRouting: "on",
@@ -788,7 +788,8 @@ describe("CdnStack", () => {
         );
       expect(rasterizerOrigin).toBeDefined();
       expect(rasterizerOrigin?.OriginAccessControlId).toBeDefined();
-      expect(rasterizerOrigin?.CustomOriginConfig?.OriginReadTimeout).toBe(25);
+      // must exceed the Lambda's 25s timeout
+      expect(rasterizerOrigin?.CustomOriginConfig?.OriginReadTimeout).toBe(30);
       expect(rasterizerOrigin?.CustomOriginConfig?.OriginKeepaliveTimeout).toBe(
         60,
       );

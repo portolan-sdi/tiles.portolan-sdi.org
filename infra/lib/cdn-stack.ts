@@ -158,17 +158,25 @@ export class CdnStack extends Stack {
     // Same-region function (Task 9's RasterizerStack deploys into
     // COMPUTE_REGION, same as this stack), so `FunctionUrlOrigin.
     // withOriginAccessControl()`'s in-stack permissions are correct -- see
-    // the module comment at the top of this file. `readTimeout` 25s matches
-    // the rasterizer Lambda's own 25s timeout (rasterizer-stack.ts); no
-    // Origin Shield (no measurement exists for this origin, unlike the
-    // gateway's).
+    // the module comment at the top of this file. `readTimeout` 30s is
+    // deliberately ABOVE the rasterizer Lambda's own 25s timeout
+    // (rasterizer-stack.ts), not equal to it: CloudFront's own clock on
+    // this origin starts before the Lambda's does, and BUFFERED invoke
+    // mode delivers nothing to CloudFront until the full response is
+    // ready, so a 25s origin read timeout could time out CloudFront on a
+    // render that was about to succeed at ~24.7s -- turning a slow-but-
+    // good render into a 504, and (with cdn-stack.ts's short error-caching
+    // TTL) a re-hammer loop from any client retrying at that ceiling
+    // (review round 1, controller ruling overriding the original plan
+    // brief's 25s). No Origin Shield (no measurement exists for this
+    // origin, unlike the gateway's).
     const rasterizerOrigin =
       config.renderedRouting === "on" && rasterizerFunctionUrl !== undefined
         ? origins.FunctionUrlOrigin.withOriginAccessControl(
             rasterizerFunctionUrl,
             {
               originId: "rasterizer",
-              readTimeout: Duration.seconds(25),
+              readTimeout: Duration.seconds(30),
               keepaliveTimeout: Duration.seconds(60),
             },
           )
@@ -314,7 +322,7 @@ export class CdnStack extends Stack {
     // the origin to already be declared on the distribution, and CDK
     // declares only the origins a behaviour actually references -- so each
     // regional origin needs a behaviour of its own to get declared at all.
-    // Appended after the three existing keys (contracts.md §2's order for
+    // Appended after the four existing keys (contracts.md §2's order for
     // real routes): CDK binds origins in behaviour-insertion order, so
     // appending here leaves today's Origin1/Origin2 ids untouched.
     const originDeclarationBehaviors = Object.fromEntries(

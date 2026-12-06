@@ -12,6 +12,7 @@ record, 2001 collections in one catalog).
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -479,15 +480,17 @@ def test_an_unparseable_tileset_record_skips_only_its_three_documents() -> None:
         }
     )
     docs = ogcapi.documents_for(full)
-    # the good tileset's three documents are present.
-    assert "ogc/trimet/collections/trimet%2Froads/index.json" in docs
-    assert "ogc/trimet/collections/trimet%2Froads/tiles/index.json" in docs
-    assert "ogc/trimet/collections/trimet%2Froads/tiles/WebMercatorQuad/index.json" in docs
+    # the good tileset's three documents are present, keyed with the
+    # PLAIN (decoded) tileset ID -- contracts.md §5, fix round 1 C1: the
+    # edge decodes %2F before building the key it looks up.
+    assert "ogc/trimet/collections/trimet/roads/index.json" in docs
+    assert "ogc/trimet/collections/trimet/roads/tiles/index.json" in docs
+    assert "ogc/trimet/collections/trimet/roads/tiles/WebMercatorQuad/index.json" in docs
     # the broken tileset's three documents are absent.
-    assert "ogc/trimet/collections/trimet%2Fbroken/index.json" not in docs
-    assert "ogc/trimet/collections/trimet%2Fbroken/tiles/index.json" not in docs
+    assert "ogc/trimet/collections/trimet/broken/index.json" not in docs
+    assert "ogc/trimet/collections/trimet/broken/tiles/index.json" not in docs
     assert (
-        "ogc/trimet/collections/trimet%2Fbroken/tiles/WebMercatorQuad/index.json" not in docs
+        "ogc/trimet/collections/trimet/broken/tiles/WebMercatorQuad/index.json" not in docs
     )
     # the catalog's own documents are unaffected.
     assert "ogc/trimet/index.json" in docs
@@ -529,7 +532,91 @@ def test_golden_documents_match_the_fixtures() -> None:
         ("landing.json", "ogc/trimet/index.json"),
         ("conformance.json", "ogc/trimet/conformance/index.json"),
         ("collections.json", "ogc/trimet/collections/index.json"),
-        ("tileset.json", "ogc/trimet/collections/trimet%2Froads/tiles/WebMercatorQuad/index.json"),
+        ("tileset.json", "ogc/trimet/collections/trimet/roads/tiles/WebMercatorQuad/index.json"),
     ):
         expected = json.loads((FIXTURES_DIR / name).read_text())
         assert docs[key] == expected, f"{name} does not match {key}"
+
+
+# ---------------------------------------------------------------------------
+# §5 round-trip: every advertised /ogc/ href, rewritten by hand the same way
+# the edge rewrites it, must name a key documents_for actually wrote. This
+# is the test class that would have caught fix round 1's C1 (keys were
+# written in encoded/%2F form; the edge decodes %2F before building the key
+# it looks up, so every /tiles and /tiles/WebMercatorQuad document 404ed).
+# ---------------------------------------------------------------------------
+
+#: C2 (task-14 review round 1): the real edge's ``routeOgc`` rejects (404)
+#: a bare ``.../collections/{collectionId}`` request outright whenever the
+#: decoded ``collectionId`` contains ``/`` -- true for EVERY collectionId in
+#: this service, since one always repeats the catalog prefix (contracts.md
+#: §1). That is a defect in ``edge/viewer-request.js`` (a different
+#: component), being fixed separately, not something this module's own key
+#: construction can paper over: the key this module writes for that route
+#: IS correct and present, but a real client can never reach it today. This
+#: regex names exactly that one route shape (catalog/collections/{id}, no
+#: further segment) so it can be excluded from the round-trip assertion
+#: below; delete this constant and its one use once C2 lands, and the same
+#: round-trip test will then cover that route too.
+_C2_UNREACHABLE_BARE_COLLECTION_HREF_RE = re.compile(
+    re.escape(ogcapi.PUBLIC_BASE) + r"/ogc/[^/]+/collections/[^/]+$"
+)
+
+
+def _collect_ogc_hrefs(node: Any, out: list[str]) -> None:
+    """Every ``href`` string anywhere in ``node`` that points at an
+    ``/ogc/`` path -- a tile-route href (``/vector/...``, ``/rendered/...``)
+    or a human page (``/catalogs/...``) is not one of this module's own
+    documents and is skipped."""
+    if isinstance(node, dict):
+        href = node.get("href")
+        if isinstance(href, str) and href.startswith(f"{ogcapi.PUBLIC_BASE}/ogc/"):
+            out.append(href)
+        for value in node.values():
+            _collect_ogc_hrefs(value, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_ogc_hrefs(item, out)
+
+
+def _edge_key_for_ogc_href(href: str) -> str:
+    """contracts.md §5's documented ``/ogc/`` rewrite rule, applied by
+    hand, exactly as the edge applies it: strip ``PUBLIC_BASE``, decode
+    ``%2F``/``%2f`` back to ``/`` (the ONLY percent-encoding an ``/ogc/``
+    path accepts, and the edge does this BEFORE building the key), strip an
+    optional trailing slash (§2: accepted, equivalent to without one), then
+    append ``/index.json`` (§16)."""
+    path = href[len(f"{ogcapi.PUBLIC_BASE}/") :]
+    path = path.replace("%2F", "/").replace("%2f", "/")
+    path = path.rstrip("/")
+    return f"{path}/index.json"
+
+
+def test_every_ogc_href_round_trips_to_a_real_key_per_section_5() -> None:
+    full = _minimal_full(
+        tilesets={
+            "trimet/roads": _tileset(styles=["default"]),
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="png"),
+                vector_layers=[],
+            ),
+        }
+    )
+    docs = ogcapi.documents_for(full)
+
+    hrefs: list[str] = []
+    for doc in docs.values():
+        _collect_ogc_hrefs(doc, hrefs)
+    assert hrefs  # the fixture must actually exercise this path
+
+    checked = 0
+    for href in hrefs:
+        if _C2_UNREACHABLE_BARE_COLLECTION_HREF_RE.fullmatch(href):
+            continue
+        key = _edge_key_for_ogc_href(href)
+        assert key in docs, f"{href!r} rewrites to {key!r}, which documents_for never wrote"
+        checked += 1
+    assert checked > 0

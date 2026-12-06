@@ -84,19 +84,19 @@ CONFORMANCE_CLASSES: tuple[str, ...] = (
 #: per-tileset documents and its own bounded listing.
 MAX_COLLECTIONS_IN_LIST = 2000
 
-#: This task's own reserved words (not spelled out verbatim in contracts.md
-#: §2, which only names ``basemaps`` as a reserved catalog): the first
-#: collection-path segment of a tileset ID (the same segment
-#: ``wmts._first_collection_segment`` groups a sharded WMTS document by) may
-#: never be literally ``tiles`` or ``tileMatrixSets``. Both names are
-#: already load-bearing static path segments one level up in this same
-#: hierarchy (``/ogc/tileMatrixSets``, and ``tiles`` is where OGC API -
-#: Tiles' dataset-wide tileset-list resource would sit, deliberately never
-#: implemented -- D4); reserving them for every catalog now means a future
-#: catalog-scoped mirror of either (a per-catalog ``/ogc/{catalog}/tiles``,
-#: or WMTS-style per-segment sharding under ``/ogc/{catalog}/...``) can
-#: never collide with a real collection ID that happens to start with one of
-#: these words.
+#: contracts.md §5: an ``/ogc/`` path's decoded ``{collectionId}`` is parsed
+#: from the LEFT against §16's fixed grammar, and ``/tiles`` is recognised
+#: at its LAST occurrence -- so a collection-path segment literally equal to
+#: ``tiles`` would be indistinguishable from that ``/tiles`` suffix once
+#: ``%2F`` is decoded (and likewise for ``tileMatrixSets``, the segment that
+#: follows ``/tiles/`` in the fixed grammar). §5 states the fix directly: a
+#: tileset whose collection path contains either segment "is left out of
+#: the OGC documents entirely (§16), so the ambiguous form is never
+#: advertised." (Fix round 1, task-14 review Minor: the previous comment
+#: here guessed a different, hypothetical rationale -- a future
+#: catalog-scoped mirror of ``/ogc/tileMatrixSets`` or a per-catalog
+#: dataset-tilesets route -- which is not what contracts.md actually says;
+#: the values were already correct, only the reasoning was wrong.)
 RESERVED_COLLECTION_SEGMENTS = frozenset({"tiles", "tileMatrixSets"})
 
 #: contracts.md §2: a registry catalog literally named this has no `/ogc`
@@ -147,9 +147,13 @@ def collection_id(tileset_id: str) -> str:
 
 def encoded_collection_id(tileset_id: str) -> str:
     """``collection_id(tileset_id)`` with every ``/`` percent-encoded as
-    ``%2F`` (contracts.md §16), for use in an ``href`` or a site-bucket key
-    -- never decoded back by anything in this service. Every tileset-ID
-    segment is restricted to RFC 3986 unreserved characters plus ``:``/``-``
+    ``%2F`` (contracts.md §16), for use in an ``href`` string INSIDE a
+    document body ONLY -- never for a site-bucket key (fix round 1, C1):
+    contracts.md §5 has the edge DECODE ``%2F`` back to ``/`` before it
+    builds the key it looks up, so the key this module writes under must
+    already be in that same decoded (plain ``tileset_id``) form, or the
+    edge requests a key that was never written. Every tileset-ID segment is
+    restricted to RFC 3986 unreserved characters plus ``:``/``-``
     (contracts.md §1's ``sanitize_segment``), which never includes ``%``, so
     a plain ``str.replace`` can never produce an ambiguous or
     double-encoded result."""
@@ -749,7 +753,20 @@ def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
                 tileset_doc = tileset_document(full, tileset_id)
             except Exception:  # noqa: BLE001 - one bad record skips only itself.
                 continue
-            base_key = f"ogc/{catalog}/collections/{encoded_collection_id(tileset_id)}"
+            # contracts.md §5 (fix round 1, C1): "%2F/%2f inside the
+            # {collectionId} segment of an /ogc/ path...is decoded to /
+            # before the segment character check and before the key is
+            # built" -- so the SITE-BUCKET KEY must use the plain,
+            # undecoded tileset ID (real slashes, repeating the catalog
+            # segment: collectionId is the whole tileset ID, which always
+            # starts with "{catalog}/", contracts.md §1), never
+            # ``encoded_collection_id``. The encoded (%2F) form stays
+            # correct for every ``href`` string INSIDE a document body
+            # (``_collection_entry``, ``tilesets_document``) -- those are
+            # what a client requests, and the edge is the one that decodes
+            # them; only the key this module writes under must already be
+            # in decoded form to match what the edge looks up.
+            base_key = f"ogc/{catalog}/collections/{collection_id(tileset_id)}"
             out[f"{base_key}/index.json"] = collection_doc
             out[f"{base_key}/tiles/index.json"] = tilesets_doc
             out[f"{base_key}/tiles/{TILE_MATRIX_SET_ID}/index.json"] = tileset_doc

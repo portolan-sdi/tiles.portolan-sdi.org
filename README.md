@@ -8,13 +8,12 @@ spatial data infrastructure. **Live** at `https://tiles.portolan-sdi.org`
 about 100 catalogs, plus 7 basemap tilesets).
 
 Phase 2 (rendered PNG/WebP/JPEG tiles, WMTS, and OGC API - Tiles — see
-"Rendered tiles, WMTS and OGC API - Tiles" below) is built and tested but
-**not yet live**: the rasterizer and the `/rendered`/`/wmts`/`/ogc` routes
-ship behind two dark-by-default switches (`infra/README.md`, "The
-rasterizer rollout") and go live in a separate, controller-run rollout
-step that has not happened yet (`docs/runbook/operations.md`, "Phase 2
-end-to-end check" — every example URL below 404s against the live site
-until then).
+"Rendered tiles, WMTS and OGC API - Tiles" below) is **live**: the
+rasterizer and the `/rendered`/`/wmts`/`/ogc` routes rolled out behind
+two dark-by-default switches (`infra/README.md`, "The rasterizer
+rollout") on 2026-12-06, and the nightly OGC conformance run
+(`docs/runbook/operations.md`, "OGC compliance") exercises the live
+`/ogc/{catalog}/` routes against production every night.
 
 ## What this is
 
@@ -134,8 +133,8 @@ like this one.
 
 Three more endpoint families for a client that wants rendered raster
 images, or that only speaks WMTS or OGC API - Tiles instead of a raw XYZ
-vector tile (`docs/contracts.md` §14-§16; **not yet live** — see the
-rollout note at the top of this file). Rendered tiles substitute
+vector tile (`docs/contracts.md` §14-§16; **live** since 2026-12-06 —
+see the rollout note at the top of this file). Rendered tiles substitute
 [Noto Sans](https://fonts.google.com/noto/specimen/Noto+Sans) for fonts
 this service does not host, since the rasterizer never fetches a
 publisher's own font files.
@@ -380,7 +379,7 @@ served correctly, just without that latency win.
 | `docs/` | `plan.md` (design), `contracts.md` (binding interfaces) and `runbook/` (operations) |
 | `edge/` | The CloudFront Function (`viewer-request.js`) that routes every request, plus its tests |
 | `engines/pmtiles-gateway/` | The Rust Lambda that serves vector (and some raster) tiles out of remote PMTiles archives |
-| `engines/rasterizer/` | The chiitiler+shim container Lambda behind `/rendered` (phase 2, not yet live — see "Rendered tiles, WMTS and OGC API - Tiles" above) |
+| `engines/rasterizer/` | The chiitiler+shim container Lambda behind `/rendered` (phase 2, live — see "Rendered tiles, WMTS and OGC API - Tiles" above) |
 | `engines/raster-data/` | The titiler-based container Lambda behind `/raster` -- COG and Zarr tiles, TileJSON and info (phase 3, not yet live — see "Raster tiles from COG and Zarr" above) |
 | `infra/` | The AWS CDK (TypeScript) app defining every stack |
 | `schema/` | JSON Schemas for the `sources/` allowlist files and the two manifests |
@@ -416,10 +415,10 @@ assigned and kept stable across runs.
 | `/lookup/{prefix}.json` | site bucket | `{prefix}` is 2 lowercase hex chars of `sha256(href)` |
 | `/stats/`, `/stats/index.html` | site bucket | usage-stats dashboard |
 | `/stats/{doc}.json` | site bucket | `{doc}` is one of `summary`, `datasets`, `map`, `edges` |
-| `/rendered/{catalog}/{collection path}/{style ID}/{z}/{x}/{y}.{ext}` (also `…/{y}@2x.{ext}`) | rasterizer | phase 2, **not yet live** (see the rollout note above); `{ext}` is one of `png`, `webp`, `jpg` |
-| `/rendered/basemaps/{name}/{z}/{x}/{y}[@2x].{ext}` | rasterizer | phase 2, not yet live; `basemaps` is reserved under `/rendered` |
-| `/wmts/{catalog}/1.0.0/WMTSCapabilities.xml` (+ one per first collection-path segment over 500 layers), `/wmts/basemaps/1.0.0/WMTSCapabilities.xml` | site bucket | phase 2, not yet live |
-| `/ogc/`, `/ogc/tileMatrixSets`, `/ogc/tileMatrixSets/WebMercatorQuad`, `/ogc/{catalog}/`, `/ogc/{catalog}/conformance`, `/ogc/{catalog}/api`, `/ogc/{catalog}/collections`, `/ogc/{catalog}/collections/{collectionId}`, `/ogc/{catalog}/collections/{collectionId}/tiles`, `/ogc/{catalog}/collections/{collectionId}/tiles/WebMercatorQuad` | site bucket | phase 2, not yet live; `{collectionId}` is the tileset ID itself |
+| `/rendered/{catalog}/{collection path}/{style ID}/{z}/{x}/{y}.{ext}` (also `…/{y}@2x.{ext}`) | rasterizer | phase 2, **live**; `{ext}` is one of `png`, `webp`, `jpg` |
+| `/rendered/basemaps/{name}/{z}/{x}/{y}[@2x].{ext}` | rasterizer | phase 2, live; `basemaps` is reserved under `/rendered` |
+| `/wmts/{catalog}/1.0.0/WMTSCapabilities.xml` (+ one per first collection-path segment over 500 layers), `/wmts/basemaps/1.0.0/WMTSCapabilities.xml` | site bucket | phase 2, live |
+| `/ogc/`, `/ogc/tileMatrixSets`, `/ogc/tileMatrixSets/WebMercatorQuad`, `/ogc/{catalog}/`, `/ogc/{catalog}/conformance`, `/ogc/{catalog}/api`, `/ogc/{catalog}/collections`, `/ogc/{catalog}/collections/{collectionId}`, `/ogc/{catalog}/collections/{collectionId}/tiles`, `/ogc/{catalog}/collections/{collectionId}/tiles/WebMercatorQuad` | site bucket | phase 2, live; `{collectionId}` is the tileset ID itself |
 | `/raster/{raster ID}/{preset}/{z}/{x}/{y}.png` | raster-data | phase 3, **not yet live** (see "Raster tiles from COG and Zarr" above) |
 | `/raster/{raster ID}/{preset}/tilejson.json`, `/raster/{raster ID}/info` | raster-data | phase 3, not yet live; `info` names no preset |
 | `/wmts/{catalog}/1.0.0/WMTSCapabilities.xml` raster `<Layer>`s, `/ogc/{catalog}/collections/{collectionId}/tiles/WebMercatorQuad` raster collections | site bucket | phase 3, not yet live; `{collectionId}` is the raster ID itself, same shape as a tileset's |
@@ -471,10 +470,10 @@ Five workflows under `.github/workflows/`:
 never on a pull request) runs `scripts/phase2-check.sh` against the live
 site: one tile fetched through the plain XYZ, WMTS and OGC URL forms,
 asserting byte-identical bytes, plus a labelled-render sanity check and
-the foreign-style-URL (SSRF) guard. Like `ogc-ets.yml` above, it is
-**expected to fail until Phase 2's rollout lands** — see the rollout note
-near the top of this file and `docs/runbook/operations.md`, "Phase 2
-end-to-end check". The same job also runs `scripts/phase3-check.sh`, the
+the foreign-style-URL (SSRF) guard. Phase 2 has been live since
+2026-12-06, and this job has run green against production ever since —
+see `docs/runbook/operations.md`, "Phase 2 end-to-end check". The same
+job also runs `scripts/phase3-check.sh`, the
 Phase 3 counterpart: one COG tile and one tile from each of the three
 live Zarr stores, through the same XYZ/WMTS/OGC comparison, plus the
 `TILE_TIMEOUT_S` latency check and the `/raster`-specific hostile-input
@@ -585,11 +584,11 @@ catalog metadata, so re-publishing the metadata will not change them.
 
 ## Roadmap
 
-Phase 1 is live: vector tiles and basemaps. Phase 2 — a rendered
-PNG/WebP/JPEG endpoint, WMTS and OGC API - Tiles (`docs/plan.md`'s
-"Phase 2 as built", `docs/contracts.md` §14-§16) — is built and tested
-but not yet rolled out to production; see the rollout note near the top
-of this file and `infra/README.md`, "The rasterizer rollout". Phase 3 —
+Phase 1 and Phase 2 are both live: vector tiles and basemaps, plus a
+rendered PNG/WebP/JPEG endpoint, WMTS and OGC API - Tiles
+(`docs/plan.md`'s "Phase 2 as built", `docs/contracts.md` §14-§16) —
+rolled out 2026-12-06; see the rollout note near the top of this file
+and `infra/README.md`, "The rasterizer rollout". Phase 3 —
 raster tiles from COG and Zarr (`/raster`, plus raster layers in WMTS
 and OGC API - Tiles, `docs/contracts.md` §17-§18) — is likewise built
 and tested but not yet rolled out; see "Raster tiles from COG and Zarr"

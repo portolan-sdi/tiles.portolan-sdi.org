@@ -486,7 +486,14 @@ jobs:
       # appended into phase2-check.sh's own run block) so either phase's
       # log/exit code can be read independently in the job summary below
       # -- a Phase 3 failure must never be reported as if it were
-      # phase2-check.sh's.
+      # phase2-check.sh's. `if: always()` is REQUIRED here (review round
+      # 1, Important): without it, GitHub Actions' default step
+      # condition is `success()`, so a live phase2-check.sh failure
+      # above would skip this step entirely -- directly contradicting
+      # "either phase's log/exit code can be read independently" one
+      # paragraph up, and starving the Job summary step below of
+      # phase3-check.log (which it now tolerates being absent, but it
+      # should not normally be missing).
       #
       # LIVE RUN STATUS (2026-12-07): expected to fail -- see
       # scripts/phase3-check.sh's own header comment for exactly why
@@ -498,6 +505,7 @@ jobs:
       # this job red, not silently pass.
       - name: phase3-check.sh
         id: check3
+        if: always()
         run: |
           set +e
           bash scripts/phase3-check.sh >phase3-check.log 2>&1
@@ -514,7 +522,12 @@ jobs:
             echo "exit code: ${{ steps.check.outputs.exit_code }}"
             echo
             echo '```'
-            cat phase2-check.log
+            # Review round 1, carried with the if:always() fix: a log
+            # can legitimately be missing (e.g. the checkout step itself
+            # failed, before either check ran) -- `cat` would otherwise
+            # abort this step under the default `bash -eo pipefail` run
+            # shell, losing the other section's report too.
+            cat phase2-check.log 2>/dev/null || echo "(phase2-check.log not found -- the phase2-check.sh step did not produce one)"
             echo '```'
             echo
             echo "## Phase 3 end-to-end check"
@@ -522,7 +535,7 @@ jobs:
             echo "exit code: ${{ steps.check3.outputs.exit_code }}"
             echo
             echo '```'
-            cat phase3-check.log
+            cat phase3-check.log 2>/dev/null || echo "(phase3-check.log not found -- the phase3-check.sh step did not produce one)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

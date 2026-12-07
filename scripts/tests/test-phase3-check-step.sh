@@ -164,6 +164,46 @@ extract_step_script() {
   printf '%s\n' "$out"
 }
 
+# Extracts the FULL text of the step named exactly $2 within job-block
+# text $1, from its own `- name: $2` line up to (but not including) the
+# next step at the same or lower indentation (any line starting with
+# "- " there, not just another "- name:" -- a step can also start with
+# "- uses:"). Unlike extract_step_script() above, this captures the
+# step's OTHER top-level keys too (if:, id:, uses:), not just a
+# `run: |` block's body. Review round 1, Important: the review found
+# ci.yml's phase3-check.sh step missing `if: always()`, and noted the
+# existing test only ever checked the step's run: BODY
+# (extract_step_script()'s output), never its `if:` condition -- this
+# function closes that gap.
+extract_step_block() {
+  local text="$1" wanted="$2"
+  local line indent name_indent=-1 step_name trimmed
+  local in_step=0
+  local out=""
+  while IFS= read -r line; do
+    indent="$(count_leading_spaces "$line")"
+    trimmed="${line:$indent}"
+    if [[ "$trimmed" == "- "* ]]; then
+      if [ "$in_step" -eq 1 ] && [ "$indent" -le "$name_indent" ]; then
+        break
+      fi
+      if [[ "$trimmed" == "- name: "* ]]; then
+        step_name="${trimmed#- name: }"
+        if [ "$step_name" = "$wanted" ]; then
+          in_step=1
+          name_indent="$indent"
+          out="$line"
+          continue
+        fi
+      fi
+    fi
+    if [ "$in_step" -eq 1 ]; then
+      out="$out"$'\n'"$line"
+    fi
+  done <<<"$text"
+  printf '%s\n' "$out"
+}
+
 # =========================================================================
 # 1. Static shape of ci.yml
 # =========================================================================
@@ -208,11 +248,29 @@ assert_contains "the phase3-check.sh step runs 'bash scripts/phase3-check.sh'" "
 assert_not_contains "the phase3-check.sh step never runs --self-test against the live service" "$PHASE3_SCRIPT" "--self-test"
 assert_contains "the phase3-check.sh step writes its own exit_code output" "$PHASE3_SCRIPT" 'echo "exit_code=$code" >> "$GITHUB_OUTPUT"'
 
+# Review round 1, Important: without `if: always()`, the default
+# `success()` step condition means a live phase2-check.sh failure above
+# skips this step entirely, never producing phase3-check.log at all --
+# contradicting the step's own comment that either phase's log/exit
+# code can be read independently. Checked on the FULL step block (not
+# PHASE3_SCRIPT, which is only the run: body and never contained this
+# key in the first place), so this specific regression can't creep back
+# in unnoticed.
+PHASE3_STEP_BLOCK="$(extract_step_block "$PHASE_CHECK_BLOCK" "phase3-check.sh")"
+assert_contains "the phase3-check.sh step sets if: always() (runs even if phase2-check.sh failed)" "$PHASE3_STEP_BLOCK" "if: always()"
+
 SUMMARY_SCRIPT="$(extract_step_script "$PHASE_CHECK_BLOCK" "Job summary")"
 assert_contains "the job summary reports phase2-check.sh's own exit code" "$SUMMARY_SCRIPT" "steps.check.outputs.exit_code"
 assert_contains "the job summary cats phase2-check.log" "$SUMMARY_SCRIPT" "cat phase2-check.log"
 assert_contains "the job summary reports phase3-check.sh's own exit code" "$SUMMARY_SCRIPT" "steps.check3.outputs.exit_code"
 assert_contains "the job summary cats phase3-check.log" "$SUMMARY_SCRIPT" "cat phase3-check.log"
+# Review round 1, Important (continued): the Job summary step's `run:`
+# defaults to `bash -eo pipefail`, so a bare `cat` on a log that was
+# never produced (either check step skipped, or failed before writing
+# its log) would abort this step instead of printing a summary. Both
+# cats must tolerate that.
+assert_contains "the job summary's phase2-check.log cat tolerates a missing log" "$SUMMARY_SCRIPT" "cat phase2-check.log 2>/dev/null ||"
+assert_contains "the job summary's phase3-check.log cat tolerates a missing log" "$SUMMARY_SCRIPT" "cat phase3-check.log 2>/dev/null ||"
 
 # phase-check must stay out of the `summary` job's `needs:` list -- it
 # never gates a pull request (same rule Task 16 already established for

@@ -410,16 +410,24 @@ fetch() {
 	printf '%s' "$status"
 }
 
-# $1 url, $2 headers file, $3 expected Cache-Control string. Scoped to
-# raster-data's own responses only (contracts.md §17) -- never the
-# tilejson.json/WMTSCapabilities.xml/OGC tiles document fetches
-# themselves, same scoping phase2-check.sh's own check_tile_headers
-# already applies (it is called on the WMTS/OGC-substituted TILE
-# fetches, never on the capabilities/tileset DOCUMENT fetches). Skipped
-# entirely in --self-test: plain `python3 -m http.server` cannot be told
-# to send these headers.
+# $1 url, $2 headers file, $3 expected Cache-Control string, $4 the
+# status fetch() actually got for this response. Scoped to raster-data's
+# own responses only (contracts.md §17) -- never the tilejson.json/
+# WMTSCapabilities.xml/OGC tiles document fetches themselves, same
+# scoping phase2-check.sh's own check_tile_headers already applies (it
+# is called on the WMTS/OGC-substituted TILE fetches, never on the
+# capabilities/tileset DOCUMENT fetches). Skipped entirely in
+# --self-test: plain `python3 -m http.server` cannot be told to send
+# these headers. Also skipped on a 429 (review round 1, Minor: dedupe --
+# fetch() already recorded a 429 as its own single, distinctly-worded
+# failure via RATE_LIMITED_FILE; §17's table doesn't cover 429 at all
+# (it's the edge/WAF's own response, not raster-data's), so there is no
+# "expected" Cache-Control to compare a 429 against in the first place,
+# and piling a CORS/cache-control mismatch fail() on top of the same
+# rate-limited request would count one WAF event as up to three
+# failures instead of one).
 check_raster_headers() {
-	if [ "$SELF_TEST" -eq 1 ]; then
+	if [ "$SELF_TEST" -eq 1 ] || [ "$4" = "429" ]; then
 		return 0
 	fi
 	url="$1"
@@ -689,6 +697,8 @@ PY
 		fail "$TILEJSON_URL: fetched OK but failed one or more assertions (see stderr above)"
 	fi
 	check_no_lambda_url "$TILEJSON_URL" "$TILEJSON_BODY"
+elif [ "$tilejson_status" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "$TILEJSON_URL: status $tilejson_status, expected 200"
 fi
@@ -707,14 +717,14 @@ PLAIN_TILE_URL="$BASE/raster/$RASTER_ID/$PRESET/$Z/$X/$Y.png"
 PLAIN_TILE_BODY="$WORK_DIR/plain-tile.png"
 log "==> GET $PLAIN_TILE_URL (plain)"
 plain_status="$(fetch "$PLAIN_TILE_URL" "$PLAIN_TILE_BODY")"
-check_raster_headers "$PLAIN_TILE_URL" "$PLAIN_TILE_BODY.headers" "$MUTABLE_CACHE_CONTROL"
+check_raster_headers "$PLAIN_TILE_URL" "$PLAIN_TILE_BODY.headers" "$MUTABLE_CACHE_CONTROL" "$plain_status"
 
 TEMPLATE_TILE_BODY="$WORK_DIR/template-tile.png"
 TEMPLATE_TILE_STATUS="000"
 if [ -n "$TEMPLATE_TILE_URL" ]; then
 	log "==> GET $TEMPLATE_TILE_URL (tilejson tiles[0], substituted)"
 	TEMPLATE_TILE_STATUS="$(fetch "$TEMPLATE_TILE_URL" "$TEMPLATE_TILE_BODY")"
-	check_raster_headers "$TEMPLATE_TILE_URL" "$TEMPLATE_TILE_BODY.headers" "$MUTABLE_CACHE_CONTROL"
+	check_raster_headers "$TEMPLATE_TILE_URL" "$TEMPLATE_TILE_BODY.headers" "$MUTABLE_CACHE_CONTROL" "$TEMPLATE_TILE_STATUS"
 fi
 
 if [ "$plain_status" = "200" ] && [ "$TEMPLATE_TILE_STATUS" = "200" ]; then
@@ -733,6 +743,8 @@ if [ "$plain_status" = "200" ] && [ "$TEMPLATE_TILE_STATUS" = "200" ]; then
 	else
 		fail "tile body failed the validity floor before comparison: plain ($PLAIN_TILE_URL): $plain_valid; tiles[0] ($TEMPLATE_TILE_URL): $template_valid"
 	fi
+elif [ "$plain_status" = "429" ] || [ "$TEMPLATE_TILE_STATUS" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "cannot compare the tiles[0] template to the plain tile: plain status $plain_status, tiles[0] status $TEMPLATE_TILE_STATUS (expected 200/200)"
 fi
@@ -801,6 +813,8 @@ PY
 		fail "$WMTS_DOC_URL: fetched OK but the ResourceURL template for layer '$RASTER_ID' style '$STYLE_ID' could not be extracted (see stderr above)"
 	fi
 	check_no_lambda_url "$WMTS_DOC_URL" "$WMTS_DOC_BODY"
+elif [ "$wmts_status" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "$WMTS_DOC_URL: status $wmts_status, expected 200 -- cannot extract the WMTS ResourceURL template"
 fi
@@ -819,7 +833,7 @@ WMTS_TILE_STATUS="000"
 if [ -n "$WMTS_TILE_URL" ]; then
 	log "==> GET $WMTS_TILE_URL (WMTS ResourceURL, substituted)"
 	WMTS_TILE_STATUS="$(fetch "$WMTS_TILE_URL" "$WMTS_TILE_BODY")"
-	check_raster_headers "$WMTS_TILE_URL" "$WMTS_TILE_BODY.headers" "$MUTABLE_CACHE_CONTROL"
+	check_raster_headers "$WMTS_TILE_URL" "$WMTS_TILE_BODY.headers" "$MUTABLE_CACHE_CONTROL" "$WMTS_TILE_STATUS"
 fi
 
 if [ "$plain_status" = "200" ] && [ "$WMTS_TILE_STATUS" = "200" ]; then
@@ -837,6 +851,8 @@ if [ "$plain_status" = "200" ] && [ "$WMTS_TILE_STATUS" = "200" ]; then
 	else
 		fail "tile body failed the validity floor before comparison: plain ($PLAIN_TILE_URL): $plain_valid; WMTS ResourceURL ($WMTS_TILE_URL): $wmts_valid"
 	fi
+elif [ "$plain_status" = "429" ] || [ "$WMTS_TILE_STATUS" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "cannot compare the WMTS ResourceURL tile to the plain tile: plain status $plain_status, WMTS status $WMTS_TILE_STATUS (expected 200/200)"
 fi
@@ -907,6 +923,8 @@ PY
 	else
 		fail "$OGC_DOC_URL: fetched OK but failed one or more assertions (see stderr above)"
 	fi
+elif [ "$ogc_status" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "$OGC_DOC_URL: status $ogc_status, expected 200"
 fi
@@ -925,7 +943,7 @@ OGC_TILE_STATUS="000"
 if [ -n "$OGC_TILE_URL" ]; then
 	log "==> GET $OGC_TILE_URL (OGC png item template, substituted)"
 	OGC_TILE_STATUS="$(fetch "$OGC_TILE_URL" "$OGC_TILE_BODY")"
-	check_raster_headers "$OGC_TILE_URL" "$OGC_TILE_BODY.headers" "$MUTABLE_CACHE_CONTROL"
+	check_raster_headers "$OGC_TILE_URL" "$OGC_TILE_BODY.headers" "$MUTABLE_CACHE_CONTROL" "$OGC_TILE_STATUS"
 fi
 
 if [ "$plain_status" = "200" ] && [ "$OGC_TILE_STATUS" = "200" ]; then
@@ -943,6 +961,8 @@ if [ "$plain_status" = "200" ] && [ "$OGC_TILE_STATUS" = "200" ]; then
 	else
 		fail "tile body failed the validity floor before comparison: plain ($PLAIN_TILE_URL): $plain_valid; OGC png item ($OGC_TILE_URL): $ogc_valid"
 	fi
+elif [ "$plain_status" = "429" ] || [ "$OGC_TILE_STATUS" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "cannot compare the OGC png item tile to the plain tile: plain status $plain_status, OGC status $OGC_TILE_STATUS (expected 200/200)"
 fi
@@ -973,7 +993,7 @@ fetch_zarr_tile() {
 	ZARR_STATUS="$(fetch "$ZARR_URL" "$ZARR_BODY")"
 	end_s=$(date +%s)
 	ZARR_ELAPSED=$((end_s - start_s))
-	check_raster_headers "$ZARR_URL" "$ZARR_BODY.headers" "$MUTABLE_CACHE_CONTROL"
+	check_raster_headers "$ZARR_URL" "$ZARR_BODY.headers" "$MUTABLE_CACHE_CONTROL" "$ZARR_STATUS"
 	log "    $zarr_label: status $ZARR_STATUS, ${ZARR_ELAPSED}s"
 	if [ "$ZARR_STATUS" = "200" ]; then
 		pass
@@ -982,6 +1002,8 @@ fetch_zarr_tile() {
 		else
 			fail "$ZARR_URL: took ${ZARR_ELAPSED}s, expected under ${TILE_TIMEOUT_S}s (TILE_TIMEOUT_S, contracts.md §17)"
 		fi
+	elif [ "$ZARR_STATUS" = "429" ]; then
+		: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 	else
 		fail "$ZARR_URL: status $ZARR_STATUS, expected 200"
 	fi
@@ -1017,10 +1039,12 @@ if [ "$SELF_TEST" -eq 1 ]; then
 	log "    (--self-test: expecting 404, not the live 204 -- see the comment above this check)"
 else
 	expected_below_minzoom_status="204"
-	check_raster_headers "$BELOW_MINZOOM_URL" "$BELOW_MINZOOM_BODY.headers" "$MUTABLE_CACHE_CONTROL"
+	check_raster_headers "$BELOW_MINZOOM_URL" "$BELOW_MINZOOM_BODY.headers" "$MUTABLE_CACHE_CONTROL" "$below_minzoom_status"
 fi
 if [ "$below_minzoom_status" = "$expected_below_minzoom_status" ]; then
 	pass
+elif [ "$below_minzoom_status" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "$BELOW_MINZOOM_URL: status $below_minzoom_status, expected $expected_below_minzoom_status"
 fi
@@ -1053,7 +1077,7 @@ if [ "$plain_status" = "200" ]; then
 	HOSTILE_QUERY_BODY="$WORK_DIR/hostile-query.png"
 	log "==> GET $HOSTILE_QUERY_URL (hostile query string, must be ignored)"
 	hostile_query_status="$(fetch "$HOSTILE_QUERY_URL" "$HOSTILE_QUERY_BODY")"
-	check_raster_headers "$HOSTILE_QUERY_URL" "$HOSTILE_QUERY_BODY.headers" "$MUTABLE_CACHE_CONTROL"
+	check_raster_headers "$HOSTILE_QUERY_URL" "$HOSTILE_QUERY_BODY.headers" "$MUTABLE_CACHE_CONTROL" "$hostile_query_status"
 	if [ "$hostile_query_status" = "200" ]; then
 		plain_valid="$(check_tile_body "$PLAIN_TILE_BODY")"
 		hostile_valid="$(check_tile_body "$HOSTILE_QUERY_BODY")"
@@ -1068,9 +1092,13 @@ if [ "$plain_status" = "200" ]; then
 		else
 			fail "tile body failed the validity floor before comparison: clean $PLAIN_TILE_URL: $plain_valid; $HOSTILE_QUERY_URL: $hostile_valid"
 		fi
+	elif [ "$hostile_query_status" = "429" ]; then
+		: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 	else
 		fail "$HOSTILE_QUERY_URL: status $hostile_query_status, expected 200 (byte-identical to the clean fetch)"
 	fi
+elif [ "$plain_status" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "cannot run the hostile-query-string check: the clean plain-tile fetch above did not return 200"
 fi
@@ -1079,9 +1107,11 @@ STATISTICS_URL="$BASE/raster/$RASTER_ID/$PRESET/statistics"
 STATISTICS_BODY="$WORK_DIR/statistics.json"
 log "==> GET $STATISTICS_URL (statistics, must 404)"
 statistics_status="$(fetch "$STATISTICS_URL" "$STATISTICS_BODY")"
-check_raster_headers "$STATISTICS_URL" "$STATISTICS_BODY.headers" "$SHORT_CACHE_CONTROL"
+check_raster_headers "$STATISTICS_URL" "$STATISTICS_BODY.headers" "$SHORT_CACHE_CONTROL" "$statistics_status"
 if [ "$statistics_status" = "404" ]; then
 	pass
+elif [ "$statistics_status" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "$STATISTICS_URL: status $statistics_status, expected 404"
 fi
@@ -1090,9 +1120,11 @@ EVIL_RASTER_ID_URL="$BASE/raster/https:%2F%2Fevil.test%2Fx.tif/classes/$Z/$X/$Y.
 EVIL_RASTER_ID_BODY="$WORK_DIR/evil-raster-id.png"
 log "==> GET $EVIL_RASTER_ID_URL (attacker-controlled raster ID, must 404)"
 evil_raster_id_status="$(fetch "$EVIL_RASTER_ID_URL" "$EVIL_RASTER_ID_BODY")"
-check_raster_headers "$EVIL_RASTER_ID_URL" "$EVIL_RASTER_ID_BODY.headers" "$SHORT_CACHE_CONTROL"
+check_raster_headers "$EVIL_RASTER_ID_URL" "$EVIL_RASTER_ID_BODY.headers" "$SHORT_CACHE_CONTROL" "$evil_raster_id_status"
 if [ "$evil_raster_id_status" = "404" ]; then
 	pass
+elif [ "$evil_raster_id_status" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "$EVIL_RASTER_ID_URL: status $evil_raster_id_status, expected 404"
 fi

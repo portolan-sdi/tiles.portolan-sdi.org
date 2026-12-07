@@ -276,6 +276,25 @@ def test_skip_compat_leaves_the_previous_documents_alone_and_sets_partial(monkey
     assert (tmp_path / "catalogs" / "wanted" / "index.json").exists()
 
 
+def test_skip_raster_leaves_the_previous_documents_alone_and_sets_partial(monkeypatch, tmp_path):
+    # task-15 brief: --skip-raster mirrors --skip-compat exactly -- it
+    # writes no manifest/raster.json or raster TileJSON this run and
+    # marks the manifest partial, rather than silently publishing an
+    # incomplete raster-document tree.
+    _patch_prepare(monkeypatch, _result_with_two_catalogs())
+    exit_code = cli.main(
+        ["build", "--out", str(tmp_path), "--skip-basemaps", "--skip-styles", "--skip-raster"]
+    )
+    assert exit_code == 0
+    full = json.loads((tmp_path / "manifest/full.json").read_text())
+    assert full["partial"] is True
+    assert not (tmp_path / "manifest" / "raster.json").exists()
+    assert not (tmp_path / "raster").exists()
+    # every other document family is unaffected.
+    assert (tmp_path / "index.json").exists()
+    assert (tmp_path / "catalogs" / "wanted" / "index.json").exists()
+
+
 # ---------------------------------------------------------------------------
 # B3: publish refuses a partial or incomplete tree
 # ---------------------------------------------------------------------------

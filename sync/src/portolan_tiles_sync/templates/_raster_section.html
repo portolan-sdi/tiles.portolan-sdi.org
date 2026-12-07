@@ -1,0 +1,12 @@
+<li>
+<strong>{{ raster.title }}</strong> (<code>{{ raster.id }}</code>) &mdash; {{ raster.kind }}
+<br>
+Tile URL: <code>{{ raster.tiles_url }}</code>
+<br>
+TileJSON: <code>{{ raster.tilejson_url }}</code>
+{% if raster.presets %}
+<br>
+Presets:
+{% for preset in raster.presets %}<code>{{ preset }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}
+</li>

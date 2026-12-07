@@ -75,6 +75,29 @@ Showing {{ shown }} of {{ total }} tilesets.
 <noscript><p><a href="/catalogs/{{ catalog.catalog }}/index.json">See the full list as JSON</a> (JavaScript is disabled).</p></noscript>
 {% endif %}
 
+{% if catalog.rasters %}
+<h2>Rasters</h2>
+<p>COG and Zarr datasets this catalog publishes under <code>/raster</code>
+(contracts.md §18) -- each with its ready-to-paste tile URL, TileJSON URL
+and the preset(s) it can render.</p>
+<ul class="rasters">
+{% for raster in catalog.rasters %}
+{% include "_raster_section.html" %}
+{% endfor %}
+</ul>
+{% endif %}
+
+{% if catalog.rasters_unrenderable %}
+<h2>Rasters we could not render</h2>
+<p>These COG/Zarr datasets were found but matched no render preset, so they
+have no tiles, TileJSON, WMTS layer or OGC collection.</p>
+<ul class="rasters">
+{% for raster in catalog.rasters_unrenderable %}
+{% include "_raster_unrenderable.html" %}
+{% endfor %}
+</ul>
+{% endif %}
+
 {% if rejected_styles %}
 <h2>Styles we could not use</h2>
 <p>Each published style that uses one of this catalog's tilesets is shown

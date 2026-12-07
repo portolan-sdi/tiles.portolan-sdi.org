@@ -390,6 +390,42 @@ def test_build_open_layers_snippet_key_order_is_url_then_min_then_max_zoom():
     assert result.index("url:") < result.index("minZoom:") < result.index("maxZoom:")
 
 
+# task-15 brief: "the existing rule" -- adding the catalog page's new
+# raster section (pages.py / catalog_detail.html) must never disturb the
+# pre-existing invariant that the server-rendered (pages.py) and
+# browser-rendered (site.js) MapLibre/OpenLayers snippets for a catalog's
+# ordinary (vector or raster-PMTiles) tilesets stay byte-identical. These
+# two regression checks pin that the invariant still holds once a catalog
+# also has COG/Zarr rasters alongside its tilesets.
+def test_server_and_browser_rendered_snippets_are_byte_identical():
+    from portolan_tiles_sync import pages
+
+    vector_tileset = _ol_tileset()
+    raster_pmtiles_tileset = _ol_tileset(
+        kind="raster", tiles_url="https://x/{z}/{x}/{y}.png"
+    )
+    style_links = [{"key": "k", "id": "default", "url": "https://x/styles/default.json"}]
+
+    for tileset in (vector_tileset, raster_pmtiles_tileset):
+        py_ol_snippet = pages._openlayers_snippet(tileset, style_links)
+        js_ol_snippet = _run_node(
+            "console.log(JSON.stringify(m.buildOpenLayersSnippet("
+            f"{json.dumps(tileset)}, {json.dumps(style_links)})));"
+        )
+        assert js_ol_snippet == py_ol_snippet
+
+    maplibre_tileset = {
+        "id": "cat/col",
+        "kind": "raster",
+        "tilejson_url": "https://x/tj.json",
+    }
+    py_ml_snippet = pages._maplibre_snippet(maplibre_tileset)
+    js_ml_snippet = _run_node(
+        f"console.log(JSON.stringify(m.buildMaplibreSnippet({json.dumps(maplibre_tileset)})));"
+    )
+    assert js_ml_snippet == py_ml_snippet
+
+
 # --- buildCombinedStyle: basemap-under-preview merge (phase-1 pages brief
 # part 1) ------------------------------------------------------------------
 

@@ -82,10 +82,17 @@ WORKDIR /app
 # falls back to building from source, and no compiler toolchain
 # (`gcc`/`build-essential`) is installed anywhere in this image.
 #
-# No system GDAL, anywhere in this image: GDAL ships statically linked
-# inside the `rasterio` wheel itself (confirmed at task 1; `gdalenv.py`'s
-# own module docstring says the same) -- there is no `apt-get install
-# gdal-bin`/`libgdal-dev` step here, deliberately.
+# No system GDAL, anywhere in this image: GDAL ships inside the
+# `rasterio` wheel itself (confirmed at task 1; `gdalenv.py`'s own module
+# docstring says the same) -- there is no `apt-get install
+# gdal-bin`/`libgdal-dev` step here, deliberately. "Ships inside the
+# wheel" is not "needs nothing from the base image", though: the wheel's
+# own vendored `libgdal-*.so` (and its siblings) still dynamically link a
+# handful of ordinary system shared libraries that the wheel does not
+# vendor and the slim base does not ship by default -- CI round 1 found
+# this the hard way (`libexpat.so.1` missing at `import rasterio`); the
+# runtime stage below installs exactly what an `objdump`/registry-layer
+# audit found actually missing, nothing assumed.
 COPY pyproject.toml uv.lock ./
 COPY src ./src
 # `--no-editable`: confirmed locally (and unlike the default plain `uv
@@ -107,6 +114,30 @@ RUN uv sync --frozen --no-dev --no-editable
 # this app's own source, never uv itself, never the lockfile/pyproject,
 # never a build cache.
 FROM public.ecr.aws/docker/library/python:3.13-slim@sha256:23b1477718ab33f0a4ce93553ba085a09ac7ea65171c7f4af028a9aca223ab5d
+
+# CI round 1 fix: `import rasterio` died here with `ImportError:
+# libexpat.so.1: cannot open shared object file` -- the rasterio wheel's
+# own `libgdal-*.so` links `libexpat.so.1` directly (confirmed:
+# `objdump -p` on every `.so` auditwheel vendored into the wheel's
+# `rasterio.libs/` and `rasterio/*.so`, cross-referenced against that
+# same directory's own vendored filenames), and this slim base genuinely
+# does not ship it -- confirmed by pulling this exact image's own layer
+# blobs from the registry (same digest pinned above) and grepping their
+# tar contents directly, no running container needed: `libgcc_s.so.1`,
+# `libstdc++.so.6` and `libz.so.1` (the other non-vendored, non-glibc
+# entries rasterio's dependency tree names) are all already present in
+# this base image's own layers; `libexpat.so.1` is the only one that
+# is not, anywhere. Every other shared library rasterio's wheel needs is
+# either vendored in `rasterio.libs/` (GDAL, PROJ, GEOS, HDF5, NetCDF,
+# libtiff, libpng, libjpeg, libwebp, zstd, lzma, curl, ssl/crypto,
+# libdeflate, ...) or part of glibc itself (`libc.so.6`, `libdl.so.2`,
+# `libm.so.6`, `libpthread.so.0`) -- `libxml2`, floated as a candidate
+# when this was first reported, is not in rasterio's NEEDED set at all
+# (this GDAL build does not link it). `--no-install-recommends` plus
+# dropping the apt cache keeps this to exactly the one package.
+RUN apt-get update && \
+  apt-get install -y --no-install-recommends libexpat1 && \
+  rm -rf /var/lib/apt/lists/*
 
 # Lambda Web Adapter, pinned to the SAME VERSION
 # (awsguru/aws-lambda-adapter:1.1.0) engines/rasterizer/Dockerfile pins --

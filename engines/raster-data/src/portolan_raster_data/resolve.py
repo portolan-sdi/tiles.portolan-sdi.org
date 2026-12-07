@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeAlias
+from typing import Any
 
 #: One compact raster record (contracts.md §18): ``{"u": read_url, "k":
 #: kind, "a": asset_key, "v": variable, "c": crs, "b": bounds, "z":
@@ -19,7 +19,11 @@ from typing import Any, TypeAlias
 #: Deliberately an alias for the raw compact ``Mapping`` itself, not a
 #: transformation onto sync's own internal (full-key) record shape --
 #: resolve() reads only the manifest's own compact shape, never sync's.
-RasterRecord: TypeAlias = Mapping[str, Any]
+# Task 6 raised this package's target Python to 3.13 (matching its real
+# Lambda runtime pin, task 1 R8) from task 5's placeholder py311 target,
+# which is what makes ruff's UP040 newly applicable here: the `type`
+# statement (PEP 695) needs 3.12+.
+type RasterRecord = Mapping[str, Any]
 
 
 @dataclass(frozen=True, slots=True)

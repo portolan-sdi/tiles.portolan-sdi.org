@@ -1,0 +1,141 @@
+"""Shared fixtures for the task 6 test suite: the real COG/Zarr fixtures
+(``tests/fixtures/make_fixtures.py``), a matching compact manifest
+(``docs/contracts.md`` §18), and small helpers for building a ``Config``
+and a ``ManifestStore``-loaded ``FastAPI`` app without ever touching
+network or AWS.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
+from make_fixtures import (  # noqa: E402
+    TILE_X,
+    TILE_Y,
+    TILE_Z,
+    write_all_fixtures,
+)
+
+from portolan_raster_data.app import create_app  # noqa: E402
+from portolan_raster_data.config import load_config  # noqa: E402
+
+#: Every fixture's own bounds cover exactly this tile.
+GOOD_TILE = (TILE_Z, TILE_X, TILE_Y)
+
+#: Below every record's minzoom in this suite's manifest -- the "below
+#: minzoom" 204 case. The minzoom check happens before the dataset is ever
+#: opened, so this does not need to be geographically inside any fixture's
+#: bounds -- only a grammatically valid ``{z}/{x}/{y}`` (``0 <= x, y <
+#: 2**z``).
+BELOW_MINZOOM_TILE = (2, 0, 0)
+
+#: Raster IDs used throughout this suite's manifest.
+RGB_ID = "cat/rgb-cog"
+NODATA_ID = "cat/nodata-cog"
+ZARR_ID = "cat/zarr-store"
+UNKNOWN_ID = "cat/does-not-exist"
+
+
+@pytest.fixture(autouse=True)
+def _no_conda_gdal_env(monkeypatch):
+    """This machine's shell carries a conda environment's ``PROJ_DATA``/
+    ``GDAL_DATA`` that is incompatible with the ``rasterio==1.5.2`` wheel
+    this package pins (task 1 R2's own cross-build warning) -- confirmed
+    locally: importing ``rio_tiler`` raises a PROJ database-version error
+    with these set. Every test runs with them removed, matching what the
+    Lambda container actually gives the process (no conda anywhere)."""
+    for name in ("PROJ_DATA", "GDAL_DATA", "GDAL_DRIVER_PATH", "PROJ_NETWORK"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(scope="session")
+def fixture_paths(tmp_path_factory) -> dict[str, Path]:
+    directory = tmp_path_factory.mktemp("raster-data-fixtures")
+    return write_all_fixtures(directory)
+
+
+@pytest.fixture(scope="session")
+def manifest_doc(fixture_paths) -> dict:
+    """``docs/contracts.md`` §18's compact shape, covering a COG record
+    with two presets (one real bidx preset, one deliberately empty --
+    "all defaults" is a valid compact preset, never truthy-checked), a
+    nodata-only COG record, and a Zarr record."""
+    return {
+        "schema": 1,
+        "generated": "2026-12-07T00:00:00Z",
+        "rasters": {
+            RGB_ID: {
+                "u": str(fixture_paths["rgb_cog"]),
+                "k": "cog",
+                "c": "EPSG:3857",
+                "b": [-180, -85, 180, 85],
+                "z": [TILE_Z - 1, 22],
+                "p": {
+                    "natural": {"i": [1, 2, 3]},
+                    "empty": {},
+                },
+            },
+            NODATA_ID: {
+                "u": str(fixture_paths["nodata_cog"]),
+                "k": "cog",
+                "c": "EPSG:3857",
+                "b": [-180, -85, 180, 85],
+                "z": [TILE_Z - 1, 22],
+                "p": {
+                    "default": {"n": "viridis", "r": [[-10000, 10000]]},
+                },
+            },
+            ZARR_ID: {
+                "u": str(fixture_paths["zarr_store"]),
+                "k": "zarr",
+                "v": "band",
+                "c": "EPSG:3857",
+                "b": [-180, -85, 180, 85],
+                "z": [TILE_Z - 1, 22],
+                "p": {
+                    "default": {},
+                },
+            },
+        },
+    }
+
+
+@pytest.fixture(scope="session")
+def manifest_url(tmp_path_factory, manifest_doc) -> str:
+    path = tmp_path_factory.mktemp("raster-data-manifest") / "raster.json"
+    path.write_text(json.dumps(manifest_doc))
+    return f"file://{path}"
+
+
+def make_config(manifest_url: str, **overrides):
+    env = {"RASTER_MANIFEST_URL": manifest_url, **overrides}
+    return load_config(env)
+
+
+@pytest.fixture
+def config(manifest_url):
+    return make_config(manifest_url)
+
+
+@pytest.fixture
+def loaded_app(config):
+    """``create_app(config)`` with the manifest already refreshed -- never
+    via the ASGI lifespan (a bare ``TestClient(app)`` never runs it, so
+    tests that need the 503-before-load window just skip this fixture).
+
+    Closes every reader the test opened on teardown, on this (the test's
+    own) thread -- never left for GC/interpreter shutdown to attempt from
+    an unrelated thread, which is exactly the cross-thread close ``cache.
+    py``'s own docstring on ``_close`` explains rasterio's WarpedVRT-backed
+    readers cannot survive.
+    """
+    app = create_app(config)
+    app.state.manifest_store.refresh()
+    assert app.state.manifest_store.loaded
+    yield app
+    app.state.cache.close_all()

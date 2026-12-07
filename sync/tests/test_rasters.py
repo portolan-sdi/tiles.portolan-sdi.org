@@ -335,6 +335,27 @@ def test_probe_cog_without_ghost_metadata_beyond_the_blind_read_cap_fails_distin
     assert "blind-read cap" in result.fail_reason
 
 
+def test_probe_cog_falls_back_when_the_real_ghost_marker_doesnt_reach_ifd0():
+    # task 15b fix: a real GDAL COG's ghost comment declares the size of
+    # its OWN text, which lands at (or one byte before) IFD0's offset --
+    # never past it. A live World Bank FWI COG hit this exactly: the
+    # "exact span" read came back zero bytes into IFD0 and probe_cog
+    # failed with "an IFD's entry count is outside the read buffer".
+    # Reproduced here by zeroing the synthetic ghost line's declared
+    # size (normally written to cover the whole synthetic chain) down
+    # to 0 bytes, so ``_directory_end_offset`` lands exactly on
+    # ``ifd0_offset`` -- probe_cog must fall back to the blind, capped
+    # read (fix round 1, I5) instead of trusting the now-useless marker.
+    blob = build_cog_bytes(band_count=3, overview_count=1)
+    header_length = 8  # classic TIFF
+    digits_start = header_length + len(b"GDAL_STRUCTURAL_METADATA_SIZE=")
+    zeroed = blob[:digits_start] + b"00000000" + blob[digits_start + 8 :]
+    result = _run_probe_cog(zeroed)
+    assert isinstance(result, CogProbe)
+    assert result.band_count == 3
+    assert result.overview_count == 1
+
+
 # ---------------------------------------------------------------------------
 # probe_zarr
 # ---------------------------------------------------------------------------
@@ -593,6 +614,19 @@ def test_no_collision_when_ids_are_unrelated():
     excluded, warnings = rasters.collisions(records, tileset_ids={"cat/unrelated"})
     assert excluded == set()
     assert warnings == []
+
+
+def test_collision_between_a_raster_id_and_its_own_preset_id():
+    # task 15b: the sibling half of rule (a) -- a raster ID whose own last
+    # segment repeats one of its own presets' ids excludes only itself.
+    records = {
+        "cat/col/fwi": {"status": "ok", "presets": {"fwi": {}, "classes": {}}},
+        "cat/other": {"status": "ok", "presets": {}},
+    }
+    excluded, warnings = rasters.collisions(records, tileset_ids=set())
+    assert excluded == {"cat/col/fwi"}
+    assert len(warnings) == 1
+    assert "preset" in warnings[0]
 
 
 def test_raster_vs_tileset_collision_excludes_the_raster_at_an_archive_stem_suffixed_id():

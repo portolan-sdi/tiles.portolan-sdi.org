@@ -53,6 +53,30 @@ SCHEMA_DIR = Path(__file__).parent.parent.parent / "schema"
 NOW = datetime(2026, 11, 25, 12, 0, 0, tzinfo=UTC)
 NOW_ISO = NOW.isoformat()
 
+#: task 15b: ``collections-sample.parquet`` carries two raster assets (a
+#: Pergamino COG, an FTW Zarr store) alongside every tileset these
+#: freshness-check tests exercise -- unrelated to what they assert, but
+#: now probed every ``prepare_manifests`` run alongside tilesets.
+_FIXTURE_RASTER_HREFS = (
+    "https://data.source.coop/nlebovits/pergamino-ide/imagenes/ortofotos_10cm_2022/overview.tif",
+    "https://data.source.coop/ftw/global-data/features/zarr/alpha/global.zarr",
+)
+
+
+def _ignoring_raster_probes(handler):
+    """Wrap a test's own mock handler so a request for one of
+    ``_FIXTURE_RASTER_HREFS`` gets an immediate, harmless 404 instead of
+    reaching (and tripping) the handler's own tileset-specific HEAD/GET
+    bookkeeping and assertions."""
+
+    def wrapped(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if any(url == href or url.startswith(href + "/") for href in _FIXTURE_RASTER_HREFS):
+            return httpx.Response(404)
+        return handler(request)
+
+    return wrapped
+
 
 def make_candidate(
     catalog: str = "cat",
@@ -720,6 +744,7 @@ def test_minimal_full_manifest_validates_against_schema():
         "registry_generated": NOW_ISO,
         "catalogs": {"cat": catalog_entry(catalog, tileset_count=1)},
         "tilesets": {"cat/col": make_previous_record()},
+        "rasters": {},
         "styles": {},
         "basemaps": {},
         "warnings": [],
@@ -1022,7 +1047,7 @@ def test_prepare_manifests_notices_a_replaced_archive_within_the_seven_day_windo
         )
         return range_server_v2(request)
 
-    client2 = make_client(build2_handler)
+    client2 = make_client(_ignoring_raster_probes(build2_handler))
 
     async def run_second():
         async with client2:
@@ -1114,7 +1139,7 @@ def test_prepare_manifests_forces_a_full_probe_for_a_tileset_still_on_the_source
         )
         return make_range_server(archive, etag=etag, last_modified=last_modified)(request)
 
-    client2 = make_client(build2_handler)
+    client2 = make_client(_ignoring_raster_probes(build2_handler))
 
     async def run_second():
         async with client2:
@@ -1193,7 +1218,7 @@ def test_prepare_manifests_does_not_force_a_probe_for_a_tileset_already_on_a_dir
             },
         )
 
-    client2 = make_client(build2_handler)
+    client2 = make_client(_ignoring_raster_probes(build2_handler))
 
     async def run_second():
         async with client2:
@@ -1290,7 +1315,7 @@ def test_prepare_manifests_env_var_disables_lookup_and_the_forced_reprobe(tmp_pa
             },
         )
 
-    client2 = make_client(build2_handler)
+    client2 = make_client(_ignoring_raster_probes(build2_handler))
 
     async def run_second():
         async with client2:
@@ -1340,7 +1365,7 @@ def test_prepare_manifests_no_freshness_check_restores_pre_fix_behavior(tmp_path
         calls.append(request.method)
         raise AssertionError("no request of any kind should be made when nothing needs probing")
 
-    client2 = make_client(build2_handler)
+    client2 = make_client(_ignoring_raster_probes(build2_handler))
 
     async def run_second():
         async with client2:
@@ -1388,7 +1413,7 @@ def test_prepare_manifests_full_probe_sends_no_heads(tmp_path):
             return httpx.Response(200)
         return range_server(request)
 
-    client2 = make_client(build2_handler)
+    client2 = make_client(_ignoring_raster_probes(build2_handler))
 
     async def run_second():
         async with client2:
@@ -1463,7 +1488,7 @@ def test_prepare_manifests_changed_archive_whose_reprobe_fails_carries_forward_p
         # 503" -- not a deadline issue, an ordinary probe failure.
         return httpx.Response(503, headers={"Retry-After": "0"})
 
-    client2 = make_client(build2_handler)
+    client2 = make_client(_ignoring_raster_probes(build2_handler))
 
     async def run_second():
         async with client2:
@@ -1542,7 +1567,7 @@ def test_prepare_manifests_host_with_no_head_validators_is_probed_every_run(tmp_
         assert url == no_validator_href, f"unexpected ranged GET for {url!r}"
         return range_server(request)
 
-    client2 = make_client(build2_handler)
+    client2 = make_client(_ignoring_raster_probes(build2_handler))
 
     async def run_second():
         async with client2:
@@ -1610,7 +1635,7 @@ def test_prepare_manifests_head_405_is_probed_but_never_itself_a_failure(tmp_pat
         assert url == target_href, f"unexpected ranged GET for {url!r}"
         return range_server(request)
 
-    client2 = make_client(build2_handler)
+    client2 = make_client(_ignoring_raster_probes(build2_handler))
 
     async def run_second():
         async with client2:

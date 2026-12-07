@@ -575,6 +575,7 @@ def build_collection(catalog: str, row: Mapping[str, Any]) -> tuple[Collection |
         raster_assets=tuple(raster_asset_candidates(original, href)),
         zarr_assets=tuple(zarr_asset_candidates(original, href)),
         metadata_assets=tuple(metadata_asset_candidates(original, href)),
+        original=original,
     )
     return collection, warnings
 

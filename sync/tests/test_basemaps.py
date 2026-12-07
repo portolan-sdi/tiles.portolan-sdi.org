@@ -873,6 +873,7 @@ def test_resolve_basemaps_end_to_end_validates_against_manifest_schemas(tmp_path
         "registry_generated": None,
         "catalogs": {},
         "tilesets": {},
+        "rasters": {},
         "styles": {},
         "basemaps": result.full_basemaps,
         "warnings": [],

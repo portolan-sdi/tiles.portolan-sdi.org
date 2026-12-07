@@ -14,6 +14,7 @@ them empty).
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import os
@@ -25,16 +26,20 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import duckdb
 import httpx
 import jsonschema
 
 from . import crawl, guard, ids, pmtiles, sanitize, siteio
+from . import presets as presets_mod
 from . import probe as probe_mod
+from . import rasters as rasters_mod
 from . import sourcecoop as sourcecoop_mod
 from . import sources as sources_mod
 from .ids import NaturalKey
 from .models import Catalog, Collection, TilesetCandidate
 from .probe import ProbeOutcome
+from .textio import is_http_url
 
 #: Retirement rule (contracts.md §7).
 RETIREMENT_PERIOD = timedelta(days=30)
@@ -1538,6 +1543,132 @@ def _sourcecoop_lookup_disabled() -> bool:
 
 
 # ---------------------------------------------------------------------------
+# rasters (task 15b): build full["rasters"] from crawled collections
+# ---------------------------------------------------------------------------
+
+
+def _collect_raster_candidates(
+    collections: Sequence[Collection], *, denied_hosts: frozenset[str]
+) -> tuple[list[rasters_mod.RasterCandidate], list[str]]:
+    """``rasters.candidates()`` + ``cap_per_catalog()`` over every crawled
+    collection -- the discovery half of task 15b, mirroring the plain
+    list-comprehension ``tilesets`` candidates are already gathered with
+    just above, in ``prepare_manifests``."""
+    all_candidates: list[rasters_mod.RasterCandidate] = []
+    warnings: list[str] = []
+    for collection in collections:
+        collection_candidates, candidate_warnings = rasters_mod.candidates(
+            collection, denied_hosts=denied_hosts
+        )
+        all_candidates.extend(collection_candidates)
+        warnings.extend(candidate_warnings)
+    capped, cap_warnings = rasters_mod.cap_per_catalog(all_candidates)
+    warnings.extend(cap_warnings)
+    return capped, warnings
+
+
+def _read_classes_sidecar_rows(url: str) -> list[presets_mod.SidecarRow]:
+    """duckdb + ``rasters.sidecar_column_map`` reads one ``*.classes.
+    parquet`` sidecar (task 15b; flagged as the integration task's job by
+    task-4-report.md). Mirrors ``crawl.load_collection_rows``'s own
+    httpfs-for-https pattern exactly: ``httpfs`` is only installed and
+    loaded for an HTTPS source, so a local fixture needs no network.
+
+    Returns ``[]`` (rather than raising) when the sidecar's columns don't
+    match ``rasters.SIDECAR_COLUMNS`` -- the same "missing sidecar" outcome
+    ``presets.from_classes_sidecar`` already treats as "fall through to
+    the next rung," so a malformed sidecar costs this one rung, never the
+    record.
+    """
+    connection = duckdb.connect()
+    if is_http_url(url):
+        connection.execute("INSTALL httpfs")
+        connection.execute("LOAD httpfs")
+    escaped_url = url.replace("'", "''")
+    result = connection.execute(f"SELECT * FROM read_parquet('{escaped_url}')")
+    columns = [column[0] for column in result.description]
+    column_map = rasters_mod.sidecar_column_map(columns)
+    if column_map is None:
+        return []
+    select = ", ".join(f'"{column_map[name]}"' for name in rasters_mod.SIDECAR_COLUMNS)
+    rows = connection.execute(
+        f"SELECT {select} FROM read_parquet('{escaped_url}') ORDER BY 1"
+    ).fetchall()
+    return [tuple(row) for row in rows]
+
+
+def _attach_raster_presets(
+    raster_records: dict[str, dict[str, Any]],
+    *,
+    collection_by_key: Mapping[tuple[str, str], Collection],
+    raster_probes: Mapping[str, probe_mod.CogProbe | probe_mod.ZarrProbe | probe_mod.ProbeFailure],
+    raster_overrides: Mapping[str, sources_mod.RasterOverrideEntry],
+    warnings: list[str],
+) -> None:
+    """Run the preset ladder (``presets.presets_for``/``zarr_presets_for``)
+    over every raster record this run actually (re-)probed successfully,
+    mutating each record in place with a ``presets`` dict -- the shape
+    ``documents.py``'s raster serialization already expects (task 15b).
+
+    A record carried forward on a failed probe (``fail_reason`` set) keeps
+    whatever ``presets`` it already had from its last successful run --
+    recomputing from no fresh probe data would be wrong, not just wasted
+    work. Each ladder's "no rung matched: ..." reasons (``presets.py``'s
+    second return value) land in the record's own ``warnings`` list,
+    which is exactly where ``documents._raster_unrenderable_reason`` reads
+    them from (contracts.md §8: one bad record's ladder never aborts the
+    run -- ``guard.item_guard`` wraps each record).
+    """
+    sidecar_rows_by_collection: dict[tuple[str, str], list[presets_mod.SidecarRow]] = {}
+
+    def _sidecar_rows_for(collection: Collection | None) -> list[presets_mod.SidecarRow] | None:
+        if collection is None:
+            return None
+        key = (collection.catalog, collection.id)
+        if key in sidecar_rows_by_collection:
+            return sidecar_rows_by_collection[key]
+        url = probe_mod.classes_sidecar_url(collection)
+        rows = _read_classes_sidecar_rows(url) if url is not None else []
+        sidecar_rows_by_collection[key] = rows
+        return rows
+
+    for raster_id, record in raster_records.items():
+        if record.get("fail_reason") is not None:
+            continue
+        with guard.item_guard("raster presets", raster_id, warnings):
+            probe = raster_probes.get(record.get("href"))
+            if not isinstance(probe, (probe_mod.CogProbe, probe_mod.ZarrProbe)):
+                continue
+            collection = collection_by_key.get((record.get("catalog"), record.get("collection_id")))
+            original = collection.original if collection is not None else {}
+            override_entry = raster_overrides.get(raster_id)
+            override = override_entry.presets if override_entry is not None else None
+            asset_key = record.get("asset_key")
+
+            if isinstance(probe, probe_mod.CogProbe):
+                sidecar_rows = _sidecar_rows_for(collection)
+                found_presets, reasons = presets_mod.presets_for(
+                    original,
+                    probe,
+                    override,
+                    asset_key=asset_key,
+                    sidecar_rows=sidecar_rows,
+                )
+            else:
+                found_presets, reasons = presets_mod.zarr_presets_for(
+                    original, probe, override, variable=record.get("variable"), asset_key=asset_key
+                )
+            record["presets"] = {
+                preset_id: dataclasses.asdict(preset) for preset_id, preset in found_presets.items()
+            }
+            existing_warnings = record.get("warnings")
+            record["warnings"] = [
+                *(existing_warnings if isinstance(existing_warnings, list) else []),
+                *reasons,
+            ]
+
+
+# ---------------------------------------------------------------------------
 # async orchestration
 # ---------------------------------------------------------------------------
 
@@ -1673,6 +1804,23 @@ async def prepare_manifests(
             if href not in must_probe_hrefs
         ]
 
+        # task 15b: raster discovery + probing, sharing this run's one
+        # ``limiter`` and ``probe_deadline_seconds`` budget with tilesets
+        # (fix round 1, item 7's "exactly one Limiter" rule applies here
+        # too). Unlike tilesets, every raster candidate is probed every
+        # run -- ``rasters.records()`` has no 7-day incremental-skip
+        # concept, so inventing one here would just inflate ``fail_count``
+        # for every candidate this run didn't bother re-probing.
+        raster_candidates, raster_candidate_warnings = _collect_raster_candidates(
+            run_collections, denied_hosts=denied_hosts
+        )
+        raster_probes = await probe_mod.probe_many_rasters(
+            active_client,
+            {candidate.href: candidate.kind for candidate in raster_candidates},
+            limiter=limiter,
+            deadline_seconds=probe_deadline_seconds,
+        )
+
         outcomes, freshness = await probe_mod.probe_with_freshness_checks(
             active_client,
             must_probe=sorted(must_probe_hrefs),
@@ -1703,6 +1851,55 @@ async def prepare_manifests(
             collections=run_collections,
         )
         result = replace(result, freshness=freshness, source_coop=source_coop_summary)
+
+        # task 15b: build full["rasters"] -- carry-forward (sticky ids) via
+        # ``previous_full``'s own ``rasters`` the same way tilesets read
+        # ``previous_tilesets`` above; collisions checked against the REAL,
+        # already-assigned tileset-ID set (contracts.md §18, "both
+        # directions": raster-vs-raster AND raster-vs-tileset).
+        previous_rasters = (previous_full or {}).get("rasters") or {}
+        raster_records, raster_record_warnings = rasters_mod.records(
+            raster_candidates, raster_probes, previous_rasters, now=now_iso
+        )
+        if catalog_filter is not None:
+            # task-13 brief B1's rule, applied to rasters: a ``--catalog``
+            # run never crawls another catalog's collections, so its
+            # raster candidates never appear above either -- carry every
+            # other catalog's previous raster record forward unchanged,
+            # exactly as tilesets/styles already do, rather than silently
+            # dropping it from this run's full.json.
+            for rid, previous_record in previous_rasters.items():
+                if (
+                    isinstance(previous_record, Mapping)
+                    and previous_record.get("catalog") not in catalog_filter
+                ):
+                    raster_records.setdefault(rid, dict(previous_record))
+        collection_by_key = {(c.catalog, c.id): c for c in run_collections}
+        raster_preset_warnings: list[str] = []
+        _attach_raster_presets(
+            raster_records,
+            collection_by_key=collection_by_key,
+            raster_probes=raster_probes,
+            raster_overrides=sources_overrides.rasters,
+            warnings=raster_preset_warnings,
+        )
+        tileset_ids = set(result.full.get("tilesets") or {})
+        excluded_raster_ids, collision_warnings = rasters_mod.collisions(
+            raster_records, tileset_ids
+        )
+        for excluded_id in excluded_raster_ids:
+            raster_records.pop(excluded_id, None)
+        result = replace(
+            result,
+            full={**result.full, "rasters": raster_records},
+            warnings=[
+                *result.warnings,
+                *raster_candidate_warnings,
+                *raster_record_warnings,
+                *raster_preset_warnings,
+                *collision_warnings,
+            ],
+        )
 
         if sources_overrides.tilesets:
             new_full, new_gateway, override_warnings = await sources_mod.apply_overrides(

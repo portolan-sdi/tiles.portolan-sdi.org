@@ -80,6 +80,7 @@ def make_result(
         "registry_generated": "2026-11-24T00:00:00+00:00",
         "catalogs": {},
         "tilesets": {GATEWAY_KEY: _tileset_record()} if with_gateway_entry else {},
+        "rasters": {},
         "styles": {},
         "basemaps": {},
         "warnings": warnings,

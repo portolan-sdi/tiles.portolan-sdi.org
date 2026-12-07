@@ -650,6 +650,62 @@ async def probe_many(
     return dict(zip(urls, results, strict=True))
 
 
+async def probe_many_rasters(
+    client: httpx.AsyncClient,
+    hrefs_by_kind: Mapping[str, str],
+    *,
+    limiter: Limiter | None = None,
+    deadline_seconds: float = DEFAULT_PROBE_DEADLINE_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    resolver: Resolver | None = None,
+) -> dict[str, CogProbe | ZarrProbe | ProbeFailure]:
+    """Probe every raster href (``probe_cog`` for ``"cog"``, ``probe_zarr``
+    for ``"zarr"``), bounded by a shared wall-clock deadline -- the raster-
+    shaped analogue of ``probe_many`` (task 15b), sharing the same
+    ``Limiter``/deadline pattern so raster probing never opens a second,
+    unbounded concurrency pool against the same hosts tileset probing
+    already uses.
+
+    ``hrefs_by_kind`` maps each distinct href to ``"cog"`` or ``"zarr"``;
+    an unrecognised kind fails that href rather than guessing.
+    """
+    limiter = limiter or Limiter()
+    deadline_at = clock() + deadline_seconds
+
+    async def _bounded(href: str, kind: str) -> CogProbe | ZarrProbe | ProbeFailure:
+        remaining = deadline_at - clock()
+        if remaining <= 0:
+            return ProbeFailure(fail_reason="probe deadline exceeded")
+        if kind == "cog":
+            probe_fn = probe_cog
+        elif kind == "zarr":
+            probe_fn = probe_zarr
+        else:
+            return ProbeFailure(fail_reason=f"unknown raster kind: {kind!r}")
+        try:
+            return await asyncio.wait_for(
+                probe_fn(client, href, limiter=limiter, resolver=resolver), timeout=remaining
+            )
+        except TimeoutError:
+            return ProbeFailure(fail_reason="probe deadline exceeded")
+        except Exception as exc:  # noqa: BLE001 - one probe's bug must not crash the batch
+            return ProbeFailure(fail_reason=f"unexpected error: {type(exc).__name__}: {exc}")
+
+    hrefs = list(hrefs_by_kind)
+    raw_results = await asyncio.gather(
+        *(_bounded(href, hrefs_by_kind[href]) for href in hrefs), return_exceptions=True
+    )
+    results: dict[str, CogProbe | ZarrProbe | ProbeFailure] = {}
+    for href, result in zip(hrefs, raw_results, strict=True):
+        if isinstance(result, BaseException):
+            results[href] = ProbeFailure(
+                fail_reason=f"unexpected error: {type(result).__name__}: {result}"
+            )
+        else:
+            results[href] = result
+    return results
+
+
 def needs_probe(
     *,
     previous_status: str | None,
@@ -1221,10 +1277,22 @@ def _parse_tiff_header(buf: bytes) -> tuple[_TiffFormat, int]:
 
 
 def _directory_end_offset(buf: bytes, header_length: int) -> int | None:
-    """Byte offset (from file start) where the GDAL COG ghost comment
-    says the IFD chain ends, or ``None`` when the comment isn't present
-    -- immediately after the header, as GDAL always places it (8 bytes
-    for classic TIFF, 16 for BigTIFF -- fix round 1, C2)."""
+    """Byte offset (from file start) where the GDAL COG ghost comment's
+    own text ends, or ``None`` when the comment isn't present --
+    immediately after the header, as GDAL always places it (8 bytes for
+    classic TIFF, 16 for BigTIFF -- fix round 1, C2).
+
+    task 15b fix: despite this function's name (kept for the smallest
+    diff; callers must not trust it as "where the IFD chain ends"), the
+    returned offset lands at or one alignment byte before IFD0's own
+    offset in every real GDAL COG measured so far -- it tells a caller
+    nothing about how far the IFD chain (which starts there and
+    continues through every overview and external tag array) actually
+    extends. ``probe_cog`` only uses it, when it usefully exceeds
+    ``ifd0_offset``, as an exact second-read span for the rarer case
+    where it genuinely does cover more; otherwise it falls back to the
+    same blind, capped read a missing marker already got (fix round 1,
+    I5)."""
     match = _GHOST_METADATA_LINE_RE.match(buf, header_length)
     if match is None or match.start() != header_length:
         return None
@@ -1354,23 +1422,22 @@ async def probe_cog(
     (task-3 brief).
 
     Read 1 is the TIFF header plus GDAL's COG "structural metadata" ghost
-    comment (module-level docs above ``_directory_end_offset``), which
-    declares exactly how far the IFD chain -- the main image's IFD, every
-    overview IFD chained after it, and every tag's external value array
-    -- extends before the first byte of actual tile/strip pixel data.
-    Read 2 is that exact, now-known span: "a targeted range for the IFD
-    chain" (task-3 brief), read once, never guessed at and never a third
-    request.
+    comment (module-level docs above ``_directory_end_offset``). That
+    comment's declared size covers only its own text -- it never bounds
+    the IFD chain (the main image's IFD, every overview IFD chained
+    after it, and every tag's external value array) that follows it, a
+    real-world finding task 15b's fix made (see this function's body)
+    after Task 3's own "exact span for the IFD chain" premise turned out
+    to be a misreading of what GDAL's marker promises. Read 2 is
+    therefore always a capped, blind read of the chain (fix round 1, I5
+    ruling, now applied unconditionally rather than only when no marker
+    is found at all): ``[0, MAX_COG_IFD_CHAIN_LENGTH)``, read once, never
+    guessed smaller and never a third request.
 
-    A COG written without that ghost comment -- not every encoder writes
-    one, only GDAL's own COG driver with ``LAYOUT=IFDS_BEFORE_DATA`` --
-    still gets exactly one more, capped, blind read of the chain (fix
-    round 1, I5 ruling): read 2 becomes ``[0, MAX_COG_IFD_CHAIN_LENGTH)``
-    instead of the ghost-declared exact span, so the two-reads invariant
-    holds either way. If the chain still doesn't fit in that blind read,
-    the probe fails with a reason distinct from an ordinary corrupt-chain
-    failure, naming the missing marker as the reason a precise read
-    wasn't possible.
+    If the chain still doesn't fit in that capped read, the probe fails
+    with a reason distinct from an ordinary corrupt-chain failure, naming
+    the missing/unreliable marker as the reason a precise read wasn't
+    possible.
     """
     try:
         first = await _fetch_range(
@@ -1392,10 +1459,22 @@ async def probe_cog(
         return ProbeFailure(fail_reason=f"invalid TIFF header: {exc}")
 
     directory_end = _directory_end_offset(first.content, fmt.header_length)
-    used_ghost_marker = directory_end is not None
-    if directory_end is None:
-        # fix round 1, I5: no marker -> one additional capped, blind read
-        # attempting to walk the IFD chain anyway, instead of failing here.
+    # task 15b fix: a real GDAL COG ghost comment's declared size covers
+    # only the comment's OWN text, ending at (or one alignment byte
+    # before) IFD0's own offset -- never past it. Confirmed against a
+    # live World Bank FWI COG (this fix's trigger: ``directory_end`` came
+    # out one byte *before* ``ifd0_offset``, so the "exact span" read
+    # didn't even reach IFD0's first byte) -- the same pattern Task 3's
+    # own fix round 1 saw against the real jrc COG and mis-read as
+    # harmless alignment padding, since no automated test ever ran a
+    # real network ``probe_cog`` against either to notice the second
+    # read was coming back empty. The marker therefore never actually
+    # bounds the IFD chain (main IFD + every overview + external tag
+    # arrays); whenever it doesn't even reach past IFD0, it is treated
+    # exactly like "no marker found" (fix round 1, I5's blind, capped
+    # read) rather than trusted.
+    used_ghost_marker = directory_end is not None and directory_end > ifd0_offset
+    if not used_ghost_marker:
         directory_end = MAX_COG_IFD_CHAIN_LENGTH
     elif directory_end > MAX_COG_IFD_CHAIN_LENGTH:
         return ProbeFailure(

@@ -8,7 +8,9 @@ authoritative field semantics.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,3 +99,9 @@ class Collection:
     raster_assets: tuple[AssetRef, ...]
     zarr_assets: tuple[AssetRef, ...]
     metadata_assets: tuple[AssetRef, ...] = ()
+    #: The raw STAC collection document (task 15b), kept so a later step can
+    #: run the preset ladder (``presets.presets_for``/``zarr_presets_for``)
+    #: without re-fetching or re-parsing it. Defaulted to ``{}`` so every
+    #: existing keyword construction (every test fixture, ``sources.py``'s
+    #: ``collections_from_tilesets_source``) keeps working unchanged.
+    original: Mapping[str, Any] = field(default_factory=dict)

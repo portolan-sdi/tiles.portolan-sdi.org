@@ -139,7 +139,12 @@ def _run(coro):
 
 
 async def _prepare(
-    *, registry_parquet: str, registry_catalogs: str, client: httpx.AsyncClient, previous_path=None
+    *,
+    registry_parquet: str,
+    registry_catalogs: str,
+    client: httpx.AsyncClient,
+    previous_path=None,
+    sources_dir=None,
 ):
     async with client:
         return await manifest.prepare_manifests(
@@ -151,6 +156,7 @@ async def _prepare(
             probe_deadline_seconds=30.0,
             now=NOW,
             client=client,
+            sources_dir=sources_dir,
         )
 
 
@@ -213,6 +219,81 @@ def test_prepare_manifests_builds_raster_records_with_presets(tmp_path):
     assert any("rung" in warning or "no preset" in warning for warning in features["warnings"])
 
     jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+# ---------------------------------------------------------------------------
+# overrides.yaml title/attribution (fix round 1, I2)
+# ---------------------------------------------------------------------------
+
+
+def _single_imagery_raster_fixture(tmp_path: Path):
+    cog_href = "https://example.com/synthcat/imagery/data.tif"
+    cog_blob = build_cog_bytes(band_count=3, overview_count=1)
+    rows = [
+        {
+            "catalog": "synthcat",
+            "id": "imagery",
+            "href": "https://example.com/synthcat/imagery",
+            "original": _collection_original(assets=_cog_asset(cog_href)),
+        }
+    ]
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(parquet_path, rows)
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+    handler = _make_handler({cog_href: cog_blob})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return parquet_path, catalogs_path, client
+
+
+def test_prepare_manifests_raster_override_replaces_the_title(tmp_path):
+    # fix round 1, I2: ``RasterOverrideEntry.title`` was accepted but
+    # inert -- this proves it now actually replaces the record's
+    # display title, the same role a tileset's ``OverrideEntry.title``
+    # already plays (``sources.apply_overrides``).
+    parquet_path, catalogs_path, client = _single_imagery_raster_fixture(tmp_path)
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n  synthcat/imagery:\n    title: Nicer Raster Title\n"
+    )
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+            sources_dir=sources_dir,
+        )
+    )
+
+    assert result.full["rasters"]["synthcat/imagery"]["title"] == "Nicer Raster Title"
+
+
+def test_prepare_manifests_raster_override_replaces_the_attribution(tmp_path):
+    # fix round 1, I2: ``RasterOverrideEntry.attribution`` was accepted
+    # but inert -- this proves it now actually replaces the record's
+    # display attribution.
+    parquet_path, catalogs_path, client = _single_imagery_raster_fixture(tmp_path)
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n  synthcat/imagery:\n    attribution: Nicer Raster Attribution\n"
+    )
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+            sources_dir=sources_dir,
+        )
+    )
+
+    assert (
+        result.full["rasters"]["synthcat/imagery"]["attribution"]
+        == "Nicer Raster Attribution"
+    )
 
 
 # ---------------------------------------------------------------------------

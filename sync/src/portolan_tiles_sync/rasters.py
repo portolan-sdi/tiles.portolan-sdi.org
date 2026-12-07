@@ -569,16 +569,14 @@ def collisions(
     (a) raster-vs-raster: a raster ID that is also another raster
     record's ID plus one more segment -- the optional asset/variable
     segment makes two different manifest keys look alike -- both losers
-    are excluded. OR (task 15b, the sibling half, now buildable because
-    records carry ``presets``) a raster ID whose own last segment equals
-    one of its own presets' ids: ``rid``'s TileJSON route is
-    ``/raster/{rid}/{preset id}/...``, and when the preset id repeats
-    ``rid``'s own last path segment, that route string is exactly
-    ``rid``'s own id with its last segment duplicated -- indistinguishable
-    from a plain ``{rid without its last segment}/{preset id}`` route that
-    would exist if ``rid``'s own prefix were ever registered as a raster
-    ID too. This one excludes only itself -- there is no second record
-    to pair it with.
+    are excluded. A raster ID whose own last segment happens to equal one
+    of its own presets' ids is NOT a collision (ledger ruling 2026-12-07
+    (self-collision)): §17's two-lookup route resolution always resolves
+    ``rid``'s own full id on lookup 1 before any shorter-prefix-plus-preset
+    reading is even considered, and the three route shapes (tile vs
+    tilejson vs info) keep that resolution unambiguous regardless of the
+    coincidence -- so there is nothing to exclude here. Only the genuine
+    two-record prefix case above ever excludes.
 
     (b) raster-vs-tileset: any raster ID whose full string equals any
     tileset ID's full string, at any segment depth -- the tileset always
@@ -622,19 +620,5 @@ def collisions(
                     f"raster ID {loser!r} collides with raster ID {other!r} (one is the "
                     "other plus one more segment); both are excluded"
                 )
-
-    for rid in ids_sorted:
-        if rid in excluded:
-            continue
-        presets = records[rid].get("presets")
-        if not isinstance(presets, Mapping):
-            continue
-        last_segment = rid.rsplit("/", 1)[-1]
-        if last_segment in presets:
-            excluded.add(rid)
-            warnings.append(
-                f"raster ID {rid!r} collides with its own preset id {last_segment!r} "
-                "(its last segment repeats one of its own presets' ids); excluded"
-            )
 
     return excluded, warnings

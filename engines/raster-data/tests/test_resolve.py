@@ -106,6 +106,26 @@ def test_a_collision_fixture_resolves_to_the_manifest_winner_only():
     assert resolve(manifest, ["a", "b", "c"]) == (winner, "c")
 
 
+def test_resolve_handles_a_raster_id_whose_last_segment_equals_one_of_its_own_presets():
+    # ledger ruling 2026-12-07 (self-collision): sync's rasters.collisions()
+    # does NOT exclude a raster ID whose own last segment repeats one of
+    # its own presets' ids -- this test is the reason why that's safe.
+    # "wb-fwi/fwi-rp10/fwi" with a "fwi" preset is exactly that shape; the
+    # full id always wins lookup 1, so a request for
+    # .../wb-fwi/fwi-rp10/fwi/fwi/{z}/{x}/{y}.png (collection id "fwi",
+    # preset id "fwi") is parsed by route.py into prefix segments
+    # ["wb-fwi", "fwi-rp10", "fwi"] plus preset "fwi" -- resolve() tries
+    # the full prefix first and finds the record directly, never falling
+    # back to reading "fwi" as an asset/variable segment of a
+    # "wb-fwi/fwi-rp10" record.
+    record = {"u": "https://example.com/fwi.tif", "p": {"fwi": {"n": "viridis"}}}
+    manifest = _manifest({"wb-fwi/fwi-rp10/fwi": record})
+    result = resolve(manifest, ["wb-fwi", "fwi-rp10", "fwi"])
+    assert result == (record, None)
+    preset = resolve_preset(result[0], "fwi")
+    assert preset == {"n": "viridis"}
+
+
 def test_no_resolution_path_ever_builds_a_url_from_the_request():
     record = {"u": "https://example.com/the-one-true-url.tif", "p": {}}
     manifest = _manifest({"a/b": record})

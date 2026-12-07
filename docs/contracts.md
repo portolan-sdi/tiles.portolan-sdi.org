@@ -1469,10 +1469,16 @@ record budget is tighter without them.
 **Raster ID collisions.** Task 3's `collisions()` (Review Focus 3) detects
 two independent cases, both resolved before any document is written,
 neither ever a tie-break: (a) raster-vs-raster — a raster ID that is also
-another raster record's ID plus one more segment, or whose last segment
-equals one of its own presets' ids (the optional asset/variable segment
-makes two different manifest keys look alike); both losers are excluded
-with a warning. (b) raster-vs-**tileset** (fix round 1, C2; broadened,
+another raster record's ID plus one more segment (the optional
+asset/variable segment makes two different manifest keys look alike);
+both losers are excluded with a warning. A raster ID whose own last
+segment happens to equal one of its own presets' ids is **not** a
+collision (ledger ruling 2026-12-07 (self-collision)): §17's two-lookup
+rule always resolves the full id on lookup 1 before any shorter-prefix
+reading is even tried, and the route's shape (tile vs tilejson vs info)
+keeps that resolution unambiguous regardless of the coincidence — so
+only the genuine two-record prefix case above ever excludes. (b)
+raster-vs-**tileset** (fix round 1, C2; broadened,
 final polish) — **any** raster ID, at any segment depth and with or
 without an asset/variable suffix, whose full string equals any **tileset**
 ID's full string (§1) — including when the tileset side of the match is

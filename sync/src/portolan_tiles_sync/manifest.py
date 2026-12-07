@@ -1605,10 +1605,17 @@ def _attach_raster_presets(
     raster_overrides: Mapping[str, sources_mod.RasterOverrideEntry],
     warnings: list[str],
 ) -> None:
-    """Run the preset ladder (``presets.presets_for``/``zarr_presets_for``)
-    over every raster record this run actually (re-)probed successfully,
-    mutating each record in place with a ``presets`` dict -- the shape
-    ``documents.py``'s raster serialization already expects (task 15b).
+    """Apply ``overrides.yaml``'s ``title``/``attribution`` (fix round 1,
+    I2) and run the preset ladder
+    (``presets.presets_for``/``zarr_presets_for``) over every raster
+    record this run actually (re-)probed successfully, mutating each
+    record in place -- the shape ``documents.py``'s raster serialization
+    already expects (task 15b).
+
+    ``title``/``attribution`` always replace the record's display fields,
+    the same role they play for a tileset's ``OverrideEntry``
+    (``sources.apply_overrides``) -- applied regardless of probe outcome,
+    since neither depends on fresh probe data, unlike presets below.
 
     A record carried forward on a failed probe (``fail_reason`` set) keeps
     whatever ``presets`` it already had from its last successful run --
@@ -1633,6 +1640,12 @@ def _attach_raster_presets(
         return rows
 
     for raster_id, record in raster_records.items():
+        override_entry = raster_overrides.get(raster_id)
+        if override_entry is not None:
+            if override_entry.title is not None:
+                record["title"] = override_entry.title
+            if override_entry.attribution is not None:
+                record["attribution"] = override_entry.attribution
         if record.get("fail_reason") is not None:
             continue
         with guard.item_guard("raster presets", raster_id, warnings):
@@ -1641,7 +1654,6 @@ def _attach_raster_presets(
                 continue
             collection = collection_by_key.get((record.get("catalog"), record.get("collection_id")))
             original = collection.original if collection is not None else {}
-            override_entry = raster_overrides.get(raster_id)
             override = override_entry.presets if override_entry is not None else None
             asset_key = record.get("asset_key")
 

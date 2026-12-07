@@ -616,17 +616,23 @@ def test_no_collision_when_ids_are_unrelated():
     assert warnings == []
 
 
-def test_collision_between_a_raster_id_and_its_own_preset_id():
-    # task 15b: the sibling half of rule (a) -- a raster ID whose own last
-    # segment repeats one of its own presets' ids excludes only itself.
+def test_a_raster_id_whose_last_segment_equals_one_of_its_own_preset_ids_is_kept():
+    # ledger ruling 2026-12-07 (self-collision): this is NOT a collision.
+    # §17's two-lookup rule always resolves "cat/col/fwi" as a full raster
+    # ID on lookup 1, before "fwi" could ever be misread as an
+    # asset/variable segment of a shorter "cat/col" record -- the route
+    # shapes (tile vs tilejson vs info) keep the resolution unambiguous
+    # regardless of the preset-id coincidence. Only the genuine two-record
+    # prefix case (tested above) ever excludes. See
+    # engines/raster-data/tests/test_resolve.py for the resolver-side
+    # proof that this id, plus its "fwi" preset, actually resolves.
     records = {
         "cat/col/fwi": {"status": "ok", "presets": {"fwi": {}, "classes": {}}},
         "cat/other": {"status": "ok", "presets": {}},
     }
     excluded, warnings = rasters.collisions(records, tileset_ids=set())
-    assert excluded == {"cat/col/fwi"}
-    assert len(warnings) == 1
-    assert "preset" in warnings[0]
+    assert excluded == set()
+    assert warnings == []
 
 
 def test_raster_vs_tileset_collision_excludes_the_raster_at_an_archive_stem_suffixed_id():

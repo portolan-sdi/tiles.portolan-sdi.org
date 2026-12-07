@@ -7,6 +7,7 @@ import * as sns from "aws-cdk-lib/aws-sns";
 import * as subscriptions from "aws-cdk-lib/aws-sns-subscriptions";
 import type { Construct } from "constructs";
 import type { AppConfig } from "./config";
+import { RASTER_DATA_FUNCTION_NAME } from "./raster-data-stack";
 import { RASTERIZER_FUNCTION_NAME } from "./rasterizer-stack";
 
 export interface OpsStackProps extends StackProps {
@@ -231,6 +232,98 @@ export class OpsStack extends Stack {
       },
     );
     rasterizerThrottlesAlarm.addAlarmAction(
+      new cwActions.SnsAction(this.alertsTopic),
+    );
+
+    // Task 12: same self-contained-metric-constant pattern as the
+    // rasterizer alarms above, for raster-data instead -- a spend
+    // guardrail, not a health check (RasterDataStack's own
+    // RasterDataErrorsAlarm/RasterDataThrottlesAlarm/RasterDataP99DurationAlarm,
+    // Task 11, already cover that, self-contained, no SNS action -- see
+    // that file's module comment). `RASTER_DATA_FUNCTION_NAME` is a plain
+    // string constant import, not a stack reference: OpsStack must not
+    // gain a new cross-stack dependency on RasterDataStack to watch it.
+    //
+    // Threshold is HALF the rasterizer's 20,000/hour (10,000), same
+    // "raster-data is more expensive per request" reasoning as the WAF
+    // rule in edge-stack.ts.
+    const rasterDataInvocationsMetric = new cloudwatch.Metric({
+      namespace: "AWS/Lambda",
+      metricName: "Invocations",
+      dimensionsMap: { FunctionName: RASTER_DATA_FUNCTION_NAME },
+      period: Duration.hours(1),
+      statistic: "Sum",
+    });
+    const hourlyRasterDataInvocationsAlarm = new cloudwatch.Alarm(
+      this,
+      "HourlyRasterDataInvocationsAlarm",
+      {
+        alarmDescription:
+          "portolan-raster-data: more than 10,000 invocations in an hour.",
+        metric: rasterDataInvocationsMetric,
+        threshold: 10000,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      },
+    );
+    hourlyRasterDataInvocationsAlarm.addAlarmAction(
+      new cwActions.SnsAction(this.alertsTopic),
+    );
+
+    const rasterDataThrottlesMetric = new cloudwatch.Metric({
+      namespace: "AWS/Lambda",
+      metricName: "Throttles",
+      dimensionsMap: { FunctionName: RASTER_DATA_FUNCTION_NAME },
+      period: Duration.minutes(5),
+      statistic: "Sum",
+    });
+    const rasterDataThrottlesAlarm = new cloudwatch.Alarm(
+      this,
+      "RasterDataThrottlesSpendAlarm",
+      {
+        alarmDescription:
+          "portolan-raster-data invocations are being throttled.",
+        metric: rasterDataThrottlesMetric,
+        threshold: 1,
+        evaluationPeriods: 3,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      },
+    );
+    rasterDataThrottlesAlarm.addAlarmAction(
+      new cwActions.SnsAction(this.alertsTopic),
+    );
+
+    // Unlike the rasterizer (whose p99 duration alarm lives only
+    // self-contained in RasterizerStack, with no SNS action), raster-data
+    // also gets an ops-level, SNS-wired p99 alarm: contracts.md §17's
+    // "Latency honesty" note measured the slowest real tile at 22.5s
+    // against the 25s TILE_TIMEOUT_S ceiling -- under 3s of margin -- so
+    // this is paged, not just self-observed. Threshold 20s mirrors the
+    // rasterizer's own self-contained p99 alarm's "signal before the
+    // ceiling" shape (20s against a tighter margin there too).
+    const rasterDataDurationMetric = new cloudwatch.Metric({
+      namespace: "AWS/Lambda",
+      metricName: "Duration",
+      dimensionsMap: { FunctionName: RASTER_DATA_FUNCTION_NAME },
+      period: Duration.minutes(5),
+      statistic: "p99",
+    });
+    const rasterDataP99DurationAlarm = new cloudwatch.Alarm(
+      this,
+      "RasterDataP99DurationSpendAlarm",
+      {
+        alarmDescription:
+          "portolan-raster-data p99 duration is approaching the 25s TILE_TIMEOUT_S budget.",
+        metric: rasterDataDurationMetric,
+        threshold: Duration.seconds(20).toMilliseconds(),
+        evaluationPeriods: 3,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      },
+    );
+    rasterDataP99DurationAlarm.addAlarmAction(
       new cwActions.SnsAction(this.alertsTopic),
     );
   }

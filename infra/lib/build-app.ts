@@ -97,6 +97,9 @@ export function buildApp(app: App, config: AppConfig) {
     // same-stack-set reference, not a cross-region one -- RasterizerStack
     // already exists above, so this is not a cycle.
     rasterizerFunctionUrl: rasterizer.functionUrl,
+    // Task 12: same reasoning as rasterizerFunctionUrl above -- same-region,
+    // not a cycle, RasterDataStack already exists above.
+    rasterDataFunctionUrl: rasterData.functionUrl,
   });
 
   const ops = new OpsStack(app, "OpsStack", {

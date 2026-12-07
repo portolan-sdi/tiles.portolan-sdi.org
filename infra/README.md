@@ -197,6 +197,46 @@ mathematical ceiling, not a target -- pick the smallest value that still
 gives the rollout headroom, and let the WAF rule and the alarms above do
 the actual, practical cost control.
 
+### raster-data's cost ceiling, and why the combined ceiling exceeds $300 (Task 12)
+
+`RasterDataStack` (Task 11) ships behind the same two-independent-switch
+shape as the rasterizer -- `rasterDataImageTag` (repository-only until
+set) and `rasterRouting` (the `/raster/*` behaviour itself, `CdnStack`,
+Task 12) -- and the same "no reserved-concurrency ceiling by default"
+state, for the identical reason: the account's Lambda concurrent-
+executions quota is still 10, and any reservation needs 10 unreserved.
+Until that quota increase is granted, the ACTIVE controls against a
+runaway raster-data Lambda are the `RasterRateLimitPerIp` WAF rule (300
+requests/5 min per IP, scoped to `/raster/` only, half the rasterizer's
+600 -- a COG/Zarr tile costs more to produce than a rendered one),
+`OpsStack`'s `HourlyRasterDataInvocationsAlarm` (10,000/hour, half the
+rasterizer's 20,000) and `RasterDataThrottlesSpendAlarm`/
+`RasterDataP99DurationSpendAlarm`, plus `RasterDataStack`'s own
+self-contained `RasterDataErrorsAlarm`/`RasterDataThrottlesAlarm`/
+`RasterDataP99DurationAlarm`, and the two-switch rollout itself
+(`rasterDataImageTag`/`rasterRouting=off` is the durable panic switch).
+
+**The documented ceiling, once the quota lands** (Global Constraints,
+`docs/superpowers/plans/2026-12-06-phase-3-raster.md`): at **1,536 MB
+arm64 with reserved concurrency 3**, a saturated month is 3 × 1.5 GB ×
+2,592,000 s × $0.0000106667/GB-s ≈ **$124**; at **2,048 MB × 3** ≈
+**$166**; at **3,008 MB × 2** ≈ **$162** -- all using the cheaper
+arm64/Graviton GB-second price (`raster-data-stack.ts` sets
+`architecture: lambda.Architecture.ARM_64`, unlike the rasterizer's own
+x86_64), unlike the rasterizer's $310-389 figure above.
+
+**Phase 2's rasterizer already carries a ≈$310-389 theoretical ceiling
+on its own** (see above), so **the two breakers together exceed the
+project's $300/month design ceiling** (`docs/plan.md`, "Budget") the
+moment both reserved-concurrency values are ever set at the same time.
+This is recorded here, not fixed here: Task 14 step 4 asks the
+controller to choose, when `/raster` goes live, between lowering the
+rasterizer's reserved concurrency to 4 (≈$207, leaving headroom under
+$300 combined with raster-data's smallest option) and accepting a
+documented combined ceiling above $300. Until that ruling, both Lambdas
+have no concurrency ceiling of their own, and the WAF rules and alarms
+above are the only practical cost control for either one.
+
 ### Why each regional gateway's invoke permission is scoped to `distribution/*`
 
 `GatewayStack-<region>` grants `cloudfront.amazonaws.com` `lambda:InvokeFunctionUrl`

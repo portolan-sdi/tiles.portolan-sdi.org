@@ -182,4 +182,79 @@ describe("EdgeStack", () => {
       );
     });
   });
+
+  describe("/raster-scoped rate rule (Task 12)", () => {
+    // The /raster rate limit is HALF the rasterizer's 600: a COG or Zarr
+    // tile costs more than a vector render, and docs/plan.md's WAF spike
+    // ("a 20-layer QGIS project stays under the per-IP limit") is satisfied
+    // with room to spare at 300 per 5 minutes per IP.
+    it("adds a /raster-scoped rate rule at priority 3, tighter than the global one", () => {
+      template.hasResourceProperties(
+        "AWS::WAFv2::WebACL",
+        Match.objectLike({
+          Rules: Match.arrayWith([
+            Match.objectLike({
+              Name: "RasterRateLimitPerIp",
+              Priority: 3,
+              Action: {
+                Block: {
+                  CustomResponse: {
+                    ResponseCode: 429,
+                    CustomResponseBodyKey: "rateLimited",
+                  },
+                },
+              },
+              Statement: {
+                RateBasedStatement: Match.objectLike({
+                  Limit: 300,
+                  EvaluationWindowSec: 300,
+                  AggregateKeyType: "IP",
+                  ScopeDownStatement: {
+                    ByteMatchStatement: Match.objectLike({
+                      FieldToMatch: { UriPath: {} },
+                      PositionalConstraint: "STARTS_WITH",
+                      SearchString: "/raster/",
+                    }),
+                  },
+                }),
+              },
+              VisibilityConfig: Match.objectLike({
+                MetricName: "RasterRateLimitPerIp",
+              }),
+            }),
+          ]),
+        }),
+      );
+    });
+
+    it("switches the /raster-scoped rate rule to count-only mode via -c rateLimitAction=count, same as the global rule", () => {
+      const countTemplate = Template.fromStack(
+        buildStacks({ rateLimitAction: "count" }).edge,
+      );
+      countTemplate.hasResourceProperties(
+        "AWS::WAFv2::WebACL",
+        Match.objectLike({
+          Rules: Match.arrayWith([
+            Match.objectLike({
+              Name: "RasterRateLimitPerIp",
+              Action: { Count: {} },
+            }),
+          ]),
+        }),
+      );
+    });
+
+    it("leaves the three existing rules and their priorities unchanged", () => {
+      template.hasResourceProperties(
+        "AWS::WAFv2::WebACL",
+        Match.objectLike({
+          Rules: Match.arrayWith([
+            Match.objectLike({ Name: "RateLimitPerIp", Priority: 0 }),
+            Match.objectLike({ Name: "AmazonIpReputationList", Priority: 1 }),
+            Match.objectLike({ Name: "RenderedRateLimitPerIp", Priority: 2 }),
+          ]),
+        }),
+      );
+    });
+  });
 });

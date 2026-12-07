@@ -53,6 +53,15 @@ const MANIFEST_OBJECT_KEY = "manifest/raster.json";
  * Deliberately excludes any `AWS_ACCESS_KEY*`/`AWS_PROFILE`: this
  * function's role has no credential of its own to leak into that
  * variable, and GDAL must never be handed one.
+ *
+ * KEEP IN STEP WITH `engines/raster-data/src/portolan_raster_data/gdalenv.py`:
+ * `CPL_VSIL_CURL_ALLOWED_EXTENSIONS` below must match that module's
+ * `GDAL_ENV["CPL_VSIL_CURL_ALLOWED_EXTENSIONS"]` exactly
+ * (`.tif,.TIF,.tiff`, uppercase `.TIF` included). `rasterio.Env(**GDAL_ENV)`
+ * shadows this process-level value for every wrapped open/read today, so a
+ * mismatch is latent -- but any future GDAL call made outside that wrap
+ * would see this value instead and silently miss uppercase-extension
+ * COGs, so the two must never drift apart.
  */
 function rasterDataEnvironment(domainName: string): Record<string, string> {
   return {
@@ -64,7 +73,9 @@ function rasterDataEnvironment(domainName: string): Record<string, string> {
     MAX_IMAGE_BYTES: "4194304",
     AWS_NO_SIGN_REQUEST: "YES",
     GDAL_DISABLE_READDIR_ON_OPEN: "EMPTY_DIR",
-    CPL_VSIL_CURL_ALLOWED_EXTENSIONS: ".tif,.tiff",
+    // Keep in step with gdalenv.py's GDAL_ENV -- see the KEEP IN STEP
+    // comment above.
+    CPL_VSIL_CURL_ALLOWED_EXTENSIONS: ".tif,.TIF,.tiff",
     GDAL_HTTP_UNSAFESSL: "NO",
   };
 }

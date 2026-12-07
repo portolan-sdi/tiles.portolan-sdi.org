@@ -35,6 +35,13 @@ GDAL_ENV = MappingProxyType(
         # Only COG/Zarr-shaped URLs are ever opened; narrowing the
         # extensions VSI curl will treat as raster-openable costs nothing
         # here and matches titiler's own recommended default.
+        #
+        # KEEP IN STEP WITH infra/lib/raster-data-stack.ts: that stack sets
+        # this same key as a Lambda-process-level environment variable
+        # (rasterDataEnvironment's own "KEEP IN STEP" comment), as a floor
+        # for any GDAL call made outside this module's
+        # `rasterio.Env(**GDAL_ENV)` wrap. The two values must match
+        # exactly, including the uppercase `.TIF` entry.
         "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.TIF,.tiff",
         # GDAL's own block cache, in MB. An actual int, not a numeric
         # string: confirmed locally that rasterio.Env's config setter

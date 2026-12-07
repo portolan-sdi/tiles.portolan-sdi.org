@@ -38,6 +38,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import rasterio
+import rioxarray  # noqa: F401 -- registers the `.rio` accessor on xarray.Dataset
 from fastapi import FastAPI, Request
 from rio_tiler.colormap import cmap as DEFAULT_COLORMAPS
 from rio_tiler.errors import TileOutsideBounds
@@ -64,6 +65,7 @@ from .respond import (
     options_response,
 )
 from .route import parse_raster_path
+from .zarrlevels import Level, group_and_sel, level_for_zoom
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +97,24 @@ _UNCACHED_OPEN_ZARR = _open_zarr_cached.__wrapped__
 # cache ever does.
 _ESTIMATED_COG_READER_BYTES = 16 * 1024 * 1024
 _ESTIMATED_ZARR_READER_BYTES = 128 * 1024 * 1024
+
+# Task 1 R4(b)/R5 (task 8 brief, step 3): confirmed with real byte counts
+# that sharded Zarr reads do NOT give partial-shard reads through this
+# stack -- a read pays for (close to) the whole outer shard every time,
+# regardless of how little of it one 256x256 tile needs. Measured worst
+# cases: the FTW features store pulls 57-59 MB per tile (one 64 MiB/band
+# inner shard, nearly whole); the Italy store's own LEVEL 0 (finest, only
+# reached at z18) has shards up to roughly 1 GiB, per the brief's own
+# figure -- `_ESTIMATED_ZARR_READER_BYTES` above is a placeholder sized for
+# `ReaderCache`'s *byte-estimate* eviction, not a claim that a single read
+# never exceeds it. The real memory floor this process needs is therefore
+# "one single-reader worst case shard pull", not this cache's own
+# count/byte budget: Task 11's `rasterDataMemoryMb` default must cover a
+# ~1 GiB transient read against the Italy store's level 0 (the worst of
+# the three), comfortably above `cache.py`'s own `DEFAULT_MAX_BYTES`
+# placeholder (512 MiB) and the 1,536 MB tier task 6 assumed -- revisit
+# that tier once Task 11 sizes it against this number specifically, not
+# against `DEFAULT_MAX_BYTES`.
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="raster-data-read")
 # A timed-out read's worker thread keeps running after `asyncio.wait_for`
@@ -144,21 +164,82 @@ def _render_args(preset: Mapping[str, Any]) -> dict[str, Any]:
     return kwargs
 
 
-def _cache_key_for(record: Mapping[str, Any], preset: Mapping[str, Any]) -> tuple[Any, ...]:
+def _levels_for(record: Mapping[str, Any]) -> list[Level]:
+    """The record's own ``"l"`` field (``docs/contracts.md`` §18), as
+    :class:`zarrlevels.Level` objects -- read straight from the manifest
+    sync already wrote, never re-derived from a live ``zarr.json`` fetch
+    (that is what ``zarrlevels.levels_from_metadata`` is for, and this app
+    never calls it at request time). ``[]`` for a COG record, or a Zarr
+    record whose manifest entry carries no (or an empty) ``"l"``."""
+    if record.get("k") != "zarr":
+        return []
+    return [
+        Level(path=entry["path"], factor=entry.get("factor", 1), zoom=entry["zoom"])
+        for entry in record.get("l") or []
+    ]
+
+
+def _level_for(record: Mapping[str, Any], z: int) -> Level | None:
+    """``zarrlevels.level_for_zoom`` over this record's own levels --
+    ``None`` for a COG record (which has none) or whenever no level is
+    sufficiently coarse-or-finer for ``z`` (§18's hard minzoom floor)."""
+    return level_for_zoom(_levels_for(record), z)
+
+
+def _cache_key_for(
+    record: Mapping[str, Any], preset: Mapping[str, Any], z: int
+) -> tuple[Any, ...]:
     """``(read_url, group, sel)`` (``cache.py``'s own key shape, §17) --
     shared by ``_render_tile`` and by the timeout handler in ``tile()``,
     which needs the exact same key to poison on a ``TILE_TIMEOUT_S``
-    expiry (review round 1, I5) without duplicating this logic."""
-    sel = tuple(preset.get("e") or ()) if record.get("k") == "zarr" else None
-    return record["u"], None, sel
+    expiry (review round 1, I5) without duplicating this logic. ``z``
+    matters now (task 8): the Zarr ``group`` half of this key is a
+    function of which level ``z`` resolves to, via ``zarrlevels.
+    group_and_sel`` -- never anything else request-derived (``x``/``y``
+    never enter it)."""
+    if record.get("k") != "zarr":
+        return record["u"], None, None
+    group, sel_kwargs = group_and_sel(record, preset, _level_for(record, z))
+    return record["u"], group, tuple(sel_kwargs.get("sel") or ())
 
 
-def _open_zarr_reader(read_url: str, variable: str | None, sel: tuple[Any, ...]) -> Any:
+def _zarr_opener(record_crs: str | None):
+    """``titiler.xarray``'s ``open_zarr``, wrapped to force-write the
+    record's own declared CRS onto whatever group is opened (task 1 R4,
+    task 8 brief item 6): titiler.xarray's own CRS fallback
+    (``da.rio.crs or "epsg:4326"``) only catches a CRS that is entirely
+    absent, not one a non-root pyramid group's auto-detection gets
+    *wrong* -- confirmed on a real store (the Italy store's own groups
+    past the finest) and reproduced offline (``tests/fixtures/make_
+    fixtures.write_zarr_crs_bug_store``). Writing the record's own ``"c"``
+    (contracts.md §18, sync's own authoritative parse of the store's
+    ``proj:code``) onto the dataset before titiler.xarray ever runs its
+    own detection/fallback is strictly a correction, never a request-
+    derived value -- every group of one record shares one CRS, the one
+    that record's probe already found."""
+
+    def opener(src_path: str, **kwargs: Any) -> Any:
+        ds = _UNCACHED_OPEN_ZARR(src_path, **kwargs)
+        if record_crs:
+            ds = ds.rio.write_crs(record_crs)
+        return ds
+
+    return opener
+
+
+def _open_zarr_reader(
+    read_url: str,
+    variable: str | None,
+    group: str | None,
+    sel_kwargs: Mapping[str, Any],
+    record_crs: str | None,
+) -> Any:
     return XarrayReader(
         read_url,
         variable=variable,
-        sel=list(sel) if sel else None,
-        opener=_UNCACHED_OPEN_ZARR,
+        group=group,
+        opener=_zarr_opener(record_crs),
+        **sel_kwargs,
     )
 
 
@@ -168,13 +249,15 @@ def _render_tile(cache, record, preset, z, x, y, ext, timings):
     rio-tiler's call arguments here, in our own code -- never anything
     request-derived into ``expression``, ``sel``, or a URL."""
     kind = record.get("k")
-    sel = tuple(preset.get("e") or ()) if kind == "zarr" else None
-    key = _cache_key_for(record, preset)
+    key = _cache_key_for(record, preset, z)
 
     if kind == "zarr":
+        group, sel_kwargs = group_and_sel(record, preset, _level_for(record, z))
 
         def opener():
-            reader = _open_zarr_reader(record["u"], record.get("v"), sel)
+            reader = _open_zarr_reader(
+                record["u"], record.get("v"), group, sel_kwargs, record.get("c")
+            )
             return reader, _ESTIMATED_ZARR_READER_BYTES
     else:
 
@@ -312,6 +395,15 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         if parsed.z < (record.get("z") or [0, 22])[0]:
             return _empty_204(start)
 
+        # §18's minzoom floor, enforced a second time at the level-ladder
+        # layer itself (defense in depth, not redundant policy): a Zarr
+        # record whose own levels can offer nothing sufficiently coarse
+        # for `z` (an empty/malformed "l", or a genuine floor narrower
+        # than the record's own "z" minzoom) is a 204 here too, never an
+        # over-zoom-out fallback onto whatever coarsest level exists.
+        if record.get("k") == "zarr" and _level_for(record, parsed.z) is None:
+            return _empty_204(start)
+
         timings: dict[str, float] = {}
         try:
             body = await asyncio.wait_for(
@@ -337,7 +429,7 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
             # so the *next* request opens fresh rather than reusing a
             # reader that may be stuck or left in a bad state, and log
             # once per occurrence rather than per retry.
-            cache.poison(_cache_key_for(record, compact_preset))
+            cache.poison(_cache_key_for(record, compact_preset, parsed.z))
             logger.warning(
                 "tile read exceeded TILE_TIMEOUT_S=%s; cache entry evicted",
                 config.tile_timeout_s,
@@ -345,6 +437,18 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
             return _err(request, 502, ERROR_UPSTREAM_READ_FAILED, CACHE_CONTROL_NO_STORE)
         except (TileOutsideBounds, _WhollyNodata):
             return _empty_204(start)
+        except AssertionError:
+            # titiler.xarray's own `get_variable` asserts
+            # `len(da.dims) in (2, 3)` (confirmed empirically, task 8): a
+            # Zarr preset resolved against a variable whose dims do not
+            # reduce to 2D/3D once this preset's own "e" sel (if any) is
+            # applied -- most commonly a time/band-indexed variable paired
+            # with a preset that pins neither -- can never render. That is
+            # a fault in the (record, preset) combination itself, not a
+            # transient upstream failure, so it is reported the same way
+            # an unresolvable preset is: 404, never the 502 a read/render
+            # failure gets.
+            return _err(request, 404, ERROR_NOT_FOUND, CACHE_CONTROL_SHORT)
         except Exception:
             return _err(request, 502, ERROR_UPSTREAM_READ_FAILED, CACHE_CONTROL_NO_STORE)
 

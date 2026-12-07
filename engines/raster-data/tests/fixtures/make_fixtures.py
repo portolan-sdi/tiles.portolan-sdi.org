@@ -164,23 +164,97 @@ def write_zarr_store(path: Path, *, size: int = 256) -> None:
             ds.to_zarr(path, group=group, mode="a")
 
 
+def write_zarr_crs_bug_store(path: Path, *, size: int = 256) -> None:
+    """A two-group Zarr v3 store that reproduces task 1 R4's real Italy-
+    store CRS gap (task 8 brief, item 6): group ``"0"`` (finest) is written
+    with ``rio.write_crs`` exactly like ``write_zarr_store``'s own root --
+    tiles fine on its own -- but group ``"1"`` (one factor-2 coarser) is
+    written with **no** CRS attached at all, reproducing R4's finding that
+    every Italy pyramid group but the finest opens with no usable CRS
+    (confirmed locally: without an override, opening group ``"1"`` here
+    raises rio-tiler's own ``InvalidGeographicBounds``, the identical
+    failure mode R4 measured against the real store). ``app.py``'s own
+    opener must force the record's declared CRS onto every group it opens
+    (``rioxarray``'s ``write_crs``) for this store's coarse group to render
+    at all -- which is exactly what this fixture exists to prove."""
+    left, bottom, right, top = tile_bounds(TILE_Z, TILE_X, TILE_Y)
+    xs = np.linspace(left, right, size, endpoint=False) + (right - left) / (2 * size)
+    ys = np.linspace(top, bottom, size, endpoint=False) - (top - bottom) / (2 * size)
+    data = np.full((size, size), 42, dtype="uint8")
+
+    for group, resolution_data, res_xs, res_ys, write_crs in (
+        ("0", data, xs, ys, True),
+        ("1", data[::2, ::2], xs[::2], ys[::2], False),
+    ):
+        da = xr.DataArray(
+            resolution_data,
+            dims=("y", "x"),
+            coords={"y": res_ys, "x": res_xs},
+            name="band",
+        )
+        if write_crs:
+            da = da.rio.write_crs("EPSG:3857")
+        ds = da.to_dataset()
+        ds.to_zarr(path, group=group, mode="w" if group == "0" else "a")
+
+
+#: The 4D fixture's two time steps and two bands -- enough to force
+#: titiler.xarray's own ``get_variable`` to see 4 dimensions when no `sel`
+#: is applied (task 8 brief: "a 4D variable without a sel preset is a 404,
+#: not a 500").
+FOUR_D_TIMES = ("2024-01-01", "2024-02-01")
+FOUR_D_BANDS = ("red", "nir")
+
+
+def write_zarr_4d_store(path: Path, *, size: int = 64) -> None:
+    """A Zarr v3 store whose one variable has 4 dimensions
+    (``time``, ``band``, ``y``, ``x``) and no pyramid -- the shape a
+    predictions-like store has, used to exercise the "no `sel` pin on a
+    4D variable" render failure (task 8 brief)."""
+    left, bottom, right, top = tile_bounds(TILE_Z, TILE_X, TILE_Y)
+    xs = np.linspace(left, right, size, endpoint=False) + (right - left) / (2 * size)
+    ys = np.linspace(top, bottom, size, endpoint=False) - (top - bottom) / (2 * size)
+    data = np.full((len(FOUR_D_TIMES), len(FOUR_D_BANDS), size, size), 42, dtype="uint8")
+    da = xr.DataArray(
+        data,
+        dims=("time", "band", "y", "x"),
+        coords={
+            "time": list(FOUR_D_TIMES),
+            "band": list(FOUR_D_BANDS),
+            "y": ys,
+            "x": xs,
+        },
+        name="variables",
+    )
+    da = da.rio.write_crs("EPSG:3857")
+    ds = da.to_dataset()
+    ds.to_zarr(path, mode="w")
+
+
 def write_all_fixtures(directory: Path) -> dict[str, Path]:
     """Writes every fixture into ``directory`` and returns their paths by
-    name (``rgb_cog``, ``nodata_cog``, ``zarr_store``)."""
+    name (``rgb_cog``, ``nodata_cog``, ``zarr_store``, plus task 8's
+    ``zarr_crs_bug_store``/``zarr_4d_store``)."""
     directory.mkdir(parents=True, exist_ok=True)
     rgb_cog = directory / "rgb.tif"
     nodata_cog = directory / "nodata.tif"
     paletted_cog = directory / "paletted.tif"
     zarr_store = directory / "two_level.zarr"
+    zarr_crs_bug_store = directory / "crs_bug.zarr"
+    zarr_4d_store = directory / "four_d.zarr"
     write_rgb_cog(rgb_cog)
     write_nodata_cog(nodata_cog)
     write_paletted_cog(paletted_cog)
     write_zarr_store(zarr_store)
+    write_zarr_crs_bug_store(zarr_crs_bug_store)
+    write_zarr_4d_store(zarr_4d_store)
     return {
         "rgb_cog": rgb_cog,
         "nodata_cog": nodata_cog,
         "paletted_cog": paletted_cog,
         "zarr_store": zarr_store,
+        "zarr_crs_bug_store": zarr_crs_bug_store,
+        "zarr_4d_store": zarr_4d_store,
     }
 
 

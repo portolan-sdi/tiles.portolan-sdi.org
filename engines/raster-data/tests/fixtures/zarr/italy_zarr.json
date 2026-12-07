@@ -1,0 +1,3643 @@
+{
+  "attributes": {
+    "sources": [
+      "https://geoportale.agea.gov.it/image/rest/services/AgEA/Ortofoto_AgEA_2024/ImageServer/tile/{z}/{y}/{x}",
+      "https://geoportale.agea.gov.it/image/rest/services/AgEA/Ortofoto_AgEA_2023/ImageServer/tile/{z}/{y}/{x}",
+      "https://geoportale.agea.gov.it/image/rest/services/AgEA/Ortofoto_AgEA_2022/ImageServer/tile/{z}/{y}/{x}"
+    ],
+    "metadata_url": "https://geoportale.agea.gov.it/image/rest/services/AgEA/Ortofoto_AgEA_2024/ImageServer",
+    "format": "RGBA priority-merged ArcGIS tiles",
+    "spatial_reference": {
+      "wkid": 102100,
+      "latestWkid": 3857
+    },
+    "service_extent": {
+      "xmin": 729248.6527089943,
+      "ymin": 4208570.625522759,
+      "xmax": 2094774.3995840515,
+      "ymax": 5964592.80499373
+    },
+    "tile_size": [
+      256,
+      256
+    ],
+    "zarr_conventions": [
+      {
+        "schema_url": "https://raw.githubusercontent.com/zarr-conventions/multiscales/refs/tags/v1/schema.json",
+        "spec_url": "https://github.com/zarr-conventions/multiscales/blob/v1/README.md",
+        "uuid": "d35379db-88df-4056-af3a-620245f8e347",
+        "name": "multiscales",
+        "description": "Multiscale layout of zarr datasets"
+      },
+      {
+        "schema_url": "https://raw.githubusercontent.com/zarr-conventions/geo-proj/refs/tags/v1/schema.json",
+        "spec_url": "https://github.com/zarr-conventions/geo-proj/blob/v1/README.md",
+        "uuid": "f17cb550-5864-4468-aeb7-f3180cfb622f",
+        "name": "proj",
+        "description": "Coordinate reference system information for geospatial data"
+      },
+      {
+        "schema_url": "https://raw.githubusercontent.com/zarr-conventions/spatial/refs/tags/v1/schema.json",
+        "spec_url": "https://github.com/zarr-conventions/spatial/blob/v1/README.md",
+        "uuid": "689b58e2-cf7b-45e0-9fff-9cfc0883d6b4",
+        "name": "spatial",
+        "description": "Spatial coordinate information"
+      }
+    ],
+    "multiscales": {
+      "layout": [
+        {
+          "asset": "0",
+          "transform": {
+            "scale": [
+              1.0,
+              1.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            2899968,
+            2244608
+          ],
+          "spatial:transform": [
+            0.597164283559817,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -0.5971642835598172,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ]
+        },
+        {
+          "asset": "1",
+          "transform": {
+            "scale": [
+              2.0,
+              2.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            1449984,
+            1122304
+          ],
+          "spatial:transform": [
+            1.194328567119634,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -1.1943285671196344,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ],
+          "derived_from": "0"
+        },
+        {
+          "asset": "2",
+          "transform": {
+            "scale": [
+              2.0,
+              2.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            724992,
+            561152
+          ],
+          "spatial:transform": [
+            2.388657134239268,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -2.388657134239269,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ],
+          "derived_from": "1"
+        },
+        {
+          "asset": "3",
+          "transform": {
+            "scale": [
+              2.0,
+              2.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            362496,
+            280576
+          ],
+          "spatial:transform": [
+            4.777314268478536,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -4.777314268478538,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ],
+          "derived_from": "2"
+        },
+        {
+          "asset": "4",
+          "transform": {
+            "scale": [
+              2.0,
+              2.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            181248,
+            140288
+          ],
+          "spatial:transform": [
+            9.554628536957072,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -9.554628536957075,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ],
+          "derived_from": "3"
+        },
+        {
+          "asset": "5",
+          "transform": {
+            "scale": [
+              2.0,
+              2.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            90624,
+            70144
+          ],
+          "spatial:transform": [
+            19.109257073914144,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -19.10925707391415,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ],
+          "derived_from": "4"
+        },
+        {
+          "asset": "6",
+          "transform": {
+            "scale": [
+              2.0,
+              2.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            45312,
+            35072
+          ],
+          "spatial:transform": [
+            38.21851414782829,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -38.2185141478283,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ],
+          "derived_from": "5"
+        },
+        {
+          "asset": "7",
+          "transform": {
+            "scale": [
+              2.0,
+              2.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            22656,
+            17536
+          ],
+          "spatial:transform": [
+            76.43702829565657,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -76.4370282956566,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ],
+          "derived_from": "6"
+        },
+        {
+          "asset": "8",
+          "transform": {
+            "scale": [
+              2.0,
+              2.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            11328,
+            8768
+          ],
+          "spatial:transform": [
+            152.87405659131315,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -152.8740565913132,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ],
+          "derived_from": "7"
+        },
+        {
+          "asset": "9",
+          "transform": {
+            "scale": [
+              2.0,
+              2.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            5664,
+            4384
+          ],
+          "spatial:transform": [
+            305.7481131826263,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -305.7481131826264,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ],
+          "derived_from": "8"
+        },
+        {
+          "asset": "10",
+          "transform": {
+            "scale": [
+              2.0,
+              2.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            2832,
+            2192
+          ],
+          "spatial:transform": [
+            611.4962263652526,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -611.4962263652528,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ],
+          "derived_from": "9"
+        },
+        {
+          "asset": "11",
+          "transform": {
+            "scale": [
+              2.0,
+              2.0
+            ],
+            "translation": [
+              0.0,
+              0.0
+            ]
+          },
+          "spatial:shape": [
+            1416,
+            1096
+          ],
+          "spatial:transform": [
+            1222.9924527305052,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -1222.9924527305056,
+            5959030.723179791
+          ],
+          "spatial:bbox": [
+            732113.8597653955,
+            4227273.410113395,
+            2072513.5879580292,
+            5959030.723179791
+          ],
+          "derived_from": "10"
+        }
+      ],
+      "resampling_method": "mean",
+      "tile_matrix_set": {
+        "id": "Native_CRS_3857",
+        "title": "Native CRS Tile Matrix Set (EPSG:3857)",
+        "crs": "http://www.opengis.net/def/crs/EPSG/0/3857",
+        "supportedCRS": "http://www.opengis.net/def/crs/EPSG/0/3857",
+        "orderedAxes": [
+          "X",
+          "Y"
+        ],
+        "tileMatrices": [
+          {
+            "id": "0",
+            "scaleDenominator": 2256.998831732127,
+            "cellSize": 0.5971642835598172,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 8768,
+            "matrixHeight": 11328
+          },
+          {
+            "id": "1",
+            "scaleDenominator": 4513.997663464254,
+            "cellSize": 1.1943285671196344,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 4384,
+            "matrixHeight": 5664
+          },
+          {
+            "id": "2",
+            "scaleDenominator": 9027.995326928509,
+            "cellSize": 2.388657134239269,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 2192,
+            "matrixHeight": 2832
+          },
+          {
+            "id": "3",
+            "scaleDenominator": 18055.990653857018,
+            "cellSize": 4.777314268478538,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 1096,
+            "matrixHeight": 1416
+          },
+          {
+            "id": "4",
+            "scaleDenominator": 36111.981307714035,
+            "cellSize": 9.554628536957075,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 548,
+            "matrixHeight": 708
+          },
+          {
+            "id": "5",
+            "scaleDenominator": 72223.96261542807,
+            "cellSize": 19.10925707391415,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 274,
+            "matrixHeight": 354
+          },
+          {
+            "id": "6",
+            "scaleDenominator": 144447.92523085614,
+            "cellSize": 38.2185141478283,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 137,
+            "matrixHeight": 177
+          },
+          {
+            "id": "7",
+            "scaleDenominator": 288895.8504617123,
+            "cellSize": 76.4370282956566,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 69,
+            "matrixHeight": 89
+          },
+          {
+            "id": "8",
+            "scaleDenominator": 577791.7009234246,
+            "cellSize": 152.8740565913132,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 35,
+            "matrixHeight": 45
+          },
+          {
+            "id": "9",
+            "scaleDenominator": 1155583.4018468491,
+            "cellSize": 305.7481131826264,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 18,
+            "matrixHeight": 23
+          },
+          {
+            "id": "10",
+            "scaleDenominator": 2311166.8036936983,
+            "cellSize": 611.4962263652528,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 9,
+            "matrixHeight": 12
+          },
+          {
+            "id": "11",
+            "scaleDenominator": 4622333.6073873965,
+            "cellSize": 1222.9924527305056,
+            "pointOfOrigin": [
+              732113.8597653955,
+              5959030.723179791
+            ],
+            "tileWidth": 256,
+            "tileHeight": 256,
+            "matrixWidth": 5,
+            "matrixHeight": 6
+          }
+        ]
+      },
+      "tile_matrix_limits": {
+        "0": {
+          "tileMatrix": "0",
+          "minTileCol": 0,
+          "maxTileCol": 2191,
+          "minTileRow": 0,
+          "maxTileRow": 2831
+        },
+        "1": {
+          "tileMatrix": "1",
+          "minTileCol": 0,
+          "maxTileCol": 1095,
+          "minTileRow": 0,
+          "maxTileRow": 1415
+        },
+        "2": {
+          "tileMatrix": "2",
+          "minTileCol": 0,
+          "maxTileCol": 547,
+          "minTileRow": 0,
+          "maxTileRow": 707
+        },
+        "3": {
+          "tileMatrix": "3",
+          "minTileCol": 0,
+          "maxTileCol": 273,
+          "minTileRow": 0,
+          "maxTileRow": 353
+        },
+        "4": {
+          "tileMatrix": "4",
+          "minTileCol": 0,
+          "maxTileCol": 136,
+          "minTileRow": 0,
+          "maxTileRow": 176
+        },
+        "5": {
+          "tileMatrix": "5",
+          "minTileCol": 0,
+          "maxTileCol": 68,
+          "minTileRow": 0,
+          "maxTileRow": 88
+        },
+        "6": {
+          "tileMatrix": "6",
+          "minTileCol": 0,
+          "maxTileCol": 34,
+          "minTileRow": 0,
+          "maxTileRow": 44
+        },
+        "7": {
+          "tileMatrix": "7",
+          "minTileCol": 0,
+          "maxTileCol": 17,
+          "minTileRow": 0,
+          "maxTileRow": 22
+        },
+        "8": {
+          "tileMatrix": "8",
+          "minTileCol": 0,
+          "maxTileCol": 8,
+          "minTileRow": 0,
+          "maxTileRow": 11
+        },
+        "9": {
+          "tileMatrix": "9",
+          "minTileCol": 0,
+          "maxTileCol": 4,
+          "minTileRow": 0,
+          "maxTileRow": 5
+        },
+        "10": {
+          "tileMatrix": "10",
+          "minTileCol": 0,
+          "maxTileCol": 2,
+          "minTileRow": 0,
+          "maxTileRow": 2
+        },
+        "11": {
+          "tileMatrix": "11",
+          "minTileCol": 0,
+          "maxTileCol": 1,
+          "minTileRow": 0,
+          "maxTileRow": 1
+        }
+      }
+    },
+    "proj:code": "EPSG:3857",
+    "proj:wkt2": "PROJCS[\"WGS 84 / Pseudo-Mercator\",GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AUTHORITY[\"EPSG\",\"4326\"]],PROJECTION[\"Mercator_1SP\"],PARAMETER[\"central_meridian\",0],PARAMETER[\"scale_factor\",1],PARAMETER[\"false_easting\",0],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1,AUTHORITY[\"EPSG\",\"9001\"]],AXIS[\"Easting\",EAST],AXIS[\"Northing\",NORTH],EXTENSION[\"PROJ4\",\"+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs\"],AUTHORITY[\"EPSG\",\"3857\"]]",
+    "spatial:dimensions": [
+      "y",
+      "x"
+    ],
+    "spatial:bbox": [
+      732113.8597653955,
+      4227273.410113395,
+      2072513.5879580292,
+      5959030.723179791
+    ],
+    "spatial:transform": [
+      0.597164283559817,
+      0.0,
+      732113.8597653955,
+      0.0,
+      -0.5971642835598172,
+      5959030.723179791
+    ],
+    "spatial:registration": "pixel",
+    "tile_matrix_set": {
+      "id": "Native_CRS_3857",
+      "title": "Native CRS Tile Matrix Set (EPSG:3857)",
+      "crs": "http://www.opengis.net/def/crs/EPSG/0/3857",
+      "supportedCRS": "http://www.opengis.net/def/crs/EPSG/0/3857",
+      "orderedAxes": [
+        "X",
+        "Y"
+      ],
+      "tileMatrices": [
+        {
+          "id": "0",
+          "scaleDenominator": 2256.998831732127,
+          "cellSize": 0.5971642835598172,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 8768,
+          "matrixHeight": 11328
+        },
+        {
+          "id": "1",
+          "scaleDenominator": 4513.997663464254,
+          "cellSize": 1.1943285671196344,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 4384,
+          "matrixHeight": 5664
+        },
+        {
+          "id": "2",
+          "scaleDenominator": 9027.995326928509,
+          "cellSize": 2.388657134239269,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 2192,
+          "matrixHeight": 2832
+        },
+        {
+          "id": "3",
+          "scaleDenominator": 18055.990653857018,
+          "cellSize": 4.777314268478538,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 1096,
+          "matrixHeight": 1416
+        },
+        {
+          "id": "4",
+          "scaleDenominator": 36111.981307714035,
+          "cellSize": 9.554628536957075,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 548,
+          "matrixHeight": 708
+        },
+        {
+          "id": "5",
+          "scaleDenominator": 72223.96261542807,
+          "cellSize": 19.10925707391415,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 274,
+          "matrixHeight": 354
+        },
+        {
+          "id": "6",
+          "scaleDenominator": 144447.92523085614,
+          "cellSize": 38.2185141478283,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 137,
+          "matrixHeight": 177
+        },
+        {
+          "id": "7",
+          "scaleDenominator": 288895.8504617123,
+          "cellSize": 76.4370282956566,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 69,
+          "matrixHeight": 89
+        },
+        {
+          "id": "8",
+          "scaleDenominator": 577791.7009234246,
+          "cellSize": 152.8740565913132,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 35,
+          "matrixHeight": 45
+        },
+        {
+          "id": "9",
+          "scaleDenominator": 1155583.4018468491,
+          "cellSize": 305.7481131826264,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 18,
+          "matrixHeight": 23
+        },
+        {
+          "id": "10",
+          "scaleDenominator": 2311166.8036936983,
+          "cellSize": 611.4962263652528,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 9,
+          "matrixHeight": 12
+        },
+        {
+          "id": "11",
+          "scaleDenominator": 4622333.6073873965,
+          "cellSize": 1222.9924527305056,
+          "pointOfOrigin": [
+            732113.8597653955,
+            5959030.723179791
+          ],
+          "tileWidth": 256,
+          "tileHeight": 256,
+          "matrixWidth": 5,
+          "matrixHeight": 6
+        }
+      ]
+    },
+    "tile_matrix_limits": {
+      "0": {
+        "tileMatrix": "0",
+        "minTileCol": 0,
+        "maxTileCol": 2191,
+        "minTileRow": 0,
+        "maxTileRow": 2831
+      },
+      "1": {
+        "tileMatrix": "1",
+        "minTileCol": 0,
+        "maxTileCol": 1095,
+        "minTileRow": 0,
+        "maxTileRow": 1415
+      },
+      "2": {
+        "tileMatrix": "2",
+        "minTileCol": 0,
+        "maxTileCol": 547,
+        "minTileRow": 0,
+        "maxTileRow": 707
+      },
+      "3": {
+        "tileMatrix": "3",
+        "minTileCol": 0,
+        "maxTileCol": 273,
+        "minTileRow": 0,
+        "maxTileRow": 353
+      },
+      "4": {
+        "tileMatrix": "4",
+        "minTileCol": 0,
+        "maxTileCol": 136,
+        "minTileRow": 0,
+        "maxTileRow": 176
+      },
+      "5": {
+        "tileMatrix": "5",
+        "minTileCol": 0,
+        "maxTileCol": 68,
+        "minTileRow": 0,
+        "maxTileRow": 88
+      },
+      "6": {
+        "tileMatrix": "6",
+        "minTileCol": 0,
+        "maxTileCol": 34,
+        "minTileRow": 0,
+        "maxTileRow": 44
+      },
+      "7": {
+        "tileMatrix": "7",
+        "minTileCol": 0,
+        "maxTileCol": 17,
+        "minTileRow": 0,
+        "maxTileRow": 22
+      },
+      "8": {
+        "tileMatrix": "8",
+        "minTileCol": 0,
+        "maxTileCol": 8,
+        "minTileRow": 0,
+        "maxTileRow": 11
+      },
+      "9": {
+        "tileMatrix": "9",
+        "minTileCol": 0,
+        "maxTileCol": 4,
+        "minTileRow": 0,
+        "maxTileRow": 5
+      },
+      "10": {
+        "tileMatrix": "10",
+        "minTileCol": 0,
+        "maxTileCol": 2,
+        "minTileRow": 0,
+        "maxTileRow": 2
+      },
+      "11": {
+        "tileMatrix": "11",
+        "minTileCol": 0,
+        "maxTileCol": 1,
+        "minTileRow": 0,
+        "maxTileRow": 1
+      }
+    }
+  },
+  "zarr_format": 3,
+  "consolidated_metadata": {
+    "kind": "inline",
+    "must_understand": false,
+    "metadata": {
+      "0": {
+        "attributes": {
+          "zoom": 18,
+          "resolution": 0.597164283559817,
+          "bands": [
+            "red",
+            "green",
+            "blue",
+            "alpha"
+          ],
+          "valid_shape": [
+            4,
+            2898688,
+            2230272
+          ],
+          "tile_range": [
+            135861,
+            92092,
+            144572,
+            103414
+          ],
+          "transform": [
+            0.597164283559817,
+            0.0,
+            732113.8597653955,
+            0.0,
+            -0.597164283559817,
+            5959030.723179791
+          ],
+          "spatial_reference": {
+            "wkid": 102100,
+            "latestWkid": 3857
+          },
+          "failed_shards": [],
+          "lower_zoom_fill": [
+            {
+              "bbox": [
+                15.3,
+                39.85,
+                16.9,
+                41.2
+              ],
+              "fallback_zooms": [
+                17,
+                16
+              ],
+              "sources": [
+                "https://geoportale.agea.gov.it/image/rest/services/AgEA/Ortofoto_AgEA_2024/ImageServer/tile/{z}/{y}/{x}",
+                "https://geoportale.agea.gov.it/image/rest/services/AgEA/Ortofoto_AgEA_2023/ImageServer/tile/{z}/{y}/{x}",
+                "https://geoportale.agea.gov.it/image/rest/services/AgEA/Ortofoto_AgEA_2022/ImageServer/tile/{z}/{y}/{x}"
+              ],
+              "started": "2026-10-15T09:22:51+00:00"
+            },
+            {
+              "bbox": [
+                15.2,
+                40.3,
+                15.32,
+                41.1
+              ],
+              "fallback_zooms": [
+                17,
+                16
+              ],
+              "sources": [
+                "https://geoportale.agea.gov.it/image/rest/services/AgEA/Ortofoto_AgEA_2024/ImageServer/tile/{z}/{y}/{x}",
+                "https://geoportale.agea.gov.it/image/rest/services/AgEA/Ortofoto_AgEA_2023/ImageServer/tile/{z}/{y}/{x}",
+                "https://geoportale.agea.gov.it/image/rest/services/AgEA/Ortofoto_AgEA_2022/ImageServer/tile/{z}/{y}/{x}"
+              ],
+              "started": "2026-10-16T15:59:40+00:00"
+            }
+          ]
+        },
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "1": {
+        "attributes": {},
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "10": {
+        "attributes": {},
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "11": {
+        "attributes": {},
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "2": {
+        "attributes": {},
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "3": {
+        "attributes": {},
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "4": {
+        "attributes": {},
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "5": {
+        "attributes": {},
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "6": {
+        "attributes": {},
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "7": {
+        "attributes": {},
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "8": {
+        "attributes": {},
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "9": {
+        "attributes": {},
+        "zarr_format": 3,
+        "consolidated_metadata": {
+          "kind": "inline",
+          "must_understand": false,
+          "metadata": {}
+        },
+        "node_type": "group"
+      },
+      "0/rgba": {
+        "shape": [
+          4,
+          2899968,
+          2244608
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              4,
+              16384,
+              16384
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                4,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "zstd",
+                  "configuration": {
+                    "level": 0,
+                    "checksum": false
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "crs": "EPSG:3857"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "0/x": {
+        "shape": [
+          2244608
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              70144
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0.0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          },
+          {
+            "name": "zstd",
+            "configuration": {
+              "level": 0,
+              "checksum": false
+            }
+          }
+        ],
+        "attributes": {},
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "0/y": {
+        "shape": [
+          2899968
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              90624
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0.0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          },
+          {
+            "name": "zstd",
+            "configuration": {
+              "level": 0,
+              "checksum": false
+            }
+          }
+        ],
+        "attributes": {},
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "1/rgba": {
+        "shape": [
+          4,
+          1449984,
+          1122304
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1,
+              16384,
+              16384
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                1,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "blosc",
+                  "configuration": {
+                    "typesize": 1,
+                    "cname": "zstd",
+                    "clevel": 3,
+                    "shuffle": "shuffle",
+                    "blocksize": 0
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "_ARRAY_DIMENSIONS": [
+            "band",
+            "y",
+            "x"
+          ],
+          "grid_mapping": "spatial_ref",
+          "coordinates": "spatial_ref"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "1/spatial_ref": {
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": []
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "GeoTransform": "732113.8597653955 1.1943285671196342 0.0 5959030.723179791 0.0 -1.1943285671196344",
+          "_ARRAY_DIMENSIONS": []
+        },
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "1/x": {
+        "shape": [
+          1122304
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              70144
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "x coordinate of projection",
+          "standard_name": "projection_x_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "x"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "1/y": {
+        "shape": [
+          1449984
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              90624
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "y coordinate of projection",
+          "standard_name": "projection_y_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "y"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "10/rgba": {
+        "shape": [
+          4,
+          2832,
+          2192
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1,
+              2048,
+              2048
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                1,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "blosc",
+                  "configuration": {
+                    "typesize": 1,
+                    "cname": "zstd",
+                    "clevel": 3,
+                    "shuffle": "shuffle",
+                    "blocksize": 0
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "_ARRAY_DIMENSIONS": [
+            "band",
+            "y",
+            "x"
+          ],
+          "grid_mapping": "spatial_ref",
+          "coordinates": "spatial_ref"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "10/spatial_ref": {
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": []
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "crs_wkt": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "semi_major_axis": 6378137.0,
+          "semi_minor_axis": 6356752.314245179,
+          "inverse_flattening": 298.257223563,
+          "reference_ellipsoid_name": "WGS 84",
+          "longitude_of_prime_meridian": 0.0,
+          "prime_meridian_name": "Greenwich",
+          "geographic_crs_name": "WGS 84",
+          "horizontal_datum_name": "World Geodetic System 1984",
+          "grid_mapping_name": "latitude_longitude",
+          "spatial_ref": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "GeoTransform": "732113.8597653955 611.4962263652526 0.0 5959030.723179791 0.0 -611.4962263652529",
+          "_ARRAY_DIMENSIONS": []
+        },
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "10/x": {
+        "shape": [
+          2192
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              2192
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "x coordinate of projection",
+          "standard_name": "projection_x_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "x"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "10/y": {
+        "shape": [
+          2832
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              2832
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "y coordinate of projection",
+          "standard_name": "projection_y_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "y"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "11/rgba": {
+        "shape": [
+          4,
+          1416,
+          1096
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1,
+              1024,
+              1024
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                1,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "blosc",
+                  "configuration": {
+                    "typesize": 1,
+                    "cname": "zstd",
+                    "clevel": 3,
+                    "shuffle": "shuffle",
+                    "blocksize": 0
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "_ARRAY_DIMENSIONS": [
+            "band",
+            "y",
+            "x"
+          ],
+          "grid_mapping": "spatial_ref",
+          "coordinates": "spatial_ref"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "11/spatial_ref": {
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": []
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "crs_wkt": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "semi_major_axis": 6378137.0,
+          "semi_minor_axis": 6356752.314245179,
+          "inverse_flattening": 298.257223563,
+          "reference_ellipsoid_name": "WGS 84",
+          "longitude_of_prime_meridian": 0.0,
+          "prime_meridian_name": "Greenwich",
+          "geographic_crs_name": "WGS 84",
+          "horizontal_datum_name": "World Geodetic System 1984",
+          "grid_mapping_name": "latitude_longitude",
+          "spatial_ref": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "GeoTransform": "732113.8597653955 1222.9924527305052 0.0 5959030.723179791 0.0 -1222.992452730505",
+          "_ARRAY_DIMENSIONS": []
+        },
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "11/x": {
+        "shape": [
+          1096
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1096
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "x coordinate of projection",
+          "standard_name": "projection_x_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "x"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "11/y": {
+        "shape": [
+          1416
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1416
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "y coordinate of projection",
+          "standard_name": "projection_y_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "y"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "2/rgba": {
+        "shape": [
+          4,
+          724992,
+          561152
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1,
+              16384,
+              16384
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                1,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "blosc",
+                  "configuration": {
+                    "typesize": 1,
+                    "cname": "zstd",
+                    "clevel": 3,
+                    "shuffle": "shuffle",
+                    "blocksize": 0
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "_ARRAY_DIMENSIONS": [
+            "band",
+            "y",
+            "x"
+          ],
+          "grid_mapping": "spatial_ref",
+          "coordinates": "spatial_ref"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "2/spatial_ref": {
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": []
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "crs_wkt": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "semi_major_axis": 6378137.0,
+          "semi_minor_axis": 6356752.314245179,
+          "inverse_flattening": 298.257223563,
+          "reference_ellipsoid_name": "WGS 84",
+          "longitude_of_prime_meridian": 0.0,
+          "prime_meridian_name": "Greenwich",
+          "geographic_crs_name": "WGS 84",
+          "horizontal_datum_name": "World Geodetic System 1984",
+          "grid_mapping_name": "latitude_longitude",
+          "spatial_ref": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "GeoTransform": "732113.8597653955 2.388657134239268 0.0 5959030.723179791 0.0 -2.388657134239269",
+          "_ARRAY_DIMENSIONS": []
+        },
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "2/x": {
+        "shape": [
+          561152
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              70144
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "x coordinate of projection",
+          "standard_name": "projection_x_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "x"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "2/y": {
+        "shape": [
+          724992
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              45312
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "y coordinate of projection",
+          "standard_name": "projection_y_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "y"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "3/rgba": {
+        "shape": [
+          4,
+          362496,
+          280576
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1,
+              16384,
+              16384
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                1,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "blosc",
+                  "configuration": {
+                    "typesize": 1,
+                    "cname": "zstd",
+                    "clevel": 3,
+                    "shuffle": "shuffle",
+                    "blocksize": 0
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "_ARRAY_DIMENSIONS": [
+            "band",
+            "y",
+            "x"
+          ],
+          "grid_mapping": "spatial_ref",
+          "coordinates": "spatial_ref"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "3/spatial_ref": {
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": []
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "crs_wkt": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "semi_major_axis": 6378137.0,
+          "semi_minor_axis": 6356752.314245179,
+          "inverse_flattening": 298.257223563,
+          "reference_ellipsoid_name": "WGS 84",
+          "longitude_of_prime_meridian": 0.0,
+          "prime_meridian_name": "Greenwich",
+          "geographic_crs_name": "WGS 84",
+          "horizontal_datum_name": "World Geodetic System 1984",
+          "grid_mapping_name": "latitude_longitude",
+          "spatial_ref": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "GeoTransform": "732113.8597653955 4.777314268478536 0.0 5959030.723179791 0.0 -4.777314268478539",
+          "_ARRAY_DIMENSIONS": []
+        },
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "3/x": {
+        "shape": [
+          280576
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              35072
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "x coordinate of projection",
+          "standard_name": "projection_x_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "x"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "3/y": {
+        "shape": [
+          362496
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              45312
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "y coordinate of projection",
+          "standard_name": "projection_y_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "y"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "4/rgba": {
+        "shape": [
+          4,
+          181248,
+          140288
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1,
+              16384,
+              16384
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                1,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "blosc",
+                  "configuration": {
+                    "typesize": 1,
+                    "cname": "zstd",
+                    "clevel": 3,
+                    "shuffle": "shuffle",
+                    "blocksize": 0
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "_ARRAY_DIMENSIONS": [
+            "band",
+            "y",
+            "x"
+          ],
+          "grid_mapping": "spatial_ref",
+          "coordinates": "spatial_ref"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "4/spatial_ref": {
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": []
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "crs_wkt": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "semi_major_axis": 6378137.0,
+          "semi_minor_axis": 6356752.314245179,
+          "inverse_flattening": 298.257223563,
+          "reference_ellipsoid_name": "WGS 84",
+          "longitude_of_prime_meridian": 0.0,
+          "prime_meridian_name": "Greenwich",
+          "geographic_crs_name": "WGS 84",
+          "horizontal_datum_name": "World Geodetic System 1984",
+          "grid_mapping_name": "latitude_longitude",
+          "spatial_ref": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "GeoTransform": "732113.8597653955 9.554628536957072 0.0 5959030.723179791 0.0 -9.554628536957075",
+          "_ARRAY_DIMENSIONS": []
+        },
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "4/x": {
+        "shape": [
+          140288
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              35072
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "x coordinate of projection",
+          "standard_name": "projection_x_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "x"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "4/y": {
+        "shape": [
+          181248
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              45312
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "y coordinate of projection",
+          "standard_name": "projection_y_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "y"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "5/rgba": {
+        "shape": [
+          4,
+          90624,
+          70144
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1,
+              16384,
+              16384
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                1,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "blosc",
+                  "configuration": {
+                    "typesize": 1,
+                    "cname": "zstd",
+                    "clevel": 3,
+                    "shuffle": "shuffle",
+                    "blocksize": 0
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "_ARRAY_DIMENSIONS": [
+            "band",
+            "y",
+            "x"
+          ],
+          "grid_mapping": "spatial_ref",
+          "coordinates": "spatial_ref"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "5/spatial_ref": {
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": []
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "crs_wkt": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "semi_major_axis": 6378137.0,
+          "semi_minor_axis": 6356752.314245179,
+          "inverse_flattening": 298.257223563,
+          "reference_ellipsoid_name": "WGS 84",
+          "longitude_of_prime_meridian": 0.0,
+          "prime_meridian_name": "Greenwich",
+          "geographic_crs_name": "WGS 84",
+          "horizontal_datum_name": "World Geodetic System 1984",
+          "grid_mapping_name": "latitude_longitude",
+          "spatial_ref": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "GeoTransform": "732113.8597653955 19.109257073914144 0.0 5959030.723179791 0.0 -19.109257073914147",
+          "_ARRAY_DIMENSIONS": []
+        },
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "5/x": {
+        "shape": [
+          70144
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              35072
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "x coordinate of projection",
+          "standard_name": "projection_x_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "x"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "5/y": {
+        "shape": [
+          90624
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              22656
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "y coordinate of projection",
+          "standard_name": "projection_y_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "y"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "6/rgba": {
+        "shape": [
+          4,
+          45312,
+          35072
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1,
+              16384,
+              16384
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                1,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "blosc",
+                  "configuration": {
+                    "typesize": 1,
+                    "cname": "zstd",
+                    "clevel": 3,
+                    "shuffle": "shuffle",
+                    "blocksize": 0
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "_ARRAY_DIMENSIONS": [
+            "band",
+            "y",
+            "x"
+          ],
+          "grid_mapping": "spatial_ref",
+          "coordinates": "spatial_ref"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "6/spatial_ref": {
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": []
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "crs_wkt": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "semi_major_axis": 6378137.0,
+          "semi_minor_axis": 6356752.314245179,
+          "inverse_flattening": 298.257223563,
+          "reference_ellipsoid_name": "WGS 84",
+          "longitude_of_prime_meridian": 0.0,
+          "prime_meridian_name": "Greenwich",
+          "geographic_crs_name": "WGS 84",
+          "horizontal_datum_name": "World Geodetic System 1984",
+          "grid_mapping_name": "latitude_longitude",
+          "spatial_ref": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "GeoTransform": "732113.8597653955 38.21851414782829 0.0 5959030.723179791 0.0 -38.218514147828294",
+          "_ARRAY_DIMENSIONS": []
+        },
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "6/x": {
+        "shape": [
+          35072
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              17536
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "x coordinate of projection",
+          "standard_name": "projection_x_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "x"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "6/y": {
+        "shape": [
+          45312
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              22656
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "y coordinate of projection",
+          "standard_name": "projection_y_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "y"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "7/rgba": {
+        "shape": [
+          4,
+          22656,
+          17536
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1,
+              16384,
+              16384
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                1,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "blosc",
+                  "configuration": {
+                    "typesize": 1,
+                    "cname": "zstd",
+                    "clevel": 3,
+                    "shuffle": "shuffle",
+                    "blocksize": 0
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "_ARRAY_DIMENSIONS": [
+            "band",
+            "y",
+            "x"
+          ],
+          "grid_mapping": "spatial_ref",
+          "coordinates": "spatial_ref"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "7/spatial_ref": {
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": []
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "crs_wkt": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "semi_major_axis": 6378137.0,
+          "semi_minor_axis": 6356752.314245179,
+          "inverse_flattening": 298.257223563,
+          "reference_ellipsoid_name": "WGS 84",
+          "longitude_of_prime_meridian": 0.0,
+          "prime_meridian_name": "Greenwich",
+          "geographic_crs_name": "WGS 84",
+          "horizontal_datum_name": "World Geodetic System 1984",
+          "grid_mapping_name": "latitude_longitude",
+          "spatial_ref": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "GeoTransform": "732113.8597653955 76.43702829565657 0.0 5959030.723179791 0.0 -76.43702829565662",
+          "_ARRAY_DIMENSIONS": []
+        },
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "7/x": {
+        "shape": [
+          17536
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              17536
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "x coordinate of projection",
+          "standard_name": "projection_x_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "x"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "7/y": {
+        "shape": [
+          22656
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              22656
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "y coordinate of projection",
+          "standard_name": "projection_y_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "y"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "8/rgba": {
+        "shape": [
+          4,
+          11328,
+          8768
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1,
+              11264,
+              8192
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                1,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "blosc",
+                  "configuration": {
+                    "typesize": 1,
+                    "cname": "zstd",
+                    "clevel": 3,
+                    "shuffle": "shuffle",
+                    "blocksize": 0
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "_ARRAY_DIMENSIONS": [
+            "band",
+            "y",
+            "x"
+          ],
+          "grid_mapping": "spatial_ref",
+          "coordinates": "spatial_ref"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "8/spatial_ref": {
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": []
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "crs_wkt": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "semi_major_axis": 6378137.0,
+          "semi_minor_axis": 6356752.314245179,
+          "inverse_flattening": 298.257223563,
+          "reference_ellipsoid_name": "WGS 84",
+          "longitude_of_prime_meridian": 0.0,
+          "prime_meridian_name": "Greenwich",
+          "geographic_crs_name": "WGS 84",
+          "horizontal_datum_name": "World Geodetic System 1984",
+          "grid_mapping_name": "latitude_longitude",
+          "spatial_ref": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "GeoTransform": "732113.8597653955 152.87405659131315 0.0 5959030.723179791 0.0 -152.87405659131326",
+          "_ARRAY_DIMENSIONS": []
+        },
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "8/x": {
+        "shape": [
+          8768
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              8768
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "x coordinate of projection",
+          "standard_name": "projection_x_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "x"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "8/y": {
+        "shape": [
+          11328
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              11328
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "y coordinate of projection",
+          "standard_name": "projection_y_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "y"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "9/rgba": {
+        "shape": [
+          4,
+          5664,
+          4384
+        ],
+        "data_type": "uint8",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              1,
+              5120,
+              4096
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "sharding_indexed",
+            "configuration": {
+              "chunk_shape": [
+                1,
+                1024,
+                1024
+              ],
+              "codecs": [
+                {
+                  "name": "bytes"
+                },
+                {
+                  "name": "blosc",
+                  "configuration": {
+                    "typesize": 1,
+                    "cname": "zstd",
+                    "clevel": 3,
+                    "shuffle": "shuffle",
+                    "blocksize": 0
+                  }
+                }
+              ],
+              "index_codecs": [
+                {
+                  "name": "bytes",
+                  "configuration": {
+                    "endian": "little"
+                  }
+                },
+                {
+                  "name": "crc32c"
+                }
+              ],
+              "index_location": "end"
+            }
+          }
+        ],
+        "attributes": {
+          "_ARRAY_DIMENSIONS": [
+            "band",
+            "y",
+            "x"
+          ],
+          "grid_mapping": "spatial_ref",
+          "coordinates": "spatial_ref"
+        },
+        "dimension_names": [
+          "band",
+          "y",
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "9/spatial_ref": {
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": []
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": 0,
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "crs_wkt": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "semi_major_axis": 6378137.0,
+          "semi_minor_axis": 6356752.314245179,
+          "inverse_flattening": 298.257223563,
+          "reference_ellipsoid_name": "WGS 84",
+          "longitude_of_prime_meridian": 0.0,
+          "prime_meridian_name": "Greenwich",
+          "geographic_crs_name": "WGS 84",
+          "horizontal_datum_name": "World Geodetic System 1984",
+          "grid_mapping_name": "latitude_longitude",
+          "spatial_ref": "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]",
+          "GeoTransform": "732113.8597653955 305.7481131826263 0.0 5959030.723179791 0.0 -305.7481131826263",
+          "_ARRAY_DIMENSIONS": []
+        },
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "9/x": {
+        "shape": [
+          4384
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              4384
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "x coordinate of projection",
+          "standard_name": "projection_x_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "x"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "x"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      },
+      "9/y": {
+        "shape": [
+          5664
+        ],
+        "data_type": "float64",
+        "chunk_grid": {
+          "name": "regular",
+          "configuration": {
+            "chunk_shape": [
+              5664
+            ]
+          }
+        },
+        "chunk_key_encoding": {
+          "name": "default",
+          "configuration": {
+            "separator": "/"
+          }
+        },
+        "fill_value": "NaN",
+        "codecs": [
+          {
+            "name": "bytes",
+            "configuration": {
+              "endian": "little"
+            }
+          }
+        ],
+        "attributes": {
+          "units": "m",
+          "long_name": "y coordinate of projection",
+          "standard_name": "projection_y_coordinate",
+          "_ARRAY_DIMENSIONS": [
+            "y"
+          ],
+          "_FillValue": "AAAAAAAA+H8="
+        },
+        "dimension_names": [
+          "y"
+        ],
+        "zarr_format": 3,
+        "node_type": "array",
+        "storage_transformers": []
+      }
+    }
+  },
+  "node_type": "group"
+}

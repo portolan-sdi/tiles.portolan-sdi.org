@@ -345,7 +345,7 @@ def test_evicting_a_zarr_entry_and_reopening_returns_a_different_dataset_object(
     rgb_key = (rgb_path, None, None)
 
     def open_zarr_entry():
-        return app_module._open_zarr_reader(zarr_path, "band", None), 1
+        return app_module._open_zarr_reader(zarr_path, "band", None, {}, "EPSG:3857"), 1
 
     reader1, _lock = cache.get_or_open(zarr_key, open_zarr_entry)
     ds1 = reader1.ds

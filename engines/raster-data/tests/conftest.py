@@ -15,6 +15,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from make_fixtures import (  # noqa: E402
+    FOUR_D_BANDS,
+    FOUR_D_TIMES,
     TILE_X,
     TILE_Y,
     TILE_Z,
@@ -34,11 +36,20 @@ GOOD_TILE = (TILE_Z, TILE_X, TILE_Y)
 #: 2**z``).
 BELOW_MINZOOM_TILE = (2, 0, 0)
 
+#: ``GOOD_TILE``'s true WebMercator parent -- task 8's "coarse level"
+#: requests use this (never ``GOOD_TILE``'s own x/y at a lower z, which
+#: would name a wholly unrelated tile elsewhere on the globe).
+COARSE_TILE = (TILE_Z - 1, TILE_X // 2, TILE_Y // 2)
+
 #: Raster IDs used throughout this suite's manifest.
 RGB_ID = "cat/rgb-cog"
 NODATA_ID = "cat/nodata-cog"
 PALETTED_ID = "cat/paletted-cog"
 ZARR_ID = "cat/zarr-store"
+#: task 8: the Italy-shaped CRS-override fixture (item 6) and the 4D-
+#: variable-without-a-sel-preset fixture.
+ZARR_CRS_BUG_ID = "cat/zarr-crs-bug"
+ZARR_4D_ID = "cat/zarr-4d"
 UNKNOWN_ID = "cat/does-not-exist"
 
 
@@ -110,8 +121,63 @@ def manifest_doc(fixture_paths) -> dict:
                 "c": "EPSG:3857",
                 "b": [-180, -85, 180, 85],
                 "z": [TILE_Z - 1, 22],
+                # task 8: the two real groups `make_fixtures.write_zarr_store`
+                # writes -- root (finest, zoom == TILE_Z, path "." per
+                # zarrlevels.ROOT_LEVEL_PATH) and subgroup "1" (one factor-2
+                # coarser, zoom == TILE_Z - 1). A request at TILE_Z picks the
+                # root (group=None), preserving task 6's own fixture
+                # invariant exactly; task 8's own tests pick the coarse
+                # level by requesting TILE_Z - 1 instead.
+                "l": [
+                    {"path": ".", "factor": 1, "zoom": TILE_Z},
+                    {"path": "1", "factor": 2, "zoom": TILE_Z - 1},
+                ],
                 "p": {
                     "default": {},
+                },
+            },
+            ZARR_CRS_BUG_ID: {
+                "u": str(fixture_paths["zarr_crs_bug_store"]),
+                "k": "zarr",
+                "v": "band",
+                "c": "EPSG:3857",
+                "b": [-180, -85, 180, 85],
+                "z": [TILE_Z - 1, 22],
+                # task 8, item 6: group "0" (finest, real CRS) and group
+                # "1" (coarser, no CRS of its own at all -- the real Italy
+                # store's own "rioxarray falls back to the wrong CRS past
+                # the finest group" gap, reproduced offline). Both groups
+                # are real subgroup names (never "." or single-level), so
+                # `group_and_sel` opens them literally either way.
+                "l": [
+                    {"path": "0", "factor": 1, "zoom": TILE_Z},
+                    {"path": "1", "factor": 2, "zoom": TILE_Z - 1},
+                ],
+                "p": {
+                    "default": {},
+                },
+            },
+            ZARR_4D_ID: {
+                "u": str(fixture_paths["zarr_4d_store"]),
+                "k": "zarr",
+                "v": "variables",
+                "c": "EPSG:3857",
+                "b": [-180, -85, 180, 85],
+                "z": [TILE_Z, 22],
+                # Single level, no multiscales (sync's own convention) --
+                # group_and_sel treats this as root regardless of path.
+                "l": [{"path": "0", "factor": 1, "zoom": TILE_Z}],
+                "p": {
+                    # Deliberately no "e" sel: the variable has 4 real
+                    # dims (time, band, y, x; see FOUR_D_TIMES/FOUR_D_BANDS)
+                    # and this preset pins neither, so titiler.xarray's own
+                    # `get_variable` sees 4 dims and asserts (task 8 brief's
+                    # "4D variable without a sel preset" case).
+                    "unpinned": {},
+                    # The same variable, correctly pinned -- the control
+                    # case proving the store itself is fine and only the
+                    # missing sel is the fault.
+                    "pinned": {"e": [f"time={FOUR_D_TIMES[0]}", f"band={FOUR_D_BANDS[0]}"]},
                 },
             },
         },

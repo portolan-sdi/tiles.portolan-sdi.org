@@ -66,6 +66,12 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Task 8 brief: offline by default -- `tests/test_live_zarr.py`'s real,
+# public HTTPS reads against the three live Zarr stores only run when
+# explicitly asked for (`uv run pytest -m network`), never on a plain
+# `uv run pytest`/CI run.
+markers = ["network: makes real, live HTTPS requests (excluded by default)"]
+addopts = "-m 'not network'"
 
 [tool.ruff]
 line-length = 100

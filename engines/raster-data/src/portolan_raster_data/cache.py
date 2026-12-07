@@ -36,6 +36,17 @@ logger = logging.getLogger(__name__)
 #: comfortably inside the smallest Lambda memory tier task 1 considered
 #: (1,536 MB) with headroom for the read itself; revisit once a later task
 #: measures real per-reader byte costs.
+#:
+#: Task 8 brief, step 3: this number bounds the *cache*'s own eviction, not
+#: a single read. Task 1 R4(b) confirmed partial shard reads do NOT work --
+#: a tile read against a sharded Zarr store pays for close to the whole
+#: outer shard every time (FTW features: 57-59 MB/tile, nearly one whole
+#: 64 MiB/band shard; the Italy store's level 0, reached only at z18, has
+#: shards up to roughly 1 GiB per the brief's own figure). That single-read
+#: worst case is the real memory floor for the *process* (Task 11's
+#: ``rasterDataMemoryMb`` default must cover it), independent of this
+#: cache's own ``maxsize``/``max_bytes`` bookkeeping, which this placeholder
+#: still governs unchanged.
 DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
 

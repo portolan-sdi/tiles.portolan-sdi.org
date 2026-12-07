@@ -611,6 +611,30 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         )
         return _doc_response(request, body)
 
+    # Task 9: the container's own readiness probe
+    # (`AWS_LWA_READINESS_CHECK_PATH=/healthz`, the Dockerfile's own ENV --
+    # same convention `engines/rasterizer`'s `/healthz` already uses). 503
+    # exactly while `manifest_store.loaded` is still `False` (the ASGI
+    # lifespan's first refresh has not finished yet; see `_lifespan`
+    # above), 200 the moment a refresh has actually succeeded -- never
+    # anything in between, and never influenced by any later refresh
+    # failure once a manifest has loaded once ("last good copy wins",
+    # `manifest.py`'s own docstring). `include_in_schema=False`: this is a
+    # deployment-internal check, never one of the three operations §17's
+    # OpenAPI contract names (`test_only_tile_tilejson_and_info_paths_are_
+    # registered` would otherwise fail the moment this route existed).
+    @app.api_route("/healthz", methods=["GET", "HEAD"], include_in_schema=False)
+    async def healthz(request: Request) -> Response:
+        ok = manifest_store.loaded
+        body = b'{"status":"ok"}' if ok else b'{"status":"not ready"}'
+        content = b"" if request.method == "HEAD" else body
+        return Response(
+            content=content,
+            status_code=200 if ok else 503,
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
+
     def _options() -> Response:
         return options_response(titiler_version=config.titiler_version, timings=_timings())
 

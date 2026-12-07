@@ -36,6 +36,19 @@ dependencies = [
     # routers) -- pinned to task 1's measured, titiler.core==2.5.0-
     # compatible resolution.
     "fastapi==0.165.2",
+    # Task 9 correction: task 6's own comment here (see this task's
+    # report) assumed "the Lambda runtime wraps create_app's ASGI app with
+    # its own adapter and never runs uvicorn" -- true of a zip+Mangum
+    # deployment, but task 1 R2's measured 278 MB unpacked core+xarray
+    # ruled that out before task 6 ever ran; the controller's ruling is a
+    # CONTAINER image under AWS Lambda Web Adapter, and LWA always proxies
+    # an invocation to a REAL HTTP server listening on a real port (same
+    # mechanism engines/rasterizer's own entrypoint.sh relies on for its
+    # Node server) -- there is no ASGI-aware adapter path that skips one.
+    # `bin/serve.py`'s `create_app_factory` is what the container's own
+    # entrypoint.sh points uvicorn at; moved here from the dev-only group
+    # so `uv sync --frozen --no-dev` (Dockerfile) actually installs it.
+    "uvicorn>=0.30",
 ]
 
 [build-system]
@@ -57,11 +70,11 @@ dev = [
     # pinned zarr version, so fixture generation never silently drifts onto
     # whatever titiler.xarray's dependency tree happens to resolve.
     "zarr>=3.4",
-    # bin/local.py (task 7) is the only thing in this package that ever
-    # runs a real server process -- the Lambda runtime wraps `create_app`'s
-    # ASGI app with its own adapter, never uvicorn. Dev-only so the
-    # production zip never carries it.
-    "uvicorn>=0.30",
+    # tests/test_e2e.py's own colour-count assertions (task 9, Review
+    # Focus 4) -- same tool and reasoning as engines/rasterizer's own e2e
+    # suite and scripts/local-tiles.sh's `check_image`, imported directly
+    # here instead of shelled out to a second `python3` process.
+    "pillow>=11",
 ]
 
 [tool.pytest.ini_options]
@@ -70,8 +83,16 @@ testpaths = ["tests"]
 # public HTTPS reads against the three live Zarr stores only run when
 # explicitly asked for (`uv run pytest -m network`), never on a plain
 # `uv run pytest`/CI run.
-markers = ["network: makes real, live HTTPS requests (excluded by default)"]
-addopts = "-m 'not network'"
+markers = [
+    "network: makes real, live HTTPS requests (excluded by default)",
+    # Task 9: tests/test_e2e.py runs only against a real, already-running
+    # deployed artifact (E2E_BASE) -- never on a plain `uv run pytest`, and
+    # never through an in-process TestClient the way every other test
+    # module here does. Only `raster-data-package`'s CI job (after it has
+    # built and started the real container) ever passes `-m e2e`.
+    "e2e: runs only against a real running instance (excluded by default)",
+]
+addopts = "-m 'not network and not e2e'"
 
 [tool.ruff]
 line-length = 100

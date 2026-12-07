@@ -245,6 +245,32 @@ def test_503_before_the_manifest_has_loaded(config):
     assert resp.json() == {"error": "manifest not loaded"}
 
 
+def test_healthz_is_503_before_the_manifest_loads_and_200_after(config):
+    """Task 9 brief, step 1: the container's `AWS_LWA_READINESS_CHECK_PATH`
+    (same convention `engines/rasterizer` already uses for its own
+    `/healthz`) -- 503 exactly while `manifest_store.loaded` is still
+    `False` (the ASGI lifespan's own first refresh has not finished),
+    200 the moment a refresh has actually succeeded, with no in-between
+    state. Covers `/healthz` itself, never the tile/tilejson/info routes'
+    own 503 case (already `test_503_before_the_manifest_has_loaded`
+    above)."""
+    app = create_app(config)
+    client = TestClient(app)
+
+    before = client.get("/healthz")
+    assert before.status_code == 503
+    assert before.headers["cache-control"] == "no-store"
+    assert before.json() == {"status": "not ready"}
+
+    app.state.manifest_store.refresh()
+    assert app.state.manifest_store.loaded
+
+    after = client.get("/healthz")
+    assert after.status_code == 200
+    assert after.headers["cache-control"] == "no-store"
+    assert after.json() == {"status": "ok"}
+
+
 def test_no_response_body_or_header_contains_the_dataset_url_or_upstream_error_text(
     tmp_path, manifest_url
 ):

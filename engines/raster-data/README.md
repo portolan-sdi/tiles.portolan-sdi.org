@@ -96,6 +96,48 @@ either an `https://` URL or a local file -- never anything else
 serving, and exits non-zero if that load never succeeds -- a local dev
 tool should fail fast on a typo'd path rather than answer 503 forever.
 
+## Deployment: a Lambda container image (task 9)
+
+Task 1 R2 measured `titiler.core` + `titiler.xarray` alone at 278 MB
+unpacked -- already over the zip variant's 250 MB unpacked ceiling -- so
+this ships as a **container image** (`<=1 GiB`), never a zip. `Dockerfile`
+builds `linux/arm64` (Lambda Graviton), running under [AWS Lambda Web
+Adapter](https://github.com/awslabs/aws-lambda-web-adapter) exactly like
+`engines/rasterizer`'s own image, just a different architecture and
+runtime: `entrypoint.sh` execs the synced virtual environment's own
+`uvicorn --factory portolan_raster_data.bin.serve:create_app_factory`
+(never a bare `module:app` import -- `create_app` takes a `Config`, not
+nothing).
+
+Every dependency is installed `uv sync --frozen` straight from this
+directory's own `uv.lock` (the LOCKFILE MANDATE: Task 1 R2's "surprise 2"
+showed an unpinned resolve can silently land an 11-releases-old
+rasterio/GDAL build with no error). No system GDAL is ever installed --
+GDAL ships statically inside the `rasterio` wheel itself. The image runs
+as a non-root user.
+
+`/healthz` (`app.py`) is 503 until the ASGI lifespan's first manifest
+refresh succeeds, 200 after -- the same readiness signal
+`AWS_LWA_READINESS_CHECK_PATH` polls before the adapter forwards any real
+invocation.
+
+CI's `raster-data-package` job (`.github/workflows/ci.yml`) is the only
+place this image is ever built or run (there is no Docker on the machine
+this was authored on): it builds with `--platform linux/arm64
+--provenance=false --sbom=false` (Lambda's image-pull step rejects a
+multi-platform OCI image INDEX outright -- the flags are what keep the
+pushed image a plain single-platform manifest), registers QEMU so the
+runner's own x86_64 Docker can execute the arm64 image it just built,
+starts it against `scripts/e2e-manifest.json` (`RASTER_MANIFEST_URL=
+file:///manifest.json`, mounted read-only), waits for `/healthz`, then
+runs `tests/test_e2e.py` (`uv run pytest -m e2e`) against it over real
+HTTP -- the deployed-artifact counterpart of this directory's own
+in-process test suite, covering Task 7's four COG renders, its three
+must-404 paths and one identical-bytes check, plus one tile from each of
+the three live Zarr stores Task 8 proved render. See that test file's own
+module docstring for two places it deliberately diverges from the task 9
+brief's literal wording, and why.
+
 ### Where `scripts/demo-manifest.json` comes from
 
 Sync's raster manifest serializer (the thing that will one day write a

@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "generated": "2026-12-07T00:00:00Z",
+  "_note": "Task 9: the manifest the raster-data-package CI job mounts into the built container (file:// -- see ci.yml and manifest.py's own fetch_url, which handles file:// natively) so tests/test_e2e.py's real HTTP requests have real raster IDs to resolve. The four COG records below (epoch-jrc-global-forest-cover-2020, wb-fwi, copernicus-dem, nyc-land-cover-2017) are copied verbatim from scripts/demo-manifest.json (task 7); see that file's own _note for provenance and the two corrections found against the live registry. The three live/* records are new for task 9: the exact three Zarr stores tests/test_live_zarr.py (task 8) already proves render over real HTTPS, in the same record shape that test file's own _record() helper builds at runtime -- 'l' (levels) here is that same helper's own output, computed once (uv run python, 2026-12-07) via zarrlevels.levels_from_metadata against the three committed fixture documents (tests/fixtures/zarr/*.json), which are byte-identical to what those live stores' own zarr.json documents contained when task 8 fetched them. This file never touches sync's manifest serializer (which does not exist yet) any more than demo-manifest.json or test_live_zarr.py's own fixture already do. The two FTW presets ('live/predictions', 'live/features') each carry a 'r' (rescale) key test_live_zarr.py's own manifest never needed (that test only asserts status 200 and a non-25s wall time, never colour variation): checked directly against this exact running app, 2026-12-07, FTW_TILE (14, 3936, 6082) with no rescale renders as a single uniform colour for both float32 'variables' bands -- the raw [0, 1]-ish values cast straight to uint8 round to 0 everywhere, which is a true fact about naive byte-casting, not a sign the data itself is flat (a real shard genuinely is fetched: task 1 R5's addendum measured 8.93 MB/14.23 MB for this exact predictions/features pair at this exact region). Adding 'r': [[0, 1]] for the 'field' band (a softmax-style probability, [0, 1] by construction) and 'r': [[0, 3000]] for 's2med_planting:B04' (a Sentinel-2 red-band reflectance DN, a conventional display stretch, same kind of judgment call task 7's own nyc-land-cover resampling choice made) brought real, measured colour counts of 193 and 8,019 respectively at this tile -- re-verified against the live stores, not assumed. Neither value is read off any STAC field (these Zarr stores carry no 'renders'); a reviewer should treat both rescale ranges as reasonable display defaults, not measured ground truth.",
+  "rasters": {
+    "epoch-jrc-global-forest-cover-2020/forest-cover-2020-v3": {
+      "u": "https://data.source.coop/epoch/jrc-global-forest-cover-2020/v3/JRC_GFC2020_V3_COG.tif",
+      "k": "cog",
+      "c": "EPSG:4326",
+      "b": [-180.0, -60.0, 180.0, 80.0],
+      "z": [0, 22],
+      "p": {
+        "forest-cover": {"i": [1], "m": {"1": [77, 146, 33, 255]}, "s": "nearest"}
+      }
+    },
+    "wb-fwi/fwi-rp10": {
+      "u": "https://data.source.coop/portolan-mirrors/wb-fwi/fwi-rp10/csiro_wf_max_fwi_rp10.tif",
+      "k": "cog",
+      "c": "EPSG:4326",
+      "b": [-180.0, -58.25, 180.0, 75.25],
+      "z": [0, 22],
+      "p": {
+        "fwi": {"n": "rdylgn", "r": [[50, 0]], "d": 0}
+      }
+    },
+    "copernicus-dem/glo-30-2024-1": {
+      "u": "https://data.source.coop/portolan-mirrors/copernicus-dem/glo-30-2024-1/glo-30-2024-1_overview.tif",
+      "k": "cog",
+      "c": "EPSG:3857",
+      "b": [-180.0, -89.999861111, 179.999861111, 84.000138889],
+      "z": [0, 22],
+      "p": {
+        "overview": {"i": [1, 2, 3], "r": [[0, 255], [0, 255], [0, 255]]}
+      }
+    },
+    "nyc-land-cover-2017/land-cover-2017": {
+      "u": "https://data.source.coop/betanyc/nyc-land-cover-2017/land-cover-2017/nyc-land-cover-2017.tif",
+      "k": "cog",
+      "c": "EPSG:2263",
+      "b": [-74.260381, 40.485804, -73.698025, 40.917692],
+      "z": [0, 22],
+      "p": {
+        "classes": {
+          "d": 0,
+          "m": {
+            "1": [46, 125, 50, 255],
+            "2": [166, 217, 106, 255],
+            "3": [200, 161, 101, 255],
+            "4": [74, 144, 200, 255],
+            "5": [181, 71, 58, 255],
+            "6": [63, 63, 63, 255],
+            "7": [169, 169, 169, 255],
+            "8": [126, 79, 160, 255]
+          },
+          "s": "nearest"
+        }
+      }
+    },
+    "live/italy": {
+      "u": "https://data.source.coop/mindearth/italy-aerial/italy-aerial.zarr",
+      "k": "zarr",
+      "v": "rgba",
+      "c": "EPSG:3857",
+      "b": [-180, -85, 180, 85],
+      "z": [7, 18],
+      "l": [
+        {"path": "0", "factor": 1, "zoom": 18},
+        {"path": "1", "factor": 2, "zoom": 17},
+        {"path": "2", "factor": 4, "zoom": 16},
+        {"path": "3", "factor": 8, "zoom": 15},
+        {"path": "4", "factor": 16, "zoom": 14},
+        {"path": "5", "factor": 32, "zoom": 13},
+        {"path": "6", "factor": 64, "zoom": 12},
+        {"path": "7", "factor": 128, "zoom": 11},
+        {"path": "8", "factor": 256, "zoom": 10},
+        {"path": "9", "factor": 512, "zoom": 9},
+        {"path": "10", "factor": 1024, "zoom": 8},
+        {"path": "11", "factor": 2048, "zoom": 7}
+      ],
+      "p": {"default": {}}
+    },
+    "live/predictions": {
+      "u": "https://data.source.coop/ftw/global-data/predictions/zarr/alpha/global.zarr",
+      "k": "zarr",
+      "v": "variables",
+      "c": "EPSG:4326",
+      "b": [-180, -85, 180, 85],
+      "z": [1, 14],
+      "l": [
+        {"path": ".", "factor": 1, "zoom": 14},
+        {"path": "2x", "factor": 2, "zoom": 13},
+        {"path": "4x", "factor": 4, "zoom": 12},
+        {"path": "8x", "factor": 8, "zoom": 11},
+        {"path": "16x", "factor": 16, "zoom": 10},
+        {"path": "32x", "factor": 32, "zoom": 9},
+        {"path": "64x", "factor": 64, "zoom": 8},
+        {"path": "128x", "factor": 128, "zoom": 7},
+        {"path": "256x", "factor": 256, "zoom": 6},
+        {"path": "512x", "factor": 512, "zoom": 5},
+        {"path": "1024x", "factor": 1024, "zoom": 4},
+        {"path": "2048x", "factor": 2048, "zoom": 3},
+        {"path": "4096x", "factor": 4096, "zoom": 2},
+        {"path": "8192x", "factor": 8192, "zoom": 1}
+      ],
+      "p": {
+        "default": {"e": ["time=2024-01-01", "band=field"], "r": [[0, 1]]}
+      }
+    },
+    "live/features": {
+      "u": "https://data.source.coop/ftw/global-data/features/zarr/alpha/global.zarr",
+      "k": "zarr",
+      "v": "variables",
+      "c": "EPSG:4326",
+      "b": [-180, -85, 180, 85],
+      "z": [14, 14],
+      "l": [
+        {"path": ".", "factor": 1, "zoom": 14}
+      ],
+      "p": {
+        "default": {"e": ["band=s2med_planting:B04"], "r": [[0, 3000]]}
+      }
+    }
+  }
+}

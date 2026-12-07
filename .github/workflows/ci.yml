@@ -290,6 +290,142 @@ jobs:
         if: always()
         run: docker rm -f rasterizer-ci || true
 
+  raster-data:
+    name: raster-data (pytest + ruff)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+      - name: uv sync
+        working-directory: engines/raster-data
+        run: uv sync
+      - name: "pytest (offline by default, pyproject.toml's addopts)"
+        working-directory: engines/raster-data
+        run: uv run pytest
+      - name: ruff check
+        working-directory: engines/raster-data
+        run: uv run ruff check .
+
+  raster-data-package:
+    name: raster-data (container image + e2e)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      # Task 9 (raster-data's own Dockerfile and pyproject.toml carry the
+      # same reasoning at greater length): this image is linux/arm64
+      # (Lambda Graviton; controller ruling) but this runner is x86_64.
+      # Building a foreign-arch image needs no emulation at all (BuildKit
+      # cross-compiles); *running* the built image for this job's own
+      # `docker run`/e2e step below does -- QEMU is what lets this
+      # runner's Docker actually execute an arm64 container.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      # engines/raster-data/tests/test_e2e.py runs on THIS runner (not
+      # inside the container) against the container's own exposed port --
+      # it needs this project's own dev dependencies (httpx, pillow,
+      # pytest) installed here first, same as the `raster-data` job above.
+      - name: uv sync
+        working-directory: engines/raster-data
+        run: uv sync
+
+      # --platform linux/arm64: the controller's ruling (Dockerfile's own
+      # header comment). --provenance=false --sbom=false: Lambda's own
+      # image-pull step rejects a multi-platform OCI image INDEX outright
+      # -- a bare `docker buildx build` writes one the moment either
+      # attestation is on by default, and this exact failure burned Phase
+      # 2's first deploy attempt. These two flags are what actually
+      # prevents it from happening again here.
+      - name: docker build
+        working-directory: engines/raster-data
+        run: |
+          docker build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --sbom=false \
+            -t raster-data-ci .
+
+      # Task 9 brief: "prints the measured size and fails on the limit"
+      # -- the controller's own container ceiling is 1 GiB, printed
+      # either way (`docker image inspect`'s own `.Size` is this image's
+      # real, uncompressed on-disk size, the same number a `docker save`
+      # would report).
+      - name: print and assert image size (<= 1 GiB)
+        run: |
+          set -euo pipefail
+          size_bytes="$(docker image inspect raster-data-ci --format '{{.Size}}')"
+          limit_bytes=$((1024 * 1024 * 1024))
+          size_mb=$(awk -v b="$size_bytes" 'BEGIN { printf "%.1f", b / 1024 / 1024 }')
+          echo "raster-data-ci image size: ${size_mb} MB (${size_bytes} bytes; limit ${limit_bytes} bytes)"
+          if [ "$size_bytes" -gt "$limit_bytes" ]; then
+            echo "raster-data-ci is $size_bytes bytes, over the 1 GiB container limit" >&2
+            exit 1
+          fi
+
+      # scripts/e2e-manifest.json (task 9; see its own "_note") mounted
+      # read-only and named by RASTER_MANIFEST_URL as a file:// URL --
+      # manifest.py's own fetch_url handles file:// natively, so this
+      # container never needs a second HTTP server to serve its own
+      # manifest. --platform linux/arm64 here too: this image carries no
+      # multi-arch index (the build flags above guarantee that), but
+      # being explicit costs nothing and matches the build step exactly.
+      - name: docker run
+        run: |
+          set -euo pipefail
+          docker run -d --name raster-data-ci \
+            --platform linux/arm64 \
+            -p 8080:8080 \
+            -v "$PWD/engines/raster-data/scripts/e2e-manifest.json:/manifest.json:ro" \
+            -e RASTER_MANIFEST_URL=file:///manifest.json \
+            raster-data-ci
+
+      - name: wait for /healthz
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 60); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz || true)"
+            if [ "$code" = "200" ]; then
+              echo "ready (healthz=200)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "raster-data-ci never answered 200 on /healthz" >&2
+          docker logs raster-data-ci >&2 || true
+          exit 1
+
+      - name: e2e suite
+        working-directory: engines/raster-data
+        env:
+          E2E_BASE: http://127.0.0.1:8080
+        run: uv run pytest -m e2e
+
+      - name: container logs (on failure)
+        if: failure()
+        run: docker logs raster-data-ci || true
+
+      - name: stop container
+        if: always()
+        run: docker rm -f raster-data-ci || true
+
   # Task 16: one tile through XYZ, WMTS and OGC (docs/contracts.md
   # §2/§15/§16), plus the labelled-render and foreign-style-URL checks,
   # against the LIVE service -- never on a pull_request (see the `on:`
@@ -339,7 +475,18 @@ jobs:
   summary:
     name: CI summary
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
-    needs: [lint-workflows, edge, gateway, sync, infra, rasterizer, rasterizer-image]
+    needs:
+      [
+        lint-workflows,
+        edge,
+        gateway,
+        sync,
+        infra,
+        rasterizer,
+        rasterizer-image,
+        raster-data,
+        raster-data-package,
+      ]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -357,8 +504,10 @@ jobs:
             echo "| infra | ${{ needs.infra.result }} |"
             echo "| rasterizer | ${{ needs.rasterizer.result }} |"
             echo "| rasterizer-image | ${{ needs.rasterizer-image.result }} |"
+            echo "| raster-data | ${{ needs.raster-data.result }} |"
+            echo "| raster-data-package | ${{ needs.raster-data-package.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
-          for result in "${{ needs.lint-workflows.result }}" "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}" "${{ needs.rasterizer.result }}" "${{ needs.rasterizer-image.result }}"; do
+          for result in "${{ needs.lint-workflows.result }}" "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}" "${{ needs.rasterizer.result }}" "${{ needs.rasterizer-image.result }}" "${{ needs.raster-data.result }}" "${{ needs.raster-data-package.result }}"; do
             if [ "$result" != "success" ]; then
               echo "At least one component job did not succeed." >&2
               exit 1

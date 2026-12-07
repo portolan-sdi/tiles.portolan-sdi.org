@@ -13,7 +13,7 @@
   </comment>
   <entry key="iut">https://tiles.portolan-sdi.org/ogc/fieldmaps-international/</entry>
   <entry key="tilematrixsetdefinitionuri">http://www.opengis.net/def/tilematrixset/OGC/1.0/WebMercatorQuad</entry>
-  <entry key="urltemplatefortiles">https://tiles.portolan-sdi.org/vector/fieldmaps-international/cc0/humanitarian/adm0-polygons/{tileMatrix}/{tileCol}/{tileRow}.mvt?tileMatrixSetId={tileMatrixSetId}</entry>
+  <entry key="urltemplatefortiles">https://tiles.portolan-sdi.org/vector/fieldmaps-international/cc0/humanitarian/adm0-polygons/{tileMatrix}/{tileCol}/{tileRow}.mvt?etsProbe=/tiles/{tileMatrixSetId}</entry>
   <entry key="tilematrix">1</entry>
   <entry key="mintilerow">0</entry>
   <entry key="maxtilerow">1</entry>

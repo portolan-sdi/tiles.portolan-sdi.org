@@ -443,7 +443,7 @@ def tilesets_document(full: Mapping[str, Any], tileset_id: str) -> dict[str, Any
                 "dataType": data_type,
                 "links": [
                     {
-                        "rel": "item",
+                        "rel": "self",
                         "type": "application/json",
                         "title": "Tileset metadata",
                         "href": f"{base}/tiles/{TILE_MATRIX_SET_ID}",

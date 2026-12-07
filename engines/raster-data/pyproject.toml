@@ -57,6 +57,11 @@ dev = [
     # pinned zarr version, so fixture generation never silently drifts onto
     # whatever titiler.xarray's dependency tree happens to resolve.
     "zarr>=3.4",
+    # bin/local.py (task 7) is the only thing in this package that ever
+    # runs a real server process -- the Lambda runtime wraps `create_app`'s
+    # ASGI app with its own adapter, never uvicorn. Dev-only so the
+    # production zip never carries it.
+    "uvicorn>=0.30",
 ]
 
 [tool.pytest.ini_options]

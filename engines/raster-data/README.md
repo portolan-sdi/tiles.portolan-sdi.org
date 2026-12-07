@@ -1,0 +1,117 @@
+# raster-data
+
+The `/raster` tile, TileJSON and info service for `tiles.portolan-sdi.org`
+(`docs/contracts.md` §17/§18). It hand-wires `rio_tiler.io.Reader` (COG) and
+`titiler.xarray.io.Reader` (Zarr) directly around a small FastAPI app
+(`src/portolan_raster_data/app.py`) -- never titiler's own `TilerFactory`,
+which would expose query parameters this service's contract forbids.
+
+**This directory holds no AWS credentials of any kind and needs none.**
+Every dataset this app ever opens is a plain HTTPS URL
+(`manifest/raster.json`'s own `"u"` key) read with GDAL's VSI curl driver,
+not the S3 API -- `gdalenv.py`'s `GDAL_ENV` carries no `AWS_*`/`GS_*`/
+`AZURE_*` configuration at all, and `test_the_gdal_environment_contains_no_
+credential_key` is one of this package's own tests, not an afterthought.
+Running this service, including the local demo below, performs only
+read-only GETs against the public internet.
+
+## Why the dataset URL can only come from the manifest
+
+`app.py` never reads a dataset path, URL, band index or colormap from the
+request -- not from the path, not from a query parameter, not from a
+header. Every pixel-producing read uses exactly the `"u"` (read URL) and
+compact preset (`"i"`/`"r"`/`"m"`/`"n"`/`"d"`/`"s"`/`"e"`, §18) the
+*manifest* names for that raster ID, resolved by `resolve.py`'s two-lookup
+rule. A client's `?url=`, `?expression=`, `?rescale=`, etc. are inert --
+there is no code path that ever looks at them -- which is what keeps this
+service from being an open SSRF/arbitrary-read proxy onto whatever GDAL
+can open. `test_a_viewer_query_string_changes_nothing` (and the local
+demo's own identical-bytes check, below) prove this rather than just
+asserting it.
+
+## Environment variables (`config.py`)
+
+| variable | required | default | meaning |
+|---|---|---|---|
+| `RASTER_MANIFEST_URL` | yes | -- | `https://` or `file://` URL to a `manifest/raster.json`-shaped document (§18) |
+| `PUBLIC_BASE` | no | `https://tiles.portolan-sdi.org` | base URL written into TileJSON/info self-links -- never the request's `Host` header |
+| `DATASET_CACHE_SIZE` | no | `8` | max open readers `ReaderCache` holds at once |
+| `TILE_TIMEOUT_S` | no | `25` | per-tile read timeout before a 502 |
+| `MANIFEST_REFRESH_S` | no | `60` | background manifest refresh interval |
+| `MAX_IMAGE_BYTES` | no | `4194304` | rendered image size ceiling before a 502 |
+
+`load_config` raises `ValueError` naming the offending variable for a
+missing required value, a non-integer, or a non-positive integer -- it
+never silently falls back for anything but the five variables that have a
+real default above.
+
+## The GDAL environment (`gdalenv.py`)
+
+Every dataset open and read runs inside `rasterio.Env(**GDAL_ENV)`:
+`GDAL_DISABLE_READDIR_ON_OPEN` (skip the directory-listing GET/LIST an
+HTTPS-opened COG/Zarr would otherwise trigger), merged HTTP range
+requests, a capped GDAL block cache, a per-file-handle VSI cache, and
+HTTP/2 multiplexing against CloudFront -- titiler's own documented
+"recommended configuration for dynamic tiling". `GDAL_ENV` is a frozen
+`MappingProxyType`; nothing in this package ever extends it at runtime,
+and it is checked, not just documented, to carry no credential-shaped key.
+
+## Running it locally
+
+`create_app` takes a `Config`, not nothing, so there is no bare
+`uvicorn module:app` import to point at -- use `bin/local.py`, which does
+that wiring (`load_config` from the environment, then `create_app`) for
+you:
+
+## The local demo (task 7)
+
+`bin/local.py` is a thin CLI around `load_config`/`create_app` meant for
+exactly this: proving a real tile of a real published COG renders on this
+machine, with no AWS and no Docker.
+
+```sh
+cd engines/raster-data
+uv run python -m portolan_raster_data.bin.local \
+  --manifest scripts/demo-manifest.json --port 8080
+```
+
+`scripts/local-tiles.sh` does the same, plus the actual demo: it starts
+`bin/local.py` against `scripts/demo-manifest.json`, renders four tiles of
+four real, live, published COGs (global classified, global
+colormap+rescale+nodata, a collection-level hillshade overview, and a
+city-scale `.webp`), checks three requests that must 404 and one that must
+come back byte-identical to its clean twin despite an attacker-controlled
+query string, then tears the server down:
+
+```sh
+cd engines/raster-data
+bash scripts/local-tiles.sh
+```
+
+`--manifest` (and `local-tiles.sh`'s own optional first argument) accepts
+either an `https://` URL or a local file -- never anything else
+(`http://`, `s3://`, `ftp://`, ...), checked before any I/O in
+`resolve_manifest_source`. Unlike the production Lambda entry point,
+`bin/local.py` loads the manifest once, synchronously, *before* it starts
+serving, and exits non-zero if that load never succeeds -- a local dev
+tool should fail fast on a typo'd path rather than answer 503 forever.
+
+### Where `scripts/demo-manifest.json` comes from
+
+Sync's raster manifest serializer (the thing that will one day write a
+real `manifest/raster.json`, §18) does not exist yet. Rather than
+reimplement its preset ladder here a second time -- this package must not
+depend on the `sync` package at all -- `scripts/demo-manifest.json` is a
+small, hand-built document in that same compact shape, covering exactly
+the four collections the demo above renders. It was built once, by
+querying the *live* registry (`https://registry.portolan-sdi.org/v0.1/
+collections.parquet`) and the live STAC `collection.json` documents it
+points at, both over plain HTTPS with no credentials, and reading their
+`renders`/`classification:classes` fields by hand against §18's ladder.
+Its own top-level `"_note"` field records exactly how, including two
+corrections this process found against the live data (a collection id and
+a preset id that the task's original brief named differently from what
+the live registry actually serves). This is a deliberate, acknowledged
+duplication of a document shape sync will one day generate
+programmatically -- `docs/contracts.md` §18 is the contract both sides
+must keep honoring independently, not just this file's job once.

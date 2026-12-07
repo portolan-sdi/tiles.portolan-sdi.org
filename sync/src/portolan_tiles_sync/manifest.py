@@ -1667,8 +1667,19 @@ def _attach_raster_presets(
                     sidecar_rows=sidecar_rows,
                 )
             else:
+                # task 15c, Bug 1: ``_build_record`` only ever writes
+                # ``"variable": None`` -- the ladder itself resolves the
+                # real variable name (``presets.zarr_variable``) purely
+                # to compute presets, but until now never wrote it back
+                # onto the record, so ``manifest/raster.json``'s compact
+                # ``"v"`` key was always omitted and
+                # ``XarrayReader(variable=None, ...)`` raised for every
+                # Zarr tile. Resolved once here and reused for both the
+                # record's own field and the ladder's own ``variable``
+                # hint, so they can never disagree.
+                record["variable"] = presets_mod.zarr_variable(original, asset_key=asset_key)
                 found_presets, reasons = presets_mod.zarr_presets_for(
-                    original, probe, override, variable=record.get("variable"), asset_key=asset_key
+                    original, probe, override, variable=record["variable"], asset_key=asset_key
                 )
             record["presets"] = {
                 preset_id: dataclasses.asdict(preset) for preset_id, preset in found_presets.items()

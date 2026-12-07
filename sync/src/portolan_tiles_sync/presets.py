@@ -570,6 +570,36 @@ def _cube_variables(
     return _datacube_block(original, asset_key, "cube:variables")
 
 
+def zarr_variable(
+    original: Mapping[str, Any], *, asset_key: str | None = None, hint: str | None = None
+) -> str | None:
+    """The real Zarr data-variable name for one raster record (task 15c,
+    Bug 1; contracts.md §18's compact ``"v"`` key): the STAC datacube
+    extension's own ``cube:variables`` key (asset-level first, then the
+    collection top level -- ``_datacube_block``, review round 1 C1).
+    Live-verified against both known real shapes: FTW's top-level,
+    single-key ``cube:variables`` (key ``"variables"``, which is also the
+    store's real Zarr array name per ``xarray``'s own ``data_vars``) and
+    Italy's asset-nested one (key ``"rgba"``). ``hint`` is tried first
+    only when it is itself one of ``cube:variables``'s own keys;
+    otherwise the first (and in every real registry collection today,
+    only) key wins -- exactly the resolution ``zarr_presets_for`` already
+    trusted internally to pick the right variable for its own ladder, now
+    exposed so a record can carry the same name it renders with.
+
+    ``None`` when the collection carries no STAC-visible
+    ``cube:variables`` at all -- a real limitation, not a guess: a store
+    whose band names live only in its own, non-STAC-visible coordinate
+    (the real ``ftw features`` case) has no safe variable name to pick,
+    so the record legitimately omits ``"v"``
+    (``documents._compact_raster_record`` already treats an empty/falsy
+    ``variable`` that way) and stays override-only, same as the preset
+    ladder itself.
+    """
+    variables = _cube_variables(original, asset_key)
+    return hint if hint in variables else next(iter(variables), None)
+
+
 def _non_spatial_dims(
     original: Mapping[str, Any], asset_key: str | None, variable_dims: Sequence[str]
 ) -> list[str]:
@@ -670,7 +700,7 @@ def zarr_presets_for(
     automatic preset from any rung.
     """
     variables = _cube_variables(original, asset_key)
-    var_name = variable if variable in variables else next(iter(variables), None)
+    var_name = zarr_variable(original, asset_key=asset_key, hint=variable)
     var_meta = variables.get(var_name) if var_name is not None else None
     dims = var_meta.get("dimensions") if isinstance(var_meta, Mapping) else None
     non_spatial = _non_spatial_dims(original, asset_key, dims) if isinstance(dims, list) else []

@@ -243,6 +243,19 @@ def group_and_sel(
     ``group=``. A caller that needs a hashable cache key derives one from
     this dict's own ``"sel"`` list (``tuple(...)``) rather than this
     function returning two different shapes for the same thing.
+
+    task 15c, Bug 2: ``docs/contracts.md`` §18 defines the compact
+    preset's ``"e"`` key as the Zarr time/band pin DICT (e.g.
+    ``{"time": "2024-01-01", "band": "field"}``) -- that is exactly what
+    ``portolan_tiles_sync.documents.compact_preset`` writes, unchanged,
+    for every real build. ``titiler.xarray``'s own ``sel`` parameter
+    wants a list of ``"dim=value"`` strings instead (its
+    ``_parse_dsl``), so THIS function is where that one-shape-to-the-
+    other conversion belongs -- never the wire format itself, which
+    stays the §18 dict. (A bare ``list(a_dict)`` would silently yield
+    only the dict's *keys*, discarding every pinned value -- the
+    original bug here, caught only by a real sync-built record actually
+    reaching a real tile request.)
     """
     levels_on_record = record.get("l") or []
     single_level = len(levels_on_record) <= 1
@@ -251,4 +264,6 @@ def group_and_sel(
         group = level.path
 
     sel = preset.get("e") if isinstance(preset, Mapping) else None
-    return group, ({"sel": list(sel)} if sel else {})
+    if not isinstance(sel, Mapping) or not sel:
+        return group, {}
+    return group, {"sel": [f"{dim}={value}" for dim, value in sel.items()]}

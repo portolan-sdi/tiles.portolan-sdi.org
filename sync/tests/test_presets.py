@@ -534,6 +534,45 @@ def test_zarr_cube_keys_prefer_the_asset_level_over_the_top_level():
     assert reasons == ["rgb rung matched"]
 
 
+def test_zarr_variable_resolves_the_top_level_cube_variables_key():
+    # task 15c, Bug 1: FTW's real shape -- cube:variables at the
+    # collection top level, single key "variables" (also the store's
+    # real Zarr array name, live-verified).
+    original = {
+        "cube:variables": {"variables": {"dimensions": ["time", "band", "y", "x"], "type": "data"}}
+    }
+    assert presets.zarr_variable(original) == "variables"
+
+
+def test_zarr_variable_resolves_the_asset_nested_cube_variables_key():
+    # task 15c, Bug 1: Italy's real shape -- cube:variables nested under
+    # assets.data, single key "rgba" (review round 1, C1, live-verified).
+    original = {"assets": {"data": _italy_cube_block()}}
+    assert presets.zarr_variable(original, asset_key="data") == "rgba"
+
+
+def test_zarr_variable_prefers_a_hint_that_is_a_real_cube_variables_key():
+    original = {
+        "cube:variables": {
+            "alpha": {"dimensions": ["y", "x"], "type": "data"},
+            "beta": {"dimensions": ["y", "x"], "type": "data"},
+        }
+    }
+    assert presets.zarr_variable(original, hint="beta") == "beta"
+
+
+def test_zarr_variable_ignores_a_hint_that_is_not_a_real_cube_variables_key():
+    original = {"cube:variables": {"alpha": {"dimensions": ["y", "x"], "type": "data"}}}
+    assert presets.zarr_variable(original, hint="nonexistent") == "alpha"
+
+
+def test_zarr_variable_is_none_with_no_cube_variables_at_all():
+    # task 15c: a real limitation, not a guess -- e.g. ftw features, whose
+    # band names live only in the store's own coordinate, never in STAC.
+    original = {"cube:dimensions": {"y": {"type": "spatial"}, "x": {"type": "spatial"}}}
+    assert presets.zarr_variable(original) is None
+
+
 def test_ftw_features_has_no_automatic_preset_and_says_why():
     # ftw features: no cube:variables at all (band names only inside the
     # store's own coordinate, not in STAC) -> override-only.

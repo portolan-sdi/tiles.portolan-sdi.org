@@ -622,6 +622,11 @@ cold FTW tile as expected, not a regression, as long as it stays under
 
 **If it's OOMing rather than just slow, raise `rasterDataMemoryMb`.**
 Default `1536` MB, validated range 512–10,240 (`infra/lib/config.ts`).
+The 1536 default has **never been measured** against the worst single
+read (Italy z18, ~1 GiB transient) -- no environment with Docker was
+available before merge. The rollout smoke test must fetch an Italy z18
+tile (e.g. `/raster/agea-it-aerial-ortho/orthophoto-mosaic/natural/18/139500/95000.png`-shaped, see `scripts/phase3-check.sh`) and check
+CloudWatch's `memory_utilization`; if it exceeds ~80%, bump to `3008`.
 The real memory floor for the *process* is the single-read worst case
 above (up to ~1 GiB for Italy's level 0), independent of
 `ReaderCache`'s own `DEFAULT_MAX_BYTES` (512 MiB) eviction bookkeeping,

@@ -331,7 +331,12 @@ step in it has been executed by this task.
    evidence log is meant to record -- not yet written for either engine
    as of this writing). A real tile or `info` request confirms the
    container boots, Lambda Web Adapter is proxying to the app, and the
-   manifest loaded; separately, a plain unsigned HTTP request straight
+   manifest loaded. Include one **Italy z18 tile** in this smoke test and
+   read CloudWatch's `memory_utilization` afterwards: the `1536` MB
+   default has never been measured against that ~1 GiB single-read worst
+   case (no Docker was available pre-merge), and >~80% utilization means
+   bump `rasterDataMemoryMb` to `3008` before flipping routing on (see
+   `docs/runbook/operations.md`, "A Zarr tile is slow or OOMs"); separately, a plain unsigned HTTP request straight
    at the function URL (`curl`, no SigV4) must come back `403` --
    `addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM, ... })`
    (`raster-data-stack.ts`) means only a SigV4-signed request succeeds,

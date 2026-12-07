@@ -33,7 +33,9 @@ asserting it.
 
 | variable | required | default | meaning |
 |---|---|---|---|
-| `RASTER_MANIFEST_URL` | yes | -- | `https://` or `file://` URL to a `manifest/raster.json`-shaped document (§18) |
+| `RASTER_DOCUMENTS_BUCKET` | in production | -- | site-bucket name; with `RASTER_MANIFEST_KEY`, the manifest is read from S3 with the execution role (§18: internal documents never go through the public edge). Exactly one of this pair or `RASTER_MANIFEST_URL` must be set |
+| `RASTER_MANIFEST_KEY` | in production | -- | S3 key of the manifest, `manifest/raster.json`; set together with `RASTER_DOCUMENTS_BUCKET` |
+| `RASTER_MANIFEST_URL` | dev only | -- | `https://` or `file://` URL to a `manifest/raster.json`-shaped document (§18) -- the local-harness mode (`bin/local.py`, CI's container e2e); mutually exclusive with the S3 pair |
 | `PUBLIC_BASE` | no | `https://tiles.portolan-sdi.org` | base URL written into TileJSON/info self-links -- never the request's `Host` header |
 | `DATASET_CACHE_SIZE` | no | `8` | max open readers `ReaderCache` holds at once |
 | `TILE_TIMEOUT_S` | no | `25` | per-tile read timeout before a 502 |

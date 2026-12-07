@@ -212,12 +212,41 @@ def test_load_overrides_file_rejects_an_empty_raster_override_entry(tmp_path: Pa
     assert result.schema_errors != ()
 
 
-def test_the_real_overrides_yaml_still_loads_with_an_empty_rasters_block():
-    """sources/overrides.yaml itself stays empty (``rasters: {}``) but must
-    still be well-formed against the schema this task changed."""
+def test_the_real_overrides_yaml_loads_and_is_schema_valid():
+    """sources/overrides.yaml must stay well-formed against the schema
+    this task changed, whatever rasters it carries."""
     path = Path(__file__).parent.parent.parent / "sources" / "overrides.yaml"
     result = load_overrides_file(path)
     assert result.schema_errors == ()
     assert result.id_errors == ()
     assert result.overrides.tilesets == {}
-    assert result.overrides.rasters == {}
+
+
+def test_the_real_overrides_yaml_carries_the_four_ftw_raster_overrides():
+    """The two FTW (Fields of The World) Zarr stores are registered under
+    both the ``global-data`` and ``ftw-global-data-2e`` catalogs (confirmed
+    against a real build, 2026-12-07) -- this admin override is the only
+    path to a preset for either store (contracts.md §18's ladder has no
+    automatic rung for a multi-dimensional Zarr variable, or for a store
+    with no STAC ``cube:variables`` at all). Every one of the four raster
+    IDs must carry a well-formed entry."""
+    path = Path(__file__).parent.parent.parent / "sources" / "overrides.yaml"
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    rasters = result.overrides.rasters
+
+    for catalog in ("global-data", "ftw-global-data-2e"):
+        predictions = rasters[f"{catalog}/predictions-zarr"]
+        assert set(predictions.presets) == {"fields", "boundaries"}
+        assert predictions.presets["fields"]["sel"] == {"time": "2025-01-01", "band": "field"}
+        assert predictions.presets["boundaries"]["sel"] == {
+            "time": "2025-01-01",
+            "band": "field_boundaries",
+        }
+
+        features = rasters[f"{catalog}/s2-planting-harvest-composites-zarr"]
+        assert set(features.presets) == {"planting-nir"}
+        assert features.presets["planting-nir"]["sel"] == {
+            "time": "2025-01-01",
+            "band": "s2med_planting:B08",
+        }

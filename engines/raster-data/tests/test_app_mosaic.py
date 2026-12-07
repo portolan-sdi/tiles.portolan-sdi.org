@@ -68,6 +68,7 @@ def _make_app(
     dataset_cache_size: int = 8,
     presets: dict | None = None,
     mosaic_url: str | None = None,
+    tile_timeout_s: int | None = None,
 ):
     mosaic_path = tmp_path / "mosaic.json"
     mosaic_path.write_text(json.dumps(mosaic_doc))
@@ -89,12 +90,13 @@ def _make_app(
     manifest_path = tmp_path / "raster.json"
     manifest_path.write_text(json.dumps(manifest_doc))
 
-    config = load_config(
-        {
-            "RASTER_MANIFEST_URL": f"file://{manifest_path}",
-            "DATASET_CACHE_SIZE": str(dataset_cache_size),
-        }
-    )
+    env = {
+        "RASTER_MANIFEST_URL": f"file://{manifest_path}",
+        "DATASET_CACHE_SIZE": str(dataset_cache_size),
+    }
+    if tile_timeout_s is not None:
+        env["TILE_TIMEOUT_S"] = str(tile_timeout_s)
+    config = load_config(env)
     app = create_app(config)
     app.state.manifest_store.refresh()
     assert app.state.manifest_store.loaded
@@ -173,6 +175,80 @@ def test_a_broken_item_href_degrades_to_the_remaining_assets(tmp_path: Path):
     assert resp.headers["content-type"] == "image/png"
     assert len(resp.content) > 0
     app.state.cache.close_all()
+
+
+def test_a_hung_constituent_reader_is_poisoned_on_timeout_not_the_mosaic_url(
+    tmp_path: Path, monkeypatch
+):
+    """Review round 1, Important 2: on a ``TILE_TIMEOUT_S`` expiry, the
+    cache key poisoned must be the STUCK CONSTITUENT reader's own
+    ``(href, None, None)`` key -- never ``record["u"]`` (the mosaic.json
+    URL, which is never itself a ``ReaderCache`` key for a mosaic
+    record). Poisoning the wrong key is a no-op: the real stuck entry
+    (and its held lock) survives, so a SECOND request against the same
+    quadkey/href would reuse that same lock and block on it too, for the
+    same ``TILE_TIMEOUT_S`` budget, forever -- this is the scenario this
+    test reproduces with a fake hanging reader, no network."""
+    import threading
+
+    from rio_tiler.io import Reader as RealCogReader
+
+    import portolan_raster_data.app as app_module
+
+    good_path = tmp_path / "good.tif"
+    write_rgb_cog(good_path)
+    # Never actually opened for real -- the patched "CogReader" factory
+    # below never touches this path; it only needs to be a distinct,
+    # stable string for this quadkey's one constituent href.
+    slow_href = str(tmp_path / "slow.tif")
+
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    mosaic_doc = _mosaic_doc(quadkey, [slow_href])
+    app = _make_app(tmp_path, mosaic_doc, tile_timeout_s=1)
+    client = TestClient(app)
+
+    release = threading.Event()
+    opens = {"n": 0}
+
+    class _FakeReader:
+        def __init__(self) -> None:
+            opens["n"] += 1
+            self.first = opens["n"] == 1
+
+        def tile(self, *args, **kwargs):
+            if self.first:
+                # Simulates a worker thread genuinely stuck inside a
+                # real `.tile()` call (e.g. a stalled TCP read) past
+                # `TILE_TIMEOUT_S` -- `asyncio.wait_for` gives up on the
+                # *await* long before this ever returns.
+                release.wait()
+            with RealCogReader(str(good_path)) as real:
+                return real.tile(*args, **kwargs)
+
+        colormap = None
+
+    monkeypatch.setattr(app_module, "CogReader", lambda href: _FakeReader())
+
+    try:
+        resp = client.get(_request_path())
+        assert resp.status_code == 502
+        assert app.state.cache.timeouts == 1
+        # The hung constituent's own key must actually be gone -- not
+        # merely "poison() was called with SOME key" (the pre-fix code
+        # also calls poison(), just with the wrong one, which is a
+        # silent no-op since that key was never in the cache).
+        assert len(app.state.cache) == 0
+
+        # The real proof: a second request for the SAME tile/href must
+        # NOT reuse the stale lock the still-hung first worker thread
+        # holds (it never gets released in this test until `finally`
+        # below) -- it must open a FRESH reader and succeed quickly.
+        resp2 = client.get(_request_path())
+        assert resp2.status_code == 200
+        assert opens["n"] == 2
+    finally:
+        release.set()
+        app.state.cache.close_all()
 
 
 def test_a_cog_mosaic_tile_renders_real_pixels_through_a_preset(tmp_path: Path):

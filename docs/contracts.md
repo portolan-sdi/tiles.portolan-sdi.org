@@ -1552,26 +1552,92 @@ document is even built — NAIP serves its collection's own national
 overview COG only (`kind: "cog"`), with item-level NAIP depth an explicit
 opt-in follow-up for a later phase.
 
-A `mosaic.json` document's own `tiles` holds small integer INDICES into
-a sibling `items` array of hrefs, never hrefs directly (a live-
-verification finding during Task 17, not anticipated by this plan's
-original ≈3 MB-per-collection estimate): a grid item's bbox routinely
-spans more than one `MOSAIC_QUADKEY_ZOOM` tile (a WebMercator z8 tile is
-`360/256 ≈ 1.406°` wide, never aligned to a 1° or 5° item grid), so
-writing its href out once per quadkey it overlaps — rather than once,
-referenced by index from every quadkey that needs it — measured 4-10x
-over `MAX_DOCUMENT_BYTES` for every one of these three collections, not
-only a hypothetical NAIP-scale one. `mosaic.json` is also the one
-generated document written through `siteio.compact_json_body` rather
-than the usual two-space-indented `json_body` (still fully deterministic,
-same sorted-keys/`allow_nan=False` guarantees) — a document whose size is
+**`mosaic.json`'s exact shape** (review round 1, I1 — byte-exact, in
+`lookup.json`'s own §8 house style, from `sync/src/portolan_tiles_sync/
+mosaics.py::mosaic_for`):
+```
+{"quadkey_zoom": int, "minzoom": int, "maxzoom": int,
+ "bounds": [west, south, east, north],
+ "items": ["<resolved href>", …],
+ "tiles": {"<quadkey>": [<index into items>, …]},
+ "item_count": int}
+```
+- `quadkey_zoom`: always `mosaics.MOSAIC_QUADKEY_ZOOM` (8) this phase —
+  the zoom every `tiles` key's quadkey string is encoded at (never the
+  request zoom; §17's ancestor-quadkey lookup rule at serve time is
+  unaffected by this).
+- `minzoom`/`maxzoom`: `mosaic_minzoom(item_bbox)` / `rasters.
+  MAX_RASTER_ZOOM` (22) — the same `z` pair shape a non-mosaic COG
+  record carries, nothing mosaic-specific — where `item_bbox` is the
+  FIRST surviving row's own bbox hit during the `ORDER BY id` scan
+  below, never the whole collection's bbox.
+- `bounds`: `[west, south, east, north]`, four floats straight from the
+  parquet columns with no derived arithmetic (no float-drift surface,
+  unlike `lookup.json`'s `urljoin`-version-pin concern) — the caller's
+  own collection bbox when one was passed, else that same first-row
+  `item_bbox` used for `minzoom`.
+- `items`: every DISTINCT resolved href that carries this asset key, in
+  FIRST-APPEARANCE order under
+  `SELECT id, bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax,
+  assets.{asset_key}.href FROM read_parquet({items_url}) ORDER BY id`
+  — walk those `id`-sorted rows once; append a row's resolved href
+  string to `items` only the FIRST time that exact string is seen (a
+  `dict[str, int]` of resolved href → its own index in `items` is the
+  de-dup map every later occurrence looks up instead of appending
+  again). A row with a null `id`, any null bbox corner, or a null
+  `href` for this asset key is skipped entirely — it contributes to
+  `items`, `tiles` AND `item_count` nowhere.
+- Href resolution — the one step a client cannot skip or substitute
+  another URL join for: `_resolve_item_href(items_url, item_id, href)`
+  = `urljoin(f"{items_url.rsplit('/', 1)[0]}/{item_id}/", href)`. A
+  STAC item's own (usually relative) asset href resolves against
+  `{items_url's own directory}/{item_id}/`, NOT against `items_url`
+  itself — an item's assets live in a subdirectory next to the
+  collection's `items.parquet`, one level below where a naive
+  `urljoin(items_url, href)` would land. This is the exact string
+  stored in `items`; no `tiles` entry ever repeats it.
+- `tiles`: one entry per quadkey (at `quadkey_zoom`) any surviving
+  row's bbox overlaps (`quadkeys_for_bbox`, the standard Bing/
+  MosaicJSON quadkey encoding — `quadkey(x, y, z)` turns each bit pair
+  of `(x, y)` from bit `z` down to bit `1` into one base-4 digit,
+  most-significant first), each value a list of INTEGER INDICES into
+  `items` — never hrefs directly (a live-verification finding during
+  Task 17, not anticipated by this plan's original ≈3 MB-per-collection
+  estimate: a grid item's bbox routinely spans more than one
+  `MOSAIC_QUADKEY_ZOOM` tile, since a WebMercator z8 tile is
+  `360/256 ≈ 1.406°` wide, never aligned to a 1° or 5° item grid, and
+  writing its href out once per overlapping quadkey — rather than once
+  in `items`, referenced by index from every quadkey that needs it —
+  measured 4-10x over `MAX_DOCUMENT_BYTES` for every one of this
+  phase's three real collections, not only a hypothetical NAIP-scale
+  one). One index is appended per overlapping row in the same
+  `id`-ordered scan, so a quadkey's own index list is itself
+  first-seen/insertion order, never re-sorted at the Python level — the
+  `tiles` MAPPING's keys ARE pre-sorted (`{key: tiles[key] for key in
+  sorted(tiles)}`) before this already-redundant step is superseded by
+  the encoder's own `sort_keys=True` below.
+- `item_count`: the count of rows that survived the null-checks above
+  and were actually folded into `items`/`tiles` — never `count(*)` over
+  the whole table, which may be larger if some rows are null for this
+  asset key.
+
+**Encoder.** Written through `siteio.compact_json_body`, NOT the usual
+two-space-indented `json_body` every other generated document uses —
+`json.dumps(data, sort_keys=True, separators=(",", ":"),
+allow_nan=False)`, then the same lone-surrogate-to-U+FFFD replacement
+`json_body` applies, with NO trailing newline (unlike `json_body`'s
+own). Same determinism guarantees as `json_body` (sorted keys,
+`allow_nan=False`, no lone surrogates) — a document whose size is
 dominated by one giant array of small integers is up to ~1.7x smaller
 compact than pretty-printed, and no human is meant to read it directly.
-Measured, real, compact sizes: `copernicus-dem/glo-30-2024-1` ≈3.75 MB
-per asset key (`dem`/`hem`/`edm`/`flm`/`wbm`, ×5 documents); `gwl-fcs30d`
-≈6.73 MB; `glc-fcs30d` ≈7.42 MB (the closest of the three to the 8 MiB
-cap — worth re-measuring if either collection's item count grows
-materially).
+A re-sync against unchanged source data is byte-identical: the
+`ORDER BY id` scan is deterministic and `sort_keys=True` makes the
+pre-sorted `tiles` dict's own key ordering redundant, not a second
+source of nondeterminism. Measured, real, compact sizes:
+`copernicus-dem/glo-30-2024-1` ≈3.75 MB per asset key (`dem`/`hem`/
+`edm`/`flm`/`wbm`, ×5 documents); `gwl-fcs30d` ≈6.73 MB; `glc-fcs30d`
+≈7.42 MB (the closest of the three to the 8 MiB cap — worth
+re-measuring if either collection's item count grows materially).
 
 **`minzoom` is a hard floor, kind-agnostic (fix round 1, I4).** Every raster
 record's `minzoom` means the same thing for a COG and a Zarr record alike:

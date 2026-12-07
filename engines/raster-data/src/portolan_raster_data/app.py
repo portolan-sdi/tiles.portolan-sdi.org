@@ -279,6 +279,50 @@ def _cache_key_for(
     return record["u"], group, tuple(sel_kwargs.get("sel") or ())
 
 
+def _poison_timed_out_entries(
+    cache: ReaderCache,
+    mosaic_cache: MosaicCache,
+    record: Mapping[str, Any],
+    preset: Mapping[str, Any],
+    z: int,
+    x: int,
+    y: int,
+) -> None:
+    """Evict whichever cache entry (or entries) a timed-out tile read was
+    actually using, on a ``TILE_TIMEOUT_S`` expiry (review round 1, I5),
+    so the *next* request opens a fresh reader rather than reusing one
+    that may be stuck or left in a bad state -- never closing it here
+    (see ``ReaderCache.poison``'s own docstring for why).
+
+    A ``cog-mosaic`` record is never itself a ``ReaderCache`` key (task
+    17 review round 1, Important 2): only each CONSTITUENT item href is,
+    under its own ``(href, None, None)`` key, inside
+    ``_render_mosaic_tile``'s own ``_read_one``. Poisoning
+    ``_cache_key_for(record, ...)`` (``record["u"]``, the mosaic.json
+    URL) for a mosaic record would be a true no-op -- that key is never
+    inserted into ``cache`` at all -- leaving the real stuck constituent
+    entry, and the lock a worker thread may still be holding inside it,
+    to survive indefinitely: every later request whose quadkey includes
+    that same href would deterministically reuse, and block on, the very
+    same lock, for the same ``TILE_TIMEOUT_S`` budget, with no recovery
+    short of container recycle. So for a mosaic record, this re-derives
+    the SAME ``hrefs_for_tile`` lookup ``_render_mosaic_tile`` itself
+    used (``mosaic_cache.get_or_fetch`` is a cheap, already-warm cache
+    hit in every realistic case -- the very request that just timed out
+    already populated it, well inside its own TTL) and poisons every
+    constituent href's own key -- exactly the ones that could be the
+    stuck one, since which one actually blocked is not observable from
+    here."""
+    if record.get("k") != "cog-mosaic":
+        cache.poison(_cache_key_for(record, preset, z))
+        return
+    mosaic_doc = mosaic_cache.get_or_fetch(record["u"])
+    if mosaic_doc is None:
+        return
+    for href in hrefs_for_tile(mosaic_doc, x, y, z):
+        cache.poison((href, None, None))
+
+
 def _zarr_opener(record_crs: str | None):
     """``titiler.xarray``'s ``open_zarr``, wrapped to force-write the
     record's own declared CRS onto whatever group is opened (task 1 R4,
@@ -578,14 +622,19 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
                 timeout=config.tile_timeout_s,
             )
         except TimeoutError:
-            # Review round 1, I5: `asyncio.wait_for` only gave up on the
+            # Review round 1, I5 (extended for cog-mosaic records, task
+            # 17 review round 1, I2 -- see `_poison_timed_out_entries`'s
+            # own docstring): `asyncio.wait_for` only gave up on the
             # *await* -- the blocking read keeps running on its own
             # worker regardless. Evict (never close -- see
-            # `ReaderCache.poison`'s own docstring) this dataset's entry
-            # so the *next* request opens fresh rather than reusing a
-            # reader that may be stuck or left in a bad state, and log
-            # once per occurrence rather than per retry.
-            cache.poison(_cache_key_for(record, compact_preset, parsed.z))
+            # `ReaderCache.poison`'s own docstring) the entry/entries
+            # that read was actually using so the *next* request opens
+            # fresh rather than reusing a reader that may be stuck or
+            # left in a bad state, and log once per occurrence rather
+            # than per retry.
+            _poison_timed_out_entries(
+                cache, mosaic_cache, record, compact_preset, parsed.z, parsed.x, parsed.y
+            )
             logger.warning(
                 "tile read exceeded TILE_TIMEOUT_S=%s; cache entry evicted",
                 config.tile_timeout_s,

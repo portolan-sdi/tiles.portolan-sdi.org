@@ -518,5 +518,32 @@ describe("loadConfig", () => {
       expect(config.rasterDataReservedConcurrency).toBe(4);
       expect(config.rasterDataMemoryMb).toBe(3008);
     });
+
+    // Task 13 polish (review): mirrors "rejects renderedRouting=on when
+    // rasterizerImageTag is unset" exactly -- rasterRouting=on with no
+    // rasterDataImageTag would have CdnStack (Task 12) wire /raster/* at a
+    // function that was never deployed.
+    it("rejects rasterRouting=on when rasterDataImageTag is unset", () => {
+      expect(() => loadTestConfig({ rasterRouting: "on" })).toThrow(
+        /rasterRouting.*rasterDataImageTag|rasterDataImageTag.*rasterRouting/,
+      );
+    });
+
+    it("rejects rasterRouting=on when rasterDataImageTag is an empty string", () => {
+      expect(() =>
+        loadTestConfig({ rasterRouting: "on", rasterDataImageTag: "" }),
+      ).toThrow(
+        /rasterRouting.*rasterDataImageTag|rasterDataImageTag.*rasterRouting/,
+      );
+    });
+
+    it("accepts rasterRouting=on when rasterDataImageTag is set", () => {
+      const config = loadTestConfig({
+        rasterRouting: "on",
+        rasterDataImageTag: "abc123",
+      });
+      expect(config.rasterRouting).toBe("on");
+      expect(config.rasterDataImageTag).toBe("abc123");
+    });
   });
 });

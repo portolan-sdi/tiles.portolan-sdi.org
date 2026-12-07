@@ -830,10 +830,14 @@ describe("CdnStack", () => {
   describe("/raster/* behaviour (Task 12)", () => {
     // Controller note (a): dark-by-default DOUBLE gate -- the behaviour
     // appears only when BOTH rasterRouting === "on" AND rasterDataImageTag
-    // is set (rasterDataFunctionUrl exists). Unlike renderedRouting,
-    // config.ts does not reject "rasterRouting=on" with no image tag (see
-    // config.ts), so cdn-stack.ts must check both explicitly -- these four
-    // tests cover every combination.
+    // is set (rasterDataFunctionUrl exists). cdn-stack.ts still checks both
+    // explicitly (never relies solely on config.ts's own throw below) --
+    // these tests cover every combination cdn-stack.ts can actually reach.
+    // Task 13 polish (review): config.ts now DOES reject "rasterRouting=on"
+    // with no image tag, mirroring renderedRouting/rasterizerImageTag's
+    // own cross-field throw exactly (closes the gap this comment used to
+    // describe) -- that combination is covered separately below and can
+    // never reach cdn-stack.ts's synth at all.
     it("adds no raster-data origin or behaviour when both switches are off (default)", () => {
       // DEFAULT_TEST_CONTEXT sets neither rasterRouting nor
       // rasterDataImageTag -- config.ts defaults rasterRouting to "off".
@@ -878,26 +882,17 @@ describe("CdnStack", () => {
       expect(Origins.some((o) => o.Id === "raster-data")).toBe(false);
     });
 
-    it("adds no raster-data origin or behaviour when rasterRouting is on but rasterDataImageTag is unset", () => {
-      const { cdn: onCdn } = buildStacks({ rasterRouting: "on" });
-      const onTemplate = Template.fromStack(onCdn);
-      const distributions = onTemplate.findResources(
-        "AWS::CloudFront::Distribution",
+    // Task 13 polish (review): config.ts now rejects this combination at
+    // load time (mirroring renderedRouting/rasterizerImageTag's own
+    // cross-field throw exactly -- see test/config.test.ts, "raster-data
+    // config" describe block), so it can never reach CdnStack's synth at
+    // all. Previously (Task 12) this combination synthesized cleanly with
+    // no raster-data origin/behaviour added; that was the honest gap this
+    // throw closes.
+    it("rejects rasterRouting=on when rasterDataImageTag is unset, before CdnStack ever synthesizes", () => {
+      expect(() => buildStacks({ rasterRouting: "on" })).toThrow(
+        /rasterRouting.*rasterDataImageTag|rasterDataImageTag.*rasterRouting/,
       );
-      const [distribution] = Object.values(distributions) as Array<{
-        Properties: {
-          DistributionConfig: {
-            Origins: Array<{ Id?: string }>;
-            CacheBehaviors: Array<{ PathPattern: string }>;
-          };
-        };
-      }>;
-      const { Origins, CacheBehaviors } =
-        distribution.Properties.DistributionConfig;
-      expect(CacheBehaviors.some((b) => b.PathPattern === "/raster/*")).toBe(
-        false,
-      );
-      expect(Origins.some((o) => o.Id === "raster-data")).toBe(false);
     });
 
     it("keeps today's origin ids unchanged when it is on (incl. 'rasterizer')", () => {

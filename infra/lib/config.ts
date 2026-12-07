@@ -485,6 +485,21 @@ export function loadConfig(app: App): AppConfig {
     );
   }
 
+  // Task 13 polish (review): mirrors the renderedRouting/rasterizerImageTag
+  // throw above exactly -- rasterRouting="on" with no rasterDataImageTag
+  // would have CdnStack (Task 12) wire /raster/* at a function that was
+  // never deployed. Closes the gap scripts/ci-cdk-context.sh's own header
+  // comment disclosed (it does not itself enforce this pairing -- this is
+  // the one place that actually can).
+  if (rasterRouting === "on" && rasterDataImageTag === undefined) {
+    throw new Error(
+      'CDK context "rasterRouting" is "on" but "rasterDataImageTag" is unset: ' +
+        "routing /raster/* at a raster-data image that was never deployed. " +
+        "Set rasterDataImageTag to the pushed image tag, or leave rasterRouting " +
+        "unset/off until it is.",
+    );
+  }
+
   // Mirrors rasterizerReservedConcurrency exactly -- see that field's
   // comment and rasterDataReservedConcurrency's own doc comment above.
   const rasterDataReservedConcurrencyRaw = app.node.tryGetContext(

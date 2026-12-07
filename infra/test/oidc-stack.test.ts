@@ -1,3 +1,4 @@
+import type { CfnElement } from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { buildStacks } from "./helpers/build-app";
 
@@ -9,7 +10,7 @@ const IMMUTABLE_REPO =
   "portolan-sdi@247465468/tiles.portolan-sdi.org@1480527127";
 
 describe("OidcStack", () => {
-  const { oidc } = buildStacks();
+  const { oidc, rasterData } = buildStacks();
   const template = Template.fromStack(oidc);
 
   it("creates the GitHub Actions OIDC provider", () => {
@@ -384,6 +385,33 @@ describe("OidcStack", () => {
     });
     expect(rasterDataPush?.Resource).not.toBe("*");
     expect(JSON.stringify(rasterDataPush?.Resource)).not.toBe('"*"');
+
+    // Task 13 polish (review): pin the statement's resource to the ACTUAL
+    // expected cross-stack import, not just negatives. Same-region
+    // (both COMPUTE_REGION) same-account references like this one
+    // synthesize as a plain `Fn::ImportValue` naming a CloudFormation
+    // Export that RasterDataStack's own template carries -- found here by
+    // locating that Export (its Value is the ECR repository's own
+    // `Fn::GetAtt ... Arn`, the resource `rasterData.repository` is) and
+    // reading its `Export.Name`, rather than hand-computing CDK's export
+    // naming hash.
+    const rasterDataTemplateJson = Template.fromStack(rasterData).toJSON();
+    const rasterDataOutputs = rasterDataTemplateJson.Outputs as Record<
+      string,
+      { Value: Record<string, unknown>; Export: { Name: string } }
+    >;
+    const repositoryLogicalId = rasterData.getLogicalId(
+      rasterData.repository.node.defaultChild as CfnElement,
+    );
+    const rasterDataRepositoryExport = Object.values(rasterDataOutputs).find(
+      (output) =>
+        JSON.stringify(output.Value) ===
+        JSON.stringify({ "Fn::GetAtt": [repositoryLogicalId, "Arn"] }),
+    );
+    expect(rasterDataRepositoryExport).toBeDefined();
+    expect(rasterDataPush?.Resource).toEqual({
+      "Fn::ImportValue": rasterDataRepositoryExport?.Export.Name,
+    });
 
     const rasterizerPush = statements.find(
       (s) => s.Sid === "PushRasterizerImage",

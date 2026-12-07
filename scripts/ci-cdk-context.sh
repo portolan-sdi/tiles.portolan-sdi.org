@@ -46,10 +46,12 @@
 #
 # Task 13: RASTER_DATA_IMAGE_TAG and RASTER_ROUTING mirror
 # RASTERIZER_IMAGE_TAG/RENDERED_ROUTING exactly, same reasoning, for
-# deploy.yml's "Deploy RasterDataStack" and "Deploy CdnStack" steps
-# (config.ts does not itself cross-validate this particular pair -- see
-# raster-data-stack.ts's own module comment -- but every step that passes
-# either one carries both anyway, for the same resynthesis-safety reason).
+# deploy.yml's "Deploy RasterDataStack" and "Deploy CdnStack" steps.
+# Task 13 polish (review): config.ts DOES cross-validate this pair now
+# too (rejects rasterRouting="on" with rasterDataImageTag unset, mirroring
+# renderedRouting/rasterizerImageTag's own throw exactly) -- every step
+# that passes either one still carries both anyway, for the same
+# resynthesis-safety reason as the rasterizer pair above.
 #
 # Review fix round 1, R1 (controller ruling): `gatewayRegions` has exactly
 # ONE source, the committed infra/cdk.json -- this script does NOT read a

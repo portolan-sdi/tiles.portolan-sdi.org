@@ -196,7 +196,37 @@ def test_classification_classes_builds_a_classes_preset():
     preset = result["classes"]
     assert preset.bidx == [1]
     assert preset.colormap == {"1": [0x1E, 0x90, 0xFF, 255], "2": [0x22, 0x8B, 0x22, 255]}
-    assert set(preset.nodata) == {0}
+    # review round 1, C3: exactly one transparent value -> scalar nodata,
+    # never a list (titiler's nodata param is never a list).
+    assert preset.nodata == 0
+
+
+def test_classification_with_two_transparent_classes_uses_alpha_zero_entries():
+    # Two distinct transparent values (an explicit "background" class
+    # plus a separate band nodata value) -> no scalar nodata is set
+    # (there is more than one transparent value); each becomes its own
+    # alpha=0 colormap entry instead.
+    original = {
+        "assets": {
+            "data": {
+                "bands": [
+                    {
+                        "nodata": 9,
+                        "classification:classes": [
+                            {"value": 0, "name": "background", "nodata": True},
+                            {"value": 1, "name": "water", "color_hint": "1e90ff"},
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+    result = presets.from_classification(original, "data")
+    preset = result["classes"]
+    assert preset.nodata is None
+    assert preset.colormap["1"] == [0x1E, 0x90, 0xFF, 255]
+    assert preset.colormap["0"] == [0, 0, 0, 0]
+    assert preset.colormap["9"] == [0, 0, 0, 0]
 
 
 def test_classification_with_an_unresolvable_class_yields_no_preset():
@@ -229,9 +259,25 @@ def test_presets_from_classes_sidecar():
     assert preset.bidx == [1]
     # row 0 is (0, "No Data", 0, 0, 0) -> transparent, not a colormap entry.
     assert "0" not in preset.colormap
-    assert preset.nodata == [0]
+    # review round 1, C3: exactly one transparent row -> scalar nodata.
+    assert preset.nodata == 0
     # row 1 is (1, "Water", 30, 60, 200).
     assert preset.colormap["1"] == [30, 60, 200, 255]
+
+
+def test_classes_sidecar_with_two_transparent_rows_uses_alpha_zero_entries():
+    rows = [
+        (0, "No Data", 0, 0, 0),
+        (9, "Background", 10, 10, 10),
+        (1, "Water", 30, 60, 200),
+    ]
+    result = presets.from_classes_sidecar(rows)
+    preset = result["classes"]
+    assert preset.nodata is None
+    assert preset.colormap["1"] == [30, 60, 200, 255]
+    # each transparent row keeps its own rgb, alpha forced to 0.
+    assert preset.colormap["0"] == [0, 0, 0, 0]
+    assert preset.colormap["9"] == [10, 10, 10, 0]
 
 
 def test_classes_sidecar_tolerates_lowercase_columns():
@@ -353,9 +399,15 @@ def test_a_preset_id_equal_to_tilejson_or_info_is_rejected():
 
 
 def test_preset_id_grammar_and_reserved_constants():
-    assert presets.PRESET_ID_RE.match("classes")
-    assert not presets.PRESET_ID_RE.match("not a segment!")
-    assert presets.RESERVED_PRESET_IDS == frozenset({"tilejson", "info"})
+    assert presets.PRESET_ID_RE.fullmatch("classes")
+    assert not presets.PRESET_ID_RE.fullmatch("not a segment!")
+    # review round 1, C4: a trailing newline must not pass -- contracts.md
+    # §1 ("a trailing newline never passes") -- only .fullmatch() enforces
+    # that; Python's bare $ matches just before one regardless of anchors.
+    assert not presets.PRESET_ID_RE.fullmatch("classes\n")
+    # review round 1, minor 8, ruled: "default" is reserved per contracts
+    # §1's literal text.
+    assert presets.RESERVED_PRESET_IDS == frozenset({"tilejson", "info", "default"})
     assert presets.LADDER == (
         "override",
         "renders",
@@ -365,6 +417,27 @@ def test_preset_id_grammar_and_reserved_constants():
         "statistics",
     )
     assert presets.MAX_PRESETS_PER_RASTER == 24
+
+
+def test_a_preset_id_with_a_trailing_newline_is_rejected():
+    original = {"renders": {"classes\n": {"colormap_name": "viridis"}}}
+    assert presets.from_renders(original, "data") == {}
+
+
+def test_default_is_rejected_as_a_renders_or_override_id_but_still_the_statistics_rung_id():
+    # "default" is reserved for publisher/admin-supplied ids (renders,
+    # override) but is still rung 6's own hardcoded output id -- the two
+    # do not conflict (RESERVED_PRESET_IDS's own docstring explains why).
+    original = {"renders": {"default": {"colormap_name": "viridis"}}}
+    assert presets.from_renders(original, "data") == {}
+    assert presets.from_override({"default": {"colormap_name": "viridis"}}) == {}
+
+    stats_original = {
+        "assets": {"data": {"bands": [{"statistics": {"minimum": 0.0, "maximum": 1.0}}]}}
+    }
+    probe = _cog_probe(band_count=1, dtype="float32")
+    result = presets.from_statistics(stats_original, probe, "data")
+    assert set(result) == {"default"}
 
 
 # ---------------------------------------------------------------------------
@@ -417,9 +490,8 @@ def test_zarr_preset_must_pin_sel_for_a_4d_variable():
     assert reasons == ["override rung matched"]
 
 
-def test_zarr_rgba_store_gets_a_natural_preset():
-    # italy: a `band`-axis variable of 4 values (RGBA), 2 spatial dims.
-    original = {
+def _italy_cube_block() -> dict:
+    return {
         "cube:dimensions": {
             "band": {"type": "bands", "values": ["red", "green", "blue", "alpha"]},
             "y": {"type": "spatial", "axis": "y"},
@@ -427,10 +499,38 @@ def test_zarr_rgba_store_gets_a_natural_preset():
         },
         "cube:variables": {"rgba": {"dimensions": ["band", "y", "x"], "type": "data"}},
     }
+
+
+def test_zarr_rgba_store_gets_a_natural_preset_from_asset_nested_cube_keys():
+    # Italy (agea-it-aerial-ortho/orthophoto-mosaic), the real document
+    # shape (review round 1, C1, ruled, live-verified): cube:dimensions/
+    # cube:variables live under assets.data, not the collection top
+    # level, which the collection itself does not carry at all.
+    original = {"assets": {"data": _italy_cube_block()}}
     probe = _zarr_probe(crs="EPSG:3857")
-    result, reasons = presets.zarr_presets_for(original, probe, override=None)
+    result, reasons = presets.zarr_presets_for(
+        original, probe, override=None, asset_key="data"
+    )
     assert set(result) == {"natural"}
     assert result["natural"].sel is None
+    # review round 1, C2, ruled: a Zarr preset never carries bidx.
+    assert result["natural"].bidx is None
+    assert reasons == ["rgb rung matched"]
+
+
+def test_zarr_cube_keys_prefer_the_asset_level_over_the_top_level():
+    # C1: "first hit wins" -- an asset-level block shadows a (deliberately
+    # different/wrong) top-level one, proving the asset is checked first.
+    original = {
+        "cube:dimensions": {"y": {"type": "spatial"}, "x": {"type": "spatial"}},
+        "cube:variables": {"elevation": {"dimensions": ["y", "x"], "type": "data"}},
+        "assets": {"data": _italy_cube_block()},
+    }
+    probe = _zarr_probe(crs="EPSG:3857")
+    result, reasons = presets.zarr_presets_for(
+        original, probe, override=None, asset_key="data"
+    )
+    assert set(result) == {"natural"}
     assert reasons == ["rgb rung matched"]
 
 
@@ -463,3 +563,80 @@ def test_zarr_override_wins_without_needing_sel_when_variable_has_no_non_spatial
     result, reasons = presets.zarr_presets_for(original, probe, override)
     assert set(result) == {"hillshade"}
     assert reasons == ["override rung matched"]
+
+
+# ---------------------------------------------------------------------------
+# Ledger ruling 2026-12-07 (sel threshold): a non-spatial dimension of size
+# 1 auto-squeezes and needs no sel pin; one of size >1 does; 0 such
+# dimensions needs no sel pin for any preset (review round 1, I5/I6, ruled).
+# ---------------------------------------------------------------------------
+
+
+def test_zarr_sel_a_singleton_non_spatial_dim_needs_no_pin():
+    # time has exactly one value -> auto-squeezes, no sel needed at all.
+    original = {
+        "cube:dimensions": {
+            "time": {"type": "temporal", "values": ["2024-01-01T00:00:00Z"]},
+            "y": {"type": "spatial"},
+            "x": {"type": "spatial"},
+        },
+        "cube:variables": {"snapshot": {"dimensions": ["time", "y", "x"], "type": "data"}},
+    }
+    probe = _zarr_probe()
+    override = {"snapshot-style": {"colormap_name": "viridis"}}  # no sel at all
+    result, reasons = presets.zarr_presets_for(original, probe, override)
+    assert set(result) == {"snapshot-style"}
+    assert reasons == ["override rung matched"]
+
+
+def test_zarr_sel_one_real_dim_unpinned_is_rejected():
+    # time has 5 values (not a singleton, not a bands-typed axis either,
+    # so there is no natural-rgb fallback) -> an override without a sel
+    # pin for it is dropped, and no rung matches.
+    original = {
+        "cube:dimensions": {
+            "time": {
+                "type": "temporal",
+                "values": [f"2024-0{i}-01T00:00:00Z" for i in range(1, 6)],
+            },
+            "y": {"type": "spatial"},
+            "x": {"type": "spatial"},
+        },
+        "cube:variables": {"timeseries": {"dimensions": ["time", "y", "x"], "type": "data"}},
+    }
+    probe = _zarr_probe()
+    override = {"unpinned": {"colormap_name": "viridis"}}  # no sel
+    result, reasons = presets.zarr_presets_for(original, probe, override)
+    assert result == {}
+    assert "non-spatial dimension of size >1" in reasons[0]
+    assert "time" in reasons[0]
+
+
+def test_zarr_sel_mixed_singleton_and_real_only_the_real_dim_needs_pinning():
+    # time (size 1, auto-squeezes) + band (size 3, a real dim) -- an
+    # override that pins only "band" is accepted; "time" needs no pin.
+    original = {
+        "cube:dimensions": {
+            "time": {"type": "temporal", "values": ["2024-01-01T00:00:00Z"]},
+            "band": {"type": "bands", "values": ["a", "field", "c"]},
+            "y": {"type": "spatial"},
+            "x": {"type": "spatial"},
+        },
+        "cube:variables": {
+            "variables": {"dimensions": ["time", "band", "y", "x"], "type": "data"}
+        },
+    }
+    probe = _zarr_probe()
+    override = {"field-only": {"colormap_name": "viridis", "sel": {"band": "field"}}}
+    result, reasons = presets.zarr_presets_for(original, probe, override)
+    assert set(result) == {"field-only"}
+    assert result["field-only"].sel == {"band": "field"}
+    assert reasons == ["override rung matched"]
+
+    # The same override without even the (actually required) band pin is
+    # dropped -- but this variable's lone size>1 dim ("band", 3 values,
+    # bands-typed) then falls through to the automatic natural-rgb rung.
+    unpinned = {"field-only": {"colormap_name": "viridis"}}
+    result, reasons = presets.zarr_presets_for(original, probe, unpinned)
+    assert set(result) == {"natural"}
+    assert reasons == ["rgb rung matched"]

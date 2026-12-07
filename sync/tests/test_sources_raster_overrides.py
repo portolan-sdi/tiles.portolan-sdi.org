@@ -81,6 +81,18 @@ def test_overrides_schema_rejects_a_preset_id_outside_the_grammar():
     assert errors != []
 
 
+def test_overrides_schema_rejects_a_preset_id_with_a_trailing_newline():
+    # review round 1, C4: contracts.md §1 is explicit that "a trailing
+    # newline never passes" any id-grammar check in this codebase; a bare
+    # unanchored-for-\n "$" (jsonschema's patternProperties uses
+    # re.search, same Python semantics as .match()) would let it through.
+    data = {
+        "rasters": {"cat/col/data": {"presets": {"classes\n": {"colormap_name": "viridis"}}}}
+    }
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
 def test_overrides_schema_rejects_an_unknown_raster_override_field():
     data = {"rasters": {"cat/col/data": {"read_url": "https://example.com/x.tif"}}}
     errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")

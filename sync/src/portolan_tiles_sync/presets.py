@@ -32,6 +32,20 @@ record (contracts.md §8's one-item-costs-only-itself rule, applied to
 presets); ``presets_for``/``zarr_presets_for`` additionally truncate to
 ``MAX_PRESETS_PER_RASTER`` deterministically (sorted by preset id) when a
 rung yields more than that.
+
+Review round 1 (2026-12-07) found and fixed four defects, all live-
+verified against the real registry: ``cube:dimensions``/``cube:variables``
+are read from the record's own asset object first, the collection top
+level second (``_datacube_block``, C1 -- the real Italy store nests them
+under ``assets.data``); a Zarr preset never carries ``bidx`` (C2 --
+titiler.xarray measured a real 422 on one); ``classification:classes``/
+``classes_sidecar``'s ``nodata`` is a scalar only when exactly one class
+is transparent, an ``alpha: 0`` colormap entry per value otherwise (C3 --
+titiler's ``nodata`` is never a list); and every id-grammar check uses
+``.fullmatch()`` (C4 -- contracts.md §1: "a trailing newline never
+passes"). The ``sel``-pinning threshold (``_dims_requiring_sel``) is the
+ledger ruling of 2026-12-07 (sel threshold), not the brief's own
+(incomplete) sentence.
 """
 
 from __future__ import annotations
@@ -51,17 +65,19 @@ logger = logging.getLogger(__name__)
 #: one legal path segment.
 PRESET_ID_RE = re.compile(r"^[A-Za-z0-9._~:@-]{1,64}$")
 
-#: task-4 controller ruling: a preset id that collides with a reserved
-#: ``/raster/...`` route segment (``.../{preset}/tilejson.json`` is caught
-#: by the ``*.json`` cache behaviour, and ``.../info`` is the suffixless
-#: dataset-level route, contracts.md §2) would make the preset
-#: unreachable or ambiguous; both are dropped with a warning rather than
-#: served. Note this is narrower than contracts.md §1's "the reserved
-#: preset id is ``default``" -- that sentence names ``default`` as the
-#: *canonical* id the statistics rung uses (§18 point 6 literally produces
-#: a preset named ``default``), not a forbidden one, so it is not in this
-#: set.
-RESERVED_PRESET_IDS = frozenset({"tilejson", "info"})
+#: task-4 controller ruling (review round 1, minor 8, ruled): a preset id
+#: that collides with a reserved ``/raster/...`` route segment
+#: (``.../{preset}/tilejson.json`` is caught by the ``*.json`` cache
+#: behaviour, and ``.../info`` is the suffixless dataset-level route,
+#: contracts.md §2) would make the preset unreachable or ambiguous; all
+#: three are dropped with a warning rather than served. ``default`` is
+#: here per contracts.md §1's literal "the reserved preset id is
+#: ``default``" -- this blocks only a *publisher*/*admin*-supplied preset
+#: id (``from_renders``/``from_override``), never rung 6's own
+#: hardcoded ``{"default": Preset(...)}`` output (``from_statistics``
+#: constructs that id directly, bypassing ``_accept_preset_id``
+#: entirely) -- so §18 point 6 and this reservation do not conflict.
+RESERVED_PRESET_IDS = frozenset({"tilejson", "info", "default"})
 
 #: task-4 brief / contracts.md §6's per-record budget shape, applied to
 #: presets: a cap on count, truncated deterministically rather than left
@@ -121,8 +137,15 @@ class Preset:
 
 def _accept_preset_id(preset_id: object, *, rung: str) -> bool:
     """Whether ``preset_id`` may be used, logging why not when it can't be
-    (contracts.md §1's grammar, and the task-4 reserved-id ruling)."""
-    if not isinstance(preset_id, str) or not PRESET_ID_RE.match(preset_id):
+    (contracts.md §1's grammar, and the task-4 reserved-id ruling).
+
+    ``.fullmatch()``, not ``.match()`` (review round 1, C4): contracts.md
+    §1 is explicit -- "Every pattern in this section is matched against
+    the whole string (a trailing newline never passes)" -- and Python's
+    ``$`` matches just before a trailing ``\\n`` regardless of anchoring,
+    independent of ``.match()`` vs ``.fullmatch()``; only ``.fullmatch()``
+    actually enforces "the whole string"."""
+    if not isinstance(preset_id, str) or not PRESET_ID_RE.fullmatch(preset_id):
         logger.warning(
             "%s: preset id %r is outside the preset-id grammar; dropped", rung, preset_id
         )
@@ -174,7 +197,11 @@ def _classification_classes(asset: Mapping[str, Any] | None) -> list[Any]:
 
 
 def _hint_to_rgb(hint: object) -> list[int] | None:
-    if not isinstance(hint, str) or not _COLOR_HINT_RE.match(hint):
+    """review round 1, minor 7: ``.fullmatch()``, for the same reason as
+    ``_accept_preset_id`` -- harmless here in practice (the 6 hex digits
+    are read by fixed slice, so a trailing ``\\n`` would just be ignored
+    rather than corrupting the colour), but kept consistent regardless."""
+    if not isinstance(hint, str) or not _COLOR_HINT_RE.fullmatch(hint):
         return None
     return [int(hint[0:2], 16), int(hint[2:4], 16), int(hint[4:6], 16)]
 
@@ -263,31 +290,55 @@ def from_classification(original: Mapping[str, Any], asset_key: str) -> dict[str
     background/nodata-named class, and the band's own nodata value all
     draw transparent; every other class must resolve to a valid
     ``color_hint`` or the whole asset gets no preset from this rung
-    (a half-coloured mask is worse than none)."""
+    (a half-coloured mask is worse than none).
+
+    ``nodata`` (review round 1, C3, ruled): titiler's ``DatasetParams.
+    nodata`` is a single scalar (``Optional[Union[str, int, float]]``,
+    ``float()``-cast), never a list -- a real list there raises
+    ``TypeError`` at render time. So a *single* transparent value is set
+    as the scalar ``nodata``; whenever there is more than one (e.g. both
+    an explicit "No Data" class and a separate "Background" class, or
+    the band's own nodata differing from either), every transparent
+    value instead becomes its own ``alpha: 0`` colormap entry (using its
+    own ``color_hint`` when it has one, ``[0, 0, 0]`` otherwise) and
+    ``nodata`` is left unset -- pixels outside the colormap already draw
+    transparent under rio-tiler's discrete-colormap rendering, but an
+    *explicit* alpha-0 entry is the only way to say "this specific class
+    value is transparent" when the dataset-level ``nodata`` scalar is
+    already spoken for, or isn't being set at all."""
     asset = _asset_entry(original, asset_key)
     classes = _classification_classes(asset)
     if not classes:
         return {}
     bands = _asset_bands(asset)
     band_nodata = bands[0].get("nodata") if bands and isinstance(bands[0], Mapping) else None
-    colormap: dict[str, list[int]] = {}
-    nodata_values: list[Any] = []
+    opaque: dict[str, list[int]] = {}
+    transparent: list[tuple[Any, list[int] | None]] = []
     for cls in classes:
         if not isinstance(cls, Mapping) or not isinstance(cls.get("value"), (int, float)):
             return {}
         value = cls["value"]
+        hint_rgb = _hint_to_rgb(cls.get("color_hint"))
         if _is_transparent_class(cls, band_nodata):
-            nodata_values.append(value)
+            transparent.append((value, hint_rgb))
             continue
-        rgb = _hint_to_rgb(cls.get("color_hint"))
-        if rgb is None:
+        if hint_rgb is None:
             return {}
-        colormap[str(value)] = [*rgb, 255]
+        opaque[str(value)] = [*hint_rgb, 255]
+    if band_nodata is not None and not any(value == band_nodata for value, _ in transparent):
+        transparent.append((band_nodata, None))
+    if not opaque and not transparent:
+        return {}
+    colormap = dict(opaque)
+    nodata: Any = None
+    if len(transparent) == 1:
+        nodata = transparent[0][0]
+    elif len(transparent) > 1:
+        for value, rgb in transparent:
+            colormap[str(value)] = [*(rgb or [0, 0, 0]), 0]
     if not colormap:
         return {}
-    if band_nodata is not None and band_nodata not in nodata_values:
-        nodata_values.append(band_nodata)
-    return {"classes": Preset(bidx=[1], colormap=colormap, nodata=nodata_values or None)}
+    return {"classes": Preset(bidx=[1], colormap=colormap, nodata=nodata)}
 
 
 # ---------------------------------------------------------------------------
@@ -326,19 +377,36 @@ def from_classes_sidecar(rows: Sequence[SidecarRow] | None) -> dict[str, Preset]
     Returns ``{}`` (falls through to the next rung) when ``rows`` is empty
     or ``None`` -- "missing sidecar" and "empty/unreadable sidecar" are the
     same outcome from this rung's point of view.
+
+    ``nodata`` (review round 1, C3, ruled -- same rule as
+    ``from_classification``, see its docstring): a single transparent
+    row becomes the scalar ``nodata``; more than one instead becomes an
+    ``alpha: 0`` colormap entry per row, using that row's own
+    ``red``/``green``/``blue`` (not ``[0, 0, 0]``: the sidecar always
+    carries real colour columns, unlike a classification-extension class
+    that may have no ``color_hint`` at all), with ``nodata`` left unset.
     """
     if not rows:
         return {}
-    colormap: dict[str, list[int]] = {}
-    nodata_values: list[Any] = []
+    opaque: dict[str, list[int]] = {}
+    transparent: list[tuple[Any, int, int, int]] = []
     for value, classname, red, green, blue in rows:
         if _normalize_name(classname) in _TRANSPARENT_CLASS_NAMES:
-            nodata_values.append(value)
+            transparent.append((value, int(red), int(green), int(blue)))
             continue
-        colormap[str(value)] = [int(red), int(green), int(blue), 255]
+        opaque[str(value)] = [int(red), int(green), int(blue), 255]
+    if not opaque and not transparent:
+        return {}
+    colormap = dict(opaque)
+    nodata: Any = None
+    if len(transparent) == 1:
+        nodata = transparent[0][0]
+    elif len(transparent) > 1:
+        for value, red, green, blue in transparent:
+            colormap[str(value)] = [red, green, blue, 0]
     if not colormap:
         return {}
-    return {"classes": Preset(bidx=[1], colormap=colormap, nodata=nodata_values or None)}
+    return {"classes": Preset(bidx=[1], colormap=colormap, nodata=nodata)}
 
 
 # ---------------------------------------------------------------------------
@@ -470,21 +538,46 @@ def presets_for(
 # ---------------------------------------------------------------------------
 
 
-def _cube_dimensions(original: Mapping[str, Any]) -> Mapping[str, Any]:
-    dims = original.get("cube:dimensions")
-    return dims if isinstance(dims, Mapping) else {}
+def _datacube_block(
+    original: Mapping[str, Any], asset_key: str | None, key: str
+) -> Mapping[str, Any]:
+    """review round 1, C1 (ruled, supersedes the module's prior
+    collection-top-level-only reading): the record's own asset object is
+    checked FIRST, then the collection's top level; first hit wins. The
+    real Italy store (``agea-it-aerial-ortho/orthophoto-mosaic``) nests
+    both ``cube:dimensions`` and ``cube:variables`` under ``assets.data``
+    rather than the collection top level; ``global-data/predictions-zarr``
+    and ``.../s2-planting-harvest-composites-zarr`` carry them at the top
+    level instead -- both locations are real, so both are checked."""
+    asset = _asset_entry(original, asset_key) if asset_key is not None else None
+    if isinstance(asset, Mapping):
+        asset_level = asset.get(key)
+        if isinstance(asset_level, Mapping) and asset_level:
+            return asset_level
+    top_level = original.get(key)
+    return top_level if isinstance(top_level, Mapping) else {}
 
 
-def _cube_variables(original: Mapping[str, Any]) -> Mapping[str, Any]:
-    variables = original.get("cube:variables")
-    return variables if isinstance(variables, Mapping) else {}
+def _cube_dimensions(
+    original: Mapping[str, Any], asset_key: str | None = None
+) -> Mapping[str, Any]:
+    return _datacube_block(original, asset_key, "cube:dimensions")
 
 
-def _non_spatial_dims(original: Mapping[str, Any], variable_dims: Sequence[str]) -> list[str]:
+def _cube_variables(
+    original: Mapping[str, Any], asset_key: str | None = None
+) -> Mapping[str, Any]:
+    return _datacube_block(original, asset_key, "cube:variables")
+
+
+def _non_spatial_dims(
+    original: Mapping[str, Any], asset_key: str | None, variable_dims: Sequence[str]
+) -> list[str]:
     """The datacube extension's own dimension types are ``spatial``,
     ``temporal`` and ``bands``; everything but ``spatial`` is a dimension
-    a preset has to pin (or that an override's ``sel`` has to)."""
-    dims_meta = _cube_dimensions(original)
+    a preset may have to pin (``_dims_requiring_sel`` decides which ones
+    actually do, by size)."""
+    dims_meta = _cube_dimensions(original, asset_key)
     non_spatial = []
     for dim in variable_dims:
         meta = dims_meta.get(dim)
@@ -494,21 +587,47 @@ def _non_spatial_dims(original: Mapping[str, Any], variable_dims: Sequence[str])
     return non_spatial
 
 
+def _dims_requiring_sel(
+    original: Mapping[str, Any], asset_key: str | None, non_spatial_dims: Sequence[str]
+) -> list[str]:
+    """Ledger ruling 2026-12-07 (sel threshold; review round 1, I5/I6,
+    ruled -- supersedes this module's prior code, its own comment, and
+    the task-4 brief's incomplete sentence, none of which agreed with
+    each other): a renderable preset must pin, via ``sel``, every
+    non-spatial dimension of size **greater than 1**; a singleton
+    dimension (size exactly 1) auto-squeezes and needs no pin at all;
+    zero such dimensions (every non-spatial dimension is a singleton, or
+    there are none) means no preset on this variable needs ``sel`` at
+    all. A dimension whose size this module cannot determine (no
+    ``values`` list in its ``cube:dimensions`` entry) is treated as
+    requiring a pin -- the safe default, since an unpinned dimension of
+    unknown size might not be a singleton."""
+    dims_meta = _cube_dimensions(original, asset_key)
+    requiring: list[str] = []
+    for dim in non_spatial_dims:
+        meta = dims_meta.get(dim)
+        values = meta.get("values") if isinstance(meta, Mapping) else None
+        size = len(values) if isinstance(values, list) else None
+        if size == 1:
+            continue
+        requiring.append(dim)
+    return requiring
+
+
 def _filter_requires_sel(
-    presets: dict[str, Preset], non_spatial: Sequence[str], *, rung: str
+    presets: dict[str, Preset], dims_requiring_pin: Sequence[str], *, rung: str
 ) -> dict[str, Preset]:
     """Drop any preset (e.g. from an override) that does not pin every
-    one of ``non_spatial``'s dimensions in its own ``sel`` -- a Zarr
-    preset with an unpinned non-spatial dimension names no single slice
-    for raster-data to open, so it can never render (task-4 controller
-    ruling: "a preset ... must[,] when the variable has more than
-    [one] non-spatial dimension[,]" pin ``sel`` for all of them)."""
-    if not non_spatial:
+    one of ``dims_requiring_pin``'s dimensions in its own ``sel`` -- a
+    Zarr preset with an unpinned size->1 non-spatial dimension names no
+    single slice for raster-data to open, so it can never render (ledger
+    ruling 2026-12-07, sel threshold -- see ``_dims_requiring_sel``)."""
+    if not dims_requiring_pin:
         return presets
     kept: dict[str, Preset] = {}
     for preset_id, preset in presets.items():
         sel = preset.sel or {}
-        missing = [dim for dim in non_spatial if dim not in sel]
+        missing = [dim for dim in dims_requiring_pin if dim not in sel]
         if missing:
             logger.warning(
                 "%s: preset %r does not pin sel for %s; dropped",
@@ -527,35 +646,54 @@ def zarr_presets_for(
     override: Mapping[str, Mapping[str, Any]] | None,
     *,
     variable: str | None = None,
+    asset_key: str | None = None,
 ) -> tuple[dict[str, Preset], list[str]]:
     """The Zarr-shaped ladder. ``cube:variables``/``cube:dimensions`` (the
-    STAC datacube extension) say which dimensions a variable has and which
-    of those are spatial; a variable with one non-spatial dimension of
-    3-4 values (an RGB/RGBA band axis) gets an automatic ``natural``
-    preset exactly as a COG's rgb rung does, with no ``sel`` pin needed
-    (the whole band axis renders). A variable with two or more non-spatial
-    dimensions (e.g. ``time`` and ``band`` both) has no sensible default
-    slice, so only an override that pins ``sel`` for every one of them can
-    produce a preset; a variable absent from ``cube:variables`` entirely
-    (no STAC-visible dimension metadata at all -- band names living only
-    inside the store's own coordinates, task-1 R6's `ftw features` case)
-    gets no automatic preset from any rung.
+    STAC datacube extension, read from the record's own asset object
+    first and the collection top level second -- ``_datacube_block``, C1)
+    say which dimensions a variable has and which of those are spatial;
+    of the rest, a dimension whose size is exactly 1 auto-squeezes and
+    never needs a ``sel`` pin (ledger ruling 2026-12-07, sel threshold,
+    ``_dims_requiring_sel``). A variable with exactly one dimension still
+    requiring a pin, a ``bands``-typed one of 3-4 values (an RGB/RGBA
+    band axis), gets an automatic ``natural`` preset exactly as a COG's
+    rgb rung does -- carrying no ``bidx`` (review round 1, C2, ruled:
+    titiler.xarray renders the selected variable as-is; band indexing is
+    a COG-only concept, and ``bidx=[1,2,3]`` measured a real 422 against
+    the Italy store). A variable with two or more dimensions still
+    requiring a pin (e.g. ``time`` and ``band`` both of size >1) has no
+    sensible default slice, so only an override/renders/classes preset
+    that pins ``sel`` for every one of them can produce a preset; a
+    variable absent from ``cube:variables`` entirely (no STAC-visible
+    dimension metadata at all -- band names living only inside the
+    store's own coordinates, task-1 R6's `ftw features` case) gets no
+    automatic preset from any rung.
     """
-    variables = _cube_variables(original)
+    variables = _cube_variables(original, asset_key)
     var_name = variable if variable in variables else next(iter(variables), None)
     var_meta = variables.get(var_name) if var_name is not None else None
     dims = var_meta.get("dimensions") if isinstance(var_meta, Mapping) else None
-    non_spatial = _non_spatial_dims(original, dims) if isinstance(dims, list) else []
+    non_spatial = _non_spatial_dims(original, asset_key, dims) if isinstance(dims, list) else []
+    requiring_pin = _dims_requiring_sel(original, asset_key, non_spatial)
+
+    #: C1: the STAC ``renders``/``classification:classes`` extensions key
+    #: off the real STAC asset key, not the datacube variable's own name
+    #: -- fall back to ``var_name`` only when no real asset key is given
+    #: (an older/partial caller).
+    lookup_key = asset_key if asset_key is not None else var_name
 
     rungs: list[tuple[str, dict[str, Preset]]] = [
-        ("override", _filter_requires_sel(from_override(override), non_spatial, rung="override")),
+        (
+            "override",
+            _filter_requires_sel(from_override(override), requiring_pin, rung="override"),
+        ),
     ]
-    if var_name is not None:
+    if lookup_key is not None:
         rungs.append(
             (
                 "renders",
                 _filter_requires_sel(
-                    from_renders(original, var_name), non_spatial, rung="renders"
+                    from_renders(original, lookup_key), requiring_pin, rung="renders"
                 ),
             )
         )
@@ -563,7 +701,7 @@ def zarr_presets_for(
             (
                 "classes",
                 _filter_requires_sel(
-                    from_classification(original, var_name), non_spatial, rung="classes"
+                    from_classification(original, lookup_key), requiring_pin, rung="classes"
                 ),
             )
         )
@@ -577,15 +715,22 @@ def zarr_presets_for(
         return {}, [
             "no rung matched: 'cube:variables' entry has no 'dimensions'; override-only"
         ]
-    if len(non_spatial) >= 2:
+    if len(requiring_pin) >= 2:
         return {}, [
             "no rung matched: variable has "
-            f"{len(non_spatial)} non-spatial dimensions ({', '.join(non_spatial)}) "
-            "and no override pins sel for all of them; override-only"
+            f"{len(requiring_pin)} non-spatial dimensions of size >1 "
+            f"({', '.join(requiring_pin)}) and no override pins sel for all of them; "
+            "override-only"
         ]
-    if len(non_spatial) == 1:
-        dim_meta = _cube_dimensions(original).get(non_spatial[0])
+    if len(requiring_pin) == 1:
+        dim_meta = _cube_dimensions(original, asset_key).get(requiring_pin[0])
+        dim_type = dim_meta.get("type") if isinstance(dim_meta, Mapping) else None
         values = dim_meta.get("values") if isinstance(dim_meta, Mapping) else None
-        if isinstance(values, list) and len(values) in _RGB_BAND_COUNTS:
-            return _finalize({"natural": Preset(bidx=[1, 2, 3])}, reasons=["rgb rung matched"])
+        if dim_type == "bands" and isinstance(values, list) and len(values) in _RGB_BAND_COUNTS:
+            return _finalize({"natural": Preset()}, reasons=["rgb rung matched"])
+        return {}, [
+            "no rung matched: variable has one non-spatial dimension of size >1 "
+            f"({requiring_pin[0]!r}) that is not a 3- or 4-band 'bands' axis, and no "
+            "override pins sel for it; override-only"
+        ]
     return {}, ["no rung matched: not a natural 3- or 4-band variable; override-only"]

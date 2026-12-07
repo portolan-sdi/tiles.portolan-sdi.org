@@ -5,6 +5,7 @@ per-entry locking (review round 1, C1) and timeout-poisoning (I5)."""
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -161,6 +162,55 @@ def test_two_threads_reading_the_same_cached_reader_both_succeed():
     assert len(results) == 2
     assert all(size > 0 for size in results)
     cache.close_all()
+
+
+def test_eviction_closes_a_reader_only_after_its_own_lock_is_released():
+    """review round 2 (C1, continued): the reviewer reproduced ordinary
+    LRU eviction closing a reader while another thread was still mid-
+    ``.tile()`` inside that entry's own lock -- ``_evict_if_needed``
+    closed under the cache's bookkeeping lock only, never acquiring the
+    evicted entry's own lock first. This reproduces that exact scenario
+    directly: thread A holds entry "a"'s lock (standing in for a live
+    read); while it still holds it, thread B triggers eviction of "a" by
+    opening a second entry in a maxsize=1 cache. The reader must not be
+    closed until A actually releases the lock."""
+    cache = ReaderCache(maxsize=1)
+    a, lock_a = cache.get_or_open("a", _opener("a"))
+
+    holder_in_critical_section = threading.Event()
+    holder_may_release = threading.Event()
+
+    def hold_lock():
+        with lock_a:
+            holder_in_critical_section.set()
+            holder_may_release.wait(timeout=2)
+        # `a` is only safe to close once this `with` block exits.
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert holder_in_critical_section.wait(timeout=2)
+
+    evictor_done = threading.Event()
+
+    def trigger_eviction():
+        cache.get_or_open("b", _opener("b"))  # maxsize=1 -> evicts "a"
+        evictor_done.set()
+
+    evictor = threading.Thread(target=trigger_eviction)
+    evictor.start()
+
+    # Give the evictor a moment to reach (and, if correct, block on) "a"'s
+    # own lock -- it must not have closed `a` yet, since A still holds it.
+    time.sleep(0.1)
+    assert a.closed is False
+    assert evictor_done.is_set() is False
+
+    holder_may_release.set()
+    holder.join(timeout=2)
+    evictor.join(timeout=2)
+
+    assert evictor_done.is_set()
+    assert a.closed is True
 
 
 def test_poison_drops_the_entry_without_closing_it_and_counts_a_timeout():

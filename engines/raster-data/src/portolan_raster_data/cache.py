@@ -86,12 +86,16 @@ class ReaderCache:
         tests' own cleanup, so a reader never outlives the thread-pool
         worker that opened it all the way to interpreter shutdown, where
         closing it would raise for the same reason documented on
-        ``_close``)."""
+        ``_close``). Same ordering as eviction (review round 2, C1
+        continued): drop every entry under ``self._lock``, release it,
+        then close each one under its own entry lock -- never close while
+        still holding ``self._lock``."""
         with self._lock:
             entries = list(self._entries.values())
             self._entries.clear()
         for entry in entries:
-            self._close(entry.reader)
+            with entry.lock:
+                self._close(entry.reader)
 
     def get_or_open(
         self, key: Hashable, opener: Callable[[], tuple[Any, int]]
@@ -118,7 +122,10 @@ class ReaderCache:
             self.opens += 1
             # Another thread may have raced this open and already inserted
             # the same key; keep the one already in the cache rather than
-            # leak the one we just opened as an untracked duplicate.
+            # leak the one we just opened as an untracked duplicate. Safe
+            # to close `reader` directly, with no entry lock: it was never
+            # inserted into the cache, so nothing else can hold a
+            # reference to it yet.
             existing = self._entries.get(key)
             if existing is not None:
                 self._entries.move_to_end(key)
@@ -127,7 +134,13 @@ class ReaderCache:
             entry = _Entry(reader=reader, size_bytes=size_bytes)
             self._entries[key] = entry
             self._entries.move_to_end(key)
-            self._evict_if_needed()
+            to_close = self._pop_evictable()
+        # Closing happens *after* releasing `self._lock`, one entry's own
+        # lock at a time (review round 2, C1 continued -- see
+        # `_pop_evictable`'s own docstring for why).
+        for evicted in to_close:
+            with evicted.lock:
+                self._close(evicted.reader)
         return reader, entry.lock
 
     def poison(self, key: Hashable) -> bool:
@@ -152,7 +165,22 @@ class ReaderCache:
                 self.timeouts += 1
             return removed
 
-    def _evict_if_needed(self) -> None:
+    def _pop_evictable(self) -> list[_Entry]:
+        """Must be called while already holding ``self._lock``. Pops and
+        returns the entries (oldest first) that ``maxsize``/``max_bytes``
+        say must go -- but never closes them here: a reader can be shared
+        with (and mid-``.tile()`` inside) another thread holding its own
+        entry lock, and closing it while still under ``self._lock`` (the
+        original review round 1 fix for C1) meant eviction and poisoning
+        were safe from each other but ordinary LRU/byte eviction could
+        still close a reader out from under a concurrent reader -- the
+        reviewer reproduced this directly (review round 2). The caller
+        must release ``self._lock`` first, then close each returned entry
+        under *its own* lock -- never both locks held at once (that
+        ordering, cache lock then nothing while holding an entry lock, is
+        what a request handler also follows in ``app.py``, so there is no
+        way for the two to deadlock on each other)."""
+        popped: list[_Entry] = []
         total_bytes = sum(entry.size_bytes for entry in self._entries.values())
         while self._entries and (
             len(self._entries) > self.maxsize or total_bytes > self.max_bytes
@@ -160,7 +188,8 @@ class ReaderCache:
             _, entry = self._entries.popitem(last=False)
             total_bytes -= entry.size_bytes
             self.evictions += 1
-            self._close(entry.reader)
+            popped.append(entry)
+        return popped
 
     @staticmethod
     def _close(reader: Any) -> None:

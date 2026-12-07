@@ -15,15 +15,20 @@ this task: it is designed to synthesize offline and be covered by
 | `ComputeStack`              | us-west-2                      | `pmtiles-gateway` Lambda (home region), its function URL, log group, alarms                                                                                                         |
 | `GatewayStack-<region>`     | each non-home `gatewayRegions` | One per non-home region: the same `pmtiles-gateway` Lambda/function URL, reading the gateway manifest cross-region from the home-region site bucket (multi-region gateway plan, D1) |
 | `RasterizerStack`           | us-west-2                      | `portolan-rasterizer` ECR repository (always, so it's safe to deploy with no image ever pushed); the chiitiler+shim Lambda, its function URL and three self-contained alarms, added only once `rasterizerImageTag` is set (Phase 2 `/rendered`, Task 9) |
-| `CdnStack`                  | us-west-2                      | The one CloudFront distribution, OAC grants, viewer-request and viewer-response Functions, the routing KeyValueStore, DNS aliases, and (only once BOTH `renderedRouting=on` and `rasterizerImageTag` is set) the `/rendered/*` behaviour routing at `RasterizerStack`'s function URL |
-| `OpsStack`                  | us-west-2                      | Alerts SNS topic, AWS Budget, distribution-level CloudWatch alarms (including two rasterizer spend tripwires -- docs/runbook/operations.md, "Alarms")                              |
+| `RasterDataStack`           | us-west-2                      | `portolan-raster-data` ECR repository (always, same "safe to deploy with no image ever pushed" shape as `RasterizerStack`); the titiler+Lambda Web Adapter Lambda, its function URL and three self-contained alarms, added only once `rasterDataImageTag` is set (Phase 3 `/raster`, Task 11/13) |
+| `CdnStack`                  | us-west-2                      | The one CloudFront distribution, OAC grants, viewer-request and viewer-response Functions, the routing KeyValueStore, DNS aliases, (only once BOTH `renderedRouting=on` and `rasterizerImageTag` is set) the `/rendered/*` behaviour routing at `RasterizerStack`'s function URL, and (only once BOTH `rasterRouting=on` and `rasterDataImageTag` is set) the `/raster/*` behaviour routing at `RasterDataStack`'s function URL |
+| `OpsStack`                  | us-west-2                      | Alerts SNS topic, AWS Budget, distribution-level CloudWatch alarms (including rasterizer and raster-data spend tripwires -- docs/runbook/operations.md, "Alarms")                              |
 | `OidcStack`                 | us-west-2                      | GitHub OIDC provider + `gha-deploy` / `gha-sync` / `gha-plan` roles                                                                                                                 |
 | `RegionProbeStack-<region>` | every `gatewayRegions` entry   | One per region, **including the home region**: a stdlib-only Lambda the sync job invokes to time reads of archive URLs from that region (multi-region gateway plan, D4)             |
 
 Deploy order (also see "Bootstrap and deploy" below): `DnsStack` →
 `EdgeStack` → `DataStack` → `ComputeStack` → `GatewayStack-<region>` /
 `RegionProbeStack-<region>` (every region) → `RasterizerStack` →
-`CdnStack` → `OpsStack`. This is also `deploy.yml`'s own step order,
+`RasterDataStack` → `CdnStack` → `OpsStack`. This is also `deploy.yml`'s
+own step order (Task 13 inserts `RasterDataStack`'s own repo-only guard,
+image build/push and tag-carrying deploy in the same two-deploy shape as
+`RasterizerStack`'s, strictly after `RasterizerStack`'s and strictly
+before `CdnStack`'s -- see `scripts/tests/test-deploy-raster-data-step.sh`),
 which deploys the regional gateway and probe stacks, THEN, ONLY WHEN THE
 `portolan-rasterizer` ECR REPOSITORY DOES NOT YET EXIST (an
 `aws ecr describe-repositories` check guards it -- C1 round 2, final
@@ -49,15 +54,38 @@ time before `CdnStack` -- `deploy.yml`'s particular placement is a
 workflow-authoring choice, not something a CDK dependency requires; only
 the ORDER relative to the image push (repository must exist before the
 push; the Lambda-creating deploy must happen after it) is load-bearing.
-`GatewayStack-<region>` and `RasterizerStack` must both deploy before
-`CdnStack`: `CdnStack` reads each `GatewayStack-<region>`'s Lambda
-function URL through CDK's cross-region reference machinery to build
-that region's origin, and reads `RasterizerStack`'s function URL as a
-plain, same-region reference (both deploy into `COMPUTE_REGION`) to
-build the `/rendered/*` origin. `RegionProbeStack-<region>` has no such
+`GatewayStack-<region>`, `RasterizerStack` and `RasterDataStack` must all
+deploy before `CdnStack`: `CdnStack` reads each `GatewayStack-<region>`'s
+Lambda function URL through CDK's cross-region reference machinery to
+build that region's origin, and reads `RasterizerStack`'s and
+`RasterDataStack`'s function URLs as plain, same-region references (all
+three deploy into `COMPUTE_REGION`) to build the `/rendered/*` and
+`/raster/*` origins respectively. `RegionProbeStack-<region>` has no such
 dependency (nothing references it back) but is deployed in the same step
-for simplicity. `OidcStack` is deployed separately, by hand (see
-below) -- never by `deploy.yml`.
+for simplicity.
+
+`RasterDataStack` mirrors `RasterizerStack`'s own "no CDK dependency on
+anything after it in this list" shape exactly (nothing references it
+back except `CdnStack`, for `functionUrl`, and `OidcStack`, for the ECR
+repository's ARN -- both deployed later) -- **unlike** `RasterizerStack`,
+though, its repo-only fail-closed guard (`aws ecr describe-repositories`,
+skip on success, deploy only on `RepositoryNotFoundException`, `::error::`
++ exit 1 on anything else) shipped from day one (Task 13), not as a
+round-2/round-3 hotfix after an unguarded first version had already run
+in production -- Task 11's own review flagged exactly this gap ahead of
+time.
+
+`OidcStack` is deployed separately, by hand (see below) -- never by
+`deploy.yml`. **Sequencing note, the same chicken-and-egg Phase 2 hit
+(see "Why a wrapper" and the rasterizer's own ECR-guard history above):**
+`OidcStack`'s `PushRasterDataImage` statement (`lib/oidc-stack.ts`)
+references `rasterData.repository.repositoryArn`, a cross-stack
+reference to a CloudFormation export `RasterDataStack` only produces
+once it has been deployed at least once. Redeploying `OidcStack` by hand
+with `--exclusively` (as the command below does, deliberately, to never
+touch any other stack) BEFORE `RasterDataStack` has ever been deployed
+fails to resolve that export. Deploy `RasterDataStack` (repo-only is
+enough -- no image tag required) FIRST, THEN redeploy `OidcStack`.
 
 ### Why the A/AAAA records and the gateway function URL live where they do
 
@@ -369,7 +397,12 @@ scripts/cdk.sh deploy ComputeStack --exclusively -c alertEmail=<ADDR> -c gateway
 
 `OidcStack` is deployed by an administrator with their own credentials (not
 by `gha-deploy` itself: GitHub Actions never needs to bootstrap its own
-trust). Re-run after any change to `githubRepo` or the account id:
+trust). Re-run after any change to `githubRepo` or the account id -- and,
+per the sequencing note under "Stacks" above, only after `RasterizerStack`
+and `RasterDataStack` have each been deployed at least once (repo-only is
+enough for either), since this stack's `PushRasterizerImage`/
+`PushRasterDataImage` statements reference their ECR repositories' ARNs
+as cross-stack exports:
 
 ```bash
 scripts/cdk.sh deploy OidcStack --exclusively -c alertEmail=<ADDR>

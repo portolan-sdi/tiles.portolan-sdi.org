@@ -30,7 +30,8 @@
 # Optional (added only when set to a non-empty value; omitted entirely
 # otherwise, which keeps infra/lib/config.ts's own default for that key):
 # GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION, GATEWAY_ROUTING,
-# RASTERIZER_IMAGE_TAG, RENDERED_ROUTING.
+# RASTERIZER_IMAGE_TAG, RENDERED_ROUTING, RASTER_DATA_IMAGE_TAG,
+# RASTER_ROUTING.
 #
 # Task 11: RASTERIZER_IMAGE_TAG and RENDERED_ROUTING are deliberately a
 # CONSISTENT PAIR wherever either is passed -- deploy.yml's "Deploy
@@ -42,6 +43,13 @@
 # would make every OTHER step (DnsStack, EdgeStack, ...) silently start
 # receiving one of the two as well, which is exactly the resynthesis
 # hazard this script's own header comment exists to prevent.
+#
+# Task 13: RASTER_DATA_IMAGE_TAG and RASTER_ROUTING mirror
+# RASTERIZER_IMAGE_TAG/RENDERED_ROUTING exactly, same reasoning, for
+# deploy.yml's "Deploy RasterDataStack" and "Deploy CdnStack" steps
+# (config.ts does not itself cross-validate this particular pair -- see
+# raster-data-stack.ts's own module comment -- but every step that passes
+# either one carries both anyway, for the same resynthesis-safety reason).
 #
 # Review fix round 1, R1 (controller ruling): `gatewayRegions` has exactly
 # ONE source, the committed infra/cdk.json -- this script does NOT read a
@@ -59,7 +67,8 @@ Usage: scripts/ci-cdk-context.sh
 
 Reads AWS_ACCOUNT_ID, ALERT_EMAIL, GATEWAY_ASSET_PATH (required) and
 GATEWAY_RESERVED_CONCURRENCY, RATE_LIMIT_ACTION, GATEWAY_ROUTING,
-RASTERIZER_IMAGE_TAG, RENDERED_ROUTING
+RASTERIZER_IMAGE_TAG, RENDERED_ROUTING, RASTER_DATA_IMAGE_TAG,
+RASTER_ROUTING
 (optional, added only when non-empty) from the
 environment, and prints the `cdk -c key=value`
 arguments every `cdk deploy` step in deploy.yml must pass, one argument
@@ -140,6 +149,14 @@ if [ -n "${RENDERED_ROUTING:-}" ]; then
   reject_newline RENDERED_ROUTING "${RENDERED_ROUTING}"
 fi
 
+if [ -n "${RASTER_DATA_IMAGE_TAG:-}" ]; then
+  reject_newline RASTER_DATA_IMAGE_TAG "${RASTER_DATA_IMAGE_TAG}"
+fi
+
+if [ -n "${RASTER_ROUTING:-}" ]; then
+  reject_newline RASTER_ROUTING "${RASTER_ROUTING}"
+fi
+
 # --- everything validated: now print ---
 printf '%s\n' -c "account=${AWS_ACCOUNT_ID}"
 printf '%s\n' -c "alertEmail=${ALERT_EMAIL}"
@@ -163,4 +180,12 @@ fi
 
 if [ -n "${RENDERED_ROUTING:-}" ]; then
   printf '%s\n' -c "renderedRouting=${RENDERED_ROUTING}"
+fi
+
+if [ -n "${RASTER_DATA_IMAGE_TAG:-}" ]; then
+  printf '%s\n' -c "rasterDataImageTag=${RASTER_DATA_IMAGE_TAG}"
+fi
+
+if [ -n "${RASTER_ROUTING:-}" ]; then
+  printf '%s\n' -c "rasterRouting=${RASTER_ROUTING}"
 fi

@@ -87,6 +87,35 @@ touch any other stack) BEFORE `RasterDataStack` has ever been deployed
 fails to resolve that export. Deploy `RasterDataStack` (repo-only is
 enough -- no image tag required) FIRST, THEN redeploy `OidcStack`.
 
+**The real first-run story (final review, I3).** This is not theoretical:
+it is exactly what the FIRST `deploy.yml` run after this phase's code
+merges hits, in this order --
+
+1. `deploy.yml`'s "Pre-create the raster-data ECR repository
+   (RasterDataStack, no image)" step runs `aws ecr describe-repositories`,
+   gets `RepositoryNotFoundException` (the repository has never existed),
+   and deploys `RasterDataStack` repo-only -- this succeeds unconditionally
+   (no dependency on `OidcStack`), and the `portolan-raster-data` ECR
+   repository, and the CloudFormation export `OidcStack`'s policy needs,
+   now exist for the first time.
+2. The very next step, "Build and push the raster-data image", runs
+   `docker push` as the `gha-deploy` role -- but that role's LIVE policy
+   (whatever `OidcStack` was last deployed with, by hand, before this
+   phase's code ever existed) has no `PushRasterDataImage` statement
+   naming this repository yet. The push fails `AccessDenied`.
+3. An administrator runs `scripts/cdk.sh deploy OidcStack --exclusively`
+   (see "Deploying OidcStack" below) -- `rasterData.repository.repositoryArn`
+   now resolves (step 1 already created it), so this redeploy picks up
+   `PushRasterDataImage`'s own statement for the first time.
+4. Re-running `deploy.yml` (or just re-running the failed job) now
+   succeeds: the repository already exists (step 1 is a no-op the second
+   time), and the push in step 2 now has the permission step 3 just
+   granted.
+
+Every later `deploy.yml` run is unaffected -- this sequence is a one-time
+cost of the first run after this phase's code merges, not a recurring
+step.
+
 ### Why the A/AAAA records and the gateway function URL live where they do
 
 Two deliberate departures from a literal stack-per-bullet reading of the task

@@ -7,14 +7,21 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import type * as s3 from "aws-cdk-lib/aws-s3";
 import type { Construct } from "constructs";
 import type { AppConfig } from "./config";
+import { siteBucketName } from "./data-stack";
 
 export interface RasterDataStackProps extends StackProps {
   readonly config: AppConfig;
   /**
-   * DataStack's site bucket (same region). Used only to scope the
-   * execution role's single `s3:GetObject` grant to exactly
-   * `manifest/raster.json` -- see `rasterDataEnvironment`'s own comment
-   * for why the app itself never calls the S3 API with it.
+   * DataStack's site bucket (same region). The execution role's
+   * `s3:GetObject` grant (below) is scoped to exactly `manifest/
+   * raster.json` plus every `raster/{id}/mosaic.json` key -- the two
+   * document shapes `app.py` reads directly via S3 (final review, C1/C3;
+   * `docs/contracts.md` §18: "engine-internal documents are read via S3,
+   * never through the public edge"). Both stay unreachable from the
+   * public edge (`edge/viewer-request.js`'s own route allowlist, and
+   * CloudFront's `DenyCloudFrontManifestAccess`-equivalent bucket-policy
+   * posture) -- this grant is the ONLY path either document is ever read
+   * through in production.
    */
   readonly siteBucket: s3.IBucket;
 }
@@ -22,25 +29,35 @@ export interface RasterDataStackProps extends StackProps {
 export const RASTER_DATA_FUNCTION_NAME = "portolan-raster-data";
 export const RASTER_DATA_REPOSITORY_NAME = "portolan-raster-data";
 
-/** Key the execution role may read, and the only one. */
+/** Key the execution role may read for the manifest, and only that key. */
 const MANIFEST_OBJECT_KEY = "manifest/raster.json";
 
 /**
- * Environment for the raster-data Lambda (docs/contracts.md §17;
+ * Every `cog-mosaic` record's own `mosaic.json`, at
+ * `raster/{raster_id}/mosaic.json` (`sync`'s own `mosaics.documents_for`/
+ * `documents.raster_mosaic_url`) -- an S3 key GLOB, not a literal key:
+ * `raster_id` itself always contains at least one more `/` (contracts.md
+ * §18's raster-ID shape), and S3 `Resource` wildcards match across `/`
+ * boundaries, so this one pattern covers every mosaic regardless of how
+ * many path segments its own id has.
+ */
+const MOSAIC_OBJECT_KEY_PATTERN = "raster/*/mosaic.json";
+
+/**
+ * Environment for the raster-data Lambda (docs/contracts.md §17/§18;
  * engines/raster-data/src/portolan_raster_data/config.py's own variable
  * list and defaults, which these values match exactly).
  *
- * `RASTER_MANIFEST_URL` is a plain HTTPS URL, not an `s3://` one:
- * `manifest.py`'s `fetch_url` is a bare `urllib.request.urlopen` with no
- * SigV4 signing, so the only URL that actually works here is the public
- * one served through the same CDN every other document is (same
- * `PUBLIC_BASE` derivation discipline as the rasterizer's own
- * `rasterizerEnvironment`, I3 final review). The execution role's
- * `s3:GetObject` grant (below) is therefore not on this app's own request
- * path today -- it exists because this stack's brief calls for it
- * explicitly as a least-privilege floor, in case a future change reads
- * the manifest directly from the bucket; see the task report for this
- * noted as a concern, not a bug.
+ * `RASTER_DOCUMENTS_BUCKET` + `RASTER_MANIFEST_KEY` (final review, C1),
+ * NOT `RASTER_MANIFEST_URL`: a plain HTTPS URL never worked here in
+ * production -- `manifest/raster.json` is deliberately unreachable from
+ * outside the account (the edge's own route allowlist and the site
+ * bucket's deny-from-CloudFront posture both keep it closed), so
+ * `fetch_url`'s bare `urllib.request.urlopen` had nothing it could ever
+ * actually reach. `config.py`'s S3 access mode -- a plain `s3:GetObject`,
+ * SigV4-signed by boto3's default credential chain, through the execution
+ * role's own grant below -- is what actually works, for both the manifest
+ * and (per C3) every mosaic document the SAME bucket holds.
  *
  * The `GDAL_*` entries are Lambda-process-level config, layered on top of
  * (not a substitute for) `gdalenv.py`'s own `GDAL_ENV`, which the app
@@ -63,10 +80,14 @@ const MANIFEST_OBJECT_KEY = "manifest/raster.json";
  * would see this value instead and silently miss uppercase-extension
  * COGs, so the two must never drift apart.
  */
-function rasterDataEnvironment(domainName: string): Record<string, string> {
+function rasterDataEnvironment(
+  domainName: string,
+  documentsBucketName: string,
+): Record<string, string> {
   return {
     PUBLIC_BASE: `https://${domainName}`,
-    RASTER_MANIFEST_URL: `https://${domainName}/${MANIFEST_OBJECT_KEY}`,
+    RASTER_DOCUMENTS_BUCKET: documentsBucketName,
+    RASTER_MANIFEST_KEY: MANIFEST_OBJECT_KEY,
     DATASET_CACHE_SIZE: "8",
     TILE_TIMEOUT_S: "25",
     MANIFEST_REFRESH_S: "60",
@@ -139,7 +160,7 @@ export class RasterDataStack extends Stack {
       roleName: "portolan-raster-data-execution",
       assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
       description:
-        "portolan-raster-data: CloudWatch Logs plus s3:GetObject on exactly manifest/raster.json -- nothing else.",
+        "portolan-raster-data: CloudWatch Logs plus s3:GetObject on exactly manifest/raster.json and raster/*/mosaic.json -- nothing else.",
       managedPolicies: [
         iam.ManagedPolicy.fromAwsManagedPolicyName(
           "service-role/AWSLambdaBasicExecutionRole",
@@ -147,14 +168,21 @@ export class RasterDataStack extends Stack {
       ],
     });
 
-    // REVIEW FOCUS 1: scoped to exactly this one object key -- never
-    // `grantRead` (which would also add `s3:List*` on the bucket ARN
-    // itself), never `s3:*`, never a `"*"` resource.
+    // REVIEW FOCUS 1: scoped to exactly these two object-key shapes --
+    // never `grantRead` (which would also add `s3:List*` on the bucket
+    // ARN itself), never `s3:*`, never a `"*"` resource. The mosaic glob
+    // (final review, C3) is still a long way from "every object in the
+    // bucket": every other document the site bucket holds lives under a
+    // different top-level prefix than `raster/`, or is not named
+    // `mosaic.json`.
     role.addToPolicy(
       new iam.PolicyStatement({
-        sid: "ReadRasterManifestObject",
+        sid: "ReadRasterManifestAndMosaicObjects",
         actions: ["s3:GetObject"],
-        resources: [siteBucket.arnForObjects(MANIFEST_OBJECT_KEY)],
+        resources: [
+          siteBucket.arnForObjects(MANIFEST_OBJECT_KEY),
+          siteBucket.arnForObjects(MOSAIC_OBJECT_KEY_PATTERN),
+        ],
       }),
     );
 
@@ -186,7 +214,10 @@ export class RasterDataStack extends Stack {
         // raster-data Lambda are the errors/throttles/duration alarms
         // below (see infra/README.md).
         reservedConcurrentExecutions: config.rasterDataReservedConcurrency,
-        environment: rasterDataEnvironment(config.domainName),
+        environment: rasterDataEnvironment(
+          config.domainName,
+          siteBucketName(config.domainName),
+        ),
       },
     );
 

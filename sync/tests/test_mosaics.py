@@ -147,6 +147,13 @@ def test_quadkeys_for_bbox_covers_the_whole_span():
 
 
 def test_mosaic_for_reads_only_id_bbox_and_the_named_asset(tmp_path: Path):
+    # Absolute https hrefs throughout this file (never a bare relative
+    # path) -- final review, I1: a resolved href that is not https is
+    # now skipped by mosaic_for's own gate, so a realistic (and this
+    # module's own offline-only, module-docstring) fixture needs an
+    # absolute https href to exercise the REST of the logic under test;
+    # relative-resolution itself is covered directly by
+    # test_resolve_item_href_joins_relative_hrefs_against_the_items_item_directory.
     items_url = tmp_path / "items.parquet"
     _write_items_parquet(
         items_url,
@@ -154,12 +161,18 @@ def test_mosaic_for_reads_only_id_bbox_and_the_named_asset(tmp_path: Path):
             {
                 "id": "a",
                 "bbox": (0.0, 0.0, 1.0, 1.0),
-                "assets": {"dem": "./a/a_DEM.tif", "hem": "./a/a_HEM.tif"},
+                "assets": {
+                    "dem": "https://example.com/a/a_DEM.tif",
+                    "hem": "https://example.com/a/a_HEM.tif",
+                },
             },
             {
                 "id": "b",
                 "bbox": (1.0, 0.0, 2.0, 1.0),
-                "assets": {"dem": "./b/b_DEM.tif", "hem": "./b/b_HEM.tif"},
+                "assets": {
+                    "dem": "https://example.com/b/b_DEM.tif",
+                    "hem": "https://example.com/b/b_HEM.tif",
+                },
             },
         ],
     )
@@ -178,9 +191,21 @@ def test_mosaic_quadkeys_cover_every_item_bbox(tmp_path: Path):
     _write_items_parquet(
         items_url,
         [
-            {"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "./a/data.tif"}},
-            {"id": "b", "bbox": (10.0, 10.0, 11.0, 11.0), "assets": {"data": "./b/data.tif"}},
-            {"id": "c", "bbox": (-50.0, -40.0, -45.0, -35.0), "assets": {"data": "./c/data.tif"}},
+            {
+                "id": "a",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"data": "https://example.com/a/data.tif"},
+            },
+            {
+                "id": "b",
+                "bbox": (10.0, 10.0, 11.0, 11.0),
+                "assets": {"data": "https://example.com/b/data.tif"},
+            },
+            {
+                "id": "c",
+                "bbox": (-50.0, -40.0, -45.0, -35.0),
+                "assets": {"data": "https://example.com/c/data.tif"},
+            },
         ],
     )
     document, warnings = mosaics.mosaic_for(str(items_url), "data", None)
@@ -191,23 +216,17 @@ def test_mosaic_quadkeys_cover_every_item_bbox(tmp_path: Path):
         assert any(f"/{item_id}/data.tif" in href for href in all_hrefs)
 
 
-def test_mosaic_for_resolves_relative_hrefs_against_the_items_item_directory(tmp_path: Path):
-    items_url = tmp_path / "items.parquet"
-    _write_items_parquet(
-        items_url,
-        [{"id": "N00_E006", "bbox": (6.0, 0.0, 7.0, 1.0), "assets": {"dem": "./N00_E006_DEM.tif"}}],
+def test_resolve_item_href_joins_relative_hrefs_against_the_items_item_directory():
+    # _resolve_item_href is pure string logic (no I/O) -- tested directly
+    # here with an https items_url, since an end-to-end mosaic_for test
+    # of the SAME relative-resolution behaviour would need the resolved
+    # href to pass I1's own https gate below, which (with a REAL https
+    # items_url) would make duckdb's read_parquet a real network call --
+    # this module stays fully offline otherwise (module docstring).
+    resolved = mosaics._resolve_item_href(
+        "https://example.com/col/items.parquet", "N00_E006", "./N00_E006_DEM.tif"
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "dem", None)
-    assert warnings == []
-    assert document is not None
-    # A 1 degree item can legitimately span more than one
-    # MOSAIC_QUADKEY_ZOOM tile (a z8 tile is ~1.4 degrees wide, not
-    # aligned to whole-degree boundaries) -- every quadkey it touches
-    # resolves (via "items") to the SAME resolved href, never a
-    # different one -- and the href itself is still written out in
-    # "items" exactly once, not once per quadkey.
-    assert document["items"] == [f"{tmp_path.as_posix()}/N00_E006/N00_E006_DEM.tif"]
-    assert _all_hrefs(document) == {document["items"][0]}
+    assert resolved == "https://example.com/col/N00_E006/N00_E006_DEM.tif"
 
 
 def test_over_MAX_MOSAIC_ITEMS_is_refused_with_a_warning_naming_the_count(tmp_path: Path):
@@ -240,13 +259,103 @@ def test_mosaic_for_returns_none_for_an_unknown_asset_key(tmp_path: Path):
     assert warnings != []
 
 
+# ---------------------------------------------------------------------------
+# mosaic_for's href gate (final review, I1): items.parquet is third-party,
+# attacker-influenced publisher data -- a resolved href must pass the same
+# https/deny-host checks rasters._cog_skip_reason already applies to
+# collection-level COG/Zarr assets before it is ever handed to GDAL.
+# ---------------------------------------------------------------------------
+
+
+def test_mosaic_for_skips_a_non_https_item_href(tmp_path: Path):
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "http://example.com/a.tif"}},
+            {"id": "b", "bbox": (1.0, 0.0, 2.0, 1.0), "assets": {"data": "https://example.com/b.tif"}},
+        ],
+    )
+    document, warnings = mosaics.mosaic_for(str(items_url), "data", None)
+    assert document is not None
+    all_hrefs = _all_hrefs(document)
+    assert all_hrefs == {"https://example.com/b.tif"}
+    assert any("1 item href(s) skipped" in warning for warning in warnings)
+
+
+def test_mosaic_for_skips_an_item_href_on_a_denied_host(tmp_path: Path):
+    # The attack this guards against: a publisher's items.parquet row
+    # pointing at a cloud metadata service or another internal host --
+    # https, so _is_https alone would let it through.
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {
+                "id": "a",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"data": "https://metadata.internal.example/a.tif"},
+            },
+            {"id": "b", "bbox": (1.0, 0.0, 2.0, 1.0), "assets": {"data": "https://example.com/b.tif"}},
+        ],
+    )
+    document, warnings = mosaics.mosaic_for(
+        str(items_url), "data", None, denied_hosts=frozenset({"metadata.internal.example"})
+    )
+    assert document is not None
+    all_hrefs = _all_hrefs(document)
+    assert all_hrefs == {"https://example.com/b.tif"}
+    assert any("1 item href(s) skipped" in warning for warning in warnings)
+
+
+def test_mosaic_for_gate_still_applies_when_an_absolute_href_overrides_urljoin(tmp_path: Path):
+    # _resolve_item_href joins each row's href against the item's own
+    # directory with urljoin -- but urljoin's own standard behaviour lets
+    # an ABSOLUTE href in the row completely override that base. A
+    # hostile items.parquet row exploiting exactly that (to point
+    # anywhere, regardless of the real items_url's own host) is still
+    # caught by the gate below, since the gate runs on the final
+    # RESOLVED href, not on the row's own (relative-looking) text.
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "http://evil.example/a.tif"}}],
+    )
+    document, warnings = mosaics.mosaic_for(str(items_url), "data", None)
+    assert document is None
+    assert any("1 item href(s) skipped" in warning for warning in warnings)
+    assert any("no item carries that asset" in warning for warning in warnings)
+
+
+def test_mosaic_for_keeps_an_https_href_not_on_the_deny_list(tmp_path: Path):
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https://example.com/a.tif"}}],
+    )
+    document, warnings = mosaics.mosaic_for(
+        str(items_url), "data", None, denied_hosts=frozenset({"denied.example"})
+    )
+    assert warnings == []
+    assert document is not None
+    assert _all_hrefs(document) == {"https://example.com/a.tif"}
+
+
 def test_mosaic_for_skips_items_with_no_href_for_that_asset(tmp_path: Path):
     items_url = tmp_path / "items.parquet"
     _write_items_parquet(
         items_url,
         [
-            {"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"dem": "./a.tif", "hem": None}},
-            {"id": "b", "bbox": (1.0, 0.0, 2.0, 1.0), "assets": {"dem": None, "hem": "./b.tif"}},
+            {
+                "id": "a",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"dem": "https://example.com/a.tif", "hem": None},
+            },
+            {
+                "id": "b",
+                "bbox": (1.0, 0.0, 2.0, 1.0),
+                "assets": {"dem": None, "hem": "https://example.com/b.tif"},
+            },
         ],
     )
     document, warnings = mosaics.mosaic_for(str(items_url), "dem", None)
@@ -263,8 +372,8 @@ def test_mosaic_documents_are_deterministic(tmp_path: Path):
     _write_items_parquet(
         items_url,
         [
-            {"id": "b", "bbox": (1.0, 0.0, 2.0, 1.0), "assets": {"data": "./b.tif"}},
-            {"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "./a.tif"}},
+            {"id": "b", "bbox": (1.0, 0.0, 2.0, 1.0), "assets": {"data": "https://example.com/b.tif"}},
+            {"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https://example.com/a.tif"}},
         ],
     )
     first, _ = mosaics.mosaic_for(str(items_url), "data", [-180.0, -85.0, 180.0, 85.0])
@@ -282,7 +391,7 @@ def test_mosaic_for_stores_each_href_once_even_when_several_quadkeys_share_it(tm
     items_url = tmp_path / "items.parquet"
     _write_items_parquet(
         items_url,
-        [{"id": "N00_E006", "bbox": (6.0, 0.0, 7.0, 1.0), "assets": {"dem": "./a.tif"}}],
+        [{"id": "N00_E006", "bbox": (6.0, 0.0, 7.0, 1.0), "assets": {"dem": "https://example.com/a.tif"}}],
     )
     document, _ = mosaics.mosaic_for(str(items_url), "dem", None)
     assert document is not None
@@ -296,7 +405,8 @@ def test_mosaic_for_stores_each_href_once_even_when_several_quadkeys_share_it(tm
 def test_mosaic_for_uses_the_passed_bbox_as_document_bounds(tmp_path: Path):
     items_url = tmp_path / "items.parquet"
     _write_items_parquet(
-        items_url, [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "./a.tif"}}]
+        items_url,
+        [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https://example.com/a.tif"}}],
     )
     document, _ = mosaics.mosaic_for(str(items_url), "data", [-180.0, -85.0, 180.0, 85.0])
     assert document["bounds"] == [-180.0, -85.0, 180.0, 85.0]
@@ -305,7 +415,8 @@ def test_mosaic_for_uses_the_passed_bbox_as_document_bounds(tmp_path: Path):
 def test_mosaic_for_falls_back_to_the_items_bbox_when_none_given(tmp_path: Path):
     items_url = tmp_path / "items.parquet"
     _write_items_parquet(
-        items_url, [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "./a.tif"}}]
+        items_url,
+        [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https://example.com/a.tif"}}],
     )
     document, _ = mosaics.mosaic_for(str(items_url), "data", None)
     assert document["bounds"] == [0.0, 0.0, 1.0, 1.0]
@@ -397,12 +508,18 @@ def _grid_fixture(tmp_path: Path, *, with_renders: bool = True):
             {
                 "id": "N00_E006",
                 "bbox": (6.0, 0.0, 7.0, 1.0),
-                "assets": {"dem": "./N00_E006_DEM.tif", "hem": "./N00_E006_HEM.tif"},
+                "assets": {
+                    "dem": "https://example.com/N00_E006_DEM.tif",
+                    "hem": "https://example.com/N00_E006_HEM.tif",
+                },
             },
             {
                 "id": "N00_E007",
                 "bbox": (7.0, 0.0, 8.0, 1.0),
-                "assets": {"dem": "./N00_E007_DEM.tif", "hem": "./N00_E007_HEM.tif"},
+                "assets": {
+                    "dem": "https://example.com/N00_E007_DEM.tif",
+                    "hem": "https://example.com/N00_E007_HEM.tif",
+                },
             },
         ],
     )
@@ -511,7 +628,7 @@ def test_mosaic_record_classification_presets_via_item_assets_fallback(tmp_path:
     items_path = tmp_path / "items.parquet"
     _write_items_parquet(
         items_path,
-        [{"id": "a", "bbox": (0.0, 0.0, 5.0, 5.0), "assets": {"data": "./a/a.tif"}}],
+        [{"id": "a", "bbox": (0.0, 0.0, 5.0, 5.0), "assets": {"data": "https://example.com/a/a.tif"}}],
     )
     collection_href = f"file://{tmp_path.as_posix()}/collection.json"
     original = {

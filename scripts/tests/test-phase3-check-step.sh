@@ -321,7 +321,7 @@ else
   cat /tmp/phase3-check-self-test.out >&2
 fi
 assert_contains "'phase3-check.sh --self-test' output reports OK" "$(cat /tmp/phase3-check-self-test.out)" "OK"
-assert_contains "'phase3-check.sh --self-test' reports a request tally within the WAF budget" "$(cat /tmp/phase3-check-self-test.out)" "requests:    14 "
+assert_contains "'phase3-check.sh --self-test' reports a request tally within the WAF budget" "$(cat /tmp/phase3-check-self-test.out)" "requests:    16 "
 rm -f /tmp/phase3-check-self-test.out
 
 if bash "$SCRIPT_SH" --help >/dev/null 2>&1; then

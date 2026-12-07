@@ -52,6 +52,11 @@
 #      `access-control-allow-origin: *` and §17's own Cache-Control for
 #      that response's status code (200/204/304 -> the mutable tile
 #      string; 404 -> "public, max-age=300").
+#   9. Mosaic (final review, C3 -- not part of task-18-brief.md's own
+#      numbering above, added once mosaic.json's own serving contract
+#      was fixed): GET a cog-mosaic record's own tilejson.json; assert
+#      the same tileSize/scheme/bounds/no-lambda-url shape as (1); fetch
+#      one tile it covers; assert 200 and a well-formed PNG.
 #
 # RASTER IDS (not named by the brief; chosen below from the project's own
 # records, cited so a human can re-verify once a real sync has published):
@@ -87,6 +92,16 @@
 #     the min-zoom check below uses (13, 1968, 3041), one zoom below this
 #     store's single legal level (contracts.md §18: "FTW features one
 #     level only, z14 and deeper, 204 below").
+#   - Mosaic (assertion 9): glc-fcs30d/glc_fcs30d/mosaic/data, preset
+#     "classes" -- sources/overrides.yaml's own glc-fcs30d/glc_fcs30d/
+#     mosaic/data entry (mosaic: true, ALREADY landed on this branch,
+#     unlike the three Zarr ids below); "classes" is presets.py's
+#     classification-rung id via the item_assets.data fallback (the
+#     shape test_mosaic_record_classification_presets_via_item_assets_fallback
+#     proves). Tile (10, 843, 388): Beijing, inside this dataset's own
+#     native (Chinese Academy of Sciences) coverage, above
+#     MOSAIC_QUADKEY_ZOOM (8) so the engine's ancestor-quadkey lookup has
+#     a real tile to resolve.
 #
 # These three Zarr raster IDs depend on a sources/overrides.yaml change
 # that, as of this script's commit, has not yet landed on this branch
@@ -100,7 +115,7 @@
 # WAF REQUEST BUDGET (binding carry-forward from Task 12's
 # RasterRateLimitPerIp, 300 requests/5 minutes per source IP -- Task 12
 # review, Important: "can 429 CI's own e2e sweeps from one runner IP").
-# This script issues AT MOST 14 HTTP requests against the live service
+# This script issues AT MOST 16 HTTP requests against the live service
 # per run:
 #   1 tilejson.json + 1 tiles[0] tile + 1 plain tile (assertion 2)
 #   + 1 WMTSCapabilities.xml + 1 WMTS ResourceURL tile (assertion 3)
@@ -108,12 +123,13 @@
 #   + 3 Zarr tiles (one per store) + 1 below-minzoom Zarr tile (assertion 5)
 #   + 1 hostile query-string tile + 1 statistics 404 + 1 evil-raster-id 404
 #     (assertion 7)
-#   = 14 requests, under 5% of the 300-request/5-minute budget -- comfortably
-# over the brief's own "stay under half" bar. (Fewer are made whenever a
+#   + 1 mosaic tilejson.json + 1 mosaic tile (assertion 9, final review C3)
+#   = 16 requests, under 6% of the 300-request/5-minute budget -- comfortably
+# over the brief's own "stay under half" (150) bar. (Fewer are made whenever a
 # document fetch a later step depends on already failed -- e.g. a 404
 # tilejson.json skips the tiles[0] substitution fetch entirely rather
 # than guessing a URL; the pre-rollout live run above measured 10 for
-# exactly this reason. 14 is the count once every earlier step succeeds.)
+# exactly this reason. 16 is the count once every earlier step succeeds.)
 # Every GET is wrapped by fetch(), which reports a 429 as its own
 # distinct failure naming the WAF rule, never conflated with an ordinary
 # 404/502/timeout, and tallies into the final summary's own "requests:"
@@ -1127,6 +1143,85 @@ elif [ "$evil_raster_id_status" = "429" ]; then
 	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "$EVIL_RASTER_ID_URL: status $evil_raster_id_status, expected 404"
+fi
+
+# =============================================================================
+# Assertion 9: mosaic serving (final review, C3 -- not part of the
+# original task-18-brief.md numbering above; added so a cog-mosaic
+# record's own tilejson.json + tile path is exercised by this check the
+# same way (1)/(2) already exercise a plain cog record's).
+#
+# RASTER ID: glc-fcs30d/glc_fcs30d/mosaic/data, preset "classes" --
+# sources/overrides.yaml's own glc-fcs30d/glc_fcs30d/mosaic/data entry
+# (mosaic: true), classification-rung preset id (presets.py's
+# from_classification, item_assets.data fallback -- the exact shape
+# test_mosaic_record_classification_presets_via_item_assets_fallback
+# proves). Tile (10, 843, 388): Beijing, inside glc-fcs30d's own
+# (Chinese Academy of Sciences) native coverage, well above
+# MOSAIC_QUADKEY_ZOOM (8) so the ancestor-quadkey lookup (contracts.md
+# §17/§18) has a real tile to resolve.
+# =============================================================================
+
+MOSAIC_RASTER_ID="glc-fcs30d/glc_fcs30d/mosaic/data"
+MOSAIC_PRESET="classes"
+MOSAIC_Z=10
+MOSAIC_X=843
+MOSAIC_Y=388
+
+MOSAIC_TILEJSON_URL="$BASE/raster/$MOSAIC_RASTER_ID/$MOSAIC_PRESET/tilejson.json"
+MOSAIC_TILEJSON_BODY="$WORK_DIR/mosaic-tilejson.json"
+log "==> GET $MOSAIC_TILEJSON_URL (mosaic tilejson)"
+mosaic_tilejson_status="$(fetch "$MOSAIC_TILEJSON_URL" "$MOSAIC_TILEJSON_BODY")"
+if [ "$mosaic_tilejson_status" = "200" ]; then
+	if python3 -I - "$MOSAIC_TILEJSON_BODY" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "rb") as fh:
+	doc = json.load(fh)
+
+errors = []
+if doc.get("tileSize") != 256:
+	errors.append(f"tileSize is {doc.get('tileSize')!r}, expected 256")
+if doc.get("scheme") != "xyz":
+	errors.append(f"scheme is {doc.get('scheme')!r}, expected 'xyz'")
+bounds = doc.get("bounds")
+if not isinstance(bounds, list) or len(bounds) != 4:
+	errors.append(f"bounds is {bounds!r}, expected a 4-element array")
+
+if errors:
+	for error in errors:
+		print(f"error: {error}", file=sys.stderr)
+	sys.exit(1)
+PY
+	then
+		pass
+	else
+		fail "$MOSAIC_TILEJSON_URL: fetched OK but failed one or more assertions (see stderr above)"
+	fi
+	check_no_lambda_url "$MOSAIC_TILEJSON_URL" "$MOSAIC_TILEJSON_BODY"
+elif [ "$mosaic_tilejson_status" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
+else
+	fail "$MOSAIC_TILEJSON_URL: status $mosaic_tilejson_status, expected 200"
+fi
+
+MOSAIC_TILE_URL="$BASE/raster/$MOSAIC_RASTER_ID/$MOSAIC_PRESET/$MOSAIC_Z/$MOSAIC_X/$MOSAIC_Y.png"
+MOSAIC_TILE_BODY="$WORK_DIR/mosaic-tile.png"
+log "==> GET $MOSAIC_TILE_URL (mosaic tile)"
+mosaic_tile_status="$(fetch "$MOSAIC_TILE_URL" "$MOSAIC_TILE_BODY")"
+check_raster_headers "$MOSAIC_TILE_URL" "$MOSAIC_TILE_BODY.headers" "$MUTABLE_CACHE_CONTROL" "$mosaic_tile_status"
+if [ "$mosaic_tile_status" = "200" ]; then
+	mosaic_tile_valid="$(check_tile_body "$MOSAIC_TILE_BODY")"
+	if [ "$mosaic_tile_valid" = "OK" ]; then
+		pass
+	else
+		fail "$MOSAIC_TILE_URL: $mosaic_tile_valid"
+	fi
+elif [ "$mosaic_tile_status" = "429" ]; then
+	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
+else
+	fail "$MOSAIC_TILE_URL: status $mosaic_tile_status, expected 200"
 fi
 
 # --- summary ------------------------------------------------------------------

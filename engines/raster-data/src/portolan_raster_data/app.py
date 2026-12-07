@@ -43,7 +43,7 @@ import rasterio
 import rioxarray  # noqa: F401 -- registers the `.rio` accessor on xarray.Dataset
 from fastapi import FastAPI, Request
 from rio_tiler.colormap import cmap as DEFAULT_COLORMAPS
-from rio_tiler.errors import TileOutsideBounds
+from rio_tiler.errors import EmptyMosaicError, TileOutsideBounds
 from rio_tiler.io import Reader as CogReader
 from rio_tiler.mosaic import mosaic_reader
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -56,7 +56,7 @@ from titiler.xarray.io import open_zarr as _open_zarr_cached
 from .cache import ReaderCache
 from .config import Config
 from .gdalenv import GDAL_ENV
-from .manifest import ManifestStore, fetch_url
+from .manifest import ManifestStore, fetch_s3, fetch_url
 from .mosaic import MosaicCache, hrefs_for_tile
 from .resolve import resolve, resolve_preset
 from .respond import (
@@ -417,15 +417,16 @@ def _render_single_reader_tile(cache, record, preset, z, x, y, timings):
 
 
 #: task-17 brief: every per-asset read failure inside one mosaic's own
-#: merge degrades to the remaining assets (never aborts the tile) --
-#: ``TileOutsideBounds`` is rio-tiler's own expected "this asset doesn't
-#: cover this tile" signal, and a bare ``Exception`` covers everything
-#: else a broken item href can raise (a 404/connection error reading a
-#: COG that never existed, a corrupt one, ...). This is scoped to ONE
-#: mosaic_reader call, never a blanket catch around the rest of
-#: ``_render_tile`` -- a bug in this project's own code elsewhere still
-#: surfaces as the 502 it should.
-_MOSAIC_ALLOWED_EXCEPTIONS = (TileOutsideBounds, Exception)
+#: merge degrades to the remaining assets (never aborts the tile) -- a
+#: bare ``Exception`` covers everything a broken item href can raise,
+#: including rio-tiler's own expected ``TileOutsideBounds`` ("this asset
+#: doesn't cover this tile") -- dropped from this tuple explicitly (final
+#: review, C4) since ``Exception`` already subsumes it; naming it
+#: separately read as if it narrowed something, when it did not. This is
+#: scoped to ONE mosaic_reader call, never a blanket catch around the
+#: rest of ``_render_tile`` -- a bug in this project's own code elsewhere
+#: still surfaces as the 502 it should.
+_MOSAIC_ALLOWED_EXCEPTIONS = (Exception,)
 
 
 def _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings):
@@ -517,9 +518,21 @@ def _json_body(obj: Any) -> bytes:
 
 
 def create_app(config: Config) -> FastAPI:  # noqa: C901
-    manifest_store = ManifestStore(fetch=lambda: fetch_url(config.raster_manifest_url))
+    # Final review, C1/C3: exactly one access mode is ever configured
+    # (config.load_config enforces it) -- S3 in production (both the
+    # manifest and every cog-mosaic record's own mosaic.json live in the
+    # same site bucket), file://`/https:// in dev/test (bin/local.py, this
+    # package's own test suite), never a mix of the two.
+    if config.raster_documents_bucket is not None:
+        bucket = config.raster_documents_bucket
+        manifest_fetch = lambda: fetch_s3(bucket, config.raster_manifest_key)  # noqa: E731
+        mosaic_fetch: Any = lambda key: fetch_s3(bucket, key)  # noqa: E731
+    else:
+        manifest_fetch = lambda: fetch_url(config.raster_manifest_url)  # noqa: E731
+        mosaic_fetch = fetch_url
+    manifest_store = ManifestStore(fetch=manifest_fetch)
     cache = ReaderCache(maxsize=config.dataset_cache_size)
-    mosaic_cache = MosaicCache()
+    mosaic_cache = MosaicCache(fetch=mosaic_fetch)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -640,7 +653,17 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
                 config.tile_timeout_s,
             )
             return _err(request, 502, ERROR_UPSTREAM_READ_FAILED, CACHE_CONTROL_NO_STORE)
-        except (TileOutsideBounds, _WhollyNodata):
+        except (TileOutsideBounds, _WhollyNodata, EmptyMosaicError):
+            # EmptyMosaicError (final review, C4): rio-tiler's own
+            # mosaic_reader raises this when NO constituent asset's read
+            # succeeds -- not an error condition, the mosaic equivalent
+            # of "this tile is outside the dataset's bounds" (§17's
+            # table). Routine above z8 (MOSAIC_QUADKEY_ZOOM): a quadkey's
+            # item list is built at z8 but a finer request tile is
+            # frequently NOT covered by every item that merely overlaps
+            # its ancestor quadkey (mosaic.py's own module docstring) --
+            # every one of those degrades through
+            # `_MOSAIC_ALLOWED_EXCEPTIONS` to zero successful reads here.
             return _empty_204(start)
         except _UnrenderableVariable:
             # Raised only inside the Zarr branch's own `opener()` (review

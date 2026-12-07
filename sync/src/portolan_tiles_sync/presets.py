@@ -71,12 +71,17 @@ PRESET_ID_RE = re.compile(r"^[A-Za-z0-9._~:@-]{1,64}$")
 #: behaviour, and ``.../info`` is the suffixless dataset-level route,
 #: contracts.md §2) would make the preset unreachable or ambiguous; all
 #: three are dropped with a warning rather than served. ``default`` is
-#: here per contracts.md §1's literal "the reserved preset id is
-#: ``default``" -- this blocks only a *publisher*/*admin*-supplied preset
-#: id (``from_renders``/``from_override``), never rung 6's own
-#: hardcoded ``{"default": Preset(...)}`` output (``from_statistics``
-#: constructs that id directly, bypassing ``_accept_preset_id``
-#: entirely) -- so §18 point 6 and this reservation do not conflict.
+#: here per contracts.md §1's reservation, NARROWED by the final review's
+#: I5 ruling: the reservation blocks any rung/override from *inventing*
+#: the id "default" out of nothing, never a *publisher's own* STAC
+#: ``renders`` key that happens to be spelled "default" -- that is real
+#: render-extension data, not a fabricated id, so rung "renders" is
+#: exempted in ``_accept_preset_id`` below (every other rung, "override"
+#: included, still rejects it). This exemption is independent of rung
+#: 6's own hardcoded ``{"default": Preset(...)}`` output
+#: (``from_statistics`` constructs that id directly, bypassing
+#: ``_accept_preset_id`` entirely) -- so §18 point 6 and this reservation
+#: still do not conflict.
 RESERVED_PRESET_IDS = frozenset({"tilejson", "info", "default"})
 
 #: task-4 brief / contracts.md §6's per-record budget shape, applied to
@@ -151,6 +156,15 @@ def _accept_preset_id(preset_id: object, *, rung: str) -> bool:
         )
         return False
     if preset_id in RESERVED_PRESET_IDS:
+        # final review, I5: "default" is reserved against being INVENTED
+        # by a rung/override -- never against a publisher's own
+        # ``renders`` key that happens to be named "default", which is
+        # real STAC render-extension data reaching this exact call with
+        # rung="renders". Every other rung (including "override") still
+        # rejects it, and "tilejson"/"info" are rejected regardless of
+        # rung, same as always.
+        if preset_id == "default" and rung == "renders":
+            return True
         logger.warning("%s: preset id %r is reserved; dropped", rung, preset_id)
         return False
     return True

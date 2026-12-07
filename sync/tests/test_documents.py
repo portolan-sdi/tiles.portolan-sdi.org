@@ -16,6 +16,22 @@ from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, _tileset, build_full_and_ga
 
 from portolan_tiles_sync import documents, ogcapi, wmts
 
+# --- raster_mosaic_url (final review, C3) -------------------------------------
+
+
+def test_raster_mosaic_url_is_a_relative_site_bucket_key_not_a_public_url():
+    # mosaic.json stays non-public at the edge (final review, C3) --
+    # raster-data reads it over S3, by key, exactly like
+    # mosaics.documents_for's own dict key for the same document. A
+    # PUBLIC_BASE-prefixed URL here would be unreachable AND would leak
+    # the (deliberately closed) idea that this document is ever fetched
+    # over HTTP at all.
+    key = documents.raster_mosaic_url("synthcat/grid/mosaic/dem")
+    assert key == "raster/synthcat/grid/mosaic/dem/mosaic.json"
+    assert not key.startswith("http")
+    assert not key.startswith(PUBLIC_BASE)
+
+
 # --- build_tilejson -----------------------------------------------------------
 
 

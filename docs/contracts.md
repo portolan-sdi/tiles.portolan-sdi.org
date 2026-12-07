@@ -89,7 +89,11 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
   rewritten: a silently slugified preset id would not match the one the
   browser uses, and `docs/plan.md`'s whole point is that our rendering
   matches the browser's. An **asset key** in a `/raster` path obeys the
-  same rule. The reserved preset id is `default`.
+  same rule. The reserved preset id is `default` -- narrowed by the final
+review's I5 ruling: no rung/override may **invent** the id `default`, but
+a publisher's own `renders` key that happens to be spelled `default` is
+real render-extension data, not a fabricated id, and keeps it (§18 point
+2).
 
 ## 2. URL routes (phase 0–1)
 
@@ -790,7 +794,9 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   manifest raster-data loads (§17, §18); never routed by the edge, exactly
   like `manifest/gateway.json` and `manifest/full.json`.
 - **(phase 3, Task 17)** `raster/{raster ID}/mosaic.json` for an opted-in
-  item-level COG mosaic.
+  item-level COG mosaic -- engine-internal like `manifest/raster.json`
+  just above: never routed by the edge, read by raster-data via S3 only
+  (final review, C3; §18).
   Every one of these three goes through the existing bounded per-item
   writer, so this section's "no single item may abort the run" and
   `MAX_DOCUMENT_BYTES` (8 MiB) apply to them unchanged: one unreadable COG,
@@ -1390,6 +1396,32 @@ that record's `presets` → only now open the dataset at the record's
 describes the dataset itself, not any one preset's rendering of it. A miss
 at any step is a 404 with no I/O.
 
+**Mosaic resolution (final review, I4 -- this section was previously
+silent on `kind: "cog-mosaic"`).** The two lookups above and the preset
+lookup are identical for a mosaic record; only what happens at "open the
+dataset" differs. A mosaic record's own `read_url` ("u") names its
+`mosaic.json` document (§18), not a single COG -- `MosaicCache.get_or_fetch`
+fetches and caches it (§18's "last good copy wins" rule, same as the
+manifest), then the requested tile's `(x, y)` is shifted right by
+`z - quadkey_zoom` bits to find its ANCESTOR quadkey in the document's own
+`tiles` index (a request below the record's own `minzoom`, which is always
+`≥ quadkey_zoom`, never reaches this lookup at all -- the kind-agnostic
+minzoom gate above already answered 204). The ancestor quadkey's own item
+list, truncated to `MAX_MOSAIC_ASSETS_PER_TILE` (8) hrefs in the document's
+own first-wins order, is what `rio_tiler.mosaic.mosaic_reader` opens and
+composites -- never the whole item list, never re-sorted. Three outcomes,
+layered onto the table below: `mosaic.json` was never fetched successfully
+(no "last good copy" exists yet) → 502, the same "dataset read error" row
+a plain COG open-failure gets, for the same reason (nothing renderable is
+reachable); every constituent asset in the ancestor quadkey's own list
+raises `TileOutsideBounds` (none of them actually covers this descendant
+tile, even though the coarser quadkey they are indexed under does) OR
+`rio_tiler.errors.EmptyMosaicError` (the list itself is empty, or every
+open attempt failed) → 204, the same "tile outside the dataset's bounds"
+row a plain COG miss gets (fix round 1, C4); at least one constituent
+renders → 200, composited first-wins exactly like any other
+`mosaic_reader` call.
+
 The dataset URL is **never** taken from the request, and the app has no
 `url`, `expression`, `bidx`, `rescale`, `colormap`, `colormap_name`,
 `nodata`, `resampling`, `sel`, `sel_method`, `variable`, `group` or
@@ -1452,7 +1484,25 @@ contract; treat 4 s as a target this phase does not yet hit for every store.
 `manifest/raster.json` is the runtime manifest, written by the sync job,
 read by raster-data at cold start and refreshed every `MANIFEST_REFRESH_S`
 (60) in the background — the same contract `gateway.json` has (§3), with the
-same "a refresh failure keeps the last good copy" rule. Shape:
+same "a refresh failure keeps the last good copy" rule.
+
+**Read via S3, never through the public edge (final review, C1).**
+`manifest/raster.json` is not reachable at `PUBLIC_BASE` -- the edge's own
+route allowlist (§2/§5) never forwards `/manifest/*`, and the site bucket's
+own policy denies CloudFront too, the same closed posture `manifest/
+gateway.json` already has (§3). raster-data therefore reads it with a
+plain `s3:GetObject`, SigV4-signed by boto3's default credential chain,
+through the execution role's own narrowly-scoped grant (`infra/lib/
+raster-data-stack.ts`: exactly this one key, never `grantRead`, never
+`s3:*`, never a wildcard resource) -- `RASTER_DOCUMENTS_BUCKET` +
+`RASTER_MANIFEST_KEY` configure this in production; `RASTER_MANIFEST_URL`
+(a `file://` or `https://` URL) is the dev/test-only alternative (`bin/
+local.py`, this engine's own test suite), the two access modes mutually
+exclusive. Per C3 below, a `cog-mosaic` record's own `mosaic.json` is read
+the SAME way, from the SAME bucket, through the SAME execution role's
+grant, extended to cover it (`raster/{id}/mosaic.json`, as an S3 `Resource`
+glob) -- it is engine-internal exactly like the manifest, never a document
+the public edge forwards either. Shape:
 `{"schema": 1, "generated": "…", "rasters": {"<raster ID>": {"u": read_url,
 "k": kind, "a": asset_key, "v": variable, "c": crs, "b": bounds,
 "z": [minzoom, maxzoom], "l": levels, "p": {preset id: compact preset}}}}`,
@@ -1509,7 +1559,10 @@ agree):
    `forest-types`, `profundidad`, `frp`, `band-1`…`band-7`,
    `probability-1`…`probability-7`, `semantic_2class_mask`,
    `semantic_3class_mask`, `instance_mask`, `decode_boundary_mask`,
-   `decode_distance_mask`, `field_density`, `confidence`, `default`);
+   `decode_distance_mask`, `field_density`, `confidence`, `default` -- the
+   last of these is exactly why §1's reservation is narrowed (final
+   review, I5): this measured id is a real publisher `renders` key, not
+   an invented one, so this rung keeps it rather than dropping it);
 3. `classification:classes` → one `classes` preset with a colormap built
    from the class list;
 4. a `*.classes.parquet` sidecar asset (role `metadata`) → one
@@ -1527,7 +1580,9 @@ agree):
    confirmed the sidecar is cheaply and reliably readable with `duckdb`
    over HTTPS (one small range read, sub-second). `LADDER = ("override",
    "renders", "classes", "classes_sidecar", "rgb", "statistics")`.
-5. a 3- or 4-band 8-bit dataset → one `natural` preset with `bidx [1,2,3]`;
+5. a 3- or 4-band 8-bit dataset → one `natural` preset with `bidx [1, 2, 3]`
+   (final review, nit: matches `presets.py`'s own docstring/literal value
+   exactly -- a 4-band dataset's own 4th/alpha band is never included);
 6. a single band with `statistics` → one `default` preset with `rescale`
    from the statistics and `colormap_name: viridis`.
 
@@ -1564,8 +1619,8 @@ mosaics.py::mosaic_for`):
 ```
 - `quadkey_zoom`: always `mosaics.MOSAIC_QUADKEY_ZOOM` (8) this phase —
   the zoom every `tiles` key's quadkey string is encoded at (never the
-  request zoom; §17's ancestor-quadkey lookup rule at serve time is
-  unaffected by this).
+  request zoom; §17's "Mosaic resolution" paragraph's ancestor-quadkey
+  lookup at serve time is unaffected by this).
 - `minzoom`/`maxzoom`: `mosaic_minzoom(item_bbox)` / `rasters.
   MAX_RASTER_ZOOM` (22) — the same `z` pair shape a non-mosaic COG
   record carries, nothing mosaic-specific — where `item_bbox` is the
@@ -1596,6 +1651,25 @@ mosaics.py::mosaic_for`):
   collection's `items.parquet`, one level below where a naive
   `urljoin(items_url, href)` would land. This is the exact string
   stored in `items`; no `tiles` entry ever repeats it.
+- **Href gate (final review, I1).** `items.parquet` is third-party,
+  publisher-supplied data, up to `MAX_MOSAIC_ITEMS` (50,000) rows of it
+  per collection — the single most attacker-influenced input this phase
+  reads. Every RESOLVED href (after the join above — including one a
+  hostile row forged as an absolute URL specifically to override
+  `urljoin`'s own base, which the join above does not defend against by
+  itself) is checked with the SAME `rasters._is_https`/
+  `_denied_host_reason` gate `rasters.candidates()`'s own
+  `_cog_skip_reason` already applies to collection-level COG/Zarr
+  assets: not-https, or a host in `deny.yaml`'s `hosts` set, and the row
+  is skipped — never added to `items`/`tiles`, never counted in
+  `item_count`, never handed to GDAL at request time. Unlike
+  `_cog_skip_reason`'s one-warning-per-asset, skipped mosaic rows are
+  folded into ONE summary warning per `mosaic_for` call (`"N item
+  href(s) skipped (not https, or a denied host)"`) — a handful of
+  collection-level assets can afford one warning each, but up to 50,000
+  attacker-controlled parquet rows cannot. If every row for an asset key
+  is skipped this way, `mosaic_for` returns `None` with that same "no
+  item carries that asset" warning used for an all-null asset key.
 - `tiles`: one entry per quadkey (at `quadkey_zoom`) any surviving
   row's bbox overlaps (`quadkeys_for_bbox`, the standard Bing/
   MosaicJSON quadkey encoding — `quadkey(x, y, z)` turns each bit pair

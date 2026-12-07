@@ -49,6 +49,15 @@ dependencies = [
     # entrypoint.sh points uvicorn at; moved here from the dev-only group
     # so `uv sync --frozen --no-dev` (Dockerfile) actually installs it.
     "uvicorn>=0.30",
+    # Final review, C1/C3: manifest.fetch_s3 and app.py's production
+    # MosaicCache fetch both read engine-internal documents (manifest/
+    # raster.json, a cog-mosaic record's own mosaic.json) via a plain
+    # s3:GetObject against the execution role's existing grant -- the
+    # same minimum version sync already depends on (sync/pyproject.toml),
+    # for one shared, measured resolution across the two packages. No
+    # `[crt]` extra: unlike sync's own KeyValueStore SigV4A write, this is
+    # a plain SigV4 read that plain botocore signs on its own.
+    "boto3>=1.44.11",
 ]
 
 [build-system]

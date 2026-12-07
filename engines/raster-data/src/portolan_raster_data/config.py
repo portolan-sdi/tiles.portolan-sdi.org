@@ -21,10 +21,33 @@ DEFAULT_MAX_IMAGE_BYTES = 4194304
 @dataclass(frozen=True, slots=True)
 class Config:
     """The fixed set of values ``create_app`` needs, resolved once at
-    start-up (task 6 brief's exact field list)."""
+    start-up (task 6 brief's exact field list, extended by the final
+    review's C1 ruling: engine-internal documents -- the raster manifest
+    and, per C3, a ``cog-mosaic`` record's own ``mosaic.json`` -- are read
+    via S3 in production, never through the public edge; see
+    ``docs/contracts.md`` §18).
+
+    Exactly one access mode is configured, never both:
+
+    - ``raster_manifest_url`` (``file://`` or ``https://``): the dev/test
+      path -- ``bin/local.py`` and this package's own test suite, which
+      stay fully offline/CDN-free and must keep working unchanged.
+    - ``raster_documents_bucket`` + ``raster_manifest_key``: the
+      production path -- an S3 ``GetObject`` through the execution role's
+      existing grant (``infra/lib/raster-data-stack.ts``), SigV4-signed by
+      boto3's default credential chain, using the Lambda runtime's own
+      ``AWS_REGION`` (Lambda Web Adapter always sets it; no region
+      override needed, unlike the gateway's own multi-region
+      ``MANIFEST_REGION``). The SAME bucket is also where a mosaic
+      record's own ``mosaic.json`` lives (``raster/{id}/mosaic.json``,
+      ``sync``'s own site-bucket key) -- ``app.py`` wires ``MosaicCache``
+      to fetch from it directly by key when this mode is active.
+    """
 
     public_base: str
-    raster_manifest_url: str
+    raster_manifest_url: str | None
+    raster_documents_bucket: str | None
+    raster_manifest_key: str | None
     dataset_cache_size: int
     tile_timeout_s: int
     manifest_refresh_s: int
@@ -54,12 +77,37 @@ def _positive_int(env: Mapping[str, str], name: str, default: int) -> int:
 
 def load_config(env: Mapping[str, str]) -> Config:
     """Resolve ``Config`` from ``env`` (task 6 brief's exact variable list
-    and defaults). Raises ``ValueError`` naming the offending variable on a
-    missing-required, non-numeric, or out-of-range value -- never silently
-    falls back for anything but the four variables that have a real
-    default."""
+    and defaults, extended by the final review's C1 ruling -- see
+    ``Config``'s own docstring for the two access modes). Raises
+    ``ValueError`` naming the offending variable on a missing-required,
+    non-numeric, out-of-range, or ambiguous-mode value -- never silently
+    falls back for anything but the four numeric variables that have a
+    real default."""
     public_base = env.get("PUBLIC_BASE") or DEFAULT_PUBLIC_BASE
-    raster_manifest_url = _required_str(env, "RASTER_MANIFEST_URL")
+    raster_manifest_url = env.get("RASTER_MANIFEST_URL") or None
+    raster_documents_bucket = env.get("RASTER_DOCUMENTS_BUCKET") or None
+    raster_manifest_key = env.get("RASTER_MANIFEST_KEY") or None
+    if raster_documents_bucket is not None or raster_manifest_key is not None:
+        if raster_documents_bucket is None:
+            raise ValueError(
+                "RASTER_DOCUMENTS_BUCKET is required and must be a non-empty string "
+                "when RASTER_MANIFEST_KEY is set"
+            )
+        if raster_manifest_key is None:
+            raise ValueError(
+                "RASTER_MANIFEST_KEY is required and must be a non-empty string "
+                "when RASTER_DOCUMENTS_BUCKET is set"
+            )
+        if raster_manifest_url is not None:
+            raise ValueError(
+                "RASTER_MANIFEST_URL and RASTER_DOCUMENTS_BUCKET/RASTER_MANIFEST_KEY "
+                "are mutually exclusive -- exactly one access mode must be configured"
+            )
+    elif raster_manifest_url is None:
+        raise ValueError(
+            "one of RASTER_MANIFEST_URL or RASTER_DOCUMENTS_BUCKET/RASTER_MANIFEST_KEY "
+            "is required and must be a non-empty string"
+        )
     dataset_cache_size = _positive_int(
         env, "DATASET_CACHE_SIZE", DEFAULT_DATASET_CACHE_SIZE
     )
@@ -73,6 +121,8 @@ def load_config(env: Mapping[str, str]) -> Config:
     return Config(
         public_base=public_base,
         raster_manifest_url=raster_manifest_url,
+        raster_documents_bucket=raster_documents_bucket,
+        raster_manifest_key=raster_manifest_key,
         dataset_cache_size=dataset_cache_size,
         tile_timeout_s=tile_timeout_s,
         manifest_refresh_s=manifest_refresh_s,

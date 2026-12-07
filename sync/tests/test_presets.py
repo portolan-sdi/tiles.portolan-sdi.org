@@ -424,14 +424,26 @@ def test_a_preset_id_with_a_trailing_newline_is_rejected():
     assert presets.from_renders(original, "data") == {}
 
 
-def test_default_is_rejected_as_a_renders_or_override_id_but_still_the_statistics_rung_id():
-    # "default" is reserved for publisher/admin-supplied ids (renders,
-    # override) but is still rung 6's own hardcoded output id -- the two
-    # do not conflict (RESERVED_PRESET_IDS's own docstring explains why).
+def test_default_is_rejected_as_an_override_id_but_kept_as_a_renders_id():
+    # final review, I5: "default" is reserved against a rung/override
+    # INVENTING the id -- never against a publisher's own STAC `renders`
+    # key that happens to be spelled "default" (real render-extension
+    # data). "override" (an admin-authored id, not publisher data) still
+    # rejects it, same as before.
     original = {"renders": {"default": {"colormap_name": "viridis"}}}
-    assert presets.from_renders(original, "data") == {}
+    result = presets.from_renders(original, "data")
+    assert set(result) == {"default"}
+    assert result["default"].colormap_name == "viridis"
+
     assert presets.from_override({"default": {"colormap_name": "viridis"}}) == {}
 
+
+def test_default_is_still_rung_6s_own_hardcoded_output_id():
+    # rung 6's own hardcoded {"default": Preset(...)} output
+    # (from_statistics constructs that id directly, bypassing
+    # _accept_preset_id entirely) -- unaffected by I5's narrower renders
+    # exemption, and does not conflict with it (RESERVED_PRESET_IDS's own
+    # docstring explains why).
     stats_original = {
         "assets": {"data": {"bands": [{"statistics": {"minimum": 0.0, "maximum": 1.0}}]}}
     }

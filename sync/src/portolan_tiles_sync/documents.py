@@ -294,13 +294,16 @@ def raster_tilejson_url_template(raster_id: str) -> str:
 
 
 def raster_mosaic_url(raster_id: str) -> str:
-    """``raster/{raster_id}/mosaic.json``'s own public URL (task-17
+    """``raster/{raster_id}/mosaic.json``'s own site-bucket KEY (task-17
     brief, contracts.md §8) -- a ``kind: "cog-mosaic"`` record's own
-    ``read_url``/compact ``"u"`` field (§18): raster-data fetches and
-    caches this exact document, the same way it fetches and caches
-    ``manifest/raster.json`` itself, rather than ever opening a single
-    dataset at this URL."""
-    return f"{PUBLIC_BASE}/raster/{raster_id}/mosaic.json"
+    ``read_url``/compact ``"u"`` field (§18): raster-data reads this
+    document straight from the site bucket over S3 (final review, C3 --
+    the same ruling as C1's manifest fetch), never through the public
+    edge, which stays closed for it (§2). The RELATIVE key returned here
+    is exactly ``mosaics.documents_for``'s own dict key for the same
+    document -- NOT a ``PUBLIC_BASE``-prefixed URL, unlike every other
+    ``read_url`` this module builds."""
+    return f"raster/{raster_id}/mosaic.json"
 
 
 # ---------------------------------------------------------------------------

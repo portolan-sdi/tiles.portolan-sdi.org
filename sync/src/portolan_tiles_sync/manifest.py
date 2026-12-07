@@ -1628,6 +1628,7 @@ def _attach_raster_mosaics(
     previous_rasters: Mapping[str, Mapping[str, Any]],
     now: str,
     warnings: list[str],
+    denied_hosts: frozenset[str] = frozenset(),
 ) -> None:
     """task-17 brief: opt-in item-level COG mosaics. Every ``sources/
     overrides.yaml`` ``rasters.{id}.mosaic`` entry whose id matches
@@ -1706,7 +1707,9 @@ def _attach_raster_mosaics(
             items_url = _urljoin(collection.href, items_href)
             bbox = mosaics_mod.collection_bbox(collection.original)
 
-            mosaic_doc, mosaic_warnings = mosaics_mod.mosaic_for(items_url, asset_key, bbox)
+            mosaic_doc, mosaic_warnings = mosaics_mod.mosaic_for(
+                items_url, asset_key, bbox, denied_hosts=denied_hosts
+            )
             warnings.extend(f"mosaic {override_id!r}: {warning}" for warning in mosaic_warnings)
             if mosaic_doc is None:
                 continue
@@ -2077,6 +2080,7 @@ async def prepare_manifests(
             previous_rasters=previous_rasters,
             now=now_iso,
             warnings=raster_mosaic_warnings,
+            denied_hosts=denied_hosts,
         )
         raster_preset_warnings: list[str] = []
         _attach_raster_presets(

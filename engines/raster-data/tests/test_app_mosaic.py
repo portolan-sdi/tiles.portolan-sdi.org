@@ -24,7 +24,14 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
-from make_fixtures import TILE_X, TILE_Y, TILE_Z, write_nodata_cog, write_rgb_cog  # noqa: E402
+from make_fixtures import (  # noqa: E402
+    OUTSIDE_TILE,
+    TILE_X,
+    TILE_Y,
+    TILE_Z,
+    write_nodata_cog,
+    write_rgb_cog,
+)
 
 from portolan_raster_data.app import create_app  # noqa: E402
 from portolan_raster_data.config import load_config  # noqa: E402
@@ -153,6 +160,35 @@ def test_a_tile_reads_at_most_MAX_MOSAIC_ASSETS_PER_TILE_cogs(tmp_path: Path):
     # clean, fully-masked read is not a dataset read error).
     assert resp.status_code == 204
     assert app.state.cache.opens == MAX_MOSAIC_ASSETS_PER_TILE
+    app.state.cache.close_all()
+
+
+def test_every_constituent_outside_bounds_is_204_not_502(tmp_path: Path):
+    """Final review, C4: `rio_tiler.mosaic.mosaic_reader` raises
+    `EmptyMosaicError` when EVERY constituent's own read raises
+    `TileOutsideBounds` -- the realistic case `mosaics.py`'s own module
+    docstring names (a z8 quadkey's item list routinely includes an item
+    whose real footprint overlaps the quadkey but not the finer tile
+    actually requested, e.g. a coastline or grid edge). Reproduced
+    directly, no finer zoom needed: the one constituent registered under
+    this request's own quadkey is a REAL COG (`write_rgb_cog`) whose
+    true bounds are `OUTSIDE_TILE` -- a sibling of the fixture tile every
+    OTHER test in this module covers -- so rio-tiler's own reader raises
+    `TileOutsideBounds` for it, every time, and nothing is left to merge.
+    Before this fix, `app.py` caught every OTHER exception at line ~643
+    but not this one, so it fell through to the generic 502 handler."""
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+
+    outside_path = tmp_path / "outside.tif"
+    write_rgb_cog(outside_path, tile=OUTSIDE_TILE)
+
+    mosaic_doc = _mosaic_doc(quadkey, [str(outside_path)])
+    app = _make_app(tmp_path, mosaic_doc)
+    client = TestClient(app)
+
+    resp = client.get(_request_path())
+    assert resp.status_code == 204
+    assert resp.content == b""
     app.state.cache.close_all()
 
 

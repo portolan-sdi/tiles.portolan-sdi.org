@@ -55,12 +55,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any
 from urllib.parse import urljoin
 
 import duckdb
 
-from .rasters import MAX_RASTER_ZOOM
+from .rasters import MAX_RASTER_ZOOM, _denied_host_reason, _is_https
 from .textio import is_http_url
 
 #: task-17 brief: the hard cap on a collection's item count for mosaicing
@@ -230,6 +231,7 @@ def mosaic_for(
     bbox: Sequence[float] | None,
     *,
     max_items: int = MAX_MOSAIC_ITEMS,
+    denied_hosts: AbstractSet[str] = frozenset(),
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Build one MosaicJSON-shaped document for ``asset_key`` of every
     item in ``items_url``'s table (task-17 brief).
@@ -242,6 +244,21 @@ def mosaic_for(
     ``asset_key`` not existing in the table's ``assets`` struct -- a
     ``duckdb.Error`` there is caught and turned into the same kind of
     warning, never raised).
+
+    **Href gate (final review, I1).** Every resolved item href is checked
+    with the SAME ``rasters._is_https``/``_denied_host_reason`` gate
+    ``rasters.candidates()`` already applies to a collection-level COG/
+    Zarr asset (``_cog_skip_reason``) -- a mosaicked collection's
+    ``items.parquet`` is third-party publisher data, read here with no
+    schema guarantee at all, so an item row naming an ``http://`` or
+    metadata-service/denied-host href is skipped (never written to
+    ``items``/``tiles``) rather than handed to GDAL at request time
+    inside the Lambda. Sync-time, not request-time: one rule in one
+    module, and it costs nothing on the serving path. Skipped rows are
+    folded into ONE summary warning rather than one per row -- an
+    attacker-controlled parquet can have up to ``max_items`` (50,000)
+    rows, and this phase's §8 "one item costs only itself" convention
+    assumes a handful of collection-level assets, not that many.
 
     A document actually built is never checked against contracts.md §8's
     byte cap here -- that happens for free at write time, through the
@@ -294,6 +311,7 @@ def mosaic_for(
     tiles: dict[str, list[int]] = {}
     item_bbox: list[float] | None = None
     used = 0
+    denied = 0
     for item_id, xmin, ymin, xmax, ymax, href in rows:
         if (
             href is None
@@ -308,6 +326,15 @@ def mosaic_for(
         if item_bbox is None:
             item_bbox = row_bbox
         resolved = _resolve_item_href(items_url, item_id, href)
+        # I1 (final review): the one href path that bypassed
+        # rasters._cog_skip_reason's own https/deny-host gate -- a
+        # hostile or malformed items.parquet row (http://, a metadata-
+        # service host, an absolute-URL override that defeats
+        # urljoin's own resolution) is skipped here, never written to
+        # items/tiles, never handed to GDAL at request time.
+        if not _is_https(resolved) or _denied_host_reason(resolved, denied_hosts) is not None:
+            denied += 1
+            continue
         index = href_index.get(resolved)
         if index is None:
             index = len(items)
@@ -316,6 +343,12 @@ def mosaic_for(
         for key in quadkeys_for_bbox(row_bbox, MOSAIC_QUADKEY_ZOOM):
             tiles.setdefault(key, []).append(index)
         used += 1
+
+    if denied:
+        warnings.append(
+            f"mosaic for {items_url!r} asset {asset_key!r}: {denied} item href(s) "
+            "skipped (not https, or a denied host)"
+        )
 
     if used == 0 or item_bbox is None:
         warnings.append(

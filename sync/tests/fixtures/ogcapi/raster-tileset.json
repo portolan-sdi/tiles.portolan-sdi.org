@@ -1,0 +1,124 @@
+{
+  "title": "A Raster",
+  "tileMatrixSetURI": "http://www.opengis.net/def/tilematrixset/OGC/1.0/WebMercatorQuad",
+  "crs": "http://www.opengis.net/def/crs/EPSG/0/3857",
+  "dataType": "map",
+  "tileMatrixSetLimits": [
+    {
+      "tileMatrix": "0",
+      "minTileRow": 0,
+      "maxTileRow": 0,
+      "minTileCol": 0,
+      "maxTileCol": 0
+    },
+    {
+      "tileMatrix": "1",
+      "minTileRow": 0,
+      "maxTileRow": 0,
+      "minTileCol": 0,
+      "maxTileCol": 1
+    },
+    {
+      "tileMatrix": "2",
+      "minTileRow": 1,
+      "maxTileRow": 1,
+      "minTileCol": 1,
+      "maxTileCol": 2
+    },
+    {
+      "tileMatrix": "3",
+      "minTileRow": 2,
+      "maxTileRow": 3,
+      "minTileCol": 3,
+      "maxTileCol": 4
+    },
+    {
+      "tileMatrix": "4",
+      "minTileRow": 4,
+      "maxTileRow": 6,
+      "minTileCol": 7,
+      "maxTileCol": 9
+    },
+    {
+      "tileMatrix": "5",
+      "minTileRow": 9,
+      "maxTileRow": 12,
+      "minTileCol": 15,
+      "maxTileCol": 18
+    },
+    {
+      "tileMatrix": "6",
+      "minTileRow": 18,
+      "maxTileRow": 25,
+      "minTileCol": 30,
+      "maxTileCol": 37
+    },
+    {
+      "tileMatrix": "7",
+      "minTileRow": 37,
+      "maxTileRow": 50,
+      "minTileCol": 60,
+      "maxTileCol": 74
+    },
+    {
+      "tileMatrix": "8",
+      "minTileRow": 74,
+      "maxTileRow": 101,
+      "minTileCol": 120,
+      "maxTileCol": 149
+    },
+    {
+      "tileMatrix": "9",
+      "minTileRow": 148,
+      "maxTileRow": 202,
+      "minTileCol": 241,
+      "maxTileCol": 298
+    },
+    {
+      "tileMatrix": "10",
+      "minTileRow": 297,
+      "maxTileRow": 405,
+      "minTileCol": 483,
+      "maxTileCol": 597
+    },
+    {
+      "tileMatrix": "11",
+      "minTileRow": 594,
+      "maxTileRow": 811,
+      "minTileCol": 967,
+      "maxTileCol": 1194
+    },
+    {
+      "tileMatrix": "12",
+      "minTileRow": 1189,
+      "maxTileRow": 1622,
+      "minTileCol": 1934,
+      "maxTileCol": 2389
+    }
+  ],
+  "layers": [],
+  "centerPoint": {
+    "coordinates": [
+      10.0,
+      47.5
+    ],
+    "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
+    "tileMatrix": "6"
+  },
+  "links": [
+    {
+      "rel": "item",
+      "type": "image/png",
+      "title": "Tiles (classes)",
+      "href": "https://tiles.portolan-sdi.org/raster/trimet/imagery/classes/{tileMatrix}/{tileCol}/{tileRow}.png",
+      "templated": true
+    },
+    {
+      "rel": "item",
+      "type": "image/png",
+      "title": "Tiles (natural)",
+      "href": "https://tiles.portolan-sdi.org/raster/trimet/imagery/natural/{tileMatrix}/{tileCol}/{tileRow}.png",
+      "templated": true
+    }
+  ]
+}

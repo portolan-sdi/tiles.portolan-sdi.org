@@ -366,25 +366,33 @@ def collection_document(full: Mapping[str, Any], tileset_id: str) -> dict[str, A
 
 def collections_document(full: Mapping[str, Any], catalog: str) -> dict[str, Any]:
     """``/ogc/{catalog}/collections`` (contracts.md §16): every eligible
-    tileset of ``catalog`` as a collection entry, sorted by tileset ID,
-    truncated to ``MAX_COLLECTIONS_IN_LIST`` with the true count recorded as
-    ``numberMatched`` -- each tileset's OWN three documents are generated
-    for all of them regardless (``documents_for``)."""
+    tileset AND raster record of ``catalog`` as a collection entry, sorted
+    together by ID, truncated to ``MAX_COLLECTIONS_IN_LIST`` with the true
+    count recorded as ``numberMatched`` -- each entry's OWN three documents
+    are generated for all of them regardless (``documents_for``)."""
     tilesets = full.get("tilesets", {})
-    eligible_ids: list[str] = []
+    rasters = full.get("rasters", {})
+    entries_by_id: dict[str, dict[str, Any]] = {}
     if isinstance(tilesets, Mapping):
-        eligible_ids = sorted(
-            tileset_id
-            for tileset_id, record in tilesets.items()
-            if isinstance(record, Mapping)
-            and record.get("catalog") == catalog
-            and is_eligible(full, tileset_id)[0]
-        )
+        for tileset_id, record in tilesets.items():
+            if (
+                isinstance(record, Mapping)
+                and record.get("catalog") == catalog
+                and is_eligible(full, tileset_id)[0]
+            ):
+                entries_by_id[tileset_id] = _collection_entry(tileset_id, record, catalog)
+    if isinstance(rasters, Mapping):
+        for raster_id, record in rasters.items():
+            if (
+                isinstance(record, Mapping)
+                and record.get("catalog") == catalog
+                and raster_is_eligible(full, raster_id)[0]
+            ):
+                entries_by_id[raster_id] = _raster_collection_entry(raster_id, record, catalog)
 
+    eligible_ids = sorted(entries_by_id)
     shown_ids = eligible_ids[:MAX_COLLECTIONS_IN_LIST]
-    collections = [
-        _collection_entry(tileset_id, tilesets[tileset_id], catalog) for tileset_id in shown_ids
-    ]
+    collections = [entries_by_id[entry_id] for entry_id in shown_ids]
     return {
         "links": [
             {
@@ -490,6 +498,203 @@ def tileset_document(full: Mapping[str, Any], tileset_id: str) -> dict[str, Any]
         "layers": layers,
         "centerPoint": center_point,
         "links": _item_links(tileset_id, record, full),
+    }
+
+
+# ---------------------------------------------------------------------------
+# raster collections (contracts.md §16/§18, task-16 brief)
+#
+# A raster record (``full["rasters"]``) is a wholly separate manifest
+# section from a tileset -- these three functions are deliberately
+# independent of ``_collection_entry``/``tilesets_document``/
+# ``tileset_document`` above (never reusing or modifying them: the vector
+# functions are untouched by this task) rather than unified with them,
+# mirroring the "added branch, not a rewrite" shape the brief itself
+# describes for ``wmts.layer_records``/``ogcapi.is_eligible``'s existing
+# ``kind`` branch. Eligibility (``raster_is_eligible``) delegates entirely
+# to ``wmts.raster_exclusion_reason`` -- the ONE place that decision is
+# made, so the WMTS and OGC document families can never disagree about
+# which raster records are excluded (contracts.md §16).
+# ---------------------------------------------------------------------------
+
+
+def raster_is_eligible(full: Mapping[str, Any], raster_id: str) -> tuple[bool, str | None]:
+    """Whether ``raster_id`` gets an OGC API collection at all, and why not
+    when it doesn't (contracts.md §16/§18) -- ``wmts.raster_exclusion_reason``
+    reused unchanged, so this document family and WMTS's own raster layer
+    eligibility can never drift apart."""
+    rasters = full.get("rasters", {})
+    record = rasters.get(raster_id) if isinstance(rasters, Mapping) else None
+    if not isinstance(record, Mapping):
+        return False, f"raster {raster_id!r} skipped: record is not an object"
+    reason = wmts.raster_exclusion_reason(full, raster_id, record)
+    return reason is None, reason
+
+
+def _raster_item_links(raster_id: str, record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """One templated ``image/png`` item link per preset (contracts.md §16)
+    -- NEVER an ``application/vnd.mapbox-vector-tile`` link, since a
+    raster collection carries no MVT at all. Built from
+    ``documents.raster_tile_url`` directly (never ``wmts.raster_resource_url``,
+    which renames the placeholders to WMTS's own ``{TileMatrix}``/
+    ``{TileCol}``/``{TileRow}`` spelling) -- reshaped to OGC API - Tiles'
+    lowercase-initial ``{tileMatrix}``/``{tileCol}``/``{tileRow}`` instead."""
+    links = []
+    for preset_id in sorted(record["presets"]):
+        href = documents.raster_tile_url(raster_id, preset_id).format(
+            z="{tileMatrix}", x="{tileCol}", y="{tileRow}"
+        )
+        links.append(
+            {
+                "rel": "item",
+                "type": "image/png",
+                "title": f"Tiles ({preset_id})",
+                "href": href,
+                "templated": True,
+            }
+        )
+    return links
+
+
+#: ETS lesson (contracts.md §16, ported from the phase-2 conformance run's
+#: triage -- OGC API - Tiles 1.0's "GeoData Tilesets" requirements class,
+#: Requirements 13/14): a collection's tiles-resource link ``rel`` must be
+#: one of the three ``tilesets-*``-prefixed values, never the generic
+#: ``.../rel/ogc/1.0/tiles``. A raster collection's ``dataType`` is always
+#: ``"map"`` (never ``"vector"`` or a mix, contracts.md §16), so this is
+#: always ``tilesets-map`` here -- unlike the vector-only ``_collection_entry``
+#: above, which still emits the pre-ETS-fix generic value (that fix lands
+#: separately, PR #23/ets-triage-2; left untouched here, see the task-16
+#: report).
+_RASTER_TILESETS_LINK_REL = "http://www.opengis.net/def/rel/ogc/1.0/tilesets-map"
+
+
+def _raster_collection_entry(
+    raster_id: str, record: Mapping[str, Any], catalog: str
+) -> dict[str, Any]:
+    """The collection-resource shape for one raster record (contracts.md
+    §16): same fields as ``_collection_entry``, but ``bounds`` comes from
+    ``wmts.raster_header`` (the record's own ``bounds``, world-extent
+    fallback) rather than a tileset's ``header``."""
+    header = wmts.raster_header(record)
+    bbox = [float(v) for v in header["bounds"]]
+    title = sanitize.display_text(
+        record.get("title") or raster_id,
+        sanitize.MAX_TITLE_LENGTH,
+        byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+    )
+    description = sanitize.display_text(
+        record.get("description") or "",
+        sanitize.MAX_DESCRIPTION_LENGTH,
+        byte_limit=sanitize.MAX_DESCRIPTION_JSON_BYTES,
+        preserve_newlines=True,
+    )
+    base = f"{PUBLIC_BASE}/ogc/{catalog}/collections/{encoded_collection_id(raster_id)}"
+    return {
+        "id": collection_id(raster_id),
+        "title": title,
+        "description": description,
+        "extent": {"spatial": {"bbox": [bbox], "crs": CRS84}},
+        "crs": [CRS_3857],
+        "links": [
+            {"rel": "self", "type": "application/json", "title": title, "href": base},
+            {
+                "rel": _RASTER_TILESETS_LINK_REL,
+                "type": "application/json",
+                "title": "Tiles",
+                "href": f"{base}/tiles",
+            },
+        ],
+    }
+
+
+def raster_tilesets_document(full: Mapping[str, Any], raster_id: str) -> dict[str, Any]:
+    """``/ogc/{catalog}/collections/{collectionId}/tiles`` for a raster
+    record (contracts.md §16): the one ``WebMercatorQuad`` entry this
+    service ever lists, ``dataType`` always ``"map"``.
+
+    ETS lesson: the per-tileset link's ``rel`` here is ``self`` (NOT
+    ``item`` -- OGC API - Tiles 1.0's TileSetList schema names the
+    describedby-style self-reference ``self``; the phase-2 conformance
+    run's triage found the vector ``tilesets_document`` emitting ``item``
+    here, fixed on PR #25/ets-triage-2, not yet merged into this branch's
+    history -- see the task-16 report). This function is new code, never
+    shared with the vector ``tilesets_document``, so it emits ``self``
+    from the start rather than reintroducing that bug."""
+    record = full["rasters"][raster_id]
+    catalog = record["catalog"]
+    base = f"{PUBLIC_BASE}/ogc/{catalog}/collections/{encoded_collection_id(raster_id)}"
+    return {
+        "links": [
+            {
+                "rel": "self",
+                "type": "application/json",
+                "title": "Tile matrix sets",
+                "href": f"{base}/tiles",
+            }
+        ],
+        "tilesets": [
+            {
+                "tileMatrixSetId": TILE_MATRIX_SET_ID,
+                "tileMatrixSetURI": TILE_MATRIX_SET_URI,
+                "dataType": "map",
+                "links": [
+                    {
+                        "rel": "self",
+                        "type": "application/json",
+                        "title": "Tileset metadata",
+                        "href": f"{base}/tiles/{TILE_MATRIX_SET_ID}",
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def raster_tileset_document(full: Mapping[str, Any], raster_id: str) -> dict[str, Any]:
+    """``/ogc/{catalog}/collections/{collectionId}/tiles/WebMercatorQuad``
+    for a raster record (contracts.md §16): ``title``, ``tileMatrixSetURI``,
+    ``crs``, ``dataType`` (always ``"map"``), ``tileMatrixSetLimits`` (from
+    ``wmts.layer_limits``, reshaped to TMS 2.0 field names -- the record's
+    own bounds/zooms, ``wmts.raster_header``, never a PMTiles header),
+    ``layers`` (always empty: a raster collection has no vector layers),
+    ``centerPoint`` and the templated ``image/png`` item links
+    (``_raster_item_links``)."""
+    record = full["rasters"][raster_id]
+    header = wmts.raster_header(record)
+    title = sanitize.display_text(
+        record.get("title") or raster_id,
+        sanitize.MAX_TITLE_LENGTH,
+        byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+    )
+
+    limits = [
+        {
+            "tileMatrix": str(limit["tile_matrix"]),
+            "minTileRow": limit["min_tile_row"],
+            "maxTileRow": limit["max_tile_row"],
+            "minTileCol": limit["min_tile_col"],
+            "maxTileCol": limit["max_tile_col"],
+        }
+        for limit in wmts.layer_limits(header)
+    ]
+
+    center = documents._raster_center(header["bounds"], header["minzoom"], header["maxzoom"])
+    center_point = {
+        "coordinates": [float(center[0]), float(center[1])],
+        "crs": CRS84,
+        "tileMatrix": str(int(center[2])),
+    }
+
+    return {
+        "title": title,
+        "tileMatrixSetURI": TILE_MATRIX_SET_URI,
+        "crs": CRS_3857,
+        "dataType": "map",
+        "tileMatrixSetLimits": limits,
+        "layers": [],
+        "centerPoint": center_point,
+        "links": _raster_item_links(raster_id, record),
     }
 
 
@@ -663,14 +868,48 @@ def conformance_document() -> dict[str, Any]:
     return {"conformsTo": list(CONFORMANCE_CLASSES)}
 
 
+def _catalog_has_any_vector_tileset(full: Mapping[str, Any], catalog: str) -> bool:
+    """Whether ``catalog`` has at least one tileset whose ``kind`` is not
+    ``"raster"`` -- used only to pick ``api_document``'s tile-operation
+    ``operationId`` vector/map suffix (ETS lesson, below)."""
+    tilesets = full.get("tilesets", {})
+    if not isinstance(tilesets, Mapping):
+        return False
+    return any(
+        isinstance(record, Mapping)
+        and record.get("catalog") == catalog
+        and record.get("kind") != "raster"
+        for record in tilesets.values()
+    )
+
+
 def api_document(full: Mapping[str, Any], catalog: str) -> dict[str, Any]:
     """``/ogc/{catalog}/api`` (contracts.md §16): ONE small OpenAPI 3.0
     document per catalog with PARAMETERISED paths
     (``/collections/{collectionId}/tiles/{tileMatrixSetId}``), never one
     path per collection -- a catalog with thousands of tilesets must not
-    multiply this document's size by its tileset count."""
+    multiply this document's size by its tileset count.
+
+    ETS lesson (ported from the phase-2 conformance run's triage): the two
+    tile-related operations carry a Table-11-conformant ``operationId``
+    (oas30 Requirement 23), ending in ``.collection.{vector,map}.getTileSetsList``
+    / ``.getTileSet``. Since this document is per-catalog with one shared,
+    parameterised path -- deliberately, to avoid per-tileset path
+    multiplication -- and a single catalog can mix vector tilesets, raster
+    PMTiles tilesets and raster COG/Zarr records, the vector/map segment
+    cannot always be chosen correctly for every collection from a single
+    shared path. RULING (matches the phase-2 ets-triage.md ruling,
+    generalized to task-16's new raster records): use the vector form
+    whenever the catalog has ANY vector tileset (``mvt`` is the
+    universally-declared class, contracts.md §16's ``conf/mvt``; ``conf/png``
+    only ever describes rendered raster *output*, never a tileset's own
+    data type), falling back to the map form only for an all-raster/all-
+    COG-or-Zarr catalog. A mixed catalog's raster collections therefore get
+    a vector-suffixed operationId on this shared path -- a known, accepted
+    imprecision, not a per-kind path."""
     title = _catalog_title(full, catalog)
     base = f"{PUBLIC_BASE}/ogc/{catalog}"
+    tile_kind = "vector" if _catalog_has_any_vector_tileset(full, catalog) else "map"
     collection_id_param = {
         "name": "collectionId",
         "in": "path",
@@ -684,13 +923,19 @@ def api_document(full: Mapping[str, Any], catalog: str) -> dict[str, Any]:
         "schema": {"type": "string", "enum": [TILE_MATRIX_SET_ID]},
     }
 
-    def _op(summary: str, parameters: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def _op(
+        summary: str,
+        parameters: list[dict[str, Any]] | None = None,
+        operation_id: str | None = None,
+    ) -> dict[str, Any]:
         op: dict[str, Any] = {
             "summary": summary,
             "responses": {"200": {"description": "Successful response"}},
         }
         if parameters:
             op["parameters"] = parameters
+        if operation_id:
+            op["operationId"] = operation_id
         return op
 
     return {
@@ -703,11 +948,17 @@ def api_document(full: Mapping[str, Any], catalog: str) -> dict[str, Any]:
             "/collections": {"get": _op("Collections")},
             "/collections/{collectionId}": {"get": _op("A collection", [collection_id_param])},
             "/collections/{collectionId}/tiles": {
-                "get": _op("Available tile matrix sets", [collection_id_param])
+                "get": _op(
+                    "Available tile matrix sets",
+                    [collection_id_param],
+                    operation_id=f"{catalog}.collection.{tile_kind}.getTileSetsList",
+                )
             },
             "/collections/{collectionId}/tiles/{tileMatrixSetId}": {
                 "get": _op(
-                    "Tileset metadata", [collection_id_param, tile_matrix_set_param]
+                    "Tileset metadata",
+                    [collection_id_param, tile_matrix_set_param],
+                    operation_id=f"{catalog}.collection.{tile_kind}.getTileSet",
                 )
             },
         },
@@ -775,6 +1026,35 @@ def documents_for_catalog(full: Mapping[str, Any], catalog: str) -> dict[str, di
         out[f"{base_key}/index.json"] = collection_doc
         out[f"{base_key}/tiles/index.json"] = tilesets_doc
         out[f"{base_key}/tiles/{TILE_MATRIX_SET_ID}/index.json"] = tileset_doc
+
+    # task-16 brief / contracts.md §16: a raster record's own three
+    # documents, exactly parallel to a tileset's above -- a colliding
+    # raster ID (``wmts.raster_exclusion_reason``'s tileset-collision
+    # rule) is excluded by ``raster_is_eligible`` before it ever reaches
+    # here, so it never overwrites the tileset's own key.
+    rasters = full.get("rasters", {})
+    if isinstance(rasters, Mapping):
+        raster_ids = sorted(
+            raster_id
+            for raster_id, record in rasters.items()
+            if isinstance(record, Mapping) and record.get("catalog") == catalog
+        )
+        for raster_id in raster_ids:
+            eligible, _reason = raster_is_eligible(full, raster_id)
+            if not eligible:
+                continue
+            try:
+                raster_collection_doc = _raster_collection_entry(
+                    raster_id, rasters[raster_id], catalog
+                )
+                raster_tilesets_doc = raster_tilesets_document(full, raster_id)
+                raster_tileset_doc = raster_tileset_document(full, raster_id)
+            except Exception:  # noqa: BLE001 - one bad record skips only itself.
+                continue
+            raster_base_key = f"ogc/{catalog}/collections/{collection_id(raster_id)}"
+            out[f"{raster_base_key}/index.json"] = raster_collection_doc
+            out[f"{raster_base_key}/tiles/index.json"] = raster_tilesets_doc
+            out[f"{raster_base_key}/tiles/{TILE_MATRIX_SET_ID}/index.json"] = raster_tileset_doc
 
     return out
 

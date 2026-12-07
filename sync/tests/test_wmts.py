@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from portolan_tiles_sync import wmts
+from portolan_tiles_sync import documents, wmts
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "wmts"
 
@@ -601,6 +601,47 @@ def test_a_colliding_raster_id_is_excluded_from_both_document_families() -> None
     assert len(records) == 1
     reasons = wmts.excluded_reasons(full, "trimet")
     assert any("collide" in r for r in reasons)
+
+
+def test_a_raster_in_the_basemaps_catalog_is_excluded_but_still_manifest() -> None:
+    # task-16 review round 1, I1 (RULED): a 5th raster-exclusion reason,
+    # mirroring the vector precedent -- wmts/basemaps/... is reserved for
+    # the service's OWN basemaps document, so a raster record filed under
+    # a catalog literally named "basemaps" gets no WMTS layer either, even
+    # though it still serves tiles normally (contracts.md §2: "basemaps"
+    # is NOT reserved under /raster/) and still appears in
+    # manifest/raster.json (a different document, built from
+    # ``renderable_rasters``, which has no catalog check at all).
+    full = _minimal_full(
+        catalogs={
+            "basemaps": {
+                "title": "Basemaps",
+                "source": "registry",
+                "catalog_url": "https://registry.example.com/catalogs/basemaps.json",
+                "stac_valid": True,
+                "tileset_count": 0,
+                "warnings": [],
+            }
+        },
+        tilesets={},
+        styles={},
+        rasters={"basemaps/imagery": _raster(catalog="basemaps", collection_id="imagery")},
+    )
+    records = wmts.layer_records(full, "basemaps")
+    assert records == []
+
+    documents_out = wmts.documents_for(full)
+    assert not any(key.startswith("wmts/basemaps/imagery") for key in documents_out)
+    # the reserved "wmts/basemaps/1.0.0/..." document itself is still the
+    # service's OWN basemaps document (empty here, since no basemap SET is
+    # configured), never the raster record's.
+    basemaps_key = "wmts/basemaps/1.0.0/WMTSCapabilities.xml"
+    if basemaps_key in documents_out:
+        root = ET.fromstring(documents_out[basemaps_key])
+        assert root.findall(f".//{{{NS['wmts']}}}Layer") == []
+
+    manifest = documents.build_raster_manifest(full, "2026-12-07T00:00:00+00:00")
+    assert "basemaps/imagery" in manifest["rasters"]
 
 
 def test_a_raster_with_unavailable_or_retired_status_is_excluded() -> None:

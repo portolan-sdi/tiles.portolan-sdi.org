@@ -1320,8 +1320,14 @@ only the zooms it can actually serve (the WMTS half of §17's 204 rule). A
 raster record counts toward `MAX_WMTS_LAYERS_PER_DOCUMENT` like any other
 layer and is excluded, with a reason, when it has no preset, when its ID
 has a reserved path segment (`tiles`, `tileMatrixSets`, `tilejson`, `info`),
-when Task 3's collision detector dropped it, or when its `status` is
-`unavailable` or `retired`.
+when Task 3's collision detector dropped it, when its `status` is
+`unavailable` or `retired`, or when its `catalog` is literally `basemaps`
+(task-16 fix round 1, I1: mirrors the vector-tileset precedent two
+paragraphs up, since `wmts/basemaps/...`/`ogc/basemaps/...` are owned by
+the basemaps document family -- unaffected by, and not in tension with,
+§2's separate statement that `basemaps` is **not** reserved under
+`/raster/` itself: tile serving is unaffected, only WMTS/OGC document
+generation for a `basemaps`-catalog raster record is excluded).
 
 ## 16. OGC API - Tiles documents
 
@@ -1354,9 +1360,9 @@ templated `item` link per preset, `type` `image/png` →
 an `application/vnd.mapbox-vector-tile` item link, since a raster collection
 carries no MVT. `tileMatrixSetLimits` come from the record's bounds and
 `minzoom`/`maxzoom` (§18), the same values §15's raster layers use. The same
-reserved-segment, collision and status exclusions as §15's raster layers
-apply here, so a raster record either appears in both document families or
-in neither.
+reserved-segment, collision, status and `basemaps`-catalog exclusions as
+§15's raster layers apply here, so a raster record either appears in both
+document families or in neither.
 
 ## 17. raster-data HTTP behaviour
 

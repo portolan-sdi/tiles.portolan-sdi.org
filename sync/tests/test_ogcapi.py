@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from test_edge_accepts_our_urls import _route as _route_through_real_edge
 
-from portolan_tiles_sync import ogcapi, siteio, wmts
+from portolan_tiles_sync import documents, ogcapi, siteio, wmts
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "ogcapi"
 
@@ -637,13 +637,18 @@ def test_a_colliding_raster_id_is_excluded_from_both_document_families() -> None
     # the tileset wins: its collection document is present...
     assert "ogc/trimet/collections/trimet/roads/index.json" in docs
     collection_doc = docs["ogc/trimet/collections/trimet/roads/index.json"]
-    # ...and it is the VECTOR tileset's entry, not a raster "map" entry.
-    tiles_links = [
-        link
-        for link in collection_doc["links"]
-        if link["rel"].startswith("http://www.opengis.net/def/rel/ogc/1.0/tiles")
-    ]
-    assert tiles_links  # the collection entry is the tileset's, never overwritten by the raster
+    # ...and it is the VECTOR tileset's entry, never overwritten by the
+    # raster's. task-16 review round 1, M1: ``rel.startswith(".../1.0/tiles")``
+    # would ALSO match the raster's own ".../1.0/tilesets-map" rel ("tiles"
+    # is a literal prefix of "tilesets-map"), so that assertion alone would
+    # not fail even if the collision logic regressed and the raster entry
+    # won -- assert the EXACT rel string, plus ``title`` (unique to the
+    # ``_tileset``/``_raster`` fixtures: "A Tileset" vs "A Raster"), so a
+    # regression that let the raster win is actually caught.
+    assert collection_doc["title"] == "A Tileset"
+    rels = {link["rel"] for link in collection_doc["links"]}
+    assert "http://www.opengis.net/def/rel/ogc/1.0/tiles" in rels
+    assert "http://www.opengis.net/def/rel/ogc/1.0/tilesets-map" not in rels
 
 
 def test_a_raster_with_unavailable_or_retired_status_is_excluded() -> None:
@@ -657,6 +662,42 @@ def test_a_raster_with_unavailable_or_retired_status_is_excluded() -> None:
     )
     assert ogcapi.raster_is_eligible(full, "trimet/unavailable")[0] is False
     assert ogcapi.raster_is_eligible(full, "trimet/retired")[0] is False
+
+
+def test_a_raster_in_the_basemaps_catalog_is_excluded_but_still_manifest() -> None:
+    # task-16 review round 1, I1 (RULED): a 5th raster-exclusion reason,
+    # mirroring the vector precedent (``is_eligible``'s own
+    # ``_RESERVED_BASEMAPS_CATALOG`` check) -- ogc/basemaps/... is reserved
+    # for the service's OWN basemaps document, so a raster record filed
+    # under a catalog literally named "basemaps" gets no OGC collection
+    # either, even though it still serves tiles normally (contracts.md
+    # §2: "basemaps" is NOT reserved under /raster/) and still appears in
+    # manifest/raster.json (``documents.build_raster_manifest``, built
+    # from ``renderable_rasters``, which has no catalog check at all).
+    full = _minimal_full(
+        catalogs={
+            "basemaps": {
+                "title": "Basemaps",
+                "source": "registry",
+                "catalog_url": "https://registry.example.com/catalogs/basemaps.json",
+                "stac_valid": True,
+                "tileset_count": 0,
+                "warnings": [],
+            }
+        },
+        tilesets={},
+        styles={},
+        rasters={"basemaps/imagery": _raster(catalog="basemaps", collection_id="imagery")},
+    )
+    eligible, reason = ogcapi.raster_is_eligible(full, "basemaps/imagery")
+    assert eligible is False
+    assert reason is not None and "basemaps" in reason
+
+    docs = ogcapi.documents_for(full)
+    assert not any(key.startswith("ogc/basemaps/") for key in docs)
+
+    manifest = documents.build_raster_manifest(full, "2026-12-07T00:00:00+00:00")
+    assert "basemaps/imagery" in manifest["rasters"]
 
 
 def test_a_catalog_of_only_rasters_still_gets_a_document() -> None:

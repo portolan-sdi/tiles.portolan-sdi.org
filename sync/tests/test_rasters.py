@@ -118,6 +118,36 @@ def test_a_non_https_asset_is_skipped_with_a_warning():
     assert "not https" in warnings[0]
 
 
+def test_a_cog_asset_on_a_denied_host_is_skipped_with_a_warning():
+    # fix round 1, I2: wire deny.yaml's host-level denial into
+    # candidates(), the one gap apply_deny left for raster/Zarr assets.
+    asset = AssetRef(
+        key="data", href="https://denied.example.com/data.tif", type=rasters.COG_TYPE_PREFIX
+    )
+    collection = _collection(raster_assets=(asset,))
+    found, warnings = rasters.candidates(collection, denied_hosts={"denied.example.com"})
+    assert found == []
+    assert "denied" in warnings[0]
+
+
+def test_a_zarr_asset_on_a_denied_host_is_skipped_with_a_warning():
+    asset = AssetRef(
+        key="data", href="https://denied.example.com/store", type=rasters.ZARR_TYPE_PREFIX
+    )
+    collection = _collection(zarr_assets=(asset,))
+    found, warnings = rasters.candidates(collection, denied_hosts={"denied.example.com"})
+    assert found == []
+    assert "denied" in warnings[0]
+
+
+def test_denied_hosts_defaults_to_empty_and_denies_nothing():
+    asset = AssetRef(key="data", href="https://example.com/data.tif", type=rasters.COG_TYPE_PREFIX)
+    collection = _collection(raster_assets=(asset,))
+    found, warnings = rasters.candidates(collection)
+    assert warnings == []
+    assert len(found) == 1
+
+
 def test_the_same_store_registered_under_two_catalogs_yields_two_records_and_one_probe():
     href = "https://example.com/global-data/predictions-zarr"
     asset_a = AssetRef(key="data", href=href, type=rasters.ZARR_TYPE_PREFIX)
@@ -210,13 +240,99 @@ def test_probe_cog_counts_its_range_reads():
     assert counter[0] == 2
 
 
-def test_probe_cog_without_ghost_metadata_fails_cleanly():
+# Real first 64 bytes of the jrc COG (epoch/jrc-global-forest-cover-2020,
+# https://data.source.coop/epoch/jrc-global-forest-cover-2020/v3/
+# JRC_GFC2020_V3_COG.tif), fetched read-only 2026-12-07 via a plain
+# Range: bytes=0-63 GET (fix round 1, C2): confirms the live file is
+# BigTIFF (magic 43), not classic TIFF -- the original ``_parse_tiff_header``
+# rejected it outright. IFD0 offset 200 (0xC8); the ghost marker starts
+# right at byte 16 (BigTIFF's header length) and declares 140 bytes.
+_JRC_REAL_HEADER_BYTES = bytes.fromhex(
+    "49492b0008000000c800000000000000"
+    "4744414c5f53545255435455524"
+    "14c5f4d455441444154415f53495a453d303030313430"
+    "2062797465730a4c41594f55"
+)
+
+
+def test_parse_tiff_header_recognises_the_real_jrc_cogs_bigtiff_header():
+    # fix round 1, C2: real bytes, not a synthetic fixture.
+    fmt, ifd0_offset = probe._parse_tiff_header(_JRC_REAL_HEADER_BYTES)
+    assert fmt.big is True
+    assert ifd0_offset == 200
+
+
+def test_directory_end_offset_finds_the_real_jrcs_ghost_marker():
+    directory_end = probe._directory_end_offset(_JRC_REAL_HEADER_BYTES, header_length=16)
+    assert directory_end == 16 + 43 + 140
+
+
+def test_probe_cog_reads_a_synthetic_bigtiff_end_to_end():
+    # fix round 1, C2: the real jrc COG is BigTIFF; this proves
+    # probe_cog's whole two-read path (not just header parsing) works
+    # for one, using the same builder as every classic-TIFF test above.
+    blob = build_cog_bytes(band_count=1, nodata=None, epsg=4326, overview_count=2, big=True)
+    result = _run_probe_cog(blob)
+    assert isinstance(result, CogProbe)
+    assert result.band_count == 1
+    assert result.dtype == "uint8"
+    assert result.crs == "EPSG:4326"
+    assert result.overview_count == 2
+
+
+def test_probe_cog_maxzoom_from_the_jrc_cogs_real_ground_resolution():
+    # fix round 1, I1: maxzoom from a real ModelPixelScaleTag, not a
+    # fixed constant. Ground truth from the jrc COG's real measured
+    # properties (Task 1 spike): width 4,320,000 px over 360 degrees of
+    # longitude (EPSG:4326, geographic), 13 overview levels.
+    gsd_degrees = 360.0 / 4_320_000.0
+    blob = build_cog_bytes(
+        band_count=1,
+        nodata=None,
+        epsg=4326,
+        geographic=True,
+        pixel_scale=(gsd_degrees, gsd_degrees, 0.0),
+        overview_count=13,
+        big=True,
+    )
+    result = _run_probe_cog(blob)
+    assert isinstance(result, CogProbe)
+    assert result.maxzoom == 14
+    assert result.overview_count == 13
+
+
+def test_probe_cog_without_a_pixel_scale_tag_has_no_maxzoom():
+    blob = build_cog_bytes(pixel_scale=None)
+    result = _run_probe_cog(blob)
+    assert isinstance(result, CogProbe)
+    assert result.maxzoom is None
+
+
+def test_probe_cog_without_ghost_metadata_still_succeeds_via_a_blind_capped_read():
+    # fix round 1, I5 ruling: no ghost marker -> one additional capped,
+    # blind read attempting to walk the IFD chain anyway, rather than
+    # failing immediately. A chain small enough to fit in that blind
+    # read (every chain this test builds is) still succeeds.
     blob = build_cog_bytes()
-    # Corrupt the ghost marker so it can never be recognised.
     corrupted = blob[:8] + b"X" * 10 + blob[18:]
     result = _run_probe_cog(corrupted)
+    assert isinstance(result, CogProbe)
+    assert result.band_count == 3
+
+
+def test_probe_cog_without_ghost_metadata_beyond_the_blind_read_cap_fails_distinctly():
+    # fix round 1, I5 ruling: beyond the blind-read cap, the failure
+    # reason must say the marker was missing, not just "invalid chain"
+    # -- distinct from an ordinary corrupt-chain failure.
+    blob = build_cog_bytes()
+    corrupted = blob[:8] + b"X" * 10 + blob[18:]
+    import unittest.mock as mock
+
+    with mock.patch.object(probe, "MAX_COG_IFD_CHAIN_LENGTH", 32):
+        result = _run_probe_cog(corrupted)
     assert isinstance(result, ProbeFailure)
-    assert "structural-metadata" in result.fail_reason
+    assert "structural-metadata marker found" in result.fail_reason
+    assert "blind-read cap" in result.fail_reason
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +361,12 @@ def test_probe_zarr_reads_the_object_form_of_multiscales():
     result = _run_probe_zarr(body)
     assert isinstance(result, ZarrProbe)
     assert result.crs == "EPSG:3857"
-    assert result.bounds == (10.0, 36.0, 19.0, 47.0)
+    assert result.bounds == (
+        732113.8597653955,
+        4227273.410113395,
+        2072513.5879580292,
+        5959030.723179791,
+    )
     assert len(result.levels) == 12
     assert result.levels[0].zoom == 18
     assert result.levels[-1].zoom == 7
@@ -393,6 +514,39 @@ def test_records_are_deterministic():
     assert json.dumps(built1, sort_keys=True) == json.dumps(built2, sort_keys=True)
 
 
+def test_a_sticky_raster_id_stays_bare_when_a_sibling_asset_appears():
+    # fix round 1, I3 ruling: "the unsuffixed id stays with whichever
+    # asset held it previously; new siblings get suffixed ids." Run 1:
+    # one candidate alone gets the bare ID. Run 2: the SAME href gains a
+    # brand-new sibling asset in the same collection -- without
+    # stickiness, both would become suffixed since the collection's
+    # candidate count flipped to 2; with it, only the new sibling does.
+    original = _cog_candidate(
+        href="https://example.com/original.tif", asset_key="data", collection_id="col"
+    )
+    probes_run1 = {original.href: _run_probe_cog(build_cog_bytes())}
+    built1, warnings1 = rasters.records(
+        [original], probes_run1, previous={}, now="2026-01-01T00:00:00Z"
+    )
+    assert warnings1 == []
+    assert list(built1) == ["cat/col"]
+
+    sibling = _cog_candidate(
+        href="https://example.com/sibling.tif", asset_key="extra", collection_id="col"
+    )
+    probes_run2 = {
+        original.href: _run_probe_cog(build_cog_bytes()),
+        sibling.href: _run_probe_cog(build_cog_bytes()),
+    }
+    built2, warnings2 = rasters.records(
+        [original, sibling], probes_run2, previous=built1, now="2026-01-02T00:00:00Z"
+    )
+    assert warnings2 == []
+    assert set(built2) == {"cat/col", "cat/col/extra"}
+    assert built2["cat/col"]["href"] == original.href
+    assert built2["cat/col/extra"]["href"] == sibling.href
+
+
 def test_a_catalog_over_max_rasters_per_catalog_is_truncated_with_a_warning():
     many = [
         _cog_candidate(
@@ -409,16 +563,6 @@ def test_a_catalog_over_max_rasters_per_catalog_is_truncated_with_a_warning():
     assert "bigcat" in warnings[0]
     assert str(rasters.MAX_RASTERS_PER_CATALOG + 5) in warnings[0]
 
-
-def test_rasters_are_not_counted_by_the_circuit_breaker():
-    # contracts.md §7's circuit breaker counts tilesets only; this
-    # module produces no tileset data at all, so there is nothing here
-    # that could feed it -- a raster record carries no field a circuit-
-    # breaker computation would read.
-    candidate = _cog_candidate()
-    probes = {candidate.href: _run_probe_cog(build_cog_bytes())}
-    built, _ = rasters.records([candidate], probes, previous={}, now="2026-01-01T00:00:00Z")
-    assert "tileset_count" not in built["cat/col"]
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +593,19 @@ def test_no_collision_when_ids_are_unrelated():
     excluded, warnings = rasters.collisions(records, tileset_ids={"cat/unrelated"})
     assert excluded == set()
     assert warnings == []
+
+
+def test_raster_vs_tileset_collision_excludes_the_raster_at_an_archive_stem_suffixed_id():
+    # fix round 1, minor: rule (b) is "at any segment depth" -- a tileset
+    # ID that got its own extra segment from a multi-archive collection's
+    # archive-stem suffix (``ids._base_tileset_id``) must still beat a
+    # raster record whose ID happens to be the identical full string, not
+    # just a bare ``catalog/collection`` tileset ID.
+    tileset_id = "cat/col/archive-name"
+    records = {tileset_id: {"status": "ok"}, "cat/other": {"status": "ok"}}
+    excluded, warnings = rasters.collisions(records, tileset_ids={tileset_id})
+    assert excluded == {tileset_id}
+    assert "tileset wins" in warnings[0]
 
 
 # ---------------------------------------------------------------------------

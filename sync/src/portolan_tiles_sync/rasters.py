@@ -46,10 +46,13 @@ ZARR_TYPE_PREFIX = "application/vnd.zarr"
 #: collection it owns (``cap_per_catalog``), mirroring contracts.md §6's
 #: per-record budgets -- a cap on count, not bytes.
 MAX_RASTERS_PER_CATALOG = 1000
-#: task-3 brief; also probe.py's own fallback single-level zoom for a
-#: Zarr store with no multiscales and no explicit zoom attribute
-#: (duplicated there rather than imported, to keep probe.py free of any
-#: dependency on this module).
+#: Fallback ``maxzoom`` for the unexpected case where a COG probe found
+#: no usable ``ModelPixelScaleTag`` at all (``probe.CogProbe.maxzoom is
+#: None``) -- every real GDAL-written COG carries one, so this is a
+#: last resort, not the computed value (fix round 1, I1: this used to
+#: be a fixed ``maxzoom`` for every COG, and ``MAX_COMPUTED_ZOOM``'s
+#: value, duplicated here -- see that constant's own docstring for why
+#: it is duplicated rather than imported).
 MAX_RASTER_ZOOM = 22
 
 #: contracts.md §1 "Preset and asset-key grammar (phase 3)": an asset key
@@ -83,6 +86,87 @@ def raster_id(catalog: str, collection_path: str, asset_or_variable: str | None)
     if not asset_or_variable:
         return base
     return f"{base}/{sanitize_asset_key(asset_or_variable)}"
+
+
+def _bump_raster_id(rid: str, n: int) -> str:
+    """Append ``-{n}`` to ``rid``'s last segment, re-sanitized through
+    ``sanitize_asset_key`` (fix round 1, I3) -- mirrors
+    ``ids._bump``'s shape for tileset-ID collisions, using this module's
+    own asset-key grammar for the re-cut rather than ``ids.sanitize_segment``."""
+    if "/" in rid:
+        prefix, last = rid.rsplit("/", 1)
+        return f"{prefix}/{sanitize_asset_key(f'{last}-{n}')}"
+    return sanitize_asset_key(f"{rid}-{n}")
+
+
+def raster_natural_key(candidate: RasterCandidate) -> ids.NaturalKey:
+    """The ``(catalog, collection_id, href)`` key used for raster-ID
+    stickiness (fix round 1, I3 ruling) -- the same shape as
+    ``ids.natural_key`` uses for tileset IDs."""
+    return (candidate.catalog, candidate.collection_id, candidate.href)
+
+
+def assign_raster_ids(
+    candidates: Sequence[RasterCandidate],
+    previous: Mapping[ids.NaturalKey, str] | None = None,
+) -> tuple[dict[ids.NaturalKey, str], list[str]]:
+    """Assign a raster ID to every candidate for one run, sticky across
+    runs exactly as ``ids.assign_tileset_ids`` is for tileset IDs (fix
+    round 1, I3 ruling -- "raster IDs sticky via previous-manifest
+    carry-forward mirroring tileset stickiness").
+
+    - If ``previous`` has a candidate's natural key, its ID is reused
+      unconditionally -- "the unsuffixed id stays with whichever asset
+      held it previously", even when a sibling asset appears this run
+      and the collection's own candidate count would otherwise change
+      its desired form.
+    - A candidate with no previous ID ("fresh") gets the ordinary
+      desired ID: ``{catalog}/{collection path}`` when it is the only
+      raster candidate in its collection *this run*, the asset-key-
+      suffixed form otherwise ("new siblings get suffixed ids"). Since
+      a STAC asset's own key is already unique within its collection,
+      two fresh siblings' desired IDs can never collide with each
+      other; a desired ID can still collide with one a sticky sibling
+      already reused, or (in a pathological sanitization case) with
+      another collection's ID entirely -- resolved the same way a
+      tileset-ID collision is, by appending ``-2``, ``-3``, … via
+      ``_bump_raster_id`` until the ID is free.
+    """
+    previous = previous or {}
+    assigned: dict[ids.NaturalKey, str] = {}
+    used: set[str] = set(previous.values())
+    warnings: list[str] = []
+
+    fresh: list[tuple[str, RasterCandidate]] = []
+    for group in _group_by_collection(candidates).values():
+        multi = len(group) > 1
+        for candidate in group:
+            key = raster_natural_key(candidate)
+            if key in previous:
+                assigned[key] = previous[key]
+            else:
+                path = ids.collection_path(candidate.collection_id)
+                desired = raster_id(candidate.catalog, path, candidate.asset_key if multi else None)
+                fresh.append((desired, candidate))
+
+    fresh.sort(key=lambda item: (item[0], item[1].href, item[1].catalog, item[1].collection_id))
+
+    for desired, candidate in fresh:
+        key = raster_natural_key(candidate)
+        candidate_id = desired
+        n = 1
+        while candidate_id in used:
+            n += 1
+            candidate_id = _bump_raster_id(desired, n)
+        used.add(candidate_id)
+        assigned[key] = candidate_id
+        if candidate_id != desired:
+            warnings.append(
+                f"raster ID collision: natural key {key!r} wanted {desired!r}, "
+                f"assigned {candidate_id!r}"
+            )
+
+    return assigned, warnings
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,38 +215,57 @@ def _is_icechunk_href(href: str) -> bool:
     return path.rsplit("/", 1)[-1].lower() == "icechunk"
 
 
-def _cog_skip_reason(asset: AssetRef) -> str | None:
-    if not _is_https(asset.href):
-        return "href is not https"
+def _denied_host_reason(href: str, denied_hosts: AbstractSet[str]) -> str | None:
+    """fix round 1, I2: ``denied_hosts`` is the lowercased hostname set
+    from ``deny.yaml``'s own ``hosts`` entries (``sources.DenyRules``) --
+    the same granularity ``sources.apply_deny`` already applies to a
+    collection's ``tilesets``/``styles``, extended here to raster/Zarr
+    assets, which it does not touch."""
+    if not denied_hosts:
+        return None
+    hostname = (urlsplit(href).hostname or "").lower()
+    if hostname in denied_hosts:
+        return f"host {hostname!r} is denied (deny.yaml)"
     return None
 
 
-def _zarr_skip_reason(asset: AssetRef) -> str | None:
+def _cog_skip_reason(asset: AssetRef, denied_hosts: AbstractSet[str]) -> str | None:
+    if not _is_https(asset.href):
+        return "href is not https"
+    return _denied_host_reason(asset.href, denied_hosts)
+
+
+def _zarr_skip_reason(asset: AssetRef, denied_hosts: AbstractSet[str]) -> str | None:
     if not _is_https(asset.href):
         return "href is not https"
     if _is_icechunk_href(asset.href):
         return "an Icechunk store (not yet supported)"
-    return None
+    return _denied_host_reason(asset.href, denied_hosts)
 
 
-def candidates(collection: Collection) -> tuple[list[RasterCandidate], list[str]]:
+def candidates(
+    collection: Collection, *, denied_hosts: AbstractSet[str] = frozenset()
+) -> tuple[list[RasterCandidate], list[str]]:
     """One candidate per COG asset and per Zarr asset of ``collection``
     (task-3 brief).
 
-    Deny.yaml is **not** applied here: ``sources.apply_deny`` already
-    filters a ``Collection``'s ``tilesets``/``styles`` before anything
-    downstream of it ever sees a denied one, and a future orchestration
-    change extending it to ``raster_assets``/``zarr_assets`` the same way
-    is what will make "anything deny.yaml names" true for rasters too
-    (task-3-report.md flags this as not yet wired). This function assumes
-    its input already reflects that filtering, exactly as ``ids.py``'s
-    own candidate-consuming functions assume ``apply_deny`` already ran.
+    ``sources.apply_deny`` already filters a whole denied catalog or
+    collection before anything downstream ever sees it, so a denied
+    collection's raster/Zarr assets are already gone by the time this
+    function runs at all -- that half of "anything deny.yaml names" was
+    always true for rasters too. ``denied_hosts`` closes the one real gap
+    fix round 1 (I2) found: ``apply_deny``'s host-level denial only
+    ever touched a surviving collection's ``tilesets``/``styles``,
+    never its ``raster_assets``/``zarr_assets`` -- pass the same
+    lowercased hostname set ``apply_deny`` used (``sources.DenyRules
+    .hosts``) and a denied host's raster/Zarr assets are skipped here
+    too, with a warning, exactly like every other skip reason below.
     """
     warnings: list[str] = []
     out: list[RasterCandidate] = []
 
     for asset in collection.raster_assets:
-        reason = _cog_skip_reason(asset)
+        reason = _cog_skip_reason(asset, denied_hosts)
         if reason is not None:
             warnings.append(
                 f"collection {collection.catalog!r}/{collection.id!r}: COG asset "
@@ -188,7 +291,7 @@ def candidates(collection: Collection) -> tuple[list[RasterCandidate], list[str]
         )
 
     for asset in collection.zarr_assets:
-        reason = _zarr_skip_reason(asset)
+        reason = _zarr_skip_reason(asset, denied_hosts)
         if reason is not None:
             warnings.append(
                 f"collection {collection.catalog!r}/{collection.id!r}: Zarr asset "
@@ -306,10 +409,17 @@ def _build_record(
         "warnings": [],
     }
     if isinstance(probe, CogProbe):
-        # A real GSD-derived minzoom/maxzoom is a later task's job (no
-        # test here asserts a specific COG zoom range): this is a simple,
-        # deterministic placeholder -- one zoom level coarser per
-        # overview -- documented in task-3-report.md as a follow-up.
+        # fix round 1, I1: maxzoom from the COG's real ground resolution
+        # (``probe.zoom_from_gsd`` applied to its ``ModelPixelScaleTag``
+        # in ``probe_cog`` itself); minzoom is that maxzoom's floor, one
+        # zoom level coarser per overview -- contracts.md §18's own
+        # "minzoom is a hard floor" framing, applied to a COG's overview
+        # pyramid exactly as it already was to a Zarr store's levels
+        # below. ``probe.maxzoom`` is only ``None`` when the COG carries
+        # no pixel-scale tag at all (not expected from a real GDAL COG);
+        # ``MAX_RASTER_ZOOM`` is a last-resort fallback for that case,
+        # never the computed value.
+        maxzoom = probe.maxzoom if probe.maxzoom is not None else MAX_RASTER_ZOOM
         record.update(
             kind="cog",
             crs=probe.crs,
@@ -319,8 +429,8 @@ def _build_record(
             nodata=probe.nodata,
             overview_count=probe.overview_count,
             levels=None,
-            minzoom=max(0, MAX_RASTER_ZOOM - probe.overview_count),
-            maxzoom=MAX_RASTER_ZOOM,
+            minzoom=max(0, maxzoom - probe.overview_count),
+            maxzoom=maxzoom,
         )
     else:
         levels = [
@@ -367,43 +477,62 @@ def records(
     own natural key), so two candidates sharing one store's href share
     one probe result -- "the same store registered under two catalogs
     yields two records and one probe" (task-3 brief).
+
+    Raster IDs are sticky across runs (fix round 1, I3 ruling, via
+    ``assign_raster_ids``): each candidate's natural key -- ``(catalog,
+    collection_id, href)`` -- is recovered from ``previous``'s own
+    stored ``catalog``/``collection_id``/``href`` fields, so a candidate
+    whose href is unchanged keeps the same raster ID it had last run
+    even if a sibling asset has newly appeared or disappeared in its
+    collection.
     """
     warnings: list[str] = []
     out: dict[str, dict[str, Any]] = {}
 
-    for (catalog, collection_id), group in _group_by_collection(candidates).items():
-        path = ids.collection_path(collection_id)
-        multi = len(group) > 1
-        for candidate in sorted(group, key=lambda c: c.asset_key):
-            rid = raster_id(catalog, path, candidate.asset_key if multi else None)
-            previous_record = previous.get(rid)
-            probe = probes.get(candidate.href)
+    previous_natural_keys: dict[ids.NaturalKey, str] = {}
+    for rid, previous_record in previous.items():
+        if not isinstance(previous_record, Mapping):
+            continue
+        catalog = previous_record.get("catalog")
+        collection_id = previous_record.get("collection_id")
+        href = previous_record.get("href")
+        if isinstance(catalog, str) and isinstance(collection_id, str) and isinstance(href, str):
+            previous_natural_keys[(catalog, collection_id, href)] = rid
 
-            if probe is None or isinstance(probe, ProbeFailure):
-                fail_reason = (
-                    probe.fail_reason if isinstance(probe, ProbeFailure) else "no probe result"
-                )
-                warnings.append(f"raster {rid!r}: probe failed: {fail_reason}")
-                if previous_record is None:
-                    # contracts.md §7: never probed successfully -> not
-                    # written anywhere.
-                    continue
-                out[rid] = _carry_forward_failure(rid, previous_record, fail_reason, now=now)
-                continue
+    assigned, id_warnings = assign_raster_ids(candidates, previous_natural_keys)
+    warnings.extend(id_warnings)
 
-            is_confirmed_cog = (
-                isinstance(probe, CogProbe)
-                and probe.has_internal_tiling
-                and probe.overview_count >= 1
+    def _sort_key(candidate: RasterCandidate) -> str:
+        return assigned[raster_natural_key(candidate)]
+
+    for candidate in sorted(candidates, key=_sort_key):
+        rid = assigned[raster_natural_key(candidate)]
+        previous_record = previous.get(rid)
+        probe = probes.get(candidate.href)
+
+        if probe is None or isinstance(probe, ProbeFailure):
+            fail_reason = (
+                probe.fail_reason if isinstance(probe, ProbeFailure) else "no probe result"
             )
-            if candidate.needs_tiling_confirmation and not is_confirmed_cog:
-                warnings.append(
-                    f"raster {rid!r}: plain GeoTIFF without the cloud-optimized profile "
-                    "lacks internal tiling and overviews; skipped"
-                )
+            warnings.append(f"raster {rid!r}: probe failed: {fail_reason}")
+            if previous_record is None:
+                # contracts.md §7: never probed successfully -> not
+                # written anywhere.
                 continue
+            out[rid] = _carry_forward_failure(rid, previous_record, fail_reason, now=now)
+            continue
 
-            out[rid] = _build_record(candidate, probe, previous_record, now=now)
+        is_confirmed_cog = (
+            isinstance(probe, CogProbe) and probe.has_internal_tiling and probe.overview_count >= 1
+        )
+        if candidate.needs_tiling_confirmation and not is_confirmed_cog:
+            warnings.append(
+                f"raster {rid!r}: plain GeoTIFF without the cloud-optimized profile "
+                "lacks internal tiling and overviews; skipped"
+            )
+            continue
+
+        out[rid] = _build_record(candidate, probe, previous_record, now=now)
 
     return out, warnings
 
@@ -443,7 +572,10 @@ def collisions(
     excluded. (The sibling half of this rule -- "or whose last segment
     equals one of its own presets' ids" -- needs a record's ``presets``,
     which this task's records never populate; a later task that builds
-    presets must extend this check, task-3-report.md flags it.)
+    presets must extend this check, task-3-report.md flags it. TRACKING
+    MARKER, fix round 1 minor 3: the task that adds presets to a raster
+    record is the one that must add this clause here too -- search this
+    module for "TRACKING MARKER" when that task starts.)
 
     (b) raster-vs-tileset: any raster ID whose full string equals any
     tileset ID's full string, at any segment depth -- the tileset always

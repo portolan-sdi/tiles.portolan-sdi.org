@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import struct
 import time
@@ -1034,11 +1035,66 @@ TAG_SAMPLES_PER_PIXEL = 277
 TAG_TILE_WIDTH = 322
 TAG_TILE_LENGTH = 323
 TAG_SAMPLE_FORMAT = 339
+#: fix round 1, I1: the pixel's ground sample distance in the file's own
+#: model (CRS) units -- ``(ScaleX, ScaleY, ScaleZ)`` DOUBLEs -- is what
+#: ``zoom_from_gsd`` below turns into a COG's real ``maxzoom``.
+TAG_MODEL_PIXEL_SCALE = 33550
 TAG_GDAL_NODATA = 42113
 TAG_GEO_KEY_DIRECTORY = 34735
 
 _PROJECTED_CS_TYPE_GEO_KEY = 3072
 _GEOGRAPHIC_TYPE_GEO_KEY = 2048
+
+#: fix round 1, C1 + I1: both a COG's ``maxzoom`` and a Zarr level's zoom
+#: are derived the same way -- a ground sample distance converted to a
+#: WebMercator zoom -- rather than from any explicit "zoom" metadata field
+#: (review round 1, C1: no real zarr.json sample has one; see
+#: ``probe_zarr`` below). WGS84 equatorial radius, matching the Web
+#: Mercator (EPSG:3857) definition.
+_WEB_MERCATOR_CIRCUMFERENCE_M = 2 * math.pi * 6378137.0
+
+#: Equatorial degrees-to-metres approximation, used only to put a
+#: geographic (degree-denominated) ground sample distance on the same
+#: footing as a projected (metre-denominated) one before the zoom formula
+#: below. contracts.md §18 does not require true per-latitude geodesy;
+#: validated (fix round 1 report) against all three real Zarr stores'
+#: own documented level tables and the real jrc COG's measured ground
+#: resolution, all of which this approximation reproduces exactly or to
+#: the nearest integer zoom.
+_METERS_PER_DEGREE = _WEB_MERCATOR_CIRCUMFERENCE_M / 360.0
+
+_GEOGRAPHIC_CRS_CODES = frozenset({"EPSG:4326", "EPSG:4269", "EPSG:4267"})
+
+#: Absolute ceiling (and the fallback value when no ground sample
+#: distance is available at all) for a zoom derived by ``zoom_from_gsd``.
+#: Was ``rasters.MAX_RASTER_ZOOM`` duplicated here; same value, same
+#: reason (keep this module free of any dependency on ``rasters.py``).
+MAX_COMPUTED_ZOOM = 22
+
+
+def _is_geographic_crs(crs: str | None) -> bool:
+    return crs is not None and crs.upper() in _GEOGRAPHIC_CRS_CODES
+
+
+def _gsd_in_meters(gsd: float, crs: str | None) -> float:
+    if _is_geographic_crs(crs):
+        return gsd * _METERS_PER_DEGREE
+    return gsd
+
+
+def zoom_from_gsd(gsd: float, crs: str | None) -> int:
+    """The WebMercator zoom whose nominal resolution (``circumference /
+    (256 * 2**zoom)``) is closest to a ground sample distance of ``gsd``
+    native-CRS units, clamped to ``[0, MAX_COMPUTED_ZOOM]`` (fix round 1,
+    C1 + I1). Shared by a COG's ``maxzoom`` (from its
+    ``ModelPixelScaleTag``) and every Zarr level's zoom (from its
+    ``spatial:transform``) -- both are "pixel size in native units",
+    the only input this formula needs."""
+    meters = _gsd_in_meters(gsd, crs)
+    if meters <= 0:
+        return MAX_COMPUTED_ZOOM
+    zoom = round(math.log2(_WEB_MERCATOR_CIRCUMFERENCE_M / (256 * meters)))
+    return max(0, min(MAX_COMPUTED_ZOOM, zoom))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1054,6 +1110,11 @@ class CogProbe:
     tile_width: int | None
     tile_height: int | None
     has_internal_tiling: bool
+    #: fix round 1, I1: ``zoom_from_gsd`` applied to ``ModelPixelScaleTag``,
+    #: or ``None`` when the COG carries no pixel-scale tag at all (a real
+    #: GDAL-written COG always does; ``rasters._build_record`` falls back
+    #: to a fixed zoom only in that unexpected case).
+    maxzoom: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1093,14 +1154,48 @@ class _IfdEntry:
     raw_value_field: bytes
 
 
-def _parse_tiff_header(buf: bytes) -> tuple[str, int]:
-    """``(endian, ifd0_offset)`` from a classic (non-BigTIFF) TIFF header.
+@dataclass(frozen=True, slots=True)
+class _TiffFormat:
+    """Which of classic TIFF (magic 42, 4-byte offsets) or BigTIFF (magic
+    43, 8-byte offsets) a header turned out to be (fix round 1, C2: the
+    real jrc COG -- ``epoch/jrc-global-forest-cover-2020`` -- is BigTIFF,
+    confirmed from its live first bytes; the original implementation
+    only understood classic TIFF and rejected it outright)."""
 
-    Only little- and big-endian classic TIFF is understood (every COG
-    this job probes is written by GDAL, which never emits BigTIFF unless
-    asked); a BigTIFF or unrecognised byte-order marker is reported as an
-    ordinary parse failure, not a crash.
-    """
+    endian: str
+    big: bool
+
+    @property
+    def offset_fmt(self) -> str:
+        return "Q" if self.big else "I"
+
+    @property
+    def offset_size(self) -> int:
+        return 8 if self.big else 4
+
+    @property
+    def count_field_fmt(self) -> str:
+        return "Q" if self.big else "H"
+
+    @property
+    def count_field_size(self) -> int:
+        return 8 if self.big else 2
+
+    @property
+    def header_length(self) -> int:
+        return 16 if self.big else 8
+
+    @property
+    def entry_size(self) -> int:
+        """tag(2) + type(2) + count(offset_size) + value/offset(offset_size)."""
+        return 4 + 2 * self.offset_size
+
+
+def _parse_tiff_header(buf: bytes) -> tuple[_TiffFormat, int]:
+    """``(format, ifd0_offset)`` from a classic TIFF (magic 42) or
+    BigTIFF (magic 43, fix round 1 C2) header. Any other byte-order
+    marker or magic number is reported as an ordinary parse failure,
+    not a crash."""
     if len(buf) < 8:
         raise ValueError("buffer too short for a TIFF header")
     order = buf[0:2]
@@ -1111,88 +1206,116 @@ def _parse_tiff_header(buf: bytes) -> tuple[str, int]:
     else:
         raise ValueError(f"not a TIFF byte-order marker: {order!r}")
     magic = struct.unpack_from(endian + "H", buf, 2)[0]
-    if magic != 42:
-        raise ValueError(f"unexpected TIFF magic number {magic}")
-    ifd0_offset = struct.unpack_from(endian + "I", buf, 4)[0]
-    return endian, ifd0_offset
+    if magic == 42:
+        ifd0_offset = struct.unpack_from(endian + "I", buf, 4)[0]
+        return _TiffFormat(endian=endian, big=False), ifd0_offset
+    if magic == 43:
+        if len(buf) < 16:
+            raise ValueError("buffer too short for a BigTIFF header")
+        offset_byte_size = struct.unpack_from(endian + "H", buf, 4)[0]
+        if offset_byte_size != 8:
+            raise ValueError(f"unexpected BigTIFF offset byte size {offset_byte_size}")
+        ifd0_offset = struct.unpack_from(endian + "Q", buf, 8)[0]
+        return _TiffFormat(endian=endian, big=True), ifd0_offset
+    raise ValueError(f"unexpected TIFF magic number {magic}")
 
 
-def _directory_end_offset(buf: bytes) -> int | None:
+def _directory_end_offset(buf: bytes, header_length: int) -> int | None:
     """Byte offset (from file start) where the GDAL COG ghost comment
     says the IFD chain ends, or ``None`` when the comment isn't present
-    -- immediately after the 8-byte header, as GDAL always places it."""
-    match = _GHOST_METADATA_LINE_RE.match(buf, 8)
-    if match is None or match.start() != 8:
+    -- immediately after the header, as GDAL always places it (8 bytes
+    for classic TIFF, 16 for BigTIFF -- fix round 1, C2)."""
+    match = _GHOST_METADATA_LINE_RE.match(buf, header_length)
+    if match is None or match.start() != header_length:
         return None
     return match.end() + int(match.group(1))
 
 
-def _parse_ifd(buf: bytes, offset: int, endian: str) -> tuple[dict[int, _IfdEntry], int]:
+def _parse_ifd(buf: bytes, offset: int, fmt: _TiffFormat) -> tuple[dict[int, _IfdEntry], int]:
     """One IFD's tag entries (by tag id) and its "next IFD" offset."""
-    if offset + 2 > len(buf):
+    count_size = fmt.count_field_size
+    if offset + count_size > len(buf):
         raise ValueError("an IFD's entry count is outside the read buffer")
-    count = struct.unpack_from(endian + "H", buf, offset)[0]
+    count = struct.unpack_from(fmt.endian + fmt.count_field_fmt, buf, offset)[0]
     entries: dict[int, _IfdEntry] = {}
-    pos = offset + 2
+    pos = offset + count_size
+    entry_size = fmt.entry_size
+    value_size = fmt.offset_size
     for _ in range(count):
-        if pos + 12 > len(buf):
+        if pos + entry_size > len(buf):
             raise ValueError("an IFD entry is outside the read buffer")
-        tag, type_, value_count = struct.unpack_from(endian + "HHI", buf, pos)
+        tag, type_ = struct.unpack_from(fmt.endian + "HH", buf, pos)
+        value_count = struct.unpack_from(fmt.endian + fmt.offset_fmt, buf, pos + 4)[0]
+        value_start = pos + 4 + value_size
         entries[tag] = _IfdEntry(
-            tag=tag, type=type_, count=value_count, raw_value_field=buf[pos + 8 : pos + 12]
+            tag=tag,
+            type=type_,
+            count=value_count,
+            raw_value_field=buf[value_start : value_start + value_size],
         )
-        pos += 12
-    if pos + 4 > len(buf):
+        pos += entry_size
+    if pos + value_size > len(buf):
         raise ValueError("an IFD's next-IFD offset is outside the read buffer")
-    next_offset = struct.unpack_from(endian + "I", buf, pos)[0]
+    next_offset = struct.unpack_from(fmt.endian + fmt.offset_fmt, buf, pos)[0]
     return entries, next_offset
 
 
-def _entry_bytes(buf: bytes, entry: _IfdEntry, endian: str) -> bytes:
+def _entry_bytes(buf: bytes, entry: _IfdEntry, fmt: _TiffFormat) -> bytes:
     size = _TIFF_TYPE_SIZE.get(entry.type)
     if size is None:
         raise ValueError(f"unsupported TIFF tag type {entry.type}")
     total = size * entry.count
-    if total <= 4:
+    value_size = fmt.offset_size
+    if total <= value_size:
         return entry.raw_value_field[:total]
-    offset = struct.unpack_from(endian + "I", entry.raw_value_field, 0)[0]
+    offset = struct.unpack_from(fmt.endian + fmt.offset_fmt, entry.raw_value_field, 0)[0]
     if offset < 0 or offset + total > len(buf):
         raise ValueError("an external tag value is outside the read buffer")
     return buf[offset : offset + total]
 
 
-def _entry_values(buf: bytes, entry: _IfdEntry, endian: str) -> list[float]:
-    fmt = _TIFF_TYPE_STRUCT.get(entry.type)
-    if fmt is None:
+def _entry_values(buf: bytes, entry: _IfdEntry, fmt: _TiffFormat) -> list[float]:
+    type_fmt = _TIFF_TYPE_STRUCT.get(entry.type)
+    if type_fmt is None:
         raise ValueError(f"unsupported TIFF tag type {entry.type} for a numeric read")
-    raw = _entry_bytes(buf, entry, endian)
-    return list(struct.unpack_from(endian + fmt * entry.count, raw, 0))
+    raw = _entry_bytes(buf, entry, fmt)
+    return list(struct.unpack_from(fmt.endian + type_fmt * entry.count, raw, 0))
 
 
-def _entry_ascii(buf: bytes, entry: _IfdEntry, endian: str) -> str:
-    raw = _entry_bytes(buf, entry, endian)
+def _entry_ascii(buf: bytes, entry: _IfdEntry, fmt: _TiffFormat) -> str:
+    raw = _entry_bytes(buf, entry, fmt)
     return raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
 
 
-def _crs_from_geokeys(buf: bytes, entries: Mapping[int, _IfdEntry], endian: str) -> str | None:
+def _crs_from_geokeys(
+    buf: bytes, entries: Mapping[int, _IfdEntry], fmt: _TiffFormat
+) -> tuple[str | None, bool]:
+    """``(crs, is_geographic)`` -- ``is_geographic`` is true only when the
+    matched key is ``GeographicTypeGeoKey`` (fix round 1, I1: needed to
+    decide whether a ``ModelPixelScaleTag`` GSD is in degrees or metres
+    before ``zoom_from_gsd`` can use it)."""
     entry = entries.get(TAG_GEO_KEY_DIRECTORY)
     if entry is None:
-        return None
+        return None, False
     try:
-        values = _entry_values(buf, entry, endian)
+        values = _entry_values(buf, entry, fmt)
     except ValueError:
-        return None
+        return None, False
     if len(values) < 4:
-        return None
+        return None, False
     num_keys = int(values[3])
     for i in range(num_keys):
         base = 4 + i * 4
         if base + 4 > len(values):
             break
         key_id, tag_location, _count, value_offset = (int(v) for v in values[base : base + 4])
-        if key_id in (_PROJECTED_CS_TYPE_GEO_KEY, _GEOGRAPHIC_TYPE_GEO_KEY) and tag_location == 0:
-            return f"EPSG:{value_offset}"
-    return None
+        if tag_location != 0:
+            continue
+        if key_id == _PROJECTED_CS_TYPE_GEO_KEY:
+            return f"EPSG:{value_offset}", False
+        if key_id == _GEOGRAPHIC_TYPE_GEO_KEY:
+            return f"EPSG:{value_offset}", True
+    return None, False
 
 
 def _dtype_name(bits: int, sample_format: int) -> str:
@@ -1204,7 +1327,7 @@ def _dtype_name(bits: int, sample_format: int) -> str:
 
 
 def _walk_ifd_chain(
-    buf: bytes, endian: str, ifd0_offset: int
+    buf: bytes, fmt: _TiffFormat, ifd0_offset: int
 ) -> tuple[dict[int, _IfdEntry], int]:
     """IFD0's own entries, plus how many further IFDs the "next IFD
     offset" chain holds (the COG's overview count: contracts.md §18).
@@ -1213,13 +1336,13 @@ def _walk_ifd_chain(
     the walk rather than looping forever -- defensive against a corrupt
     or hostile chain; it is never expected from a real COG.
     """
-    entries0, next_offset = _parse_ifd(buf, ifd0_offset, endian)
+    entries0, next_offset = _parse_ifd(buf, ifd0_offset, fmt)
     seen = {ifd0_offset}
     overview_count = 0
     offset = next_offset
     while offset != 0 and offset not in seen:
         seen.add(offset)
-        _, offset = _parse_ifd(buf, offset, endian)
+        _, offset = _parse_ifd(buf, offset, fmt)
         overview_count += 1
     return entries0, overview_count
 
@@ -1241,10 +1364,13 @@ async def probe_cog(
 
     A COG written without that ghost comment -- not every encoder writes
     one, only GDAL's own COG driver with ``LAYOUT=IFDS_BEFORE_DATA`` --
-    fails here with a ``fail_reason`` saying so, rather than falling back
-    to an unbounded or heuristic second read (task-3-report.md: a
-    follow-up, since a COG lacking the marker is real but unmeasured by
-    this task).
+    still gets exactly one more, capped, blind read of the chain (fix
+    round 1, I5 ruling): read 2 becomes ``[0, MAX_COG_IFD_CHAIN_LENGTH)``
+    instead of the ghost-declared exact span, so the two-reads invariant
+    holds either way. If the chain still doesn't fit in that blind read,
+    the probe fails with a reason distinct from an ordinary corrupt-chain
+    failure, naming the missing marker as the reason a precise read
+    wasn't possible.
     """
     try:
         first = await _fetch_range(
@@ -1261,14 +1387,17 @@ async def probe_cog(
         return ProbeFailure(fail_reason=f"unexpected status {first.status_code}")
 
     try:
-        endian, ifd0_offset = _parse_tiff_header(first.content)
+        fmt, ifd0_offset = _parse_tiff_header(first.content)
     except ValueError as exc:
         return ProbeFailure(fail_reason=f"invalid TIFF header: {exc}")
 
-    directory_end = _directory_end_offset(first.content)
+    directory_end = _directory_end_offset(first.content, fmt.header_length)
+    used_ghost_marker = directory_end is not None
     if directory_end is None:
-        return ProbeFailure(fail_reason="no GDAL structural-metadata marker found")
-    if directory_end > MAX_COG_IFD_CHAIN_LENGTH:
+        # fix round 1, I5: no marker -> one additional capped, blind read
+        # attempting to walk the IFD chain anyway, instead of failing here.
+        directory_end = MAX_COG_IFD_CHAIN_LENGTH
+    elif directory_end > MAX_COG_IFD_CHAIN_LENGTH:
         return ProbeFailure(
             fail_reason=(
                 f"declared IFD chain of {directory_end} bytes exceeds the "
@@ -1294,17 +1423,25 @@ async def probe_cog(
 
     buf = second.content
     try:
-        entries, overview_count = _walk_ifd_chain(buf, endian, ifd0_offset)
+        entries, overview_count = _walk_ifd_chain(buf, fmt, ifd0_offset)
     except ValueError as exc:
+        if not used_ghost_marker:
+            return ProbeFailure(
+                fail_reason=(
+                    "no GDAL structural-metadata marker found, and the IFD chain "
+                    f"still extends past the {MAX_COG_IFD_CHAIN_LENGTH}-byte "
+                    f"blind-read cap: {exc}"
+                )
+            )
         return ProbeFailure(fail_reason=f"invalid IFD chain: {exc}")
 
     try:
         bits_entry = entries.get(TAG_BITS_PER_SAMPLE)
-        bits = int(_entry_values(buf, bits_entry, endian)[0]) if bits_entry is not None else 8
+        bits = int(_entry_values(buf, bits_entry, fmt)[0]) if bits_entry is not None else 8
         samples_entry = entries.get(TAG_SAMPLES_PER_PIXEL)
-        band_count = int(_entry_values(buf, samples_entry, endian)[0]) if samples_entry else 1
+        band_count = int(_entry_values(buf, samples_entry, fmt)[0]) if samples_entry else 1
         format_entry = entries.get(TAG_SAMPLE_FORMAT)
-        sample_format = int(_entry_values(buf, format_entry, endian)[0]) if format_entry else 1
+        sample_format = int(_entry_values(buf, format_entry, fmt)[0]) if format_entry else 1
     except ValueError as exc:
         return ProbeFailure(fail_reason=f"invalid IFD chain: {exc}")
 
@@ -1312,21 +1449,36 @@ async def probe_cog(
     nodata_entry = entries.get(TAG_GDAL_NODATA)
     if nodata_entry is not None:
         try:
-            nodata = float(_entry_ascii(buf, nodata_entry, endian))
+            nodata = float(_entry_ascii(buf, nodata_entry, fmt))
         except (ValueError, UnicodeDecodeError):
             nodata = None
 
-    crs = _crs_from_geokeys(buf, entries, endian)
+    crs, _is_geographic = _crs_from_geokeys(buf, entries, fmt)
 
     tile_width = tile_height = None
     width_entry = entries.get(TAG_TILE_WIDTH)
     height_entry = entries.get(TAG_TILE_LENGTH)
     if width_entry is not None and height_entry is not None:
         try:
-            tile_width = int(_entry_values(buf, width_entry, endian)[0])
-            tile_height = int(_entry_values(buf, height_entry, endian)[0])
+            tile_width = int(_entry_values(buf, width_entry, fmt)[0])
+            tile_height = int(_entry_values(buf, height_entry, fmt)[0])
         except ValueError:
             tile_width = tile_height = None
+
+    # fix round 1, I1: a COG's maxzoom from its real ground resolution,
+    # not a fixed constant -- ``rasters._build_record`` derives minzoom
+    # from ``overview_count`` the same way it already does for Zarr.
+    maxzoom: int | None = None
+    pixel_scale_entry = entries.get(TAG_MODEL_PIXEL_SCALE)
+    if pixel_scale_entry is not None:
+        try:
+            scale_values = _entry_values(buf, pixel_scale_entry, fmt)
+        except ValueError:
+            scale_values = []
+        if scale_values:
+            gsd = abs(scale_values[0])
+            if gsd > 0:
+                maxzoom = zoom_from_gsd(gsd, crs)
 
     return CogProbe(
         band_count=band_count,
@@ -1337,6 +1489,7 @@ async def probe_cog(
         tile_width=tile_width,
         tile_height=tile_height,
         has_internal_tiling=tile_width is not None and tile_height is not None,
+        maxzoom=maxzoom,
     )
 
 
@@ -1345,37 +1498,21 @@ async def probe_cog(
 # ``{href}/zarr.json``.
 # ---------------------------------------------------------------------------
 
-#: Measured (task-3 brief): the Italy store's ``zarr.json`` is 97,679 B,
-#: the FTW predictions store's is 133,913 B. 2 MiB is generous headroom
-#: over both, not a realistic value.
+#: Measured against the three real stores (fix round 1, C1 -- fetched
+#: 2026-12-07, see ``tests/fixtures/README.md``): Italy's ``zarr.json``
+#: is 97,679 B, FTW predictions' is 133,913 B, FTW features' is 9,500 B.
+#: 2 MiB is generous headroom over all three, not a realistic value.
 MAX_ZARR_METADATA_BYTES = 2 * 1024 * 1024
 
 ZARR_METADATA_FILENAME = "zarr.json"
 
-#: contracts.md §18's hedge: the live schema for a Zarr store's CRS/bounds
-#: attributes is provisional. Checked case-insensitively, first match wins.
+#: Confirmed against all three real stores (fix round 1, C1): both
+#: ``proj:code`` and ``spatial:bbox`` are present on every one of them.
+#: Checked case-insensitively, first match wins; the second key in each
+#: tuple is kept as a fallback for a store shaped differently from the
+#: three sampled so far.
 _ZARR_CRS_ATTRIBUTE_KEYS = ("proj:code", "spatial_reference")
 _ZARR_BOUNDS_ATTRIBUTE_KEYS = ("spatial:bbox", "service_extent")
-
-#: Task-3's own convention for a per-level zoom (contracts.md §18 hedge:
-#: "amend this bullet if [a fuller survey] finds a varying ... schema" --
-#: applied here too, since no real ``zarr.json`` sample was available to
-#: this task to confirm the live multiscales shape's zoom convention
-#: against): an explicit integer ``"zoom"`` alongside each level/dataset
-#: entry, in both multiscales shapes below, and ``"raster:zoom"`` on the
-#: store's own ``attributes`` for a store with no multiscales at all.
-#: task-3-report.md flags this as needing confirmation against real
-#: zarr.json documents.
-_ZOOM_KEY = "zoom"
-_SINGLE_LEVEL_ZOOM_ATTRIBUTE = "raster:zoom"
-
-#: ``rasters.MAX_RASTER_ZOOM``'s value, duplicated here (not imported, to
-#: keep this module free of any dependency on ``rasters.py``) as the
-#: fallback zoom for a single-level store that gives no explicit zoom at
-#: all.
-_DEFAULT_SINGLE_LEVEL_ZOOM = 22
-
-_X_FACTOR_RE = re.compile(r"(\d+)x")
 
 
 def _attr_lookup(attributes: Mapping[str, object], keys: Sequence[str]) -> object | None:
@@ -1392,52 +1529,90 @@ def _attr_lookup(attributes: Mapping[str, object], keys: Sequence[str]) -> objec
     return None
 
 
-def _factor_from_path(path: str) -> int:
-    if path in (".", "0", ""):
-        return 1
-    match = _X_FACTOR_RE.fullmatch(path)
-    if match:
-        return int(match.group(1))
-    return 1
-
-
-def _level_from_entry(entry: Mapping[str, object]) -> ZarrLevel | None:
-    path = entry.get("path")
-    zoom = entry.get(_ZOOM_KEY)
-    if path is None or zoom is None:
+def _gsd_from_transform(entry: Mapping[str, object]) -> float | None:
+    """The ground sample distance from a ``"spatial:transform"`` affine
+    array's first element -- fix round 1, C1: the real field every
+    sampled level/dataset entry (and every store's own top-level
+    ``attributes``) actually carries, unlike the invented ``"zoom"`` key
+    this task originally assumed."""
+    transform = entry.get("spatial:transform")
+    if not isinstance(transform, (list, tuple)) or not transform:
         return None
     try:
-        zoom_int = int(zoom)  # type: ignore[arg-type]
+        return abs(float(transform[0]))
     except (TypeError, ValueError):
         return None
-    factor = entry.get("factor")
-    if factor is None:
-        factor = _factor_from_path(str(path))
-    try:
-        factor_int = int(factor)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        factor_int = 1
-    return ZarrLevel(path=str(path), factor=factor_int, zoom=zoom_int)
 
 
-def _levels_from_multiscales(multiscales: object) -> list[ZarrLevel] | None:
-    """Both shapes contracts.md §18 names: an object carrying a
-    ``"layout"`` key and its own ``"levels"`` array, or a list whose first
-    element carries a ``"datasets"`` array (the OME-NGFF shape). ``None``
-    when ``multiscales`` is absent or neither shape is recognised."""
-    raw_levels: object | None = None
-    if isinstance(multiscales, Mapping) and "layout" in multiscales:
-        raw_levels = multiscales.get("levels")
-    elif isinstance(multiscales, list) and multiscales and isinstance(multiscales[0], Mapping):
-        raw_levels = multiscales[0].get("datasets")
-    if not isinstance(raw_levels, list):
+def _level_from_entry(
+    entry: Mapping[str, object], *, default_crs: str | None
+) -> tuple[str, float, str | None] | None:
+    """One level's ``(identifier, ground sample distance, crs)`` (fix
+    round 1, C1): Italy's object-shaped ``multiscales.layout`` keys each
+    level ``"asset"``; the OME-NGFF list shape keys each one ``"path"``.
+    Neither real document has a "zoom" field anywhere -- the caller
+    turns the GSD into a zoom via ``zoom_from_gsd`` once every entry's
+    GSD is known (factor is relative to the finest one, computed there
+    too, not read from any per-entry field)."""
+    identifier = entry.get("path")
+    if identifier is None:
+        identifier = entry.get("asset")
+    if identifier is None:
         return None
-    levels = [
+    gsd = _gsd_from_transform(entry)
+    if gsd is None:
+        return None
+    crs_raw = entry.get("crs", default_crs)
+    crs = str(crs_raw) if crs_raw is not None else None
+    return str(identifier), gsd, crs
+
+
+def _raw_level_entries(multiscales: object) -> list[Mapping[str, object]] | None:
+    """Both real shapes (fix round 1, C1): Italy's ``multiscales`` is an
+    object whose ``"layout"`` key **is itself** the 12-entry level list
+    (not a sibling ``"levels"`` array, as this task originally assumed);
+    FTW's is a list whose first element carries a ``"datasets"`` array
+    (the OME-NGFF shape). ``None`` when ``multiscales`` is absent or
+    neither shape is recognised."""
+    if isinstance(multiscales, Mapping) and isinstance(multiscales.get("layout"), list):
+        return [entry for entry in multiscales["layout"] if isinstance(entry, Mapping)]
+    if isinstance(multiscales, list) and multiscales and isinstance(multiscales[0], Mapping):
+        datasets = multiscales[0].get("datasets")
+        if isinstance(datasets, list):
+            return [entry for entry in datasets if isinstance(entry, Mapping)]
+    return None
+
+
+def _levels_from_multiscales(
+    multiscales: object, *, default_crs: str | None
+) -> list[ZarrLevel] | None:
+    """``None`` when ``multiscales`` is absent or neither real shape is
+    recognised (``_raw_level_entries``); otherwise every level's zoom is
+    ``zoom_from_gsd`` of its own ground sample distance, and its factor
+    is that GSD's ratio to the finest (smallest-GSD) level's -- both
+    derived, not read from any explicit per-entry field (fix round 1,
+    C1)."""
+    raw = _raw_level_entries(multiscales)
+    if not raw:
+        return None
+    parsed = [
         level
-        for entry in raw_levels
-        if isinstance(entry, Mapping) and (level := _level_from_entry(entry)) is not None
+        for entry in raw
+        if (level := _level_from_entry(entry, default_crs=default_crs)) is not None
     ]
-    return levels or None
+    if not parsed:
+        return None
+    finest_gsd = min(gsd for _, gsd, _ in parsed)
+    if finest_gsd <= 0:
+        return None
+    return [
+        ZarrLevel(
+            path=identifier,
+            factor=max(1, round(gsd / finest_gsd)),
+            zoom=zoom_from_gsd(gsd, crs),
+        )
+        for identifier, gsd, crs in parsed
+    ]
 
 
 async def _fetch_capped_get(
@@ -1522,13 +1697,15 @@ async def probe_zarr(
         except (TypeError, ValueError):
             bounds = None
 
-    levels = _levels_from_multiscales(attributes.get("multiscales"))
+    levels = _levels_from_multiscales(attributes.get("multiscales"), default_crs=crs)
     if levels is None:
-        zoom_raw = attributes.get(_SINGLE_LEVEL_ZOOM_ATTRIBUTE, _DEFAULT_SINGLE_LEVEL_ZOOM)
-        try:
-            zoom_int = int(zoom_raw)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            zoom_int = _DEFAULT_SINGLE_LEVEL_ZOOM
+        # fix round 1, C1: FTW features has no multiscales at all, but
+        # carries the exact same "spatial:transform" GSD on its own
+        # top-level attributes that every multiscales level entry has --
+        # the real document's own single-level ground resolution, not an
+        # invented "raster:zoom" attribute.
+        gsd = _gsd_from_transform(attributes)
+        zoom_int = zoom_from_gsd(gsd, crs) if gsd else MAX_COMPUTED_ZOOM
         levels = [ZarrLevel(path="0", factor=1, zoom=zoom_int)]
 
     zarr_format_raw = document.get("zarr_format")

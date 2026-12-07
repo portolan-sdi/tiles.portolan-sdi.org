@@ -164,35 +164,74 @@ def write_zarr_store(path: Path, *, size: int = 256) -> None:
             ds.to_zarr(path, group=group, mode="a")
 
 
+#: The exact geographic grid-mapping attributes a real, correctly-CRS'd
+#: EPSG:4326 ``spatial_ref`` coordinate variable carries -- copied from a
+#: live read of the real Italy store's own group ``"6"`` (task 8 review
+#: round 1, Important 1), minus the authority/datum-name chatter that
+#: doesn't affect CRS resolution. Writing exactly this (rather than
+#: ``rio.write_crs`` and hoping it round-trips through zarr the same way)
+#: is what makes ``write_zarr_crs_bug_store`` reproduce the *real* bug
+#: shape: live-confirmed that a bare ``rio.write_crs("EPSG:4326")``
+#: followed by a zarr round-trip loses the grid_mapping link entirely and
+#: comes back with ``.rio.crs is None`` -- a different (and already
+#: harmless, since titiler.xarray's own fallback catches `None`) failure
+#: mode than Task 1 R4's actual finding.
+_WRONG_GEOGRAPHIC_WKT = (
+    'GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],'
+    'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]'
+)
+
+
 def write_zarr_crs_bug_store(path: Path, *, size: int = 256) -> None:
     """A two-group Zarr v3 store that reproduces task 1 R4's real Italy-
-    store CRS gap (task 8 brief, item 6): group ``"0"`` (finest) is written
-    with ``rio.write_crs`` exactly like ``write_zarr_store``'s own root --
-    tiles fine on its own -- but group ``"1"`` (one factor-2 coarser) is
-    written with **no** CRS attached at all, reproducing R4's finding that
-    every Italy pyramid group but the finest opens with no usable CRS
-    (confirmed locally: without an override, opening group ``"1"`` here
-    raises rio-tiler's own ``InvalidGeographicBounds``, the identical
-    failure mode R4 measured against the real store). ``app.py``'s own
-    opener must force the record's declared CRS onto every group it opens
-    (``rioxarray``'s ``write_crs``) for this store's coarse group to render
-    at all -- which is exactly what this fixture exists to prove."""
+    store CRS gap (task 8 brief, item 6; review round 1, Important 1):
+    group ``"0"`` (finest) is written with ``rio.write_crs`` exactly like
+    ``write_zarr_store``'s own root -- tiles fine on its own -- but group
+    ``"1"`` (one factor-2 coarser) carries its own ``spatial_ref``
+    coordinate variable whose ``grid_mapping``-linked attributes are a
+    real, valid, but **wrong** EPSG:4326 WKT (``_WRONG_GEOGRAPHIC_WKT``),
+    while its ``x``/``y`` coordinate *values* stay in projected metres --
+    the exact contradiction a live read of the real Italy store's own
+    group ``"6"``/``"11"`` showed (``da.rio.crs`` resolves to a definite,
+    wrong ``EPSG:4326``, never ``None``): rioxarray's own detector is
+    confidently wrong here, not merely silent, which is what makes this a
+    different (and real) bug from "no CRS at all" -- titiler.xarray's own
+    fallback (``da.rio.crs or "epsg:4326"``) already covers the latter for
+    free. Confirmed locally: without an override, opening group ``"1"``
+    here raises rio-tiler's own ``InvalidGeographicBounds``, the identical
+    failure mode R4 measured against the real store; ``app.py``'s own
+    opener forcing the record's declared CRS onto every group it opens
+    (``rioxarray``'s ``write_crs``) is what this fixture exists to prove
+    fixes it."""
     left, bottom, right, top = tile_bounds(TILE_Z, TILE_X, TILE_Y)
     xs = np.linspace(left, right, size, endpoint=False) + (right - left) / (2 * size)
     ys = np.linspace(top, bottom, size, endpoint=False) - (top - bottom) / (2 * size)
     data = np.full((size, size), 42, dtype="uint8")
 
-    for group, resolution_data, res_xs, res_ys, write_crs in (
-        ("0", data, xs, ys, True),
-        ("1", data[::2, ::2], xs[::2], ys[::2], False),
+    for group, resolution_data, res_xs, res_ys, wrong_crs in (
+        ("0", data, xs, ys, False),
+        ("1", data[::2, ::2], xs[::2], ys[::2], True),
     ):
-        da = xr.DataArray(
-            resolution_data,
-            dims=("y", "x"),
-            coords={"y": res_ys, "x": res_xs},
-            name="band",
-        )
-        if write_crs:
+        coords = {"y": res_ys, "x": res_xs}
+        if wrong_crs:
+            # A real, resolvable, but geographically wrong grid-mapping
+            # variable -- not an absent one -- linked the same way
+            # rioxarray's own `write_crs` links one (`da.attrs
+            # ["grid_mapping"]`, which xarray's CF decoder (`decode_coords
+            # ="all"`, titiler.xarray's own `open_zarr` default) promotes
+            # to a coordinate and moves into `.encoding` on open).
+            coords["spatial_ref"] = xr.DataArray(
+                0,
+                attrs={
+                    "crs_wkt": _WRONG_GEOGRAPHIC_WKT,
+                    "spatial_ref": _WRONG_GEOGRAPHIC_WKT,
+                    "grid_mapping_name": "latitude_longitude",
+                },
+            )
+        da = xr.DataArray(resolution_data, dims=("y", "x"), coords=coords, name="band")
+        if wrong_crs:
+            da.attrs["grid_mapping"] = "spatial_ref"
+        else:
             da = da.rio.write_crs("EPSG:3857")
         ds = da.to_dataset()
         ds.to_zarr(path, group=group, mode="w" if group == "0" else "a")
@@ -231,10 +270,40 @@ def write_zarr_4d_store(path: Path, *, size: int = 64) -> None:
     ds.to_zarr(path, mode="w")
 
 
+def write_zarr_rgba_store(path: Path, *, size: int = 256) -> None:
+    """A single-group, 4-band (RGBA) Zarr v3 store -- Italy's own
+    ``rgba`` variable's real shape (``dims=["band", "y", "x"]``, no
+    pyramid needed for this fixture's purpose). Review round 1, Critical:
+    sync's real Zarr ``rgb`` preset rung emits ``{"natural": Preset()}``
+    (no ``bidx``, Task 4's C2 ruling) for exactly this shape, and that
+    combination -- a bare 4-band read, PNG output -- is what 502s against
+    the real store (rio-tiler's render step appends its own mask as a 5th
+    band). The lower-right quadrant's alpha band is 0 (transparent) so a
+    test can tell the fix actually folds the source's own alpha into the
+    output mask, not merely drops it to get 3 bands that happen to
+    render."""
+    left, bottom, right, top = tile_bounds(TILE_Z, TILE_X, TILE_Y)
+    xs = np.linspace(left, right, size, endpoint=False) + (right - left) / (2 * size)
+    ys = np.linspace(top, bottom, size, endpoint=False) - (top - bottom) / (2 * size)
+    data = np.zeros((4, size, size), dtype="uint8")
+    data[0] = 120
+    data[1] = 140
+    data[2] = 160
+    data[3] = 255
+    half = size // 2
+    data[3, half:, half:] = 0
+
+    da = xr.DataArray(data, dims=("band", "y", "x"), coords={"y": ys, "x": xs}, name="rgba")
+    da = da.rio.write_crs("EPSG:3857")
+    ds = da.to_dataset()
+    ds.to_zarr(path, mode="w")
+
+
 def write_all_fixtures(directory: Path) -> dict[str, Path]:
     """Writes every fixture into ``directory`` and returns their paths by
     name (``rgb_cog``, ``nodata_cog``, ``zarr_store``, plus task 8's
-    ``zarr_crs_bug_store``/``zarr_4d_store``)."""
+    ``zarr_crs_bug_store``/``zarr_4d_store``, and review round 1's
+    ``zarr_rgba_store``)."""
     directory.mkdir(parents=True, exist_ok=True)
     rgb_cog = directory / "rgb.tif"
     nodata_cog = directory / "nodata.tif"
@@ -242,12 +311,14 @@ def write_all_fixtures(directory: Path) -> dict[str, Path]:
     zarr_store = directory / "two_level.zarr"
     zarr_crs_bug_store = directory / "crs_bug.zarr"
     zarr_4d_store = directory / "four_d.zarr"
+    zarr_rgba_store = directory / "rgba.zarr"
     write_rgb_cog(rgb_cog)
     write_nodata_cog(nodata_cog)
     write_paletted_cog(paletted_cog)
     write_zarr_store(zarr_store)
     write_zarr_crs_bug_store(zarr_crs_bug_store)
     write_zarr_4d_store(zarr_4d_store)
+    write_zarr_rgba_store(zarr_rgba_store)
     return {
         "rgb_cog": rgb_cog,
         "nodata_cog": nodata_cog,
@@ -255,6 +326,7 @@ def write_all_fixtures(directory: Path) -> dict[str, Path]:
         "zarr_store": zarr_store,
         "zarr_crs_bug_store": zarr_crs_bug_store,
         "zarr_4d_store": zarr_4d_store,
+        "zarr_rgba_store": zarr_rgba_store,
     }
 
 

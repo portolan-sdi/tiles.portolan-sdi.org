@@ -50,6 +50,10 @@ ZARR_ID = "cat/zarr-store"
 #: variable-without-a-sel-preset fixture.
 ZARR_CRS_BUG_ID = "cat/zarr-crs-bug"
 ZARR_4D_ID = "cat/zarr-4d"
+#: review round 1, Critical: the real Italy ``rgba`` variable's own
+#: shape (4 bands), rendered under sync's real, bidx-free Zarr ``rgb``
+#: preset rung (Task 4's C2 ruling -- a Zarr preset never carries bidx).
+ZARR_RGBA_ID = "cat/zarr-rgba"
 UNKNOWN_ID = "cat/does-not-exist"
 
 
@@ -143,11 +147,16 @@ def manifest_doc(fixture_paths) -> dict:
                 "c": "EPSG:3857",
                 "b": [-180, -85, 180, 85],
                 "z": [TILE_Z - 1, 22],
-                # task 8, item 6: group "0" (finest, real CRS) and group
-                # "1" (coarser, no CRS of its own at all -- the real Italy
-                # store's own "rioxarray falls back to the wrong CRS past
-                # the finest group" gap, reproduced offline). Both groups
-                # are real subgroup names (never "." or single-level), so
+                # task 8, item 6 (review round 1, Important 1): group "0"
+                # (finest, real CRS) and group "1" (coarser, carrying its
+                # own `spatial_ref` coordinate whose linked attributes are
+                # a real, resolvable, but WRONG EPSG:4326 WKT, while its
+                # x/y coordinate values stay in projected metres) -- the
+                # exact contradiction a live read of the real Italy
+                # store's own non-root groups showed (`da.rio.crs` resolves
+                # to a definite, wrong EPSG:4326, never `None`), reproduced
+                # offline in `write_zarr_crs_bug_store`. Both groups are
+                # real subgroup names (never "." or single-level), so
                 # `group_and_sel` opens them literally either way.
                 "l": [
                     {"path": "0", "factor": 1, "zoom": TILE_Z},
@@ -178,6 +187,22 @@ def manifest_doc(fixture_paths) -> dict:
                     # case proving the store itself is fine and only the
                     # missing sel is the fault.
                     "pinned": {"e": [f"time={FOUR_D_TIMES[0]}", f"band={FOUR_D_BANDS[0]}"]},
+                },
+            },
+            ZARR_RGBA_ID: {
+                "u": str(fixture_paths["zarr_rgba_store"]),
+                "k": "zarr",
+                "v": "rgba",
+                "c": "EPSG:3857",
+                "b": [-180, -85, 180, 85],
+                "z": [TILE_Z, 22],
+                # Single level, no multiscales -- group_and_sel treats
+                # this as root regardless of path.
+                "l": [{"path": "0", "factor": 1, "zoom": TILE_Z}],
+                "p": {
+                    # Sync's real Zarr `rgb` preset rung's exact shape
+                    # (review round 1, Critical): no "i"/bidx key at all.
+                    "natural": {},
                 },
             },
         },

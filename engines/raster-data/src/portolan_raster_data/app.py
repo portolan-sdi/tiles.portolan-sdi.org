@@ -37,6 +37,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any
 
+import attr
+import numpy
 import rasterio
 import rioxarray  # noqa: F401 -- registers the `.rio` accessor on xarray.Dataset
 from fastapi import FastAPI, Request
@@ -142,6 +144,24 @@ class _WhollyNodata(Exception):
     outside-bounds -- never a 502)."""
 
 
+class _UnrenderableVariable(Exception):
+    """titiler.xarray's own ``assert len(da.dims) in [2, 3]``
+    (``get_variable``, confirmed empirically, task 8) was raised while
+    constructing the reader for this Zarr variable -- a fault in the
+    (record, preset) combination itself (most commonly a time/band-
+    indexed variable paired with a preset that pins no ``"e"``), reported
+    as a 404 like any other unrenderable combination, never the 502 a
+    transient read/render failure gets.
+
+    Review round 1, Important 2: raised ONLY where ``_open_zarr_reader``
+    is actually called (inside the Zarr branch's own ``opener()``, below)
+    by converting a caught ``AssertionError`` right there -- never a
+    blanket ``except AssertionError`` around the rest of
+    ``_render_tile``'s own logic (``group_and_sel``/``_level_for``/
+    ``reader.tile()``), where a bug in this project's own code must still
+    surface as the 502 a real fault deserves, not a silently wrong 404."""
+
+
 def _part_args(preset: Mapping[str, Any]) -> dict[str, Any]:
     kwargs: dict[str, Any] = {}
     if "i" in preset:
@@ -162,6 +182,51 @@ def _render_args(preset: Mapping[str, Any]) -> dict[str, Any]:
     elif "n" in preset:
         kwargs["colormap"] = DEFAULT_COLORMAPS.get(preset["n"])
     return kwargs
+
+
+#: PNG/WEBP band counts rio-tiler's own render step can write once its
+#: own mask band is appended (review round 1, Critical -- see
+#: ``_drop_zarr_rgba_alpha_band``'s own docstring).
+_PNG_WEBP_EXTS = frozenset({"png", "webp"})
+
+
+def _drop_zarr_rgba_alpha_band(image: Any) -> Any:
+    """A 4-band (RGBA) Zarr read, folded down to 3 bands plus a combined
+    mask, for a PNG/WEBP response (review round 1, Critical; task 1 R4).
+
+    Both ``titiler.core.utils.render_image`` and ``ImageData.render``
+    (read directly, not assumed) call rio-tiler's own ``render(data,
+    mask, ...)`` unconditionally when ``add_mask=True`` -- their default,
+    and this app never overrides it -- which always appends ``mask`` as
+    one more band on top of whatever ``data`` already carries. Italy's
+    own ``rgba`` variable is already 4 bands, so that becomes a 5-band
+    write, and GDAL's PNG/WEBP drivers refuse 5 bands outright.
+
+    Sync's own Zarr ``rgb`` preset rung emits no ``bidx`` at all (Task 4's
+    C2 ruling), so this cannot be worked around at the preset layer --
+    §17's own text names this app's render step as the place to close it
+    ("closing both is Task 8/10's job, not a change to this table").
+
+    The fix folds the data's own 4th (alpha) band into the mask instead
+    of writing it as a band of its own: a pixel ends up masked
+    (transparent) when EITHER this read's own existing mask already says
+    so (outside this tile's data, this read's own nodata) OR the source's
+    own alpha band says so (``alpha == 0``) -- so the rendered image is an
+    ordinary 3-band-plus-mask PNG/WEBP, never 5 bands, and a fully
+    transparent source pixel stays transparent rather than silently
+    becoming opaque. A partial (non-zero, non-max) source alpha value
+    collapses to "not transparent," same as rio-tiler's own mask is
+    always boolean -- there is no continuous-alpha channel anywhere else
+    in this app's render path either.
+
+    Only ever called for a variable actually shaped this way (confirmed 4
+    bands); never a general-purpose RGBA handler."""
+    array = image.array
+    rgb = array.data[:3]
+    alpha = array.data[3]
+    source_transparent = alpha == 0
+    combined_mask = numpy.logical_or(array.mask[:3], source_transparent[numpy.newaxis, :, :])
+    return attr.evolve(image, array=numpy.ma.MaskedArray(rgb, mask=combined_mask))
 
 
 def _levels_for(record: Mapping[str, Any]) -> list[Level]:
@@ -255,9 +320,16 @@ def _render_tile(cache, record, preset, z, x, y, ext, timings):
         group, sel_kwargs = group_and_sel(record, preset, _level_for(record, z))
 
         def opener():
-            reader = _open_zarr_reader(
-                record["u"], record.get("v"), group, sel_kwargs, record.get("c")
-            )
+            try:
+                reader = _open_zarr_reader(
+                    record["u"], record.get("v"), group, sel_kwargs, record.get("c")
+                )
+            except AssertionError as exc:
+                # Narrowly scoped (review round 1, Important 2): only
+                # this specific call is known to raise titiler.xarray's
+                # own dimensionality assertion; converted here, not by a
+                # wider catch around the rest of this function.
+                raise _UnrenderableVariable(str(exc)) from exc
             return reader, _ESTIMATED_ZARR_READER_BYTES
     else:
 
@@ -290,6 +362,9 @@ def _render_tile(cache, record, preset, z, x, y, ext, timings):
 
     if bool(image.array.mask.all()):
         raise _WhollyNodata
+
+    if kind == "zarr" and image.array.shape[0] == 4 and ext in _PNG_WEBP_EXTS:
+        image = _drop_zarr_rgba_alpha_band(image)
 
     render_args = _render_args(preset)
     # Fall back to the dataset's own embedded colormap exactly as
@@ -437,17 +512,13 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
             return _err(request, 502, ERROR_UPSTREAM_READ_FAILED, CACHE_CONTROL_NO_STORE)
         except (TileOutsideBounds, _WhollyNodata):
             return _empty_204(start)
-        except AssertionError:
-            # titiler.xarray's own `get_variable` asserts
-            # `len(da.dims) in (2, 3)` (confirmed empirically, task 8): a
-            # Zarr preset resolved against a variable whose dims do not
-            # reduce to 2D/3D once this preset's own "e" sel (if any) is
-            # applied -- most commonly a time/band-indexed variable paired
-            # with a preset that pins neither -- can never render. That is
-            # a fault in the (record, preset) combination itself, not a
-            # transient upstream failure, so it is reported the same way
-            # an unresolvable preset is: 404, never the 502 a read/render
-            # failure gets.
+        except _UnrenderableVariable:
+            # Raised only inside the Zarr branch's own `opener()` (review
+            # round 1, Important 2) -- never a blanket `except
+            # AssertionError` here, which would also swallow a bug in
+            # this project's own `group_and_sel`/`_level_for`/`zarrlevels`
+            # code as a silently wrong 404 instead of the 502 it should
+            # be. See `_UnrenderableVariable`'s own docstring.
             return _err(request, 404, ERROR_NOT_FOUND, CACHE_CONTROL_SHORT)
         except Exception:
             return _err(request, 502, ERROR_UPSTREAM_READ_FAILED, CACHE_CONTROL_NO_STORE)

@@ -49,14 +49,14 @@ def _levels(name: str) -> list:
 def _record(*, url, variable, crs, levels, sel=None) -> dict:
     zooms = [level.zoom for level in levels]
     preset = {"e": list(sel)} if sel else {}
-    if variable == "rgba":
-        # Task 1 R4's known gap (brief item 6, "handle per §17, note it"):
-        # rio-tiler's render step adds a mask band to an already-4-band
-        # RGBA array, which PNG/WEBP refuse at 5 bands. Dropping the alpha
-        # band via this record's own preset (bidx [1, 2, 3], same
-        # mechanism `_part_args` already gives a COG preset) sidesteps it
-        # entirely rather than asserting on the known-502 path here.
-        preset = {**preset, "i": [1, 2, 3]}
+    # Review round 1, Critical: no "i"/bidx key is added for the Italy
+    # "rgba" case, even though it is 4-band -- sync's real Zarr `rgb`
+    # preset rung never carries one (Task 4's C2 ruling), and dropping
+    # the alpha band via a hand-written bidx here previously meant this
+    # test validated a preset shape production never emits, while the
+    # real `{}` preset 502'd against the real store (confirmed live in
+    # the review). `_render_tile`'s own RGBA-to-mask fold
+    # (`_drop_zarr_rgba_alpha_band`) is what has to carry this now.
     return {
         "u": url,
         "k": "zarr",

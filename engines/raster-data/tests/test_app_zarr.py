@@ -10,8 +10,10 @@ from conftest import (
     ZARR_4D_ID,
     ZARR_CRS_BUG_ID,
     ZARR_ID,
+    ZARR_RGBA_ID,
 )
 from fastapi.testclient import TestClient
+from rasterio.io import MemoryFile
 
 
 def test_200_from_the_fine_level_and_200_from_the_coarse_level(loaded_app):
@@ -66,11 +68,15 @@ def test_a_4d_variable_without_a_sel_preset_is_a_404_not_a_500(loaded_app):
     assert len(pinned.content) > 0
 
 
-def test_the_crs_override_fixes_a_group_with_no_crs_of_its_own(loaded_app):
-    """task 8 brief, item 6: ``app.py``'s opener must force the record's
-    own declared CRS onto every group it opens. Group "1" of
-    ``zarr_crs_bug_store`` carries no CRS at all (task 1 R4's real Italy
-    gap, reproduced offline); without the override this 502s
+def test_the_crs_override_fixes_a_group_wrongly_declaring_epsg_4326(loaded_app):
+    """task 8 brief, item 6 (review round 1, Important 1): ``app.py``'s
+    opener must force the record's own declared CRS onto every group it
+    opens. Group "1" of ``zarr_crs_bug_store`` carries its own
+    ``spatial_ref`` coordinate variable whose linked attributes resolve
+    to a real, definite, but WRONG EPSG:4326 -- not merely absent CRS
+    metadata -- while its x/y coordinate values stay in projected metres
+    (the exact contradiction a live read of the real Italy store's own
+    non-root groups showed). Without the override this 502s
     (``InvalidGeographicBounds``) instead of rendering."""
     client = TestClient(loaded_app)
     fz, fx, fy = GOOD_TILE
@@ -82,3 +88,34 @@ def test_the_crs_override_fixes_a_group_with_no_crs_of_its_own(loaded_app):
     coarse = client.get(f"/raster/{ZARR_CRS_BUG_ID}/default/{cz}/{cx}/{cy}.png")
     assert coarse.status_code == 200
     assert len(coarse.content) > 0
+
+
+def test_a_4band_rgba_zarr_variable_renders_under_the_real_bidx_free_preset(loaded_app):
+    """review round 1, Critical: sync's real Zarr ``rgb`` preset rung
+    emits ``{"natural": Preset()}`` -- no ``bidx`` at all (Task 4's C2
+    ruling) -- for a variable shaped exactly like Italy's own ``rgba``
+    (4 bands). Live-confirmed (task 8 review) that this combination 502s
+    against the real store today: rio-tiler's own render step appends its
+    own mask as a 5th band on top of an already-4-band array, and
+    PNG/WEBP refuse 5 bands. This must render, and the source's own
+    fully-transparent quadrant (``write_zarr_rgba_store``'s bottom-right,
+    alpha == 0) must still read back as masked -- proving the fix folds
+    the source alpha into the output mask rather than just discarding it
+    to dodge the band count."""
+    client = TestClient(loaded_app)
+    z, x, y = GOOD_TILE
+
+    resp = client.get(f"/raster/{ZARR_RGBA_ID}/natural/{z}/{x}/{y}.png")
+    assert resp.status_code == 200
+    assert len(resp.content) > 0
+
+    with MemoryFile(resp.content) as memfile, memfile.open() as dataset:
+        # 3 colour bands plus rio-tiler's own mask band -- never the
+        # 5-band write that made this 502 before the fix.
+        assert dataset.count == 4
+        mask_band = dataset.read(4)
+        half = mask_band.shape[0] // 2
+        # The source's own alpha == 0 quadrant stays masked...
+        assert (mask_band[half:, half:] == 0).all()
+        # ...and the rest, where the source was fully opaque, does not.
+        assert (mask_band[:half, :half] != 0).all()

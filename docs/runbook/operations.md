@@ -148,6 +148,76 @@ absent; a double-printed `"000000"` status) were found only by a manual
 non-self-test run during review, with no automated coverage before this.
 Reverting either fix now fails `--self-test`.
 
+## Phase 3 end-to-end check (`scripts/phase3-check.sh`)
+
+Proves a COG (`wb-fwi/fwi-rp10`, preset `fwi`) and a Zarr variable (one
+tile from each of the three live Zarr stores -- Italy, FTW predictions,
+FTW features) draw correctly through `/raster`'s own TileJSON, the WMTS
+`ResourceURL` template and the OGC API - Tiles `item` link template
+(`docs/contracts.md` §2/§15/§16/§17/§18), same "read the published
+document, extract its template, substitute, fetch, compare bytes"
+discipline `phase2-check.sh` already established -- a template that has
+drifted away from the route that actually serves the tile is caught, not
+just "is the route up". Also checks: no `tilejson.json`/WMTS document
+ever leaks a `*.lambda-url.*.on.aws` hostname; every advertised Zarr tile
+answers inside `TILE_TIMEOUT_S` (25s, §17's hard ceiling) with the
+measured seconds printed; a tile below the FTW features store's min zoom
+answers 204; every successfully-fetched tile image is non-blank (over
+1,000 bytes, more than 8 distinct colours); the hostile-input cases
+Review Focus 1 named (`?url=`/`&expression=` query-string injection
+ignored, `/statistics` 404, an attacker-controlled foreign raster ID
+404); and every raster-data response carries
+`access-control-allow-origin: *` plus §17's own `Cache-Control` for its
+status code.
+
+```sh
+bash scripts/phase3-check.sh              # against the live site
+bash scripts/phase3-check.sh --self-test  # fixtures only, no network
+```
+
+Runs in the same `phase-check` job as `phase2-check.sh`
+(`.github/workflows/ci.yml`), as its own separate step so either phase's
+log/exit code is independently readable in the job summary -- same
+triggers (daily `47 6 * * *`, `workflow_dispatch`, push to `main`;
+**never** a pull request), same exclusion from the `summary` job's
+`needs:`. `--self-test` (fixtures under
+`scripts/tests/fixtures/phase3-check/`, served locally by `python3 -m
+http.server`, no network) runs instead in `lint-workflows` on every
+trigger, including pull requests.
+
+**WAF request budget.** `/raster/*` is rate-limited by `EdgeStack`'s
+`RasterRateLimitPerIp` WAF rule (300 requests/5 min per source IP --
+"Where costs show up" below). `phase3-check.sh` makes at most 14 HTTP
+requests per run (its own header comment itemizes them), under 5% of
+that budget -- comfortably clear of a CI runner's single IP tripping the
+rule on its own. A 429 is reported as its own distinct failure naming the
+rule, never silently conflated with an ordinary 404/502.
+
+**Expected to fail live for now.** As of 2026-12-07, Task 14 (rollout)
+was skipped this phase -- parked for the project owner, same as
+`phase2-check.sh`'s own rollout dependency -- so every live `/raster/*`
+route 404s until it deploys and a sync publishes. The three Zarr checks
+additionally depend on a `sources/overrides.yaml` change (sel-pinned
+presets for the two FTW stores) that, as of this script's commit, is not
+yet on this branch. Same rule as `phase2-check.sh`: no `continue-on-error`
+and no code-level grace period anywhere in the script, on purpose -- once
+the rollout and the override both land, a real regression here must turn
+this job red exactly like a pre-rollout 404 does today, and the failing
+URLs printed are how to tell the two apart.
+
+**Raster IDs are measured, not assumed.** The brief names the COG route
+verbatim (`wb-fwi/fwi-rp10`/`fwi`); the three Zarr raster IDs
+(`agea-it-aerial-ortho/orthophoto-mosaic`/`natural`,
+`global-data/predictions-zarr`/`fields`,
+`global-data/s2-planting-harvest-composites-zarr`/`planting-nir`) are
+not named anywhere in the task brief and were reconstructed from the
+project's own records (`.superpowers/sdd/2026-12-06-phase-3-raster/
+task-1-brief.md`'s measured catalog/collection table, plus the
+not-yet-merged FTW-overrides branch's preset ids) -- `phase3-check.sh`'s
+own header comment cites exactly where each one came from. **Re-verify
+these against the real `manifest/raster.json` once a sync has published**
+and update the script if any of them differ.
+
 ## OGC compliance (`ets-ogcapi-tiles10`) nightly run
 
 `.github/workflows/ogc-ets.yml` runs the OGC conformance test suite

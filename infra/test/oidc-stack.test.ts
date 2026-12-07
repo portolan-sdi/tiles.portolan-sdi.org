@@ -286,7 +286,7 @@ describe("OidcStack", () => {
     );
   });
 
-  it("grants ECR push on the rasterizer repository only", () => {
+  it("grants ECR push on the rasterizer and raster-data repositories only", () => {
     // Task 11: gha-deploy builds and pushes the rasterizer image before
     // deploying RasterizerStack, so it needs ECR push -- scoped to the
     // one portolan-rasterizer repository, never "*" -- plus
@@ -306,12 +306,24 @@ describe("OidcStack", () => {
     }>;
     const statements = policy.Properties.PolicyDocument.Statement;
 
-    const pushStatement = statements.find(
+    const pushStatements = statements.filter(
       (s) => s.Action === "ecr:*" || JSON.stringify(s.Action) === '"ecr:*"',
     );
-    expect(pushStatement).toMatchObject({ Effect: "Allow", Action: "ecr:*" });
-    expect(pushStatement?.Resource).not.toBe("*");
-    expect(JSON.stringify(pushStatement?.Resource)).not.toBe('"*"');
+    // Task 11: one push statement per repository -- rasterizer and
+    // raster-data -- each scoped to its own repository ARN, never "*",
+    // and never the same resource as the other.
+    expect(pushStatements).toHaveLength(2);
+    for (const pushStatement of pushStatements) {
+      expect(pushStatement).toMatchObject({
+        Effect: "Allow",
+        Action: "ecr:*",
+      });
+      expect(pushStatement.Resource).not.toBe("*");
+      expect(JSON.stringify(pushStatement.Resource)).not.toBe('"*"');
+    }
+    expect(pushStatements[0]?.Resource).not.toEqual(
+      pushStatements[1]?.Resource,
+    );
 
     const tokenStatement = statements.find(
       (s) => s.Action === "ecr:GetAuthorizationToken",
@@ -323,8 +335,9 @@ describe("OidcStack", () => {
     });
 
     // Exactly the AssumeCdkBootstrapRolesOnly statement from before, plus
-    // these two new ones -- no other new resource.
-    expect(statements).toHaveLength(3);
+    // these three new ones (one GetAuthorizationToken, two scoped pushes)
+    // -- no other new resource.
+    expect(statements).toHaveLength(4);
     const assumeStatement = statements.find(
       (s) => s.Action === "sts:AssumeRole",
     );

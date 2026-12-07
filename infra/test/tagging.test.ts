@@ -20,9 +20,11 @@ describe("project tag", () => {
     regionProbes,
     regionalGateways,
     rasterizer,
+    rasterData,
   } = buildStacks({
     gatewayRegions: ["us-west-2", "eu-central-1"],
     rasterizerImageTag: "abc123",
+    rasterDataImageTag: "abc123",
   });
 
   // CloudFront Distribution does not support CFN-level tags at all via its
@@ -53,6 +55,10 @@ describe("project tag", () => {
       resourceType: "AWS::Lambda::Function",
       tagsProperty: "Tags",
     },
+    RasterDataStack: {
+      resourceType: "AWS::Lambda::Function",
+      tagsProperty: "Tags",
+    },
   };
 
   const stacksByName = {
@@ -64,6 +70,7 @@ describe("project tag", () => {
     OpsStack: ops,
     OidcStack: oidc,
     RasterizerStack: rasterizer,
+    RasterDataStack: rasterData,
   };
 
   it.each(Object.entries(stacksByName))(

@@ -452,4 +452,71 @@ describe("loadConfig", () => {
       expect(config.rasterizerImageTag).toBe("abc123");
     });
   });
+
+  describe("raster-data config", () => {
+    function loadTestConfig(contextOverrides: Record<string, unknown> = {}) {
+      const app = new App({
+        context: {
+          account: "111111111111",
+          domainName: "tiles.portolan-sdi.org",
+          alertEmail: "alerts@example.com",
+          ...contextOverrides,
+        },
+      });
+      return loadConfig(app);
+    }
+
+    it("defaults rasterRouting to off and leaves reserved concurrency unset", () => {
+      const config = loadTestConfig();
+      expect(config.rasterDataImageTag).toBeUndefined();
+      expect(config.rasterRouting).toBe("off");
+      expect(config.rasterDataReservedConcurrency).toBeUndefined();
+      expect(config.rasterDataMemoryMb).toBe(1536);
+    });
+
+    it.each([["-1"], ["abc"], ["0.5"]])(
+      "rejects rasterDataReservedConcurrency %p",
+      (value) => {
+        expect(() =>
+          loadTestConfig({ rasterDataReservedConcurrency: value }),
+        ).toThrow(/rasterDataReservedConcurrency/);
+      },
+    );
+
+    it("rejects an unknown rasterRouting value", () => {
+      expect(() => loadTestConfig({ rasterRouting: "maybe" })).toThrow(
+        /rasterRouting/,
+      );
+    });
+
+    it("rejects a rasterDataImageTag that is not [A-Za-z0-9._-]{1,128}", () => {
+      expect(() =>
+        loadTestConfig({ rasterDataImageTag: "not a valid tag!" }),
+      ).toThrow(/rasterDataImageTag/);
+    });
+
+    it("rejects a rasterDataMemoryMb outside 512..10240", () => {
+      expect(() => loadTestConfig({ rasterDataMemoryMb: 256 })).toThrow(
+        /rasterDataMemoryMb/,
+      );
+      expect(() => loadTestConfig({ rasterDataMemoryMb: 20000 })).toThrow(
+        /rasterDataMemoryMb/,
+      );
+    });
+
+    it("treats an empty rasterDataImageTag as absent, not a validation error", () => {
+      expect(
+        loadTestConfig({ rasterDataImageTag: "" }).rasterDataImageTag,
+      ).toBeUndefined();
+    });
+
+    it("honors overrides for rasterDataReservedConcurrency and rasterDataMemoryMb", () => {
+      const config = loadTestConfig({
+        rasterDataReservedConcurrency: 4,
+        rasterDataMemoryMb: 3008,
+      });
+      expect(config.rasterDataReservedConcurrency).toBe(4);
+      expect(config.rasterDataMemoryMb).toBe(3008);
+    });
+  });
 });

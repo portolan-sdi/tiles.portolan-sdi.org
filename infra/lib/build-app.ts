@@ -8,6 +8,7 @@ import { DnsStack } from "./dns-stack";
 import { EdgeStack } from "./edge-stack";
 import { OidcStack } from "./oidc-stack";
 import { OpsStack } from "./ops-stack";
+import { RasterDataStack } from "./raster-data-stack";
 import { RasterizerStack } from "./rasterizer-stack";
 import { RegionalGatewayStack } from "./regional-gateway-stack";
 import { RegionProbeStack } from "./region-probe-stack";
@@ -49,6 +50,18 @@ export function buildApp(app: App, config: AppConfig) {
   const rasterizer = new RasterizerStack(app, "RasterizerStack", {
     config,
     env: computeEnv,
+  });
+
+  // Task 11: same dark-by-default shape as RasterizerStack above, for
+  // /raster (contracts.md §17) instead of /rendered. Built after
+  // rasterizer, before cdn -- Task 12 wires CdnStack to its `functionUrl`,
+  // so this stack must exist (and be free of any dependency on CdnStack)
+  // before that. Depends on DataStack's siteBucket (already built above)
+  // for its execution role's one-key read grant.
+  const rasterData = new RasterDataStack(app, "RasterDataStack", {
+    config,
+    env: computeEnv,
+    siteBucket: data.siteBucket,
   });
 
   // One regional gateway stack per non-home gateway region, each reading
@@ -103,6 +116,10 @@ export function buildApp(app: App, config: AppConfig) {
     // Task 11: RasterizerStack already exists above, so this is not a
     // cycle either.
     rasterizerRepositoryArn: rasterizer.repository.repositoryArn,
+    // Task 11: RasterDataStack already exists above, so this is not a
+    // cycle either -- same reasoning as rasterizerRepositoryArn, for
+    // Task 14's gha-deploy push step against portolan-raster-data.
+    rasterDataRepositoryArn: rasterData.repository.repositoryArn,
   });
 
   // One probe stack per gateway region, home region included (D1: Task 5).
@@ -129,5 +146,6 @@ export function buildApp(app: App, config: AppConfig) {
     regionProbes,
     regionalGateways,
     rasterizer,
+    rasterData,
   };
 }

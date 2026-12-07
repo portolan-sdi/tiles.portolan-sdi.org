@@ -1,0 +1,232 @@
+"""Task-17 brief: serving a ``kind: "cog-mosaic"`` record (``docs/
+contracts.md`` §17/§18). Fully offline, same fixture conventions as
+``test_app.py``: real COG files under ``tmp_path``, a real
+``mosaic.json`` document on disk, and the record's own ``"u"`` pointing
+at that document through a ``file://`` URL (``fetch_url`` handles it
+natively, same as ``manifest_url``'s own fixture).
+
+The request tile is always ``z=8`` (``MOSAIC_QUADKEY_ZOOM`` in the real
+documents ``sync`` writes), a true descendant of the shared
+``TILE_Z=5, TILE_X=10, TILE_Y=11`` fixture bounds every COG fixture in
+this suite covers exactly (``2**(8-5) == 8``, so ``TILE_X*8 == 80`` /
+``TILE_Y*8 == 88`` is the finest-grid tile sharing that same footprint)
+-- this lets every constituent asset below be either the real
+``write_rgb_cog``/``write_nodata_cog`` fixture or a byte-for-byte copy of
+one, each still covering the one requested tile exactly.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
+from make_fixtures import TILE_X, TILE_Y, TILE_Z, write_nodata_cog, write_rgb_cog  # noqa: E402
+
+from portolan_raster_data.app import create_app  # noqa: E402
+from portolan_raster_data.config import load_config  # noqa: E402
+from portolan_raster_data.mosaic import MAX_MOSAIC_ASSETS_PER_TILE, quadkey_for_tile  # noqa: E402
+
+MOSAIC_ID = "cat/dem-mosaic"
+#: The request tile this whole module uses: the real descendant of the
+#: shared fixture tile at the quadkey-index zoom every mosaic document
+#: in this phase uses (module docstring).
+REQUEST_Z = 8
+REQUEST_X = TILE_X * (2 ** (REQUEST_Z - TILE_Z))
+REQUEST_Y = TILE_Y * (2 ** (REQUEST_Z - TILE_Z))
+#: A sibling tile at the same zoom -- mathematically valid, but named by
+#: NO quadkey any fixture document below ever writes.
+EMPTY_REQUEST_X = REQUEST_X + 1
+
+
+def _mosaic_doc(quadkey: str, hrefs: list[str], **overrides) -> dict:
+    """A mosaic document for ONE quadkey, in ``sync``'s own real shape:
+    ``items`` holds each href exactly once, ``tiles`` maps the quadkey to
+    a list of INDICES into ``items``, first-wins order preserved (``sync``'s
+    ``mosaics.py`` module docstring has the full reasoning -- measured
+    live, writing hrefs directly into ``tiles`` ran 4-10x over the 8 MiB
+    document cap for every one of this phase's three real collections)."""
+    doc = {
+        "quadkey_zoom": 8,
+        "minzoom": REQUEST_Z,
+        "maxzoom": 22,
+        "bounds": [-180, -85, 180, 85],
+        "items": hrefs,
+        "tiles": {quadkey: list(range(len(hrefs)))},
+    }
+    doc.update(overrides)
+    return doc
+
+
+def _make_app(
+    tmp_path: Path,
+    mosaic_doc: dict,
+    *,
+    dataset_cache_size: int = 8,
+    presets: dict | None = None,
+    mosaic_url: str | None = None,
+):
+    mosaic_path = tmp_path / "mosaic.json"
+    mosaic_path.write_text(json.dumps(mosaic_doc))
+
+    manifest_doc = {
+        "schema": 1,
+        "generated": "2026-12-07T00:00:00Z",
+        "rasters": {
+            MOSAIC_ID: {
+                "u": mosaic_url or f"file://{mosaic_path}",
+                "k": "cog-mosaic",
+                "c": None,
+                "b": [-180, -85, 180, 85],
+                "z": [REQUEST_Z, 22],
+                "p": presets if presets is not None else {"default": {}},
+            },
+        },
+    }
+    manifest_path = tmp_path / "raster.json"
+    manifest_path.write_text(json.dumps(manifest_doc))
+
+    config = load_config(
+        {
+            "RASTER_MANIFEST_URL": f"file://{manifest_path}",
+            "DATASET_CACHE_SIZE": str(dataset_cache_size),
+        }
+    )
+    app = create_app(config)
+    app.state.manifest_store.refresh()
+    assert app.state.manifest_store.loaded
+    return app
+
+
+def _request_path(preset: str = "default", *, x: int = REQUEST_X, ext: str = "png") -> str:
+    return f"/raster/{MOSAIC_ID}/{preset}/{REQUEST_Z}/{x}/{REQUEST_Y}.{ext}"
+
+
+def test_a_tile_outside_every_quadkey_is_204_not_404(tmp_path: Path):
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    mosaic_doc = _mosaic_doc(quadkey, [str(rgb_path)])
+    app = _make_app(tmp_path, mosaic_doc)
+    client = TestClient(app)
+
+    # EMPTY_REQUEST_X's own quadkey is simply never a key in "tiles" --
+    # app.py's own hrefs_for_tile returns [], _render_mosaic_tile raises
+    # TileOutsideBounds exactly like a single-reader COG whose bounds
+    # don't cover the tile, and the caller's existing (TileOutsideBounds,
+    # _WhollyNodata) branch answers 204, never 404 (404 would wrongly
+    # imply the raster ID/preset themselves are the problem).
+    resp = client.get(_request_path(x=EMPTY_REQUEST_X))
+    assert resp.status_code == 204
+    assert app.state.cache.opens == 0
+    app.state.cache.close_all()
+
+
+def test_a_tile_reads_at_most_MAX_MOSAIC_ASSETS_PER_TILE_cogs(tmp_path: Path):
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+
+    # 10 constituent hrefs for the one requested quadkey -- more than
+    # MAX_MOSAIC_ASSETS_PER_TILE (8). Every one is WHOLLY NODATA
+    # (write_nodata_cog): rio_tiler's own FirstMethod never reports
+    # "is_done" for a fully-masked read, so mosaic_reader tries every
+    # asset it is GIVEN -- proving the cap is enforced by this project's
+    # own hrefs_for_tile truncation (never reached assets 9/10), not by
+    # rio_tiler stopping early on its own.
+    hrefs = []
+    for i in range(10):
+        path = tmp_path / f"nodata-{i}.tif"
+        write_nodata_cog(path)
+        hrefs.append(str(path))
+
+    mosaic_doc = _mosaic_doc(quadkey, hrefs)
+    app = _make_app(tmp_path, mosaic_doc, dataset_cache_size=16)
+    client = TestClient(app)
+
+    resp = client.get(_request_path())
+    # Every constituent is wholly nodata -> the merged tile is too -> the
+    # SAME 204 a single-reader wholly-nodata COG gets (never a 502: a
+    # clean, fully-masked read is not a dataset read error).
+    assert resp.status_code == 204
+    assert app.state.cache.opens == MAX_MOSAIC_ASSETS_PER_TILE
+    app.state.cache.close_all()
+
+
+def test_a_broken_item_href_degrades_to_the_remaining_assets(tmp_path: Path):
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+
+    good_path = tmp_path / "good.tif"
+    write_rgb_cog(good_path)
+    broken_href = str(tmp_path / "does-not-exist.tif")
+
+    # First-wins order: the broken href is listed FIRST -- a correct
+    # implementation must still reach the good one after it, not abort
+    # the whole tile over one bad item.
+    mosaic_doc = _mosaic_doc(quadkey, [broken_href, str(good_path)])
+    app = _make_app(tmp_path, mosaic_doc)
+    client = TestClient(app)
+
+    resp = client.get(_request_path(ext="png"))
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert len(resp.content) > 0
+    app.state.cache.close_all()
+
+
+def test_a_cog_mosaic_tile_renders_real_pixels_through_a_preset(tmp_path: Path):
+    """Baseline: a single-asset mosaic renders exactly like the same COG
+    served directly (same fixture, same tile, same bidx preset) -- this
+    module's other tests all build on top of this working at all."""
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    mosaic_doc = _mosaic_doc(quadkey, [str(rgb_path)])
+    app = _make_app(tmp_path, mosaic_doc, presets={"natural": {"i": [1, 2, 3]}})
+    client = TestClient(app)
+
+    resp = client.get(_request_path(preset="natural"))
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert int(resp.headers["content-length"]) == len(resp.content)
+    app.state.cache.close_all()
+
+
+def test_mosaic_tiles_resolve_indices_against_the_items_array_in_order(tmp_path: Path):
+    """A quadkey's own index list must resolve against ``items`` by
+    POSITION -- catches an off-by-one or a wrong-item mixup between two
+    distinct constituent hrefs, something a single-href fixture (every
+    other test in this module) cannot exercise at all."""
+    from portolan_raster_data.mosaic import hrefs_for_tile
+
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    doc = {
+        "quadkey_zoom": 8,
+        "items": ["first.tif", "second.tif", "third.tif"],
+        "tiles": {quadkey: [2, 0]},
+    }
+    assert hrefs_for_tile(doc, REQUEST_X, REQUEST_Y, REQUEST_Z) == ["third.tif", "first.tif"]
+
+
+def test_mosaic_document_fetch_failure_is_a_502_never_a_404(tmp_path: Path):
+    """``MosaicCache.get_or_fetch`` returning ``None`` (the record's own
+    ``mosaic.json`` has never fetched successfully at all) is an upstream
+    read failure, reported exactly like a transient COG read failure --
+    never the 404 a missing raster ID/preset gets."""
+    # A mosaic_doc is still written to disk (``_make_app`` always writes
+    # one), but the manifest's own "u" points at a DIFFERENT, nonexistent
+    # path instead -- the actual document on disk is simply irrelevant to
+    # this test.
+    mosaic_doc = {
+        "quadkey_zoom": 8,
+        "minzoom": REQUEST_Z,
+        "maxzoom": 22,
+        "bounds": None,
+        "tiles": {},
+    }
+    app = _make_app(tmp_path, mosaic_doc, mosaic_url="file:///nonexistent/mosaic.json")
+    client = TestClient(app)
+
+    resp = client.get(_request_path())
+    assert resp.status_code == 502

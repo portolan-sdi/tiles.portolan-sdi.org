@@ -1535,15 +1535,43 @@ No rung matching means **no presets, no tiles, no TileJSON, no WMTS layer
 and no OGC collection**, and the catalog page says which field is missing.
 
 **Item-level COG mosaics (`kind: "cog-mosaic"`, Task 17 of the plan).**
-Opt-in through overrides, for the large grid catalogs whose collection-level
-asset is a national/continental overview rather than per-item COGs.
+Opt-in through overrides (`rasters.{catalog}/{collection path}/mosaic/
+{asset key}.mosaic: true` in `sources/overrides.yaml` — the literal
+`mosaic` segment is required, not decorative: without it, a mosaic's id
+would be exactly that collection's own ordinary raster id plus one
+segment, which the §18 raster-ID collision rule below rejects as
+ambiguous for the engine's own two-lookup route resolution; measured live
+against `copernicus-dem/glo-30-2024-1`, whose own top-level `overview`
+COG asset — its collection's only other raster candidate — gets exactly
+that bare id), for the large grid catalogs whose collection-level asset is
+a national/continental overview rather than per-item COGs.
 `copernicus-dem/glo-30-2024-1`, `glc-fcs30d` and `gwl-fcs30d` get item-level
-mosaics this phase (≈3 MB each, well under `MAX_DOCUMENT_BYTES`). NAIP
-(`nthh-data-publications`, 245,554 items) does **not**: its MosaicJSON would
-be ≈30 MB, over the 8 MiB cap, and sharding it is deferred rather than
-built this phase — NAIP serves its collection's own national overview COG
-only (`kind: "cog"`), with item-level NAIP depth an explicit opt-in follow-up
-for a later phase.
+mosaics this phase. NAIP (`nthh-data-publications`, 245,554 items) does
+**not**: it is refused by `mosaics.MAX_MOSAIC_ITEMS` (50,000) before a
+document is even built — NAIP serves its collection's own national
+overview COG only (`kind: "cog"`), with item-level NAIP depth an explicit
+opt-in follow-up for a later phase.
+
+A `mosaic.json` document's own `tiles` holds small integer INDICES into
+a sibling `items` array of hrefs, never hrefs directly (a live-
+verification finding during Task 17, not anticipated by this plan's
+original ≈3 MB-per-collection estimate): a grid item's bbox routinely
+spans more than one `MOSAIC_QUADKEY_ZOOM` tile (a WebMercator z8 tile is
+`360/256 ≈ 1.406°` wide, never aligned to a 1° or 5° item grid), so
+writing its href out once per quadkey it overlaps — rather than once,
+referenced by index from every quadkey that needs it — measured 4-10x
+over `MAX_DOCUMENT_BYTES` for every one of these three collections, not
+only a hypothetical NAIP-scale one. `mosaic.json` is also the one
+generated document written through `siteio.compact_json_body` rather
+than the usual two-space-indented `json_body` (still fully deterministic,
+same sorted-keys/`allow_nan=False` guarantees) — a document whose size is
+dominated by one giant array of small integers is up to ~1.7x smaller
+compact than pretty-printed, and no human is meant to read it directly.
+Measured, real, compact sizes: `copernicus-dem/glo-30-2024-1` ≈3.75 MB
+per asset key (`dem`/`hem`/`edm`/`flm`/`wbm`, ×5 documents); `gwl-fcs30d`
+≈6.73 MB; `glc-fcs30d` ≈7.42 MB (the closest of the three to the 8 MiB
+cap — worth re-measuring if either collection's item count grows
+materially).
 
 **`minzoom` is a hard floor, kind-agnostic (fix round 1, I4).** Every raster
 record's `minzoom` means the same thing for a COG and a Zarr record alike:

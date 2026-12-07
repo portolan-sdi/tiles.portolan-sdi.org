@@ -56,5 +56,34 @@
 #         colormap_name: "viridis"
 #         rescale: [[0, 255]]
 
+# Item-level COG mosaics (task-17 brief; contracts.md §18): these
+# collections' real raster data is many per-item COGs, not one
+# collection-level asset, so each opts in explicitly here by its own
+# raster ID ("{catalog}/{collection path}/mosaic/{asset key}") rather
+# than ever being auto-detected. The literal "mosaic" segment is
+# required, not decorative: without it, a mosaic id would be exactly
+# that collection's own ordinary (non-mosaic) raster id plus one
+# segment, which rasters.collisions() rejects as ambiguous for the
+# engine's own two-lookup route resolution -- confirmed live against
+# copernicus-dem/glo-30-2024-1, which also has its own top-level
+# "overview" COG raster record at the bare id (manifest.py's own
+# _attach_raster_mosaics docstring has the full explanation). NAIP is
+# deliberately absent -- it is overview-only this phase (its own
+# per-item COG count is far beyond mosaics.MAX_MOSAIC_ITEMS; see
+# contracts.md §18).
 tilesets: {}
-rasters: {}
+rasters:
+  copernicus-dem/glo-30-2024-1/mosaic/dem:
+    mosaic: true
+  copernicus-dem/glo-30-2024-1/mosaic/hem:
+    mosaic: true
+  copernicus-dem/glo-30-2024-1/mosaic/edm:
+    mosaic: true
+  copernicus-dem/glo-30-2024-1/mosaic/flm:
+    mosaic: true
+  copernicus-dem/glo-30-2024-1/mosaic/wbm:
+    mosaic: true
+  glc-fcs30d/glc_fcs30d/mosaic/data:
+    mosaic: true
+  gwl-fcs30d/gwl-fcs30d/mosaic/data:
+    mosaic: true

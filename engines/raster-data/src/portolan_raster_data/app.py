@@ -45,6 +45,7 @@ from fastapi import FastAPI, Request
 from rio_tiler.colormap import cmap as DEFAULT_COLORMAPS
 from rio_tiler.errors import TileOutsideBounds
 from rio_tiler.io import Reader as CogReader
+from rio_tiler.mosaic import mosaic_reader
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 from titiler.core.resources.enums import ImageType
@@ -56,6 +57,7 @@ from .cache import ReaderCache
 from .config import Config
 from .gdalenv import GDAL_ENV
 from .manifest import ManifestStore, fetch_url
+from .mosaic import MosaicCache, hrefs_for_tile
 from .resolve import resolve, resolve_preset
 from .respond import (
     CACHE_CONTROL_MUTABLE,
@@ -142,6 +144,15 @@ atexit.register(_EXECUTOR.shutdown)
 class _WhollyNodata(Exception):
     """A tile read cleanly but is entirely masked (§17: a 204, same as
     outside-bounds -- never a 502)."""
+
+
+class _MosaicUnavailable(Exception):
+    """Task-17 brief: a ``cog-mosaic`` record's own ``mosaic.json`` has
+    never fetched successfully at all (``MosaicCache.get_or_fetch``
+    returned ``None`` -- there is no stale copy to fall back on either).
+    Reported as a 502 ("dataset read error", §17's table) like any other
+    upstream read failure -- never a 404, which would wrongly imply the
+    raster ID/preset themselves were the problem."""
 
 
 class _UnrenderableVariable(Exception):
@@ -308,11 +319,10 @@ def _open_zarr_reader(
     )
 
 
-def _render_tile(cache, record, preset, z, x, y, ext, timings):
-    """The one function in this app that opens a dataset and reads pixels
-    (``app.py``'s whole non-policy carve-out). Build the preset into
-    rio-tiler's call arguments here, in our own code -- never anything
-    request-derived into ``expression``, ``sel``, or a URL."""
+def _render_single_reader_tile(cache, record, preset, z, x, y, timings):
+    """The COG/Zarr branch: one dataset, one cached reader, one read --
+    everything ``_render_tile`` did before task 17 added the mosaic
+    branch below, unchanged."""
     kind = record.get("k")
     key = _cache_key_for(record, preset, z)
 
@@ -359,6 +369,74 @@ def _render_tile(cache, record, preset, z, x, y, ext, timings):
             image = reader.tile(x, y, z, tilesize=256, **_part_args(preset))
             dst_colormap = getattr(reader, "colormap", None)
         timings["read"] = time.perf_counter() - t0
+    return image, dst_colormap
+
+
+#: task-17 brief: every per-asset read failure inside one mosaic's own
+#: merge degrades to the remaining assets (never aborts the tile) --
+#: ``TileOutsideBounds`` is rio-tiler's own expected "this asset doesn't
+#: cover this tile" signal, and a bare ``Exception`` covers everything
+#: else a broken item href can raise (a 404/connection error reading a
+#: COG that never existed, a corrupt one, ...). This is scoped to ONE
+#: mosaic_reader call, never a blanket catch around the rest of
+#: ``_render_tile`` -- a bug in this project's own code elsewhere still
+#: surfaces as the 502 it should.
+_MOSAIC_ALLOWED_EXCEPTIONS = (TileOutsideBounds, Exception)
+
+
+def _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings):
+    """The ``cog-mosaic`` branch (task-17 brief): fetch (and cache) the
+    record's own ``mosaic.json``, look the tile's own ancestor quadkey up
+    in it, and merge at most ``MAX_MOSAIC_ASSETS_PER_TILE`` item COGs,
+    first-wins (``rio_tiler.mosaic.mosaic_reader``'s own default
+    ``FirstMethod``) -- never a second, inner thread pool (``threads=1``):
+    this project's own executor already parallelizes across requests."""
+    t0 = time.perf_counter()
+    mosaic_doc = mosaic_cache.get_or_fetch(record["u"])
+    timings["open"] = time.perf_counter() - t0
+    if mosaic_doc is None:
+        raise _MosaicUnavailable(record["u"])
+
+    hrefs = hrefs_for_tile(mosaic_doc, x, y, z)
+    if not hrefs:
+        raise TileOutsideBounds
+
+    def _read_one(href: str, *args, **kwargs):
+        entry_key = (href, None, None)
+
+        def opener():
+            return CogReader(href), _ESTIMATED_COG_READER_BYTES
+
+        reader, lock = cache.get_or_open(entry_key, opener)
+        with lock:
+            return reader.tile(*args, **kwargs)
+
+    t0 = time.perf_counter()
+    with rasterio.Env(**GDAL_ENV):
+        image, _assets_used = mosaic_reader(
+            hrefs,
+            _read_one,
+            x,
+            y,
+            z,
+            tilesize=256,
+            threads=1,
+            allowed_exceptions=_MOSAIC_ALLOWED_EXCEPTIONS,
+        )
+    timings["read"] = time.perf_counter() - t0
+    return image, None
+
+
+def _render_tile(cache, mosaic_cache, record, preset, z, x, y, ext, timings):
+    """The one function in this app that opens a dataset and reads pixels
+    (``app.py``'s whole non-policy carve-out). Build the preset into
+    rio-tiler's call arguments here, in our own code -- never anything
+    request-derived into ``expression``, ``sel``, or a URL."""
+    kind = record.get("k")
+    if kind == "cog-mosaic":
+        image, dst_colormap = _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings)
+    else:
+        image, dst_colormap = _render_single_reader_tile(cache, record, preset, z, x, y, timings)
 
     if bool(image.array.mask.all()):
         raise _WhollyNodata
@@ -397,6 +475,7 @@ def _json_body(obj: Any) -> bytes:
 def create_app(config: Config) -> FastAPI:  # noqa: C901
     manifest_store = ManifestStore(fetch=lambda: fetch_url(config.raster_manifest_url))
     cache = ReaderCache(maxsize=config.dataset_cache_size)
+    mosaic_cache = MosaicCache()
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -411,6 +490,7 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url="/api", lifespan=_lifespan)
     app.state.manifest_store = manifest_store
     app.state.cache = cache
+    app.state.mosaic_cache = mosaic_cache
 
     def _err(request: Request, status_code: int, reason: str, cache_control: str) -> Response:
         return error_response(
@@ -486,6 +566,7 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
                     _EXECUTOR,
                     _render_tile,
                     cache,
+                    mosaic_cache,
                     record,
                     compact_preset,
                     parsed.z,

@@ -159,16 +159,32 @@ def _accept_preset_id(preset_id: object, *, rung: str) -> bool:
 def _asset_entry(original: Mapping[str, Any], asset_key: str | None) -> Mapping[str, Any] | None:
     """``original["assets"][asset_key]``, or the collection's sole asset
     when ``asset_key`` is omitted and there is exactly one (crawl.py reads
-    a raster record's assets from this same top-level ``assets`` mapping)."""
+    a raster record's assets from this same top-level ``assets`` mapping).
+
+    Falls back to ``original["item_assets"][asset_key]`` (the STAC item-
+    assets extension) when the collection carries no such top-level
+    asset -- task-17 brief: a mosaicked collection's real per-item assets
+    (``glc-fcs30d``/``gwl-fcs30d``'s own ``data`` asset, measured live)
+    are described there, never in the collection's own top-level
+    ``assets`` mapping, which has no entry for them at all (there is no
+    SINGLE collection-level COG for a mosaicked asset key to begin with).
+    Never consulted when ``asset_key`` is omitted -- ``item_assets`` has
+    no "sole asset" concept, unlike ``assets``."""
     assets = original.get("assets")
-    if not isinstance(assets, Mapping):
-        return None
+    if isinstance(assets, Mapping):
+        if asset_key is not None:
+            entry = assets.get(asset_key)
+            if isinstance(entry, Mapping):
+                return entry
+        elif len(assets) == 1:
+            (entry,) = assets.values()
+            return entry if isinstance(entry, Mapping) else None
     if asset_key is not None:
-        entry = assets.get(asset_key)
-        return entry if isinstance(entry, Mapping) else None
-    if len(assets) == 1:
-        (entry,) = assets.values()
-        return entry if isinstance(entry, Mapping) else None
+        item_assets = original.get("item_assets")
+        if isinstance(item_assets, Mapping):
+            entry = item_assets.get(asset_key)
+            if isinstance(entry, Mapping):
+                return entry
     return None
 
 

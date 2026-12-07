@@ -269,6 +269,27 @@ def json_body(data: Any) -> str:
     )
 
 
+def compact_json_body(data: Any) -> str:
+    """``json_body``'s own determinism guarantees (sorted keys,
+    ``allow_nan=False``, no lone surrogates) with NO pretty-printing --
+    for a document whose size is dominated by a large array of small
+    numbers, where the 2-space indent's own per-element newline is most
+    of the byte cost (measured live: task-17's ``mosaic.json``, up to
+    ~1.7x over ``documents.MAX_DOCUMENT_BYTES`` under ``json_body``,
+    comfortably under it compact). Never a trailing newline either (no
+    caller needs one -- unlike ``json_body``, this is not meant to also
+    read nicely with ``cat``).
+
+    Still fully deterministic (same input -> same bytes, every run), so
+    contracts.md §8's "unchanged documents must not re-upload nightly"
+    holds exactly as it does for ``json_body``'s own output -- this is
+    purely a byte-count optimization for documents a human is not meant
+    to read directly, never a change to what determinism means."""
+    return _replace_lone_surrogate_escapes(
+        json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    )
+
+
 def write_json(out_dir: Path, key: str, data: Any) -> Path:
     """Write ``data`` as deterministic JSON (``json_body``) through
     ``write_site_file``."""

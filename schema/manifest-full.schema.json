@@ -167,10 +167,10 @@
         "collection_href": { "type": "string" },
         "title": { "type": ["string", "null"] },
         "description": { "type": ["string", "null"] },
-        "kind": { "enum": ["cog", "zarr"] },
+        "kind": { "enum": ["cog", "zarr", "cog-mosaic"] },
         "asset_key": { "type": ["string", "null"] },
         "variable": { "type": ["string", "null"] },
-        "href": { "type": "string" },
+        "href": { "type": ["string", "null"] },
         "read_url": { "type": "string" },
         "attribution": { "type": ["string", "null"] },
         "license": { "type": ["string", "null"] },
@@ -201,7 +201,8 @@
         "last_probed": { "type": ["string", "null"] },
         "fail_count": { "type": "integer", "minimum": 0 },
         "fail_reason": { "type": ["string", "null"] },
-        "warnings": { "type": "array", "items": { "type": "string" } }
+        "warnings": { "type": "array", "items": { "type": "string" } },
+        "mosaic": { "type": ["object", "null"] }
       },
       "additionalProperties": false
     },

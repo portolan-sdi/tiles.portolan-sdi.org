@@ -24,6 +24,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin as _urljoin
 from urllib.parse import urlsplit
 
 import duckdb
@@ -31,6 +32,7 @@ import httpx
 import jsonschema
 
 from . import crawl, guard, ids, pmtiles, sanitize, siteio
+from . import mosaics as mosaics_mod
 from . import presets as presets_mod
 from . import probe as probe_mod
 from . import rasters as rasters_mod
@@ -1597,6 +1599,141 @@ def _read_classes_sidecar_rows(url: str) -> list[presets_mod.SidecarRow]:
     return [tuple(row) for row in rows]
 
 
+#: task-17 brief: a stand-in ``CogProbe`` for a ``cog-mosaic`` record's
+#: own pass through the preset ladder (``_attach_raster_presets``) --
+#: ``band_count=0``/``dtype=""`` can never match ``presets.from_rgb``'s
+#: ``band_count in {3, 4}`` or ``presets.from_statistics``'s
+#: ``band_count == 1`` checks, so only the probe-independent rungs
+#: (override, renders, classes, classes_sidecar) ever fire for a mosaic
+#: -- correct, since "band count"/"dtype" mean nothing for a document
+#: that blends many items' own, individually unprobed COGs.
+_NEUTRAL_MOSAIC_PROBE = probe_mod.CogProbe(
+    band_count=0,
+    dtype="",
+    nodata=None,
+    crs=None,
+    overview_count=0,
+    tile_width=None,
+    tile_height=None,
+    has_internal_tiling=False,
+    maxzoom=None,
+)
+
+
+def _attach_raster_mosaics(
+    raster_records: dict[str, dict[str, Any]],
+    *,
+    run_collections: Sequence[Collection],
+    raster_overrides: Mapping[str, sources_mod.RasterOverrideEntry],
+    previous_rasters: Mapping[str, Mapping[str, Any]],
+    now: str,
+    warnings: list[str],
+) -> None:
+    """task-17 brief: opt-in item-level COG mosaics. Every ``sources/
+    overrides.yaml`` ``rasters.{id}.mosaic`` entry whose id matches
+    ``{catalog}/{collection path}/mosaic/{asset key}`` for a collection
+    this run actually crawled gets its own ``kind: "cog-mosaic"`` record,
+    built from that collection's own items-table asset
+    (``mosaics.items_asset_href``) -- mutates ``raster_records`` in
+    place, adding one entry per opted-in mosaic. Absent by default:
+    nothing here ever runs for a collection with no matching override
+    (task-17 brief's own "opt-in" framing), and a collection's items
+    table is never even looked at unless something opted in.
+
+    The literal ``"mosaic"`` segment between the collection path and the
+    asset key is deliberate, not decorative (live verification against
+    ``copernicus-dem/glo-30-2024-1`` caught this): that collection also
+    has its own ordinary, non-mosaic raster candidate (its top-level
+    ``overview`` COG), which -- being its collection's only such
+    candidate -- gets the BARE id ``{catalog}/{collection path}`` with no
+    asset-key segment at all (``rasters.assign_raster_ids``'s own "sole
+    candidate" rule). Without the extra segment, a mosaic id like
+    ``{catalog}/{collection path}/dem`` is exactly that bare id plus ONE
+    more segment -- precisely the ambiguity ``rasters.collisions()``
+    rule (a) exists to catch, and it DOES (both records get excluded).
+    ``{catalog}/{collection path}/mosaic/{asset key}`` is the bare id
+    plus TWO segments, so it never triggers that rule, while still
+    colliding (correctly) with any OTHER raster id that happens to be
+    named literally ``.../mosaic`` or ``.../mosaic/{same asset key}``.
+
+    A mosaic raster ID colliding with an ordinary raster or tileset ID is
+    not resolved specially here -- ``rasters.collisions()`` (called by
+    the caller right after this) already treats every raster ID the same
+    way regardless of ``kind``.
+    """
+    mosaic_overrides = sorted(
+        override_id for override_id, entry in raster_overrides.items() if entry.mosaic
+    )
+    if not mosaic_overrides:
+        return
+
+    # Deferred import (styles.py imports manifest.py at module level, and
+    # documents.py imports styles.py for PUBLIC_BASE at module level too
+    # -- importing documents.py back here at module load time would be a
+    # real cycle; by call time every module involved is already fully
+    # loaded).
+    from . import documents as documents_mod
+
+    by_prefix: dict[str, Collection] = {
+        f"{collection.catalog}/{ids.collection_path(collection.id)}": collection
+        for collection in run_collections
+    }
+
+    for override_id in mosaic_overrides:
+        with guard.item_guard("raster mosaic", override_id, warnings):
+            collection: Collection | None = None
+            asset_key: str | None = None
+            for prefix, candidate in by_prefix.items():
+                marker = f"{prefix}/mosaic/"
+                if override_id.startswith(marker) and "/" not in override_id[len(marker) :]:
+                    collection, asset_key = candidate, override_id[len(marker) :]
+                    break
+            if collection is None or not asset_key:
+                warnings.append(
+                    f"overrides.yaml: mosaic raster id {override_id!r} names no known "
+                    "collection's items asset; skipped"
+                )
+                continue
+
+            items_href = mosaics_mod.items_asset_href(collection.original)
+            if items_href is None:
+                warnings.append(
+                    f"overrides.yaml: mosaic raster id {override_id!r}: collection "
+                    f"{collection.catalog!r}/{collection.id!r} has no items-table asset "
+                    "(geoparquet-items/items/quads); skipped"
+                )
+                continue
+            items_url = _urljoin(collection.href, items_href)
+            bbox = mosaics_mod.collection_bbox(collection.original)
+
+            mosaic_doc, mosaic_warnings = mosaics_mod.mosaic_for(items_url, asset_key, bbox)
+            warnings.extend(f"mosaic {override_id!r}: {warning}" for warning in mosaic_warnings)
+            if mosaic_doc is None:
+                continue
+
+            previous_record = previous_rasters.get(override_id)
+            record = rasters_mod.mosaic_record(
+                catalog=collection.catalog,
+                collection_id=collection.id,
+                collection_href=collection.href,
+                asset_key=asset_key,
+                title=collection.title,
+                description=collection.description,
+                license=collection.license,
+                attribution=None,
+                previous_record=(
+                    previous_record if isinstance(previous_record, Mapping) else None
+                ),
+                now=now,
+            )
+            record["read_url"] = documents_mod.raster_mosaic_url(override_id)
+            record["bounds"] = mosaic_doc.get("bounds")
+            record["minzoom"] = mosaic_doc["minzoom"]
+            record["maxzoom"] = mosaic_doc["maxzoom"]
+            record["mosaic"] = mosaic_doc
+            raster_records[override_id] = record
+
+
 def _attach_raster_presets(
     raster_records: dict[str, dict[str, Any]],
     *,
@@ -1648,6 +1785,40 @@ def _attach_raster_presets(
                 record["attribution"] = override_entry.attribution
         if record.get("fail_reason") is not None:
             continue
+
+        if record.get("kind") == "cog-mosaic":
+            # task-17 brief: a mosaic record is never one probed dataset,
+            # so there is no ``raster_probes`` entry keyed by its (``None``)
+            # ``href`` to gate on -- the ladder still runs, against the
+            # collection's own STAC document exactly as a COG record's
+            # does, just with a neutral probe that can never match the
+            # probe-shaped rungs (rgb/statistics, §18 points 5/6), which
+            # mean nothing for a mosaic blending many items' own COGs.
+            with guard.item_guard("raster presets", raster_id, warnings):
+                collection = collection_by_key.get(
+                    (record.get("catalog"), record.get("collection_id"))
+                )
+                original = collection.original if collection is not None else {}
+                override = override_entry.presets if override_entry is not None else None
+                sidecar_rows = _sidecar_rows_for(collection)
+                found_presets, reasons = presets_mod.presets_for(
+                    original,
+                    _NEUTRAL_MOSAIC_PROBE,
+                    override,
+                    asset_key=record.get("asset_key"),
+                    sidecar_rows=sidecar_rows,
+                )
+                record["presets"] = {
+                    preset_id: dataclasses.asdict(preset)
+                    for preset_id, preset in found_presets.items()
+                }
+                existing_warnings = record.get("warnings")
+                record["warnings"] = [
+                    *(existing_warnings if isinstance(existing_warnings, list) else []),
+                    *reasons,
+                ]
+            continue
+
         with guard.item_guard("raster presets", raster_id, warnings):
             probe = raster_probes.get(record.get("href"))
             if not isinstance(probe, (probe_mod.CogProbe, probe_mod.ZarrProbe)):
@@ -1898,6 +2069,15 @@ async def prepare_manifests(
                 ):
                     raster_records.setdefault(rid, dict(previous_record))
         collection_by_key = {(c.catalog, c.id): c for c in run_collections}
+        raster_mosaic_warnings: list[str] = []
+        _attach_raster_mosaics(
+            raster_records,
+            run_collections=run_collections,
+            raster_overrides=sources_overrides.rasters,
+            previous_rasters=previous_rasters,
+            now=now_iso,
+            warnings=raster_mosaic_warnings,
+        )
         raster_preset_warnings: list[str] = []
         _attach_raster_presets(
             raster_records,
@@ -1919,6 +2099,7 @@ async def prepare_manifests(
                 *result.warnings,
                 *raster_candidate_warnings,
                 *raster_record_warnings,
+                *raster_mosaic_warnings,
                 *raster_preset_warnings,
                 *collision_warnings,
             ],

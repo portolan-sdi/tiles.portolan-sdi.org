@@ -422,6 +422,276 @@ pushes a new image from whatever is on `main` at that time and redeploys
 the underlying regression on `main` rather than relying on the rollback
 to hold.
 
+## Pull the raster-data breaker (`/raster` panic switch)
+
+**Not live yet.** As of 2026-12-07, the raster-data rollout
+(`infra/README.md`, "The raster-data rollout") is PARKED for the project
+owner -- nothing below has a real `/raster/*` route or Lambda to act on
+until it runs. Written now so the breaker is ready the moment it does.
+
+Same two independent switches as the rasterizer's own breaker above
+(`infra/README.md`, "The raster-data rollout"; docs/contracts.md §17),
+mirrored exactly for `/raster`. They differ in what a viewer sees and in
+how durable the change is -- pick based on which you need.
+
+- **`rasterRouting=off`** -- removes CloudFront's `/raster/*` behaviour
+  entirely (`CdnStack` redeploy). This is the clean, durable choice: once
+  set as the `RASTER_ROUTING` repository variable, every future
+  `deploy.yml` run (it reads that variable on both the `RasterDataStack`
+  and `CdnStack` steps) keeps the route off until someone changes it back.
+
+  ```sh
+  gh variable set RASTER_ROUTING --body off
+  gh workflow run deploy.yml --ref main
+  ```
+
+  or immediately from a workstation (needs the complete context --
+  `infra/README.md`, "Every stack deploy must carry the same, complete
+  context"):
+
+  ```sh
+  scripts/cdk.sh deploy CdnStack --exclusively -c alertEmail=<ADDR> -c rasterRouting=off
+  ```
+
+  **What a viewer sees:** once `CdnStack` finishes deploying, a
+  `/raster/*` request has no matching CloudFront behaviour, so it falls
+  through to the default (site-bucket) behaviour; the site bucket has no
+  object at that key, so S3 answers 403, and `CdnStack`'s own remap turns
+  that into a clean, cacheable `404` (`/errors/404.json`'s body,
+  `cache-control: public, max-age=300` -- `infra/README.md`, "403 to
+  404") -- not raster-data's own 404 shape (docs/contracts.md §17). No
+  request reaches the Lambda at all.
+
+- **`rasterDataReservedConcurrency=0`** -- throttles the Lambda itself to
+  zero concurrent executions (`RasterDataStack` redeploy, or the same
+  plain Lambda API call below for an immediate stopgap). `0` is the one
+  value this can take **right now**: the account's Lambda concurrency
+  quota is still 10 (raise pending -- see `infra/README.md`, "Manual
+  steps outside CDK"), and reserving 0 leaves all 10 unreserved, so it
+  never trips the quota the way any positive value would.
+
+  ```sh
+  aws lambda put-function-concurrency --profile portolan-tiles --region us-west-2 \
+    --function-name portolan-raster-data --reserved-concurrent-executions 0
+  ```
+
+  **Caveat: this one does not stick, the same way the rasterizer's own
+  doesn't.** `RasterDataStack` sets `reservedConcurrentExecutions` from
+  `config.rasterDataReservedConcurrency` ONLY when that context value is
+  explicitly passed; by default it sets no reservation at all.
+  `deploy.yml` redeploys `RasterDataStack` on every push touching
+  `infra/**`/`edge/**`/`engines/**` and passes no
+  `rasterDataReservedConcurrency` context at all -- there is no
+  repository variable for it. The very next such deploy reconciles the
+  Lambda straight back to "no reservation", silently undoing the CLI
+  override above. To make it durable you must either repeat the CLI call
+  after every later `RasterDataStack` deploy, or redeploy with the
+  context value set by hand (needs the current image tag too -- see
+  "Roll the raster-data artifact back" below for finding it):
+
+  ```sh
+  scripts/cdk.sh deploy RasterDataStack --exclusively -c alertEmail=<ADDR> \
+    -c rasterDataImageTag=<TAG> -c rasterDataReservedConcurrency=0
+  ```
+
+  and that, too, is reverted by the next ordinary `deploy.yml` run unless
+  repeated again. For anything meant to outlast a single incident, prefer
+  `rasterRouting=off` above.
+
+  **What a viewer sees:** CloudFront still has the `/raster/*` behaviour
+  and still forwards every request to raster-data's function URL; every
+  invocation is now throttled by Lambda itself, so the viewer gets
+  whatever status that throttle returns -- not the clean, cacheable 404
+  `rasterRouting=off` gives, and not one of the codes `CdnStack`'s
+  `errorResponses` remaps (403, 500, 502, 503, 504), so it passes
+  straight through, uncached.
+
+This is the control the `RasterRateLimitPerIp` WAF rule (300 requests/5
+min per IP, scoped to `/raster/` only, half the rasterizer's own 600 --
+a COG/Zarr tile costs more to produce than a rendered one,
+`infra/lib/edge-stack.ts`) exists alongside, plus `OpsStack`'s
+`HourlyRasterDataInvocationsAlarm` (> 10,000 invocations/hour) and
+`RasterDataThrottlesSpendAlarm`/`RasterDataP99DurationSpendAlarm` (email
+`alertEmail` -- see "Alarms" below). `RasterDataStack`'s own
+`RasterDataErrorsAlarm`/`RasterDataThrottlesAlarm`/
+`RasterDataP99DurationAlarm` are self-contained (CloudWatch only, no SNS
+action) and are a health check, not a spend guardrail.
+
+## Roll the raster-data artifact back
+
+The raster-data Lambda runs whatever image `RasterDataStack`'s
+`rasterDataImageTag` context names (an ECR tag or digest in the
+`portolan-raster-data` repository, `infra/lib/raster-data-stack.ts`).
+`deploy.yml` always tags a freshly built image with both the triggering
+commit's SHA and `latest`, and always passes the SHA (never `latest`) to
+every `cdk deploy` step as `RASTER_DATA_IMAGE_TAG` -- so the tag actually
+running in production is some commit SHA, not `latest`.
+
+To roll back to a previously-pushed image: find a known-good SHA (the
+commit history of `infra/**`/`edge/**`/`engines/**`, or
+`aws ecr describe-images --profile portolan-tiles --repository-name
+portolan-raster-data --region us-west-2` to list what ECR still has --
+the repository's lifecycle rule keeps only the 10 most recently pushed
+images, so an older rollback target may already be gone), then redeploy
+`RasterDataStack` with that tag by hand:
+
+```sh
+scripts/cdk.sh deploy RasterDataStack --exclusively -c alertEmail=<ADDR> \
+  -c rasterDataImageTag=<KNOWN_GOOD_SHA>
+```
+
+If `rasterRouting` is also `on` at the time, `CdnStack` does not need a
+redeploy of its own: the `/raster/*` behaviour already points at
+`RasterDataStack`'s function URL by reference, so swapping the Lambda's
+own image under it takes effect immediately, with no distribution
+change. **This workstation rollback is temporary**: the next ordinary
+`deploy.yml` run (any push touching `infra/**`/`edge/**`/`engines/**`)
+builds and pushes a new image from whatever is on `main` at that time
+and redeploys `RasterDataStack` with that SHA, overwriting the manual
+rollback -- fix the underlying regression on `main` rather than relying
+on the rollback to hold.
+
+## A raster has no preset
+
+A raster record that probed successfully but matched no rung of the
+preset ladder (`docs/contracts.md` §18) is excluded from `/raster`, WMTS
+and OGC entirely -- but, unlike a tileset, it is not simply invisible:
+it is still listed, with a reason, in its catalog's own
+`catalogs/{catalog}/index.json`, under `rasters_unrenderable` (one entry
+per such record: `{"id", "title", "kind", "reason"}` -- `sync/src/
+portolan_tiles_sync/documents.py`'s `_catalog_raster_unrenderable_entry`).
+`reason` is the ladder's own message, not a generic placeholder:
+
+- A COG that reached the bottom of the ladder with nothing matching
+  reads literally like `no rung matched: no 'renders'; no
+  'classification:classes'; no classes sidecar was read; not a 3- or
+  4-band uint8 asset; no single-band 'statistics'` -- each clause names
+  one rung's own missing field, so the reason tells you exactly which
+  STAC field (or sidecar asset) would need to exist for an automatic
+  preset.
+- A Zarr variable with no automatic rung at all reads
+  `no rung matched: no 'cube:variables' on this Zarr record;
+  override-only`, or, for a variable with more than one non-spatial
+  dimension of size > 1 that the ladder can never auto-pin,
+  `... variable has N non-spatial dimensions of size >1 ...; an override
+  pins sel for it; override-only` (`sync/src/portolan_tiles_sync/
+  presets.py`'s `_missing_field_reason`/`zarr_presets_for`). Either way,
+  "override-only" is the literal signal that this record can **only**
+  ever get a preset from `sources/overrides.yaml`, never from the ladder.
+
+**To add one:** add (or edit) an entry under `rasters:` in
+`sources/overrides.yaml`, keyed by the raster ID shown in `"id"` above
+(the same key `manifest/raster.json`'s own `"rasters"` object uses), with
+a `presets:` map -- see `sources/README.md`, "Overriding a raster", for
+the field list and a worked Zarr example (`sel` pins included, for the
+"override-only" case above). Then rebuild: the nightly sync picks it up
+automatically, or force it sooner with `build --catalog <ID>` -- see "The
+raster manifest went stale" below for the exact commands.
+
+**A raster absent from BOTH `rasters` and `rasters_unrenderable` is a
+different failure mode, not this one.** `rasters.collisions()` (§18)
+excludes a colliding raster ID (raster-vs-raster, or raster-vs-tileset)
+*before* the catalog documents are even built, with only a run-level
+warning in the sync job's own log -- it never reaches the catalog page at
+all, renderable or not. If an expected raster ID is missing from the
+catalog page entirely, check that run's warnings for a collision, not
+`rasters_unrenderable`.
+
+## A Zarr tile is slow or OOMs
+
+**The level ladder and the min-zoom rule (`docs/contracts.md` §18,
+kind-agnostic with COG).** A Zarr record's `levels` is its ordered list
+of `{path, factor, zoom}`; raster-data (`zarrlevels.level_for_zoom`)
+picks the coarsest level whose own `zoom` is still ≥ the requested `z`,
+clamped to the list -- and answers 204, never an over-zoom-out fallback,
+below the record's `minzoom`, exactly as a COG's own overview floor does
+(fix round 1, I4). The three live stores' own mappings: Italy
+`level = 18 − z` over z7–z18; FTW predictions `.`→z14 … `8192x`→z1 (14
+levels); FTW features one level only, z14 and deeper (204 below it).
+
+**Why it's slow: the measured chunk sizes.** `zarr`'s sharded chunks are
+read close to a WHOLE shard every time through the `obstore` wrapper --
+confirmed, not assumed (Task 1 R4(b)/R5: partial inner-shard reads do not
+work for this reader stack) -- so a single 256×256 tile can cost far more
+than its own pixels: the FTW features store reads ~57-59 MB per tile
+(nearly one whole 64 MiB band shard); Italy's level 0 (the finest,
+reached only at z18) has shards up to roughly 1 GiB. `TILE_TIMEOUT_S`
+(25s) is the contract's binding ceiling -- the worst measured real tile
+(FTW features, at its only legal zoom) took 22.5s, inside the ceiling but
+by under 3s. The spikes table's "Zarr ≤ 4s p95" figure is **aspirational,
+not binding** -- only the Italy store, once warm, meets it; treat a slow
+cold FTW tile as expected, not a regression, as long as it stays under
+25s.
+
+**If it's OOMing rather than just slow, raise `rasterDataMemoryMb`.**
+Default `1536` MB, validated range 512–10,240 (`infra/lib/config.ts`).
+The real memory floor for the *process* is the single-read worst case
+above (up to ~1 GiB for Italy's level 0), independent of
+`ReaderCache`'s own `DEFAULT_MAX_BYTES` (512 MiB) eviction bookkeeping,
+which bounds how many open readers the cache keeps, not the size of any
+one read. There is no repository variable for this value (`deploy.yml`
+always uses `infra/cdk.json`'s committed default), so raising it today is
+a workstation redeploy (needs the current image tag too -- see "Roll the
+raster-data artifact back" above):
+
+```sh
+scripts/cdk.sh deploy RasterDataStack --exclusively -c alertEmail=<ADDR> \
+  -c rasterDataImageTag=<TAG> -c rasterDataMemoryMb=3008
+```
+
+and, like every other context value not carried by `deploy.yml`, this is
+reverted to `1536` by the next ordinary `deploy.yml` run unless
+`infra/cdk.json`'s own committed default is changed instead.
+
+## The raster manifest went stale
+
+**The sync step that writes it.** `manifest/raster.json` and every
+per-preset raster TileJSON are written by the same build step as every
+other generated document (`sync/src/portolan_tiles_sync/
+documents.write_documents`, guarded by `--skip-raster`, which mirrors
+`--skip-compat` exactly) -- there is no separate "raster sync" step to
+run or to fall behind on its own.
+
+**Invalidation.** `manifest/raster.json` lives under `manifest/`, so it
+is written with `Cache-Control: no-store` (`publish.headers_for_key`) --
+CloudFront never caches it at all, so a CloudFront invalidation of that
+one key is close to moot (it still gets an exact path on an ordinary
+publish, same as `manifest/gateway.json`). The per-preset raster TileJSON
+documents (`raster/{id}/{preset}/tilejson.json`) collapse to a single
+wildcard, `/raster/*`, never a per-catalog one (`publish.
+compute_invalidation_paths`), counted toward the same 15-path cap and
+monthly invalidation budget as every other document family.
+
+**What actually bounds staleness is raster-data's own refresh loop, not
+CloudFront.** Because the manifest itself is never CDN-cached, a
+raster-data container's own picture of it is only as fresh as its last
+successful fetch: one synchronous load at cold start (the ASGI
+lifespan), then a background refresh every `MANIFEST_REFRESH_S` (default
+60) seconds -- "a refresh failure keeps the last good copy", the same
+rule `manifest/gateway.json` follows (§3/§18). So after a publish that
+changes raster records, an already-running raster-data container can
+keep serving the previous manifest for up to 60 seconds, independent of
+anything CloudFront does.
+
+**Forcing a rebuild of one catalog.** Same recipe as "WMTS and OGC API -
+Tiles documents" below -- `build --catalog <ID>` (repeatable) rebuilds
+that catalog's raster records (and its WMTS/OGC documents) in the same
+pass, marks the manifest `partial: true`, and `publish --allow-partial`
+is required (never `--delete`):
+
+```sh
+aws s3 cp s3://<SITE_BUCKET_NAME>/manifest/full.json /tmp/previous-full.json --profile portolan-tiles
+uv run --project sync portolan-tiles-sync build --out /tmp/rebuild \
+  --previous /tmp/previous-full.json --catalog <ID>
+uv run --project sync portolan-tiles-sync publish --site /tmp/rebuild \
+  --bucket <SITE_BUCKET_NAME> --distribution <DISTRIBUTION_ID> --allow-partial
+```
+
+**Not live yet**, same caveat as "Pull the raster-data breaker" above:
+until the raster-data rollout lands, no `manifest/raster.json` object
+exists in production for a viewer-facing fetch to go stale in the first
+place.
+
 ## WMTS and OGC API - Tiles documents: staleness, invalidation, and forcing a rebuild
 
 Both families are generated by the sync job's documents step
@@ -1083,6 +1353,9 @@ the same full context on every stack.
 | `HourlyBytesDownloadedAlarm` | `BytesDownloaded` (Sum, 1 hr) | > 100 GB | spend tripwire |
 | `HourlyRasterizerInvocationsAlarm` | `AWS/Lambda` `Invocations` (Sum, 1 hr, `portolan-rasterizer`) | > 20,000 | rasterizer spend tripwire (Review Focus 5's crawler scenario) -- see "Pull the rasterizer breaker" above |
 | `RasterizerThrottlesSpendAlarm` | `AWS/Lambda` `Throttles` (Sum, 5 min, `portolan-rasterizer`) | ≥ 1, 3 consecutive periods | the rasterizer is being throttled (its own concurrency ceiling, or the panic switch above) for long enough to be worth a look |
+| `HourlyRasterDataInvocationsAlarm` | `AWS/Lambda` `Invocations` (Sum, 1 hr, `portolan-raster-data`) | > 10,000 | raster-data spend tripwire, half the rasterizer's threshold (a COG/Zarr tile costs more to produce) -- see "Pull the raster-data breaker" above |
+| `RasterDataThrottlesSpendAlarm` | `AWS/Lambda` `Throttles` (Sum, 5 min, `portolan-raster-data`) | ≥ 1, 3 consecutive periods | raster-data is being throttled (its own concurrency ceiling, or the panic switch above) for long enough to be worth a look |
+| `RasterDataP99DurationSpendAlarm` | `AWS/Lambda` `Duration` (p99, 5 min, `portolan-raster-data`) | > 20s, 3 consecutive periods | paged, not just self-observed, unlike the rasterizer's own duration alarm: the slowest real tile measured at 22.5s against the 25s `TILE_TIMEOUT_S` ceiling leaves under 3s of margin -- see "A Zarr tile is slow or OOMs" above |
 
 ## Where costs show up
 

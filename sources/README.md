@@ -133,6 +133,56 @@ logs a warning naming it, and the publisher's own URL keeps being used),
 and a mirror on a host `deny.yaml` denies is refused outright, without
 ever being probed.
 
+## Overriding a raster: `sources/overrides.yaml`
+
+Replace a published raster record's `title` or `attribution`, or -- the
+reason most entries here exist -- supply `presets` by hand for a record
+the automatic ladder (`docs/contracts.md` §18) could never match on its
+own. See `sources/overrides.yaml`'s own comments for the full field list;
+keyed by the raster ID shown on its catalog page's `rasters_unrenderable`
+entry, or under `manifest/raster.json`'s own `"rasters"` object
+(`docs/runbook/operations.md`, "A raster has no preset", walks the
+end-to-end diagnosis).
+
+An override's `presets` entry is a map of preset id -> fields: `title`,
+`bidx`, `rescale`, `colormap`, `colormap_name`, `nodata`, `resampling`,
+and -- for a Zarr record only -- `sel` (the non-spatial dimension pins,
+e.g. `{time: "2024-01-01", band: "field"}`). **Every preset on a
+multi-dimensional Zarr variable must pin every non-spatial dimension of
+size greater than 1** via `sel`; the ladder can never do this for you,
+which is exactly why a Zarr record with more than one such dimension
+reaches "override-only" in its own unrenderable reason.
+
+Worked example -- the FTW features store (`global-data/
+s2-planting-harvest-composites-zarr`), the one Zarr store among the
+three live stores this phase whose presets can **only** ever come from
+here: it has no `cube:variables` at all, so the ladder's automatic rungs
+have nothing to read, and `sel` supports exactly one value per dimension,
+so a multi-band composite can't be expressed as one preset -- this
+override picks a single band (Sentinel-2 NIR, `B08`, at one date) and
+the stretch that suits it:
+
+```yaml
+rasters:
+  global-data/s2-planting-harvest-composites-zarr:
+    presets:
+      planting-nir:
+        sel: { time: "2025-01-01", band: "s2med_planting:B08" }
+        rescale: [[0, 3000]]
+        colormap_name: "ylgn"
+```
+
+(`.superpowers/sdd/2026-12-06-phase-3-raster/ftw-overrides-report.md` has
+the live-measured rationale for exactly these values -- the band name,
+date, and rescale range -- and the sibling `fields`/`boundaries` presets
+for the FTW predictions store, whose two non-spatial dimensions both need
+a `sel` pin for the identical "override-only" reason.)
+
+As with a tileset override, a preset id must be a legal path segment
+(`docs/contracts.md` §1: `. _ ~ : @ -`, 1-64 characters) and may not be
+`tilejson` or `info` (reserved route segments) -- `validate-sources`
+checks this the same way it checks every other field here.
+
 ## Other files in here
 
 `sources/basemaps.yaml` is a different admin file: it allowlists the

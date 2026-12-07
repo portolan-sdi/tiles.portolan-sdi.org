@@ -1,26 +1,28 @@
 """The raster-data FastAPI app (task 6 brief; ``docs/contracts.md`` §17).
 
 ``create_app(config)`` wires ``config.py``, ``manifest.py``, ``cache.py``,
-``respond.py`` and ``gdalenv.py`` around ``titiler.core.factory.TilerFactory``
-(COG) and ``titiler.xarray.factory.TilerFactory`` (Zarr), both constructed
-with ``layer_dependency=BidxParams`` and our own fixed render dependency per
-the brief -- but **never mounted** as FastAPI routers: every stock
-dependency either factory would otherwise wire onto a route exposes at
-least one query parameter this app's OpenAPI schema may never carry (§17 --
-the forbidden set ``test_openapi.py`` checks). So this module only reuses
-each factory's pinned ``reader`` class directly, inside its own three
-hand-written routes (tile, tilejson, info) -- the only operations this
-app's schema has, with ``z``/``x``/``y``/``prefix``/``preset``/``ext`` the
-only parameter names on them.
+``respond.py`` and ``gdalenv.py`` around ``rio_tiler.io.Reader`` (COG) and
+``titiler.xarray.io.Reader`` (Zarr) directly -- never titiler's own
+``TilerFactory``/``titiler.xarray.factory.TilerFactory``, and never mounted
+as FastAPI routers (review round 1, M2): every stock dependency either
+factory would otherwise wire onto a route exposes at least one query
+parameter this app's OpenAPI schema may never carry (§17 -- the forbidden
+set ``test_openapi.py`` checks), and the factories' only other use --
+donating ``.reader`` -- is just as well served by importing the reader
+class directly, with no construction-time dependency wiring that could
+ever look load-bearing but isn't. So this module hand-writes its own three
+routes (tile, tilejson, info) -- the only operations this app's schema
+has, with ``z``/``x``/``y``/``prefix``/``preset``/``ext`` the only
+parameter names on them.
 
 Request order, fixed, never any other (brief): method gate (FastAPI's own
 405 for anything but GET/HEAD/OPTIONS on a matched route) -> parse the path
 (``route.parse_raster_path``) -> resolve the raster ID and preset from the
 manifest (``resolve.resolve``/``resolve_preset``) -> check the zoom against
 the record's ``minzoom`` (204 below; ``z > 22`` is already a parse failure)
--> open through ``ReaderCache`` inside ``GDAL_ENV`` -> read with a timeout
--> respond. The factories render; this module is only ever policy -- every
-pixel-producing call lives in ``_render_tile``.
+-> open through ``ReaderCache`` inside ``GDAL_ENV`` -> read (holding that
+entry's own lock) with a timeout -> respond. This module is only ever
+policy -- every pixel-producing call lives in ``_render_tile``.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import json
+import logging
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -38,13 +41,13 @@ import rasterio
 from fastapi import FastAPI, Request
 from rio_tiler.colormap import cmap as DEFAULT_COLORMAPS
 from rio_tiler.errors import TileOutsideBounds
+from rio_tiler.io import Reader as CogReader
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
-from titiler.core.dependencies import BidxParams, ImageRenderingParams
-from titiler.core.factory import TilerFactory
 from titiler.core.resources.enums import ImageType
 from titiler.core.utils import render_image
-from titiler.xarray.factory import TilerFactory as XarrayTilerFactory
+from titiler.xarray.io import Reader as XarrayReader
+from titiler.xarray.io import open_zarr as _open_zarr_cached
 
 from .cache import ReaderCache
 from .config import Config
@@ -62,12 +65,28 @@ from .respond import (
 )
 from .route import parse_raster_path
 
+logger = logging.getLogger(__name__)
+
 ERROR_NOT_FOUND = "not found"
 ERROR_MANIFEST_NOT_LOADED = "manifest not loaded"
 ERROR_UPSTREAM_READ_FAILED = "upstream read failed"
 ERROR_IMAGE_TOO_LARGE = "image too large"
 
 _CONTENT_TYPES = {"png": "image/png", "webp": "image/webp"}
+
+#: ``titiler.xarray==2.5.0`` wraps its default Zarr opener at module level
+#: in a bare ``@functools.cache`` -- unbounded, process-lifetime, keyed on
+#: ``(src_path, group, decode_times, ...)``, entirely independent of
+#: ``ReaderCache``'s own ``maxsize``/``max_bytes`` eviction (review round
+#: 1, C2; reproduced: evicting a ``titiler.xarray.io.Reader`` through
+#: ``ReaderCache`` and reopening the same store returns the exact same
+#: ``xarray.Dataset`` object straight out of ``open_zarr``'s own cache, no
+#: matter what ``ReaderCache`` thinks it evicted). ``functools.cache`` (an
+#: ``lru_cache(maxsize=None)``) always exposes the wrapped, uncached
+#: function as ``__wrapped__``; passing *that* as this reader's own
+#: ``opener=`` makes ``ReaderCache`` the only cache in the picture, exactly
+#: as §17 requires ("never rio-tiler's or titiler's own unbounded cache").
+_UNCACHED_OPEN_ZARR = _open_zarr_cached.__wrapped__
 
 # Placeholders, not measurements: task 1's own byte numbers (R5) are
 # whole-process RSS with several readers open at once, not a per-reader
@@ -84,6 +103,18 @@ _EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="raster-data-re
 # than abandoning those threads mid-flight, is what keeps a slow read from
 # ever surfacing as a confusing shutdown-time traceback.
 atexit.register(_EXECUTOR.shutdown)
+# Residual risk, accepted rather than engineered around (review round 1,
+# I5): a fixed 8-worker pool with no way to recycle a permanently stuck
+# worker means a run of slow/hanging reads can occupy every worker at
+# once, and every request behind them then queues for the full
+# `TILE_TIMEOUT_S` regardless of its own dataset's health -- a real
+# worker-pool-exhaustion surface. Not solved here because this is a
+# single Lambda invocation per container (one request's blast radius is
+# bounded by the container it runs in, not shared with any other
+# container's requests) behind a WAF that already bounds request-rate
+# abuse upstream of this process; `ReaderCache.poison` (below) at least
+# keeps a timed-out dataset from being handed to the *next* request on
+# this container too.
 
 
 class _WhollyNodata(Exception):
@@ -113,36 +144,80 @@ def _render_args(preset: Mapping[str, Any]) -> dict[str, Any]:
     return kwargs
 
 
-def _render_tile(kind, reader_cls, cache, record, preset, z, x, y, ext, timings):
+def _cache_key_for(record: Mapping[str, Any], preset: Mapping[str, Any]) -> tuple[Any, ...]:
+    """``(read_url, group, sel)`` (``cache.py``'s own key shape, §17) --
+    shared by ``_render_tile`` and by the timeout handler in ``tile()``,
+    which needs the exact same key to poison on a ``TILE_TIMEOUT_S``
+    expiry (review round 1, I5) without duplicating this logic."""
+    sel = tuple(preset.get("e") or ()) if record.get("k") == "zarr" else None
+    return record["u"], None, sel
+
+
+def _open_zarr_reader(read_url: str, variable: str | None, sel: tuple[Any, ...]) -> Any:
+    return XarrayReader(
+        read_url,
+        variable=variable,
+        sel=list(sel) if sel else None,
+        opener=_UNCACHED_OPEN_ZARR,
+    )
+
+
+def _render_tile(cache, record, preset, z, x, y, ext, timings):
     """The one function in this app that opens a dataset and reads pixels
     (``app.py``'s whole non-policy carve-out). Build the preset into
     rio-tiler's call arguments here, in our own code -- never anything
     request-derived into ``expression``, ``sel``, or a URL."""
+    kind = record.get("k")
     sel = tuple(preset.get("e") or ()) if kind == "zarr" else None
-    key = (record["u"], None, sel)
+    key = _cache_key_for(record, preset)
+
     if kind == "zarr":
 
         def opener():
-            reader = reader_cls(
-                record["u"], variable=record.get("v"), sel=list(sel) if sel else None
-            )
+            reader = _open_zarr_reader(record["u"], record.get("v"), sel)
             return reader, _ESTIMATED_ZARR_READER_BYTES
     else:
 
         def opener():
-            return reader_cls(record["u"]), _ESTIMATED_COG_READER_BYTES
+            return CogReader(record["u"]), _ESTIMATED_COG_READER_BYTES
 
-    t0 = time.perf_counter()
-    reader = cache.get_or_open(key, opener)
-    timings["open"] = time.perf_counter() - t0
-
-    t0 = time.perf_counter()
+    # Brief's fixed order, and titiler's own stock `tile()`
+    # (`titiler/core/factory.py`): the OPEN and the READ both happen
+    # inside `rasterio.Env(**GDAL_ENV)`. Wrapping only the read (as this
+    # module did before review round 1, I2) meant every cache-miss open
+    # issued its directory-listing round trip without
+    # `GDAL_DISABLE_READDIR_ON_OPEN`/`CPL_VSIL_CURL_ALLOWED_EXTENSIONS` in
+    # effect yet -- an avoidable extra request against the origin on
+    # every cold open.
     with rasterio.Env(**GDAL_ENV):
-        image = reader.tile(x, y, z, tilesize=256, **_part_args(preset))
+        t0 = time.perf_counter()
+        reader, lock = cache.get_or_open(key, opener)
+        timings["open"] = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        # This cache's whole premise is sharing one reader across
+        # concurrent requests for the same dataset; rasterio readers
+        # default `thread_safe=False`, so every use of `reader` -- not
+        # only opening/closing it -- must hold this entry's own lock
+        # (review round 1, C1).
+        with lock:
+            image = reader.tile(x, y, z, tilesize=256, **_part_args(preset))
+            dst_colormap = getattr(reader, "colormap", None)
+        timings["read"] = time.perf_counter() - t0
+
     if bool(image.array.mask.all()):
         raise _WhollyNodata
-    body, _ = render_image(image, output_format=ImageType(ext), **_render_args(preset))
-    timings["read"] = time.perf_counter() - t0
+
+    render_args = _render_args(preset)
+    # Fall back to the dataset's own embedded colormap exactly as
+    # titiler's stock `tile()` does (`colormap=colormap or dst_colormap`)
+    # when the preset names none of its own (review round 1, I3). §18's
+    # preset ladder is expected to always carry an explicit "m"/"n" when
+    # one matters, so this is likely dormant in practice, but dropping an
+    # embedded palette silently is still a real deviation from titiler's
+    # own rendering semantics.
+    render_args["colormap"] = render_args.get("colormap") or dst_colormap
+    body, _ = render_image(image, output_format=ImageType(ext), **render_args)
     return body
 
 
@@ -164,10 +239,6 @@ def _json_body(obj: Any) -> bytes:
 def create_app(config: Config) -> FastAPI:  # noqa: C901
     manifest_store = ManifestStore(fetch=lambda: fetch_url(config.raster_manifest_url))
     cache = ReaderCache(maxsize=config.dataset_cache_size)
-    cog_factory = TilerFactory(layer_dependency=BidxParams, render_dependency=ImageRenderingParams)
-    xarray_factory = XarrayTilerFactory(
-        layer_dependency=BidxParams, render_dependency=ImageRenderingParams
-    )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -241,16 +312,12 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         if parsed.z < (record.get("z") or [0, 22])[0]:
             return _empty_204(start)
 
-        kind = record.get("k")
-        reader_cls = xarray_factory.reader if kind == "zarr" else cog_factory.reader
         timings: dict[str, float] = {}
         try:
             body = await asyncio.wait_for(
                 asyncio.get_event_loop().run_in_executor(
                     _EXECUTOR,
                     _render_tile,
-                    kind,
-                    reader_cls,
                     cache,
                     record,
                     compact_preset,
@@ -262,6 +329,20 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
                 ),
                 timeout=config.tile_timeout_s,
             )
+        except TimeoutError:
+            # Review round 1, I5: `asyncio.wait_for` only gave up on the
+            # *await* -- the blocking read keeps running on its own
+            # worker regardless. Evict (never close -- see
+            # `ReaderCache.poison`'s own docstring) this dataset's entry
+            # so the *next* request opens fresh rather than reusing a
+            # reader that may be stuck or left in a bad state, and log
+            # once per occurrence rather than per retry.
+            cache.poison(_cache_key_for(record, compact_preset))
+            logger.warning(
+                "tile read exceeded TILE_TIMEOUT_S=%s; cache entry evicted",
+                config.tile_timeout_s,
+            )
+            return _err(request, 502, ERROR_UPSTREAM_READ_FAILED, CACHE_CONTROL_NO_STORE)
         except (TileOutsideBounds, _WhollyNodata):
             return _empty_204(start)
         except Exception:

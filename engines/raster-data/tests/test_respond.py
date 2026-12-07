@@ -84,6 +84,7 @@ def test_image_response_304_when_if_none_match_matches():
     )
     assert resp.status_code == 304
     assert resp.body == b""
+    assert "content-length" not in {k.lower() for k in resp.headers.keys()}
     assert resp.headers["cache-control"] == CACHE_CONTROL_MUTABLE
 
 

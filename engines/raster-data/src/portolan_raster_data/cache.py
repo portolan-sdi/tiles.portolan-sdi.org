@@ -7,6 +7,15 @@ Explicit and dependency-free (no ``cachetools``/``functools.lru_cache``):
 ``app.py``'s "zero file opens on a 404 path" tests assert on this cache's
 own ``opens`` counter, which only this module can give them -- a stdlib
 decorator cache would not expose one.
+
+Every cached reader also gets its own per-entry ``threading.Lock``
+(review round 1, C1): ``rasterio``'s reader objects default
+``thread_safe=False`` and this cache's whole premise -- share one reader
+across concurrent requests for the same dataset -- is exactly what makes
+calling ``.tile()`` (or any other reader method) from two worker threads
+at once a real hazard, not a theoretical one. ``get_or_open`` hands back
+``(reader, lock)``; a caller must hold that lock for every use of the
+reader, not only around opening/closing it.
 """
 
 from __future__ import annotations
@@ -14,7 +23,7 @@ from __future__ import annotations
 import logging
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any
 
@@ -34,6 +43,11 @@ DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 class _Entry:
     reader: Any
     size_bytes: int
+    #: One lock per cache entry, created once when the entry is first
+    #: inserted and handed back, as the *same object*, on every later hit
+    #: for that key -- never a fresh lock per call (that would protect
+    #: nothing).
+    lock: Lock = field(default_factory=Lock)
 
 
 class ReaderCache:
@@ -57,6 +71,11 @@ class ReaderCache:
         self.misses = 0
         self.opens = 0
         self.evictions = 0
+        #: Incremented by ``poison`` only -- a distinct counter from
+        #: ``evictions`` because a timeout-triggered drop is a different
+        #: event than an ordinary LRU/byte eviction, even though both
+        #: remove an entry (review round 1, I5).
+        self.timeouts = 0
 
     def __len__(self) -> int:
         with self._lock:
@@ -76,18 +95,22 @@ class ReaderCache:
 
     def get_or_open(
         self, key: Hashable, opener: Callable[[], tuple[Any, int]]
-    ) -> Any:
-        """Return the cached reader for ``key``, or call ``opener()`` on a
-        miss. ``opener`` must return ``(reader, size_bytes)``: the open
-        reader and this implementation's own byte estimate for it (never
-        inferred here -- a COG reader and a Zarr reader have nothing in
-        common to estimate from)."""
+    ) -> tuple[Any, Lock]:
+        """Return ``(reader, lock)`` for ``key``, opening it via
+        ``opener()`` on a miss. ``opener`` must return ``(reader,
+        size_bytes)``: the open reader and this implementation's own byte
+        estimate for it (never inferred here -- a COG reader and a Zarr
+        reader have nothing in common to estimate from). ``lock`` is the
+        same object on every call for the same key, live or evicted-and-
+        reopened (a reopen always gets a fresh lock for the fresh entry);
+        a caller must hold it for every use of ``reader``, not just around
+        opening it."""
         with self._lock:
             entry = self._entries.get(key)
             if entry is not None:
                 self._entries.move_to_end(key)
                 self.hits += 1
-                return entry.reader
+                return entry.reader, entry.lock
             self.misses += 1
 
         reader, size_bytes = opener()
@@ -100,11 +123,34 @@ class ReaderCache:
             if existing is not None:
                 self._entries.move_to_end(key)
                 self._close(reader)
-                return existing.reader
-            self._entries[key] = _Entry(reader=reader, size_bytes=size_bytes)
+                return existing.reader, existing.lock
+            entry = _Entry(reader=reader, size_bytes=size_bytes)
+            self._entries[key] = entry
             self._entries.move_to_end(key)
             self._evict_if_needed()
-        return reader
+        return reader, entry.lock
+
+    def poison(self, key: Hashable) -> bool:
+        """Drop ``key`` from the cache without closing its reader -- the
+        timeout path (review round 1, I5): when a read against this entry
+        exceeds ``TILE_TIMEOUT_S``, the only thing that gave up is
+        ``asyncio.wait_for``'s *await*; the underlying blocking read keeps
+        running on its thread-pool worker regardless, quite possibly still
+        holding this entry's own lock. Forcibly closing the reader here
+        would mean closing it out from under that still-running read --
+        exactly the cross-thread-concurrent-use hazard this cache's own
+        per-entry locking (C1) exists to prevent, not something to
+        reintroduce from the eviction side. So this only ever stops a
+        *future* request from reusing a reader that may be stuck or left
+        in a bad state; the one accepted residual is that reader's handle
+        leaking until its stuck worker thread eventually returns (or the
+        process exits) -- a bounded cost, not one safely removable without
+        the hazard back. Returns whether an entry was actually present."""
+        with self._lock:
+            removed = self._entries.pop(key, None) is not None
+            if removed:
+                self.timeouts += 1
+            return removed
 
     def _evict_if_needed(self) -> None:
         total_bytes = sum(entry.size_bytes for entry in self._entries.values())

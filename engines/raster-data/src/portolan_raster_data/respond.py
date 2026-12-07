@@ -103,6 +103,12 @@ def image_response(
     headers["Content-Length"] = str(len(body))
 
     if if_none_match is not None and _if_none_match_matches(if_none_match, etag):
+        # §17: "omitted on 204/304" -- a 304 carries no body, so the
+        # ``Content-Length`` set above for the 200 case must not survive
+        # onto this path (review round 1, I4; confirmed empirically absent
+        # before this fix was a 5-byte body still reporting
+        # ``content-length: 5`` on its 304).
+        del headers["Content-Length"]
         return Response(status_code=304, headers=headers)
 
     content = b"" if method == "HEAD" else body

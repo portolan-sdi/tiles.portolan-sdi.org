@@ -37,6 +37,7 @@ BELOW_MINZOOM_TILE = (2, 0, 0)
 #: Raster IDs used throughout this suite's manifest.
 RGB_ID = "cat/rgb-cog"
 NODATA_ID = "cat/nodata-cog"
+PALETTED_ID = "cat/paletted-cog"
 ZARR_ID = "cat/zarr-store"
 UNKNOWN_ID = "cat/does-not-exist"
 
@@ -88,6 +89,18 @@ def manifest_doc(fixture_paths) -> dict:
                 "z": [TILE_Z - 1, 22],
                 "p": {
                     "default": {"n": "viridis", "r": [[-10000, 10000]]},
+                },
+            },
+            PALETTED_ID: {
+                "u": str(fixture_paths["paletted_cog"]),
+                "k": "cog",
+                "c": "EPSG:3857",
+                "b": [-180, -85, 180, 85],
+                "z": [TILE_Z - 1, 22],
+                "p": {
+                    # Deliberately no "m"/"n" key -- the embedded-colormap
+                    # fallback fixture (review round 1, I3).
+                    "paletted": {},
                 },
             },
             ZARR_ID: {

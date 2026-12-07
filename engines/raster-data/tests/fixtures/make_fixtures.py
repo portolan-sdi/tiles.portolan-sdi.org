@@ -94,6 +94,40 @@ def write_nodata_cog(path: Path, *, size: int = 256) -> None:
         dst.write(data)
 
 
+#: The paletted fixture's one data value and its embedded GDAL colormap
+#: entry (review round 1, I3) -- deliberately *not* reproducible from any
+#: preset's own "m"/"n" key, so a test reading it back only sees this
+#: exact color if the dataset's own embedded colormap was actually used.
+PALETTED_VALUE = 7
+PALETTED_RGBA = (11, 22, 33, 255)
+
+
+def write_paletted_cog(path: Path, *, size: int = 256) -> None:
+    """A 1-band uint8 COG covering ``TILE`` exactly, wholly filled with
+    ``PALETTED_VALUE`` and carrying its own embedded GDAL colormap mapping
+    that value to ``PALETTED_RGBA`` -- the "embedded colormap, no preset
+    colormap" fixture (review round 1, I3)."""
+    left, bottom, right, top = tile_bounds(TILE_Z, TILE_X, TILE_Y)
+    transform = from_bounds(left, bottom, right, top, size, size)
+    data = np.full((1, size, size), PALETTED_VALUE, dtype="uint8")
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=size,
+        width=size,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:3857",
+        transform=transform,
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+    ) as dst:
+        dst.write(data)
+        dst.write_colormap(1, {PALETTED_VALUE: PALETTED_RGBA})
+
+
 def write_zarr_store(path: Path, *, size: int = 256) -> None:
     """A two-level Zarr v3 store: the finest level at the **root** group
     (titiler.xarray's ``open_zarr(url)`` with no ``group=`` always opens
@@ -136,11 +170,18 @@ def write_all_fixtures(directory: Path) -> dict[str, Path]:
     directory.mkdir(parents=True, exist_ok=True)
     rgb_cog = directory / "rgb.tif"
     nodata_cog = directory / "nodata.tif"
+    paletted_cog = directory / "paletted.tif"
     zarr_store = directory / "two_level.zarr"
     write_rgb_cog(rgb_cog)
     write_nodata_cog(nodata_cog)
+    write_paletted_cog(paletted_cog)
     write_zarr_store(zarr_store)
-    return {"rgb_cog": rgb_cog, "nodata_cog": nodata_cog, "zarr_store": zarr_store}
+    return {
+        "rgb_cog": rgb_cog,
+        "nodata_cog": nodata_cog,
+        "paletted_cog": paletted_cog,
+        "zarr_store": zarr_store,
+    }
 
 
 if __name__ == "__main__":

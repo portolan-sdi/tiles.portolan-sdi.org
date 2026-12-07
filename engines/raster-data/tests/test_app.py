@@ -8,19 +8,23 @@ import json
 import time
 
 import pytest
+import rasterio
 from conftest import (
     BELOW_MINZOOM_TILE,
     GOOD_TILE,
     NODATA_ID,
+    PALETTED_ID,
     RGB_ID,
     UNKNOWN_ID,
     ZARR_ID,
     make_config,
 )
 from fastapi.testclient import TestClient
+from make_fixtures import PALETTED_RGBA, PALETTED_VALUE
 
 from portolan_raster_data import app as app_module
 from portolan_raster_data.app import create_app
+from portolan_raster_data.cache import ReaderCache
 from portolan_raster_data.gdalenv import CREDENTIAL_KEY_MARKERS, GDAL_ENV
 
 TILE_PATH = f"/raster/{RGB_ID}/natural/{GOOD_TILE[0]}/{GOOD_TILE[1]}/{GOOD_TILE[2]}.png"
@@ -150,7 +154,7 @@ def test_a_viewer_host_header_never_reaches_a_self_link(loaded_app, config):
         assert "evil.example" not in link["href"]
 
 
-def test_info_json_self_links_use_public_base_not_the_request_host(loaded_app, config):
+def test_info_json_self_links_use_PUBLIC_BASE_not_the_request_host(loaded_app, config):
     client = TestClient(loaded_app)
     resp = client.get(f"/raster/{RGB_ID}/info")
     body = resp.json()
@@ -187,7 +191,7 @@ def test_502_when_the_dataset_read_errors(tmp_path, manifest_url):
     assert "does-not-exist" not in resp.text
 
 
-def test_502_when_the_read_exceeds_tile_timeout_s(monkeypatch, manifest_url):
+def test_502_when_the_read_exceeds_TILE_TIMEOUT_S(monkeypatch, manifest_url):
     def _slow_render(*args, **kwargs):
         # Deliberately returns rather than raises: `asyncio.wait_for`'s
         # timeout cannot interrupt a blocking call in a worker thread, so
@@ -197,17 +201,31 @@ def test_502_when_the_read_exceeds_tile_timeout_s(monkeypatch, manifest_url):
         time.sleep(1.3)
         return b"too-late"
 
-    monkeypatch.setattr(app_module, "_render_tile", _slow_render)
     config = make_config(manifest_url, TILE_TIMEOUT_S="1")
     app = create_app(config)
     app.state.manifest_store.refresh()
     client = TestClient(app)
+
+    # Warm the cache with a real (fast) read first, so there is an actual
+    # entry for the timeout path to poison (review round 1, I5) -- an
+    # empty cache poisoning a key that was never there would prove
+    # nothing.
+    assert client.get(TILE_PATH).status_code == 200
+    cache = app.state.cache
+    assert len(cache) == 1
+    assert cache.timeouts == 0
+
+    monkeypatch.setattr(app_module, "_render_tile", _slow_render)
     resp = client.get(TILE_PATH)
     assert resp.status_code == 502
     assert resp.headers["cache-control"] == "no-store"
+    assert len(cache) == 0
+    assert cache.timeouts == 1
+
+    cache.close_all()
 
 
-def test_502_when_the_image_exceeds_max_image_bytes(manifest_url):
+def test_502_when_the_image_exceeds_MAX_IMAGE_BYTES(manifest_url):
     config = make_config(manifest_url, MAX_IMAGE_BYTES="10")
     app = create_app(config)
     app.state.manifest_store.refresh()
@@ -285,6 +303,63 @@ def test_a_manifest_refresh_failure_keeps_the_last_good_copy(loaded_app):
     store.refresh()
     assert store.get() is good
     assert store.loaded is True
+
+
+def test_a_preset_with_no_colormap_falls_back_to_the_datasets_own_embedded_colormap(
+    loaded_app,
+):
+    """review round 1, I3: titiler's own stock `tile()` always falls back
+    to `getattr(src_dst, "colormap", None)` when the request named none of
+    its own (`colormap=colormap or dst_colormap`). The "paletted" preset
+    deliberately carries no "m"/"n" key, so the only way the fixture's
+    known ``PALETTED_RGBA`` can show up in the rendered PNG is if this
+    fallback actually ran."""
+    client = TestClient(loaded_app)
+    z, x, y = GOOD_TILE
+    resp = client.get(f"/raster/{PALETTED_ID}/paletted/{z}/{x}/{y}.png")
+    assert resp.status_code == 200
+
+    with rasterio.io.MemoryFile(resp.content) as memfile, memfile.open() as dataset:
+        pixel = tuple(dataset.read(indexes=[1, 2, 3, 4])[:, 0, 0])
+    assert pixel == PALETTED_RGBA
+    # Guards the guard: the fixture's own data value really is distinct
+    # from the colormap's key, not a coincidence of defaults.
+    assert PALETTED_VALUE != 0
+
+
+def test_evicting_a_zarr_entry_and_reopening_returns_a_different_dataset_object(
+    fixture_paths,
+):
+    """review round 1, C2: titiler.xarray's own module-level
+    ``@functools.cache`` on ``open_zarr`` would otherwise hand back the
+    exact same ``xarray.Dataset`` object on reopen, no matter what
+    ``ReaderCache`` thinks it evicted. Forcing a real eviction (maxsize=1,
+    then opening a second, unrelated dataset) and reopening the zarr
+    store must return a genuinely different ``Dataset`` object -- proof
+    the cache-defeating ``opener=`` is actually wired into
+    ``app_module._open_zarr_reader``, not just documented there."""
+    cache = ReaderCache(maxsize=1)
+    zarr_path = str(fixture_paths["zarr_store"])
+    rgb_path = str(fixture_paths["rgb_cog"])
+    zarr_key = (zarr_path, None, None)
+    rgb_key = (rgb_path, None, None)
+
+    def open_zarr_entry():
+        return app_module._open_zarr_reader(zarr_path, "band", None), 1
+
+    reader1, _lock = cache.get_or_open(zarr_key, open_zarr_entry)
+    ds1 = reader1.ds
+
+    # Forces eviction of the zarr entry: this cache's maxsize is 1.
+    cache.get_or_open(rgb_key, lambda: (app_module.CogReader(rgb_path), 1))
+    assert len(cache) == 1
+    assert cache.evictions == 1
+
+    reader2, _lock2 = cache.get_or_open(zarr_key, open_zarr_entry)
+    ds2 = reader2.ds
+
+    assert ds1 is not ds2
+    cache.close_all()
 
 
 def test_the_gdal_environment_contains_no_credential_key():

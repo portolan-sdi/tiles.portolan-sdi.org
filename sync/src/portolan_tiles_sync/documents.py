@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import json
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -1090,7 +1091,17 @@ def build_raster_manifest(
     rasters_out: dict[str, dict[str, Any]] = {}
     for raster_id, record in renderable_rasters(full).items():
         try:
-            rasters_out[raster_id] = _compact_raster_record(record)
+            compacted = _compact_raster_record(record)
+            compacted_bytes = len(json.dumps(compacted).encode("utf-8"))
+            if compacted_bytes > MAX_RASTER_RECORD_BYTES:
+                collected.append(
+                    f"raster {raster_id!r}: compact manifest record is "
+                    f"{compacted_bytes} bytes, over the {MAX_RASTER_RECORD_BYTES}-byte "
+                    "per-record cap (first live sync: oversized colormaps made the "
+                    "whole manifest unwritable); skipped"
+                )
+                continue
+            rasters_out[raster_id] = compacted
         except Exception as exc:  # noqa: BLE001 - one bad record costs only itself
             collected.append(
                 f"raster {raster_id!r}: could not be written to manifest/raster.json "
@@ -1104,6 +1115,12 @@ def build_raster_manifest(
 #: ``bounds`` of its own (today, every COG record: ``rasters._build_record``
 #: always leaves a COG's ``bounds`` ``None`` -- a known gap flagged by
 #: Task 3's own report, not invented around here).
+#: One compact manifest record's byte budget (contracts.md §8's "one bad
+#: record costs only itself", applied to size): a record over this is
+#: skipped with a warning rather than ever making manifest/raster.json
+#: itself unwritable against documents.py's 8 MiB per-document limit.
+MAX_RASTER_RECORD_BYTES = 65_536
+
 DEFAULT_RASTER_BOUNDS = (-180.0, -85.05112878, 180.0, 85.05112878)
 
 

@@ -89,6 +89,17 @@ RESERVED_PRESET_IDS = frozenset({"tilejson", "info", "default"})
 #: to whatever order a dict iterates in.
 MAX_PRESETS_PER_RASTER = 24
 
+#: An explicit discrete colormap bigger than this is a sign the raster is
+#: continuous-valued, not classified (first live sync, 2026-12-08: 504
+#: habitat-suitability COGs each produced a ~17,000-entry sidecar colormap,
+#: ~700 KB per manifest record, pushing manifest/raster.json to ~35x the
+#: 8 MiB per-document limit so it was never written at all). A classes
+#: rung that would exceed this declines -- returns no preset -- so the
+#: ladder falls through to the statistics rung, whose rescale + named
+#: colormap is the right rendering for continuous data anyway. 256 is
+#: rio-tiler's own natural discrete-colormap scale (byte-valued classes).
+MAX_COLORMAP_ENTRIES = 256
+
 #: contracts.md §18, "The preset ladder, in order", as amended by the
 #: classes-sidecar rung (fix round 1, M2): six rungs, ``classes_sidecar``
 #: running fourth, immediately after ``classes``.
@@ -368,6 +379,15 @@ def from_classification(original: Mapping[str, Any], asset_key: str) -> dict[str
             colormap[str(value)] = [*(rgb or [0, 0, 0]), 0]
     if not colormap:
         return {}
+    if len(colormap) > MAX_COLORMAP_ENTRIES:
+        logger.warning(
+            "classification:classes built a %d-entry colormap (cap %d); the data is "
+            "likely continuous, not classified -- this rung declines, lower rungs "
+            "may still apply",
+            len(colormap),
+            MAX_COLORMAP_ENTRIES,
+        )
+        return {}
     return {"classes": Preset(bidx=[1], colormap=colormap, nodata=nodata)}
 
 
@@ -435,6 +455,15 @@ def from_classes_sidecar(rows: Sequence[SidecarRow] | None) -> dict[str, Preset]
         for value, red, green, blue in transparent:
             colormap[str(value)] = [red, green, blue, 0]
     if not colormap:
+        return {}
+    if len(colormap) > MAX_COLORMAP_ENTRIES:
+        logger.warning(
+            "classes sidecar built a %d-entry colormap (cap %d); the data is likely "
+            "continuous, not classified -- this rung declines, lower rungs may "
+            "still apply",
+            len(colormap),
+            MAX_COLORMAP_ENTRIES,
+        )
         return {}
     return {"classes": Preset(bidx=[1], colormap=colormap, nodata=nodata)}
 

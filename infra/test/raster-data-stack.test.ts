@@ -38,7 +38,7 @@ describe("RasterDataStack", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
         FunctionName: RASTER_DATA_FUNCTION_NAME,
         PackageType: "Image",
-        MemorySize: 1536,
+        MemorySize: 3008,
         Timeout: 29,
         Architectures: ["arm64"],
         Code: Match.objectLike({

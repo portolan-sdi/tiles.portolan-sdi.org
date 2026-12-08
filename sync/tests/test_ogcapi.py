@@ -213,6 +213,55 @@ def test_collection_id_is_percent_encoded_in_every_href() -> None:
 
 
 # ---------------------------------------------------------------------------
+# tilesets-vector / tilesets-map link rel (ETS triage #1, contracts.md §16
+# Requirements 13/14: a collection's tiles link rel must be one of the
+# three `tilesets-*`-prefixed values, never the generic `.../rel/ogc/1.0/tiles`)
+# ---------------------------------------------------------------------------
+
+
+def test_a_vector_tilesets_collection_entry_links_tilesets_vector() -> None:
+    full = _minimal_full()
+    doc = ogcapi.collection_document(full, "trimet/roads")
+    tiles_link = next(link for link in doc["links"] if link["rel"] != "self")
+    assert tiles_link["rel"] == "http://www.opengis.net/def/rel/ogc/1.0/tilesets-vector"
+
+
+def test_a_raster_tilesets_collection_entry_links_tilesets_map() -> None:
+    full = _minimal_full(
+        tilesets={
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="png"),
+                vector_layers=[],
+            )
+        },
+        styles={},
+    )
+    doc = ogcapi.collection_document(full, "trimet/imagery")
+    tiles_link = next(link for link in doc["links"] if link["rel"] != "self")
+    assert tiles_link["rel"] == "http://www.opengis.net/def/rel/ogc/1.0/tilesets-map"
+
+
+# ---------------------------------------------------------------------------
+# tilesets_document()'s per-tileset link rel (ETS triage round 2, #2-5:
+# the OGC tileSet-item.yaml schema requires a 'self' link on each
+# tilesets[] entry; the ETS traversal in conformance.Tile matches on
+# exact rel=="self", never "item" -- "item" is reserved elsewhere in this
+# document tree for the collection -> tiles-list relationship)
+# ---------------------------------------------------------------------------
+
+
+def test_the_tilesets_document_entry_link_rel_is_self_not_item() -> None:
+    full = _minimal_full()
+    doc = ogcapi.tilesets_document(full, "trimet/roads")
+    entry_link = doc["tilesets"][0]["links"][0]
+    assert entry_link["rel"] == "self"
+    assert entry_link["href"].endswith(f"/tiles/{ogcapi.TILE_MATRIX_SET_ID}")
+
+
+# ---------------------------------------------------------------------------
 # conformance / landing / root / api
 # ---------------------------------------------------------------------------
 
@@ -272,6 +321,68 @@ def test_api_document_has_parameterised_paths_not_one_per_collection() -> None:
     assert doc["openapi"].startswith("3.0")
     assert "/collections/{collectionId}/tiles/{tileMatrixSetId}" in doc["paths"]
     assert len(doc["paths"]) == 6
+
+
+def test_api_document_tile_operations_have_table_11_operation_ids() -> None:
+    # ETS triage #2 (docs/contracts.md §16 oas30 Requirement 23 /
+    # Table 11): the two tile-related operations must have an
+    # operationId ending in the Table-11 suffix for their resource type.
+    # A catalog with any vector tileset uses the `.vector.` suffix (mvt
+    # is the universally-declared class) -- see api_document()'s own
+    # comment for the known limitation on a mixed vector/raster catalog.
+    full = _minimal_full()
+    doc = ogcapi.api_document(full, "trimet")
+    tiles_op = doc["paths"]["/collections/{collectionId}/tiles"]["get"]
+    tileset_op = doc["paths"]["/collections/{collectionId}/tiles/{tileMatrixSetId}"]["get"]
+    assert tiles_op["operationId"].endswith(".collection.vector.getTileSetsList")
+    assert tileset_op["operationId"].endswith(".collection.vector.getTileSet")
+
+
+def test_api_document_uses_map_suffix_for_an_all_raster_catalog() -> None:
+    # Ruling (ets-triage.md implementation notes): a catalog's api
+    # document is per-catalog with parameterised paths, so a single
+    # shared path can't always pick vector-vs-map correctly for a
+    # catalog that mixes both kinds -- but a catalog with NO vector
+    # tileset at all should get the map suffix, not vector.
+    full = _minimal_full(
+        tilesets={
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="png"),
+                vector_layers=[],
+            )
+        },
+        styles={},
+    )
+    doc = ogcapi.api_document(full, "trimet")
+    tiles_op = doc["paths"]["/collections/{collectionId}/tiles"]["get"]
+    tileset_op = doc["paths"]["/collections/{collectionId}/tiles/{tileMatrixSetId}"]["get"]
+    assert tiles_op["operationId"].endswith(".collection.map.getTileSetsList")
+    assert tileset_op["operationId"].endswith(".collection.map.getTileSet")
+
+
+def test_api_document_uses_vector_suffix_for_a_mixed_catalog() -> None:
+    # Same ruling: a catalog with ANY vector tileset uses the vector
+    # suffix, even when it also has raster tilesets (mvt is the
+    # universally-declared class -- contracts.md §16's conf/mvt is
+    # always declared, conf/png only describes rendered raster output).
+    full = _minimal_full(
+        tilesets={
+            "trimet/roads": _tileset(styles=["default"]),
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="png"),
+                vector_layers=[],
+            ),
+        }
+    )
+    doc = ogcapi.api_document(full, "trimet")
+    tiles_op = doc["paths"]["/collections/{collectionId}/tiles"]["get"]
+    assert tiles_op["operationId"].endswith(".collection.vector.getTileSetsList")
 
 
 # ---------------------------------------------------------------------------
@@ -647,7 +758,7 @@ def test_a_colliding_raster_id_is_excluded_from_both_document_families() -> None
     # regression that let the raster win is actually caught.
     assert collection_doc["title"] == "A Tileset"
     rels = {link["rel"] for link in collection_doc["links"]}
-    assert "http://www.opengis.net/def/rel/ogc/1.0/tiles" in rels
+    assert "http://www.opengis.net/def/rel/ogc/1.0/tilesets-vector" in rels
     assert "http://www.opengis.net/def/rel/ogc/1.0/tilesets-map" not in rels
 
 

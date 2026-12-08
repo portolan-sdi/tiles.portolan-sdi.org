@@ -321,6 +321,21 @@ def _item_links(
 # ---------------------------------------------------------------------------
 
 
+#: ETS triage #1 (ogc-ets-triage.md, OGC API - Tiles 1.0 "GeoData Tilesets"
+#: requirements class, Requirements 13/14): a collection's tiles-resource
+#: link ``rel`` must be one of exactly three ``tilesets-*``-prefixed
+#: values, never the generic ``.../rel/ogc/1.0/tiles`` this module used to
+#: emit -- the ETS's own decompiled check does
+#: ``rel.startswith(".../rel/ogc/1.0/tilesets-")`` against a collection's
+#: links before doing anything else, so the wrong generic value made six
+#: of the ETS's test methods unable to even locate the tileset resource.
+#: Same ``kind == "raster"`` test ``tilesets_document()`` already uses for
+#: its own ``dataType``.
+def _tilesets_link_rel(record: Mapping[str, Any]) -> str:
+    kind = "map" if record.get("kind") == "raster" else "vector"
+    return f"http://www.opengis.net/def/rel/ogc/1.0/tilesets-{kind}"
+
+
 def _collection_entry(tileset_id: str, record: Mapping[str, Any], catalog: str) -> dict[str, Any]:
     """The collection-resource shape shared by one entry of
     ``collections_document``'s ``collections`` list and ``collection_document``
@@ -349,7 +364,7 @@ def _collection_entry(tileset_id: str, record: Mapping[str, Any], catalog: str) 
         "links": [
             {"rel": "self", "type": "application/json", "title": title, "href": base},
             {
-                "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiles",
+                "rel": _tilesets_link_rel(record),
                 "type": "application/json",
                 "title": "Tiles",
                 "href": f"{base}/tiles",
@@ -436,7 +451,7 @@ def tilesets_document(full: Mapping[str, Any], tileset_id: str) -> dict[str, Any
                 "dataType": data_type,
                 "links": [
                     {
-                        "rel": "item",
+                        "rel": "self",
                         "type": "application/json",
                         "title": "Tileset metadata",
                         "href": f"{base}/tiles/{TILE_MATRIX_SET_ID}",

@@ -691,3 +691,108 @@ def test_zarr_sel_mixed_singleton_and_real_only_the_real_dim_needs_pinning():
     result, reasons = presets.zarr_presets_for(original, probe, unpinned)
     assert set(result) == {"natural"}
     assert reasons == ["rgb rung matched"]
+
+
+# ---------------------------------------------------------------------------
+# sources/overrides.yaml's real FTW entries, exercised through the ladder
+# (ftw-overrides brief, 2026-12-07): the two FTW Zarr stores are
+# admin-override-only by construction (predictions-zarr has two non-spatial
+# dimensions of size >1, no automatic rung can pin both;
+# s2-planting-harvest-composites-zarr has no `cube:variables` at all), so
+# the override rung is the *only* way either store ever gets a preset.
+# These tests use the committed overrides.yaml's own preset fields
+# (sync/tests/test_sources_raster_overrides.py checks the file parses to
+# the same dicts), not a hand-duplicated copy, so a future edit to the
+# live overrides.yaml is exercised here automatically.
+# ---------------------------------------------------------------------------
+
+
+def _ftw_overrides_from_the_real_file() -> dict:
+    from pathlib import Path
+
+    from portolan_tiles_sync.sources import load_overrides_file
+
+    path = Path(__file__).parent.parent.parent / "sources" / "overrides.yaml"
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    return result.overrides.rasters
+
+
+def test_ftw_predictions_gets_fields_and_boundaries_from_the_real_override():
+    # predictions-zarr: variables[time=2, band=3, y, x] -- both non-spatial
+    # dims are size >1, so only an override pinning both can ever produce a
+    # preset (contracts.md §18's "override-only" case). This uses the exact
+    # fields the real sources/overrides.yaml carries for
+    # "global-data/predictions-zarr".
+    original = _ftw_predictions_original()
+    probe = _zarr_probe()
+    raster_overrides = _ftw_overrides_from_the_real_file()
+    override = raster_overrides["global-data/predictions-zarr"].presets
+
+    result, reasons = presets.zarr_presets_for(original, probe, override)
+
+    assert set(result) == {"fields", "boundaries"}
+    assert reasons == ["override rung matched"]
+    assert result["fields"].sel == {"time": "2025-01-01", "band": "field"}
+    assert result["fields"].rescale == [[0, 1]]
+    assert result["fields"].colormap_name == "viridis"
+    assert result["boundaries"].sel == {"time": "2025-01-01", "band": "field_boundaries"}
+    assert result["boundaries"].rescale == [[0, 1]]
+    assert result["boundaries"].colormap_name == "magma"
+
+
+def test_ftw_predictions_second_catalog_entry_matches_the_first():
+    # The same store is registered a second time under
+    # "ftw-global-data-2e" (task-1-brief.md); its override entry must
+    # produce the identical presets.
+    original = _ftw_predictions_original()
+    probe = _zarr_probe()
+    raster_overrides = _ftw_overrides_from_the_real_file()
+    override = raster_overrides["ftw-global-data-2e/predictions-zarr"].presets
+
+    result, reasons = presets.zarr_presets_for(original, probe, override)
+
+    assert set(result) == {"fields", "boundaries"}
+    assert reasons == ["override rung matched"]
+
+
+def test_ftw_features_gets_planting_nir_from_the_real_override():
+    # s2-planting-harvest-composites-zarr: no cube:variables at all (the
+    # real registry STAC, verified live 2026-12-07) -- band names
+    # (s2med_planting:*, s2med_harvest:*, N_VALID_PIXELS) live only in the
+    # store's own band coordinate, never in STAC, so this record can never
+    # get an automatic preset and depends entirely on the override rung.
+    original = {
+        "cube:dimensions": {
+            "y": {"type": "spatial", "axis": "y"},
+            "x": {"type": "spatial", "axis": "x"},
+        }
+    }
+    probe = _zarr_probe()
+    raster_overrides = _ftw_overrides_from_the_real_file()
+    override = raster_overrides["global-data/s2-planting-harvest-composites-zarr"].presets
+
+    result, reasons = presets.zarr_presets_for(original, probe, override)
+
+    assert set(result) == {"planting-nir"}
+    assert reasons == ["override rung matched"]
+    assert result["planting-nir"].sel == {"time": "2025-01-01", "band": "s2med_planting:B08"}
+    assert result["planting-nir"].rescale == [[0, 3000]]
+    assert result["planting-nir"].colormap_name == "ylgn"
+
+
+def test_ftw_features_second_catalog_entry_matches_the_first():
+    original = {
+        "cube:dimensions": {
+            "y": {"type": "spatial", "axis": "y"},
+            "x": {"type": "spatial", "axis": "x"},
+        }
+    }
+    probe = _zarr_probe()
+    raster_overrides = _ftw_overrides_from_the_real_file()
+    override = raster_overrides["ftw-global-data-2e/s2-planting-harvest-composites-zarr"].presets
+
+    result, reasons = presets.zarr_presets_for(original, probe, override)
+
+    assert set(result) == {"planting-nir"}
+    assert reasons == ["override rung matched"]

@@ -272,3 +272,33 @@ def test_the_real_overrides_yaml_still_loads():
         "glc-fcs30d/glc_fcs30d/mosaic/data",
         "gwl-fcs30d/gwl-fcs30d/mosaic/data",
     }
+
+
+def test_the_real_overrides_yaml_carries_the_four_ftw_raster_overrides():
+    """The two FTW (Fields of The World) Zarr stores are registered under
+    both the ``global-data`` and ``ftw-global-data-2e`` catalogs (confirmed
+    against a real build, 2026-12-07) -- this admin override is the only
+    path to a preset for either store (contracts.md §18's ladder has no
+    automatic rung for a multi-dimensional Zarr variable, or for a store
+    with no STAC ``cube:variables`` at all). Every one of the four raster
+    IDs must carry a well-formed entry."""
+    path = Path(__file__).parent.parent.parent / "sources" / "overrides.yaml"
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    rasters = result.overrides.rasters
+
+    for catalog in ("global-data", "ftw-global-data-2e"):
+        predictions = rasters[f"{catalog}/predictions-zarr"]
+        assert set(predictions.presets) == {"fields", "boundaries"}
+        assert predictions.presets["fields"]["sel"] == {"time": "2025-01-01", "band": "field"}
+        assert predictions.presets["boundaries"]["sel"] == {
+            "time": "2025-01-01",
+            "band": "field_boundaries",
+        }
+
+        features = rasters[f"{catalog}/s2-planting-harvest-composites-zarr"]
+        assert set(features.presets) == {"planting-nir"}
+        assert features.presets["planting-nir"]["sel"] == {
+            "time": "2025-01-01",
+            "band": "s2med_planting:B08",
+        }

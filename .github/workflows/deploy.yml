@@ -448,6 +448,12 @@ jobs:
       # GitHub expression is interpolated directly into this (or any)
       # run: body below -- every value crosses an `env:` block first,
       # same discipline as every other step in this file.
+      # The raster-data image is linux/arm64 and this runner is amd64:
+      # without binfmt/QEMU every RUN step in the Dockerfile dies with
+      # "exec /bin/sh: exec format error" (observed on the first real
+      # deploy, 2026-12-08). Same pinned action ci.yml already uses for
+      # the exact same build.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - name: Build and push the raster-data image
         env:
           AWS_REGION: ${{ env.RASTER_DATA_AWS_REGION }}

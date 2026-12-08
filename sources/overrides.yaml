@@ -73,6 +73,74 @@
 # contracts.md §18).
 tilesets: {}
 rasters:
+  # FTW (Fields of The World) Zarr stores, registered under both the
+  # "global-data" and "ftw-global-data-2e" catalogs (same publisher hrefs,
+  # two catalog entries -- confirmed against a real build 2026-12-07).
+  # Neither store reaches an automatic preset from presets.py's ladder:
+  #
+  # - predictions-zarr: a single "variables" array with two non-spatial
+  #   dimensions of size >1 (time: 2024-01-01/2025-01-01; band:
+  #   non_field_background/field/field_boundaries) -- the ladder's
+  #   "override-only" case (contracts.md §18: a renderable preset must pin
+  #   every non-spatial dimension of size >1 via sel). Pins the latest
+  #   time (2025-01-01) and one band each: "fields" (the field-probability
+  #   band) and "boundaries" (the field-boundary-probability band). Both
+  #   bands are float32 probabilities, hence rescale [[0, 1]].
+  # - s2-planting-harvest-composites-zarr: no STAC cube:variables at all
+  #   (verified live 2026-12-07) -- the 10 band names
+  #   (s2med_planting:B02/B03/B04/B08/N_VALID_PIXELS,
+  #   s2med_harvest:<same>) live only in the store's own "band"
+  #   coordinate, never in STAC, so the ladder can never see them and this
+  #   is override-only by construction, not merely by current data gaps.
+  #   One preset, "planting-nir": the planting-season Sentinel-2 median
+  #   NIR (B08) composite, which reads as crop vigor at that time of year;
+  #   rescale [[0, 3000]] is the common Sentinel-2 L2A display stretch
+  #   (reflectance * 10000, stretched to the brighter few thousand DN
+  #   rather than the full 0-10000 range). sel supports exactly one value
+  #   per dimension, so one override can only ever select one band -- a
+  #   multi-band composite isn't expressible through this mechanism.
+  global-data/predictions-zarr:
+    title: "FTW field predictions"
+    presets:
+      fields:
+        title: "Field probability (2025)"
+        rescale: [[0, 1]]
+        colormap_name: viridis
+        sel: { time: "2025-01-01", band: field }
+      boundaries:
+        title: "Field boundary probability (2025)"
+        rescale: [[0, 1]]
+        colormap_name: magma
+        sel: { time: "2025-01-01", band: field_boundaries }
+  ftw-global-data-2e/predictions-zarr:
+    title: "FTW field predictions"
+    presets:
+      fields:
+        title: "Field probability (2025)"
+        rescale: [[0, 1]]
+        colormap_name: viridis
+        sel: { time: "2025-01-01", band: field }
+      boundaries:
+        title: "Field boundary probability (2025)"
+        rescale: [[0, 1]]
+        colormap_name: magma
+        sel: { time: "2025-01-01", band: field_boundaries }
+  global-data/s2-planting-harvest-composites-zarr:
+    title: "FTW Sentinel-2 planting/harvest composites"
+    presets:
+      planting-nir:
+        title: "Sentinel-2 median NIR, planting season (2025)"
+        rescale: [[0, 3000]]
+        colormap_name: ylgn
+        sel: { time: "2025-01-01", band: "s2med_planting:B08" }
+  ftw-global-data-2e/s2-planting-harvest-composites-zarr:
+    title: "FTW Sentinel-2 planting/harvest composites"
+    presets:
+      planting-nir:
+        title: "Sentinel-2 median NIR, planting season (2025)"
+        rescale: [[0, 3000]]
+        colormap_name: ylgn
+        sel: { time: "2025-01-01", band: "s2med_planting:B08" }
   copernicus-dem/glo-30-2024-1/mosaic/dem:
     mosaic: true
   copernicus-dem/glo-30-2024-1/mosaic/hem:

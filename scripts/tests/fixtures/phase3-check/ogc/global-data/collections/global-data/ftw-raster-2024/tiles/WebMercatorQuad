@@ -1,5 +1,5 @@
 {
-  "title": "wb-fwi/fwi-rp10",
+  "title": "global-data/ftw-raster-2024",
   "tileMatrixSetURI": "http://www.opengis.net/def/tilematrixset/OGC/1.0/WebMercatorQuad",
   "crs": "http://www.opengis.net/def/crs/EPSG/0/3857",
   "dataType": "map",
@@ -22,8 +22,8 @@
     {
       "rel": "item",
       "type": "image/png",
-      "title": "Tiles (fwi)",
-      "href": "__BASE__/raster/wb-fwi/fwi-rp10/fwi/{tileMatrix}/{tileCol}/{tileRow}.png",
+      "title": "Tiles (natural)",
+      "href": "__BASE__/raster/global-data/ftw-raster-2024/natural/{tileMatrix}/{tileCol}/{tileRow}.png",
       "templated": true
     }
   ]

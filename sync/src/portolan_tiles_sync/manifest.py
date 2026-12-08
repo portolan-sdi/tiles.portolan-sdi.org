@@ -1852,6 +1852,16 @@ def _attach_raster_presets(
                 # record's own field and the ladder's own ``variable``
                 # hint, so they can never disagree.
                 record["variable"] = presets_mod.zarr_variable(original, asset_key=asset_key)
+                if record["variable"] is None and len(probe.data_vars) == 1:
+                    # Rollout 2026-12-08 (FTW features): no STAC-visible
+                    # ``cube:variables``, but the store's own consolidated
+                    # metadata names exactly one data variable -- that IS
+                    # the name the engine must open, and without it every
+                    # override-only preset 502s at render time
+                    # (``XarrayReader(variable=None)``). Only the
+                    # unambiguous single-variable case; two or more still
+                    # legitimately omit "v".
+                    record["variable"] = probe.data_vars[0]
                 found_presets, reasons = presets_mod.zarr_presets_for(
                     original, probe, override, variable=record["variable"], asset_key=asset_key
                 )

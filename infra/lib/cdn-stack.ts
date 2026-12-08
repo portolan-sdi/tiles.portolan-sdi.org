@@ -246,8 +246,11 @@ export class CdnStack extends Stack {
     // else on the distribution would ever reference this function.
     const rasterViewerRequestFunction = rasterDataOrigin
       ? new cloudfront.Function(this, "RasterViewerRequestFunction", {
-          comment:
-            "Baseline request validation for /raster/* only -- independent from ViewerRequestFunction (docs/contracts.md §5 'second viewer-request function', Task 12).",
+          // CloudFront caps a function's Comment at 128 characters (the
+          // first routing-on deploy, 2026-12-08, failed on a longer one);
+          // the full explanation lives in docs/contracts.md §5's "second
+          // viewer-request function" and Task 12.
+          comment: "Baseline request validation for /raster/* only (contracts.md §5, Task 12).",
           runtime: cloudfront.FunctionRuntime.JS_2_0,
           code: cloudfront.FunctionCode.fromInline(rasterViewerRequestCode()),
         })

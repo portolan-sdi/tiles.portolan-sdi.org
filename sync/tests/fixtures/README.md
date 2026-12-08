@@ -121,3 +121,46 @@ json.dump(sample, open("sync/tests/fixtures/catalogs-sample.json", "w"), indent=
 `karstgrundwasser-v2`, `phl-housing-demo`, `planet-disasterdata` and `catalog`
 are included only because the padding sample above happened to draw
 collections from them; they carry no special case of their own.
+
+## `rasters/` (task 3)
+
+`classes.parquet` (and `classes_lowercase.parquet`, a case-variant sibling
+used to test `rasters.sidecar_column_map`'s case-insensitive matching) are
+small, genuinely real parquet files -- written with `duckdb`'s own `COPY ...
+TO ... (FORMAT parquet)`, not hand-crafted bytes -- shaped like the one real
+`*.classes.parquet` sidecar contracts.md §18 names (Task 1 R6's measured
+sample: columns `Value`/`CLASSNAME`/`Red`/`Green`/`Blue`, 24.5 KB, 2,571
+rows). These fixtures are a handful of rows, not 2,571: they exist to prove
+the column-matching logic and the `duckdb`-reads-a-real-parquet-file path
+work, not to be a realistic class table.
+
+`italy_zarr.json`, `ftw_predictions_zarr.json` and `ftw_features_zarr.json`
+are **literal, byte-for-byte captures** of the three live stores
+contracts.md §18 names (Italy, FTW predictions, FTW features), fetched
+2026-12-07 (fix round 1, C1) via a plain read-only HTTPS GET of each
+store's own `zarr.json`:
+
+- `https://data.source.coop/mindearth/italy-aerial/italy-aerial.zarr/zarr.json`
+  (97,679 B, matches §18's measured size exactly)
+- `https://data.source.coop/ftw/global-data/predictions/zarr/alpha/global.zarr/zarr.json`
+  (133,913 B, matches exactly)
+- `https://data.source.coop/ftw/global-data/features/zarr/alpha/global.zarr/zarr.json`
+  (9,500 B)
+
+Fix round 1 also corrected what this task got wrong by *inventing* a
+`zarr.json` shape instead of fetching one: no real document anywhere has
+a `"zoom"` key, or a `"raster:zoom"` attribute, or a sibling `"levels"`
+array next to `multiscales`' `"layout"` key. Italy's real
+`attributes.multiscales.layout` **is itself** the 12-entry level list,
+each entry keyed `"asset"` (not `"path"`); FTW predictions' real
+`attributes.multiscales` is the OME-NGFF list-with-`"datasets"` shape,
+each dataset keyed `"path"`/`"factor"`/`"crs"`. Neither carries an
+explicit zoom at all -- every level's zoom (and FTW features' single,
+multiscales-less level) is derived the same way `probe.zoom_from_gsd`
+derives a COG's `maxzoom`: each entry's `"spatial:transform"` affine
+array gives a ground sample distance in the entry's own CRS units,
+converted to a WebMercator zoom. That formula reproduces §18's exact
+level→zoom tables (Italy `level = 18 − z` over z7–z18; FTW predictions
+`"."`→z14 … `"8192x"`→z1; FTW features' lone level at z14) directly from
+these real documents, with no invented metadata at all. See
+`task-3-report.md`'s fix-round-1 section for the derivation.

@@ -19,13 +19,14 @@ import gzip
 import hashlib
 import re
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from . import guard, sanitize, siteio, urlsafety
+from . import mosaics as mosaics_mod
 from .ids import collection_path
 from .pmtiles import tile_extension
 from .styles import PUBLIC_BASE
@@ -164,6 +165,12 @@ ENDPOINTS = {
     "rendered_tiles": (
         f"{PUBLIC_BASE}/rendered/{{catalog}}/{{collection_path}}/{{style_id}}/{{z}}/{{x}}/{{y}}.png"
     ),
+    # task-15 brief / contracts.md §2/§18: the two raster-document
+    # templates. A raster preset has no version token (unlike a vector
+    # tileset's tiles[], §8 PR #19 ruling B) -- there is only ever one
+    # tile template here, never a versioned twin.
+    "raster_tiles": f"{PUBLIC_BASE}/raster/{{raster_id}}/{{preset}}/{{z}}/{{x}}/{{y}}.png",
+    "raster_tilejson": f"{PUBLIC_BASE}/raster/{{raster_id}}/{{preset}}/tilejson.json",
 }
 
 #: Every ``lookup/{prefix}.json`` shard key (issue #3): the 256 two-lowercase-
@@ -250,6 +257,53 @@ def rendered_tile_url(catalog: str, collection_path_str: str, style_id: str) -> 
         f"{PUBLIC_BASE}/rendered/{catalog}/{collection_path_str}/{style_id}"
         "/{z}/{x}/{y}.png"
     )
+
+
+def raster_tile_url(raster_id: str, preset_id: str) -> str:
+    """contracts.md §2/§18, task-15 brief: the raster tile XYZ URL for one
+    raster record's own preset -- used in that preset's own TileJSON
+    ``tiles[]`` entry (``build_raster_tilejson``). ``{z}``/``{x}``/``{y}``
+    are left as literal placeholders for the client, exactly like
+    ``unversioned_tiles_url`` leaves them for a vector tileset. A raster
+    preset carries no version token (unlike issue #18's versioned
+    ``tiles_url``) -- there is only ever this one template, never a
+    versioned twin."""
+    return f"{PUBLIC_BASE}/raster/{raster_id}/{preset_id}/{{z}}/{{x}}/{{y}}.png"
+
+
+def raster_tilejson_url(raster_id: str, preset_id: str) -> str:
+    """``raster/{raster_id}/{preset}/tilejson.json`` (contracts.md §2/§8/§18),
+    fully filled in -- the key ``build_raster_tilejson`` is written at."""
+    return f"{PUBLIC_BASE}/raster/{raster_id}/{preset_id}/tilejson.json"
+
+
+def raster_tile_url_template(raster_id: str) -> str:
+    """The same tile URL, but with ``{preset}`` ALSO left as a literal
+    placeholder (task-15 brief): what a catalog index raster entry shows
+    as ``tiles_url`` -- a human (or a client) picks one of the entry's own
+    ``presets`` before filling it in, the same way ``{z}``/``{x}``/``{y}``
+    are already left for the client to fill in."""
+    return f"{PUBLIC_BASE}/raster/{raster_id}/{{preset}}/{{z}}/{{x}}/{{y}}.png"
+
+
+def raster_tilejson_url_template(raster_id: str) -> str:
+    """The catalog-index raster entry's ``tilejson_url`` -- ``{preset}``
+    left as a literal placeholder, the TileJSON twin of
+    ``raster_tile_url_template``."""
+    return f"{PUBLIC_BASE}/raster/{raster_id}/{{preset}}/tilejson.json"
+
+
+def raster_mosaic_url(raster_id: str) -> str:
+    """``raster/{raster_id}/mosaic.json``'s own site-bucket KEY (task-17
+    brief, contracts.md §8) -- a ``kind: "cog-mosaic"`` record's own
+    ``read_url``/compact ``"u"`` field (§18): raster-data reads this
+    document straight from the site bucket over S3 (final review, C3 --
+    the same ruling as C1's manifest fetch), never through the public
+    edge, which stays closed for it (§2). The RELATIVE key returned here
+    is exactly ``mosaics.documents_for``'s own dict key for the same
+    document -- NOT a ``PUBLIC_BASE``-prefixed URL, unlike every other
+    ``read_url`` this module builds."""
+    return f"raster/{raster_id}/mosaic.json"
 
 
 # ---------------------------------------------------------------------------
@@ -642,6 +696,25 @@ def build_catalog_index(catalog_id: str, full: Mapping[str, Any]) -> dict[str, A
         if entry is not None:
             styles_out.append(entry)
 
+    # task-15 brief / contracts.md §6/§18: this catalog's own raster
+    # records, split into renderable (at least one preset) and
+    # unrenderable (none -- the missing-field reason is shown instead).
+    catalog_rasters = {
+        raster_id: record
+        for raster_id, record in sorted((full.get("rasters") or {}).items())
+        if isinstance(record, Mapping) and record.get("catalog") == catalog_id
+    }
+    rasters_renderable = [
+        _catalog_raster_entry(raster_id, record)
+        for raster_id, record in catalog_rasters.items()
+        if record.get("presets")
+    ]
+    rasters_unrenderable = [
+        _catalog_raster_unrenderable_entry(raster_id, record)
+        for raster_id, record in catalog_rasters.items()
+        if not record.get("presets")
+    ]
+
     doc: dict[str, Any] = {
         "schema": 1,
         "catalog": catalog_id,
@@ -661,6 +734,18 @@ def build_catalog_index(catalog_id: str, full: Mapping[str, Any]) -> dict[str, A
         # both say "and N more" from the same number.
         "styles": styles_out[:MAX_STYLES_IN_CATALOG_INDEX],
         "style_count": len(styles_out),
+        # task-15 brief: bounded the same way styles/layers are -- count
+        # and total written bytes, whichever comes first (contracts.md §8).
+        "rasters": _bounded_json_list(
+            rasters_renderable,
+            count_limit=MAX_RASTERS_IN_INDEX,
+            total_byte_limit=MAX_RASTERS_BYTES_IN_INDEX,
+        ),
+        "rasters_unrenderable": _bounded_json_list(
+            rasters_unrenderable,
+            count_limit=MAX_RASTERS_UNRENDERABLE_IN_INDEX,
+            total_byte_limit=MAX_RASTERS_UNRENDERABLE_BYTES_IN_INDEX,
+        ),
     }
     # pages-brief part 2: same OPTIONAL deep link as a tileset entry's, for
     # the catalog itself, built from its own catalog_url.
@@ -803,11 +888,26 @@ def truncated_catalog_index(doc: Mapping[str, Any], *, limit: int = MAX_DOCUMENT
 
 
 def _write_bounded(
-    out_dir: Path, key: str, doc: Any, *, keys: list[str], warnings: list[str]
+    out_dir: Path,
+    key: str,
+    doc: Any,
+    *,
+    keys: list[str],
+    warnings: list[str],
+    compact: bool = False,
 ) -> bool:
     """Write ``doc`` unless it would exceed ``MAX_DOCUMENT_BYTES``. Returns
-    whether it was written; a refusal is a warning, never an exception."""
-    body = siteio.json_body(doc)
+    whether it was written; a refusal is a warning, never an exception.
+
+    ``compact`` (task-17 brief): use ``siteio.compact_json_body`` instead
+    of the usual pretty-printed ``json_body`` -- for a mosaic.json, whose
+    size is dominated by a large array of small integers (measured live:
+    up to ~1.7x over ``MAX_DOCUMENT_BYTES`` pretty-printed, comfortably
+    under it compact) and which no human is meant to read directly. Every
+    other caller of this function leaves it ``False`` -- this is never a
+    change to the cap itself, only to which serializer's byte count is
+    checked against it."""
+    body = siteio.compact_json_body(doc) if compact else siteio.json_body(doc)
     size = len(body.encode("utf-8"))
     if size > MAX_DOCUMENT_BYTES:
         warnings.append(
@@ -865,8 +965,281 @@ def _write_critical(out_dir: Path, key: str, doc: Any, *, keys: list[str]) -> No
     keys.append(key)
 
 
+# ---------------------------------------------------------------------------
+# Raster documents: manifest/raster.json, per-preset TileJSON, and the
+# catalog index's rasters/rasters_unrenderable arrays (contracts.md §18,
+# task-15 brief).
+# ---------------------------------------------------------------------------
+
+#: contracts.md §18's compact preset key map -- exhaustive, in the order
+#: the contract lists them: "i" bidx, "r" rescale, "m" colormap, "n"
+#: colormap_name, "d" nodata, "s" resampling, "e" sel.
+_COMPACT_PRESET_KEYS: tuple[tuple[str, str], ...] = (
+    ("bidx", "i"),
+    ("rescale", "r"),
+    ("colormap", "m"),
+    ("colormap_name", "n"),
+    ("nodata", "d"),
+    ("resampling", "s"),
+    ("sel", "e"),
+)
+
+
+def _is_empty_preset_value(value: Any) -> bool:
+    """contracts.md §18: "a key with an empty/null value is omitted
+    rather than written null". ``None`` and an empty list/dict/string are
+    empty; a falsy-but-real value (e.g. ``nodata: 0``) is NOT -- only
+    ``len() == 0`` counts, never Python truthiness, so a real nodata of 0
+    is kept rather than mistaken for "unset"."""
+    if value is None:
+        return True
+    if isinstance(value, (list, dict, str)):
+        return len(value) == 0
+    return False
+
+
+def compact_preset(preset: Mapping[str, Any]) -> dict[str, Any]:
+    """One preset, compacted to contracts.md §18's single-letter keys.
+
+    CRITICAL (carried forward from Task 4's review): the result must
+    NEVER be truthy-checked by a caller. An all-defaults preset (no
+    ``bidx``/``rescale``/``colormap``/.../``sel`` set at all -- e.g. a
+    Zarr ``natural`` preset, which per Task 4's C2 ruling never carries
+    ``bidx``) compacts to ``{}``, and ``{}`` is a VALID, renderable
+    compact preset -- the all-defaults natural render, Italy's only
+    preset. ``if compact_preset(preset): ...`` would silently drop it;
+    every caller in this module instead always includes the key this
+    returns for, regardless of whether the value is empty."""
+    out: dict[str, Any] = {}
+    for full_key, short_key in _COMPACT_PRESET_KEYS:
+        value = preset.get(full_key)
+        if _is_empty_preset_value(value):
+            continue
+        out[short_key] = value
+    return out
+
+
+def _compact_raster_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """One full.json raster record, compacted to contracts.md §18's
+    ``manifest/raster.json`` shape. Every preset in ``record["presets"]``
+    is written to ``"p"`` -- including one whose own ``compact_preset``
+    is ``{}`` (see that function's docstring); only the record's PRESETS
+    MAPPING being empty excludes the whole record, and that is the
+    caller's job (``renderable_rasters``), not this function's."""
+    out: dict[str, Any] = {
+        "u": record["read_url"],
+        "k": record["kind"],
+    }
+    asset_key = record.get("asset_key")
+    if asset_key:
+        out["a"] = asset_key
+    variable = record.get("variable")
+    if variable:
+        out["v"] = variable
+    crs = record.get("crs")
+    if crs:
+        out["c"] = crs
+    bounds = record.get("bounds")
+    if bounds:
+        out["b"] = list(bounds)
+    out["z"] = [record["minzoom"], record["maxzoom"]]
+    levels = record.get("levels")
+    if levels:
+        out["l"] = [dict(level) for level in levels]
+    out["p"] = {
+        preset_id: compact_preset(preset)
+        for preset_id, preset in sorted((record.get("presets") or {}).items())
+    }
+    return out
+
+
+def renderable_rasters(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Every raster record of ``full["rasters"]`` with at least one preset
+    (contracts.md §6/§18: "a raster record with no preset ... is excluded
+    from /raster, WMTS, OGC and TileJSON"), sorted by raster ID.
+    ``build_raster_manifest`` and the per-preset TileJSON writer in
+    ``write_documents`` both read this, so they can never disagree about
+    which records are servable."""
+    rasters = full.get("rasters")
+    if not isinstance(rasters, Mapping):
+        return {}
+    return {
+        raster_id: record
+        for raster_id, record in sorted(rasters.items())
+        if isinstance(record, Mapping) and record.get("presets")
+    }
+
+
+def build_raster_manifest(
+    full: Mapping[str, Any], now_iso: str, *, warnings: list[str] | None = None
+) -> dict[str, Any]:
+    """``manifest/raster.json`` (contracts.md §18): the private, compact
+    runtime manifest raster-data loads at cold start -- never routed by
+    the edge, exactly like ``manifest/gateway.json``. Written whole,
+    all-or-nothing, like ``gateway.json`` (one bounded write -- see
+    ``write_documents``).
+
+    ``warnings`` (contracts.md §8: "one raster record with a write error
+    costs only its own document"): one malformed record -- missing
+    ``minzoom``/``maxzoom``/``read_url``/``kind``, or any other shape
+    error -- is skipped and reported here, rather than raising and
+    aborting the whole document. ``write_documents`` always passes its
+    own warnings list; a caller that passes none still gets a document
+    with that one record silently excluded, never a crash."""
+    collected = warnings if warnings is not None else []
+    rasters_out: dict[str, dict[str, Any]] = {}
+    for raster_id, record in renderable_rasters(full).items():
+        try:
+            rasters_out[raster_id] = _compact_raster_record(record)
+        except Exception as exc:  # noqa: BLE001 - one bad record costs only itself
+            collected.append(
+                f"raster {raster_id!r}: could not be written to manifest/raster.json "
+                f"({type(exc).__name__}: {exc}); skipped"
+            )
+    return {"schema": 1, "generated": now_iso, "rasters": rasters_out}
+
+
+#: contracts.md §18: web-mercator's own full extent -- the TileJSON
+#: ``bounds``/``center`` fallback for a raster record that carries no
+#: ``bounds`` of its own (today, every COG record: ``rasters._build_record``
+#: always leaves a COG's ``bounds`` ``None`` -- a known gap flagged by
+#: Task 3's own report, not invented around here).
+DEFAULT_RASTER_BOUNDS = (-180.0, -85.05112878, 180.0, 85.05112878)
+
+
+def _raster_center(bounds: Sequence[float], minzoom: int, maxzoom: int) -> list[float]:
+    lon = (bounds[0] + bounds[2]) / 2
+    lat = (bounds[1] + bounds[3]) / 2
+    zoom = (minzoom + maxzoom) / 2
+    return [lon, lat, zoom]
+
+
+def build_raster_tilejson(
+    raster_id: str, preset_id: str, record: Mapping[str, Any]
+) -> dict[str, Any]:
+    """TileJSON for one raster record's one preset (contracts.md §2/§8/§18):
+    ``raster/{raster_id}/{preset}/tilejson.json`` -- static and
+    unversioned (a raster preset has no version token to go stale, unlike
+    a vector tileset's own TileJSON, §8 PR #19 ruling B). ``tiles[]`` is
+    built from ``raster_tile_url`` -- ``PUBLIC_BASE`` only, never a
+    ``lambda-url`` hostname anywhere in this document."""
+    minzoom = record["minzoom"]
+    maxzoom = record["maxzoom"]
+    bounds = list(record.get("bounds") or DEFAULT_RASTER_BOUNDS)
+    return {
+        "tilejson": "3.0.0",
+        "name": record.get("title") or raster_id,
+        "tiles": [raster_tile_url(raster_id, preset_id)],
+        "minzoom": minzoom,
+        "maxzoom": maxzoom,
+        "bounds": bounds,
+        "center": _raster_center(bounds, minzoom, maxzoom),
+        "tileSize": 256,
+        "attribution": sanitize.plain_attribution(record.get("attribution")),
+        "scheme": "xyz",
+    }
+
+
+#: task-15 brief: a catalog index's own "rasters"/"rasters_unrenderable"
+#: arrays are bounded the same way "styles" is (contracts.md §8) -- count
+#: and total written bytes, whichever comes first. Task 3's own per-
+#: catalog cap (``rasters.MAX_RASTERS_PER_CATALOG``, 1,000) already bounds
+#: how many raster records one catalog can ever have at all.
+MAX_RASTERS_IN_INDEX = 500
+MAX_RASTERS_BYTES_IN_INDEX = 64_000
+MAX_RASTERS_UNRENDERABLE_IN_INDEX = 500
+MAX_RASTERS_UNRENDERABLE_BYTES_IN_INDEX = 64_000
+
+#: How many preset ids one catalog-index raster entry's own "presets"
+#: list carries (mirrors ``presets.MAX_PRESETS_PER_RASTER``, 24, with
+#: headroom -- this module does not import ``presets.py`` to avoid a
+#: dependency a pure document builder does not otherwise need).
+MAX_PRESET_IDS_IN_RASTER_ENTRY = 50
+MAX_PRESET_IDS_BYTES_IN_RASTER_ENTRY = 4_096
+
+
+def _catalog_raster_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    """One renderable raster's entry in ``catalogs/{catalog}/index.json``'s
+    ``rasters`` array (task-15 brief): ``id``, ``title``, ``kind``,
+    ``presets`` (the preset ids a client may pick from), ``tilejson_url``
+    and ``tiles_url`` -- the latter two are templates with ``{preset}``
+    (and, for ``tiles_url``, ``{z}``/``{x}``/``{y}``) left as literal
+    placeholders, the same "ready-to-paste" shape a tileset entry's own
+    URLs already have."""
+    preset_ids = sorted((record.get("presets") or {}).keys())
+    return {
+        "id": raster_id,
+        "title": sanitize.display_text(
+            record.get("title") or raster_id,
+            sanitize.MAX_TITLE_LENGTH,
+            byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+        ),
+        "kind": record.get("kind"),
+        "presets": sanitize.bounded_id_list(
+            preset_ids,
+            count_limit=MAX_PRESET_IDS_IN_RASTER_ENTRY,
+            total_byte_limit=MAX_PRESET_IDS_BYTES_IN_RASTER_ENTRY,
+        ),
+        "tilejson_url": raster_tilejson_url_template(raster_id),
+        "tiles_url": raster_tile_url_template(raster_id),
+    }
+
+
+def _raster_unrenderable_reason(record: Mapping[str, Any]) -> str:
+    """contracts.md §6/§18: "the catalog page says which field is
+    missing" -- the preset ladder's own reasons (``presets.presets_for``/
+    ``zarr_presets_for`` return exactly this kind of "no rung matched: ..."
+    string), already collected into the record's own ``warnings`` by
+    whatever assembled ``full["rasters"]``. Falls back to a generic
+    sentence when a record has none, so the page never shows a blank
+    reason."""
+    warnings_list = [w for w in (record.get("warnings") or []) if isinstance(w, str)]
+    if warnings_list:
+        return "; ".join(warnings_list)
+    return "no renderable preset"
+
+
+def _catalog_raster_unrenderable_entry(
+    raster_id: str, record: Mapping[str, Any]
+) -> dict[str, Any]:
+    """One unrenderable raster's entry in ``catalogs/{catalog}/index.json``'s
+    ``rasters_unrenderable`` array (contracts.md §6/§18, task-15 brief):
+    ``id``, ``title``, ``kind`` and the missing-field ``reason``."""
+    return {
+        "id": raster_id,
+        "title": sanitize.display_text(
+            record.get("title") or raster_id,
+            sanitize.MAX_TITLE_LENGTH,
+            byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+        ),
+        "kind": record.get("kind"),
+        "reason": sanitize.display_text(
+            _raster_unrenderable_reason(record),
+            sanitize.MAX_DESCRIPTION_LENGTH,
+            byte_limit=sanitize.MAX_DESCRIPTION_JSON_BYTES,
+        ),
+    }
+
+
+def _bounded_json_list(
+    entries: Sequence[Any], *, count_limit: int, total_byte_limit: int
+) -> list[Any]:
+    """Count- and byte-bounded the same way ``truncated_catalog_index``
+    trims ``tilesets``/``styles`` (``_fit_entries``) -- reused here for a
+    catalog index's ``rasters``/``rasters_unrenderable`` arrays, whose
+    entries are small dicts rather than plain strings, so
+    ``sanitize.bounded_id_list`` does not apply."""
+    kept, _remaining = _fit_entries(list(entries)[:count_limit], total_byte_limit - 2)
+    return kept
+
+
 def write_documents(
-    out_dir: Path, full: Mapping[str, Any], gateway: Mapping[str, Any], *, skip_compat: bool = False
+    out_dir: Path,
+    full: Mapping[str, Any],
+    gateway: Mapping[str, Any],
+    *,
+    skip_compat: bool = False,
+    skip_raster: bool = False,
 ) -> DocumentsWritten:
     """Write every generated JSON document into ``out_dir`` (contracts.md §8),
     through ``siteio``. Returns the keys written and any run-level warnings;
@@ -884,7 +1257,13 @@ def write_documents(
     document families are not generated or written at all this run. The
     caller (``cli.py``) marks the manifest ``partial`` in that case, the
     same way a ``--skip-styles``/``--skip-basemaps``/``--skip-pages`` run
-    does, so such a build is never published without ``--allow-partial``."""
+    does, so such a build is never published without ``--allow-partial``.
+
+    ``skip_raster`` (task-15 brief, mirroring ``--skip-compat`` exactly):
+    when ``True``, ``manifest/raster.json`` and every per-preset raster
+    TileJSON are not generated or written at all this run -- the previous
+    build's raster documents are left completely alone (``cli.py`` marks
+    the manifest ``partial``, same as above)."""
     now_iso = full["generated"]
     tilesets = full.get("tilesets", {})
     written: list[str] = []
@@ -984,6 +1363,77 @@ def write_documents(
         ):
             _write_catalog_index(out_dir, catalog_id, full, keys=written, warnings=warnings)
     guard.finish_counts(catalog_counts, warnings)
+
+    # task-15 brief, Step 3: every raster document goes through the same
+    # bounded per-item writer (guard.item_guard + siteio.write_json, via
+    # _write_bounded), right after the catalog indexes -- so
+    # skipped/warnings/finish_counts cover them with no new policy, and
+    # one unreadable raster record or oversized TileJSON costs only its
+    # own document (contracts.md §8).
+    raster_manifest_counts: dict[str, int] = {}
+    raster_tilejson_counts: dict[str, int] = {}
+    if not skip_raster:
+        with guard.item_guard(
+            "raster manifest",
+            "manifest/raster.json",
+            warnings,
+            reraise=(DocumentTooLargeError,),
+            skipped=skipped,
+            key="manifest/raster.json",
+            counts=raster_manifest_counts,
+        ):
+            raster_manifest_doc = build_raster_manifest(full, now_iso, warnings=warnings)
+            _write_bounded(
+                out_dir,
+                "manifest/raster.json",
+                raster_manifest_doc,
+                keys=written,
+                warnings=warnings,
+            )
+        guard.finish_counts(raster_manifest_counts, warnings)
+
+        for raster_id, record in renderable_rasters(full).items():
+            for preset_id in sorted(record.get("presets") or {}):
+                tilejson_key = f"raster/{raster_id}/{preset_id}/tilejson.json"
+                with guard.item_guard(
+                    "raster tilejson",
+                    tilejson_key,
+                    warnings,
+                    reraise=(DocumentTooLargeError,),
+                    skipped=skipped,
+                    key=tilejson_key,
+                    counts=raster_tilejson_counts,
+                ):
+                    _write_bounded(
+                        out_dir,
+                        tilejson_key,
+                        build_raster_tilejson(raster_id, preset_id, record),
+                        keys=written,
+                        warnings=warnings,
+                    )
+        guard.finish_counts(raster_tilejson_counts, warnings)
+
+        # task-17 brief: one ``raster/{raster ID}/mosaic.json`` per
+        # opted-in item-level COG mosaic (contracts.md §8), through the
+        # SAME bounded per-item writer every other generated document
+        # already goes through -- an oversized mosaic (§8's "the
+        # document would be ~30 MB" NAIP case) is skipped with a warning
+        # here, never written or raised over, exactly like an oversized
+        # tileset TileJSON above.
+        raster_mosaic_counts: dict[str, int] = {}
+        for mosaic_key, mosaic_doc in sorted(mosaics_mod.documents_for(full).items()):
+            with guard.item_guard(
+                "raster mosaic document",
+                mosaic_key,
+                warnings,
+                skipped=skipped,
+                key=mosaic_key,
+                counts=raster_mosaic_counts,
+            ):
+                _write_bounded(
+                    out_dir, mosaic_key, mosaic_doc, keys=written, warnings=warnings, compact=True
+                )
+        guard.finish_counts(raster_mosaic_counts, warnings)
 
     #: task-15 review round 2, F2: the catalogs (per family) whose
     #: wmts/ogc BUILD failed this run -- empty when ``skip_compat`` is

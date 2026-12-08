@@ -9,7 +9,11 @@ import * as targets from "aws-cdk-lib/aws-route53-targets";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import type { Construct } from "constructs";
 import { COMPUTE_REGION, type AppConfig } from "./config";
-import { viewerRequestCode, viewerResponseCode } from "./edge-code";
+import {
+  rasterViewerRequestCode,
+  viewerRequestCode,
+  viewerResponseCode,
+} from "./edge-code";
 import { supportsOriginShield } from "./origin-shield-regions";
 import { SignedFunctionUrlOrigin } from "./signed-function-url-origin";
 
@@ -46,6 +50,19 @@ export interface CdnStackProps extends StackProps {
    * builds anything from it.
    */
   readonly rasterizerFunctionUrl?: lambda.IFunctionUrl;
+  /**
+   * From RasterDataStack (Task 11, same region): the real FunctionUrl
+   * object, only when `rasterDataImageTag` was set. Undefined otherwise --
+   * same dark-by-default shape as `rasterizerFunctionUrl` above, for
+   * `/raster/*` instead of `/rendered/*` (see the module comment and the
+   * `/raster/*` behaviour below, and `config.rasterRouting`, both of which
+   * gate whether this stack builds anything from it). Unlike
+   * `renderedRouting`, `config.ts` does NOT reject `rasterRouting=on` with
+   * no `rasterDataImageTag` set (controller note, Task 12) -- so the
+   * `/raster/*` behaviour below checks both explicitly rather than
+   * trusting an invariant `config.ts` does not actually enforce.
+   */
+  readonly rasterDataFunctionUrl?: lambda.IFunctionUrl;
 }
 
 /**
@@ -118,6 +135,7 @@ export class CdnStack extends Stack {
       gatewayFunctionUrl,
       regionalGatewayFunctionUrls,
       rasterizerFunctionUrl,
+      rasterDataFunctionUrl,
     } = props;
 
     const importedSiteBucket = s3.Bucket.fromBucketAttributes(
@@ -181,6 +199,59 @@ export class CdnStack extends Stack {
             },
           )
         : undefined;
+
+    // The `/raster/*` behaviour (Task 12) only exists when BOTH switches
+    // are "on": `rasterRouting` (read here) and `rasterDataImageTag` (read
+    // by RasterDataStack, which is what makes `rasterDataFunctionUrl`
+    // defined at all). Unlike `renderedRouting`/`rasterizerImageTag`,
+    // `config.ts` does NOT reject `rasterRouting=on` with no
+    // `rasterDataImageTag` set (controller note) -- so this explicit
+    // double check is load-bearing here, not just defensive. Same-region
+    // function (Task 11's RasterDataStack deploys into COMPUTE_REGION,
+    // same as this stack), so `FunctionUrlOrigin.withOriginAccessControl()`'s
+    // in-stack permissions are correct -- see the module comment at the
+    // top of this file.
+    //
+    // Timeout ladder (Task 11 review I3, made explicit per controller
+    // ruling): app `TILE_TIMEOUT_S` 25s < Lambda timeout 29s < this
+    // CloudFront origin read timeout 30s. Each layer leaves margin against
+    // the one below it, so a slow-but-legitimate render is answered by its
+    // own layer's honest error (raster-data's 502, contracts.md §17)
+    // rather than raced out by a higher layer's impatience -- the same
+    // reasoning as the rasterizer origin's 30s > 25s comment above, one
+    // step removed because raster-data's own Lambda timeout (29s) already
+    // sits between the app ceiling and this origin's read timeout.
+    const rasterDataOrigin =
+      config.rasterRouting === "on" && rasterDataFunctionUrl !== undefined
+        ? origins.FunctionUrlOrigin.withOriginAccessControl(
+            rasterDataFunctionUrl,
+            {
+              originId: "raster-data",
+              readTimeout: Duration.seconds(30),
+              keepaliveTimeout: Duration.seconds(60),
+            },
+          )
+        : undefined;
+
+    // A second, independent CloudFront Function, attached ONLY to
+    // `/raster/*` (docs/contracts.md §5's "second viewer-request function"
+    // subsection, phase 3): Task 1's measurement found no `/raster` branch
+    // small enough to fit inside `edge/viewer-request.js`'s own headroom
+    // gate. It does its own baseline validation (method, malformed URI,
+    // segment grammar) and no KeyValueStore lookup -- never shares code or
+    // state with `viewerRequestFunction` above. No viewer-response
+    // association either: raster-data sets its own CORS headers on every
+    // response (contracts.md §17), same as the rasterizer behaviour.
+    // Built only alongside the origin above (dark by default): nothing
+    // else on the distribution would ever reference this function.
+    const rasterViewerRequestFunction = rasterDataOrigin
+      ? new cloudfront.Function(this, "RasterViewerRequestFunction", {
+          comment:
+            "Baseline request validation for /raster/* only -- independent from ViewerRequestFunction (docs/contracts.md §5 'second viewer-request function', Task 12).",
+          runtime: cloudfront.FunctionRuntime.JS_2_0,
+          code: cloudfront.FunctionCode.fromInline(rasterViewerRequestCode()),
+        })
+      : undefined;
 
     // Ships EMPTY -- no `importSource` -- which is what keeps the multi-
     // region routing feature dark until a later task writes to it (an
@@ -370,6 +441,34 @@ export class CdnStack extends Stack {
               "/rendered/*": {
                 origin: rasterizerOrigin,
                 ...commonBehaviorOptions,
+              },
+            }
+          : {}),
+        // Task 12: present only when rasterDataOrigin exists (both
+        // switches "on" -- see where rasterDataOrigin is built above).
+        // Declared after `/rendered/*` and before the `/__origin/*`
+        // declarations (docs/contracts.md §2's fixed behaviour order).
+        // No origin-request policy: raster-data validates and forwards
+        // the URI unchanged and never needs a query string (contracts.md
+        // §17), same as the rasterizer behaviour above. Query strings are
+        // never part of the cache key on ANY behaviour here (managed
+        // CachingOptimized everywhere) -- the edge clears them regardless.
+        // `functionAssociations` is overridden (not inherited from
+        // `commonBehaviorOptions`) to point at the second, independent
+        // `rasterViewerRequestFunction` instead of the shared
+        // `viewerRequestFunction` -- never the viewer-response function
+        // (contracts.md §5's "second viewer-request function" subsection).
+        ...(rasterDataOrigin && rasterViewerRequestFunction
+          ? {
+              "/raster/*": {
+                origin: rasterDataOrigin,
+                ...commonBehaviorOptions,
+                functionAssociations: [
+                  {
+                    function: rasterViewerRequestFunction,
+                    eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
+                  },
+                ],
               },
             }
           : {}),

@@ -1,3 +1,4 @@
+import type { CfnElement } from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { buildStacks } from "./helpers/build-app";
 
@@ -9,7 +10,7 @@ const IMMUTABLE_REPO =
   "portolan-sdi@247465468/tiles.portolan-sdi.org@1480527127";
 
 describe("OidcStack", () => {
-  const { oidc } = buildStacks();
+  const { oidc, rasterData } = buildStacks();
   const template = Template.fromStack(oidc);
 
   it("creates the GitHub Actions OIDC provider", () => {
@@ -286,7 +287,7 @@ describe("OidcStack", () => {
     );
   });
 
-  it("grants ECR push on the rasterizer repository only", () => {
+  it("grants ECR push on the rasterizer and raster-data repositories only", () => {
     // Task 11: gha-deploy builds and pushes the rasterizer image before
     // deploying RasterizerStack, so it needs ECR push -- scoped to the
     // one portolan-rasterizer repository, never "*" -- plus
@@ -306,12 +307,24 @@ describe("OidcStack", () => {
     }>;
     const statements = policy.Properties.PolicyDocument.Statement;
 
-    const pushStatement = statements.find(
+    const pushStatements = statements.filter(
       (s) => s.Action === "ecr:*" || JSON.stringify(s.Action) === '"ecr:*"',
     );
-    expect(pushStatement).toMatchObject({ Effect: "Allow", Action: "ecr:*" });
-    expect(pushStatement?.Resource).not.toBe("*");
-    expect(JSON.stringify(pushStatement?.Resource)).not.toBe('"*"');
+    // Task 11: one push statement per repository -- rasterizer and
+    // raster-data -- each scoped to its own repository ARN, never "*",
+    // and never the same resource as the other.
+    expect(pushStatements).toHaveLength(2);
+    for (const pushStatement of pushStatements) {
+      expect(pushStatement).toMatchObject({
+        Effect: "Allow",
+        Action: "ecr:*",
+      });
+      expect(pushStatement.Resource).not.toBe("*");
+      expect(JSON.stringify(pushStatement.Resource)).not.toBe('"*"');
+    }
+    expect(pushStatements[0]?.Resource).not.toEqual(
+      pushStatements[1]?.Resource,
+    );
 
     const tokenStatement = statements.find(
       (s) => s.Action === "ecr:GetAuthorizationToken",
@@ -323,8 +336,9 @@ describe("OidcStack", () => {
     });
 
     // Exactly the AssumeCdkBootstrapRolesOnly statement from before, plus
-    // these two new ones -- no other new resource.
-    expect(statements).toHaveLength(3);
+    // these three new ones (one GetAuthorizationToken, two scoped pushes)
+    // -- no other new resource.
+    expect(statements).toHaveLength(4);
     const assumeStatement = statements.find(
       (s) => s.Action === "sts:AssumeRole",
     );
@@ -338,6 +352,87 @@ describe("OidcStack", () => {
     expect(new Set(ecrActions)).toEqual(
       new Set(["ecr:*", "ecr:GetAuthorizationToken"]),
     );
+  });
+
+  it("grants publish rights on the raster-data artifact only", () => {
+    // Task 13: a dedicated, Sid-scoped check on top of the "ECR push on
+    // the rasterizer and raster-data repositories only" test above (that
+    // one asserts the SHAPE of the grant generically -- exactly two
+    // scoped push statements, neither "*" -- this one asserts the
+    // raster-data statement BY NAME and that its resource is exactly
+    // `rasterData.repository.repositoryArn`, nothing broader and nothing
+    // shared with the rasterizer's own statement).
+    const [policy] = Object.values(
+      template.findResources("AWS::IAM::Policy", {
+        Properties: Match.objectLike({
+          PolicyName: Match.stringLikeRegexp("GhaDeployRole"),
+        }),
+      }),
+    ) as Array<{
+      Properties: {
+        PolicyDocument: { Statement: Array<Record<string, unknown>> };
+      };
+    }>;
+    const statements = policy.Properties.PolicyDocument.Statement;
+
+    const rasterDataPush = statements.find(
+      (s) => s.Sid === "PushRasterDataImage",
+    );
+    expect(rasterDataPush).toBeDefined();
+    expect(rasterDataPush).toMatchObject({
+      Effect: "Allow",
+      Action: "ecr:*",
+    });
+    expect(rasterDataPush?.Resource).not.toBe("*");
+    expect(JSON.stringify(rasterDataPush?.Resource)).not.toBe('"*"');
+
+    // Task 13 polish (review): pin the statement's resource to the ACTUAL
+    // expected cross-stack import, not just negatives. Same-region
+    // (both COMPUTE_REGION) same-account references like this one
+    // synthesize as a plain `Fn::ImportValue` naming a CloudFormation
+    // Export that RasterDataStack's own template carries -- found here by
+    // locating that Export (its Value is the ECR repository's own
+    // `Fn::GetAtt ... Arn`, the resource `rasterData.repository` is) and
+    // reading its `Export.Name`, rather than hand-computing CDK's export
+    // naming hash.
+    const rasterDataTemplateJson = Template.fromStack(rasterData).toJSON();
+    const rasterDataOutputs = rasterDataTemplateJson.Outputs as Record<
+      string,
+      { Value: Record<string, unknown>; Export: { Name: string } }
+    >;
+    const repositoryLogicalId = rasterData.getLogicalId(
+      rasterData.repository.node.defaultChild as CfnElement,
+    );
+    const rasterDataRepositoryExport = Object.values(rasterDataOutputs).find(
+      (output) =>
+        JSON.stringify(output.Value) ===
+        JSON.stringify({ "Fn::GetAtt": [repositoryLogicalId, "Arn"] }),
+    );
+    expect(rasterDataRepositoryExport).toBeDefined();
+    expect(rasterDataPush?.Resource).toEqual({
+      "Fn::ImportValue": rasterDataRepositoryExport?.Export.Name,
+    });
+
+    const rasterizerPush = statements.find(
+      (s) => s.Sid === "PushRasterizerImage",
+    );
+    expect(rasterizerPush).toBeDefined();
+    // The raster-data grant is scoped to a DIFFERENT resource than the
+    // rasterizer's own grant -- gha-deploy can publish to
+    // portolan-raster-data without that access also reaching
+    // portolan-rasterizer, or vice versa.
+    expect(rasterDataPush?.Resource).not.toEqual(rasterizerPush?.Resource);
+
+    // No other statement in this policy mentions the raster-data
+    // resource -- the grant is exactly this one Sid, nothing duplicated
+    // or widened elsewhere (e.g. a stray "*" statement that would also
+    // cover it).
+    const otherStatementsWithSameResource = statements.filter(
+      (s) =>
+        s.Sid !== "PushRasterDataImage" &&
+        JSON.stringify(s.Resource) === JSON.stringify(rasterDataPush?.Resource),
+    );
+    expect(otherStatementsWithSameResource).toHaveLength(0);
   });
 
   it("still accepts an explicit owner/name githubRepo override (a repository without immutable subject claims)", () => {

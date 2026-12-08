@@ -17,7 +17,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
-from _manifest_fixtures import PUBLIC_BASE, build_full_and_gateway
+from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, build_full_and_gateway
 
 from portolan_tiles_sync import documents, pages, sanitize
 
@@ -139,6 +139,56 @@ def built_pages(tmp_path):
 
 def _all_html_files(out_dir: Path) -> list[Path]:
     return sorted(out_dir.rglob("*.html"))
+
+
+# task-15 brief: the catalog page's new "Rasters" section (contracts.md
+# §18) -- a ready-to-paste tile URL template and the preset list.
+def test_catalog_page_shows_a_raster_tile_url_and_the_preset_list(tmp_path):
+    full, _gateway = build_full_and_gateway()
+    full = dict(full)
+    full["rasters"] = {
+        "unosat/cog-asset": {
+            "catalog": "unosat",
+            "collection_id": "cog-asset",
+            "collection_href": "https://registry.example.com/collection.json",
+            "title": "A COG Raster",
+            "description": None,
+            "kind": "cog",
+            "asset_key": "data",
+            "variable": None,
+            "href": "https://unosat.example.org/data/cog.tif",
+            "read_url": "https://unosat.example.org/data/cog.tif",
+            "size": 1,
+            "etag": '"e"',
+            "last_modified": None,
+            "crs": "EPSG:3857",
+            "bounds": None,
+            "minzoom": 7,
+            "maxzoom": 18,
+            "band_count": 3,
+            "dtype": "uint8",
+            "nodata": None,
+            "overview_count": 11,
+            "levels": None,
+            "presets": {"natural": {"title": None, "source": "rgb", "bidx": [1, 2, 3]}},
+            "attribution": None,
+            "license": None,
+            "status": "ok",
+            "first_seen": NOW_ISO,
+            "last_ok": NOW_ISO,
+            "last_probed": NOW_ISO,
+            "fail_count": 0,
+            "fail_reason": None,
+            "warnings": [],
+        }
+    }
+    pages.write_pages(tmp_path, full)
+    html = (tmp_path / "catalogs" / "unosat" / "index.html").read_text()
+    assert (
+        f"{PUBLIC_BASE}/raster/unosat/cog-asset/{{preset}}/{{z}}/{{x}}/{{y}}.png" in html
+    )
+    assert f"{PUBLIC_BASE}/raster/unosat/cog-asset/{{preset}}/tilejson.json" in html
+    assert "natural" in html
 
 
 def test_write_pages_produces_the_expected_files(built_pages):

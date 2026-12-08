@@ -1,0 +1,111 @@
+[project]
+name = "portolan-raster-data"
+version = "0.1.0"
+description = "raster-data service for tiles.portolan-sdi.org: the FastAPI app that serves /raster tiles and info documents over titiler.core (COG) and titiler.xarray (Zarr)."
+# Task 1 R8 measured and pinned this exact stack under Python 3.13.5
+# (darwin-aarch64, Homebrew `uv`-managed) and confirmed it cross-downloads
+# identically for linux/aarch64 -- the Lambda container image this ships in
+# runs the Python 3.13 (Amazon Linux 2023) runtime. Task 5's pyproject wrote
+# ">=3.14" copying sync's own convention; that is wrong for this package
+# specifically, since the Lambda container runs the spike's measured 3.13
+# stack, not sync's 3.14 one (task 6 report records this correction).
+requires-python = ">=3.13"
+dependencies = [
+    # COG tile factory (TilerFactory) and its FastAPI/rio-tiler/rasterio
+    # dependency tree -- task 1 R1/R2/R8 measured version, the one actually
+    # exercised end to end against real COG fixtures.
+    "titiler.core==2.5.0",
+    # Zarr tile factory (titiler.xarray.factory.TilerFactory /
+    # titiler.xarray.io.Reader) -- task 1 R4/R5/R8 measured version; the
+    # only one task 1 confirmed opens the three real Zarr v3 stores and
+    # gives the dataset_cache byte-size numbers this task's cache.py relies
+    # on.
+    "titiler.xarray==2.5.0",
+    # Pinned explicitly (not left to resolve transitively) because task 1
+    # R2's "surprise 2" showed an unpinned resolve can silently land an
+    # 11-releases-old rasterio/GDAL build with no error -- this is the
+    # exact GDAL 3.12.2-backed build task 1 measured against all three COG
+    # fixtures and the Italy Zarr store's CRS/render gaps (R4).
+    "rasterio==1.5.2",
+    # Pinned for the same "no silent old transitive" reason as rasterio;
+    # this is the numpy build task 1's wholly-nodata and RGBA-band checks
+    # (R4) were measured against.
+    "numpy==2.5.5",
+    # The ASGI framework create_app() builds directly (TestClient-driven
+    # tests in this task exercise it as a real app, not just titiler's
+    # routers) -- pinned to task 1's measured, titiler.core==2.5.0-
+    # compatible resolution.
+    "fastapi==0.165.2",
+    # Task 9 correction: task 6's own comment here (see this task's
+    # report) assumed "the Lambda runtime wraps create_app's ASGI app with
+    # its own adapter and never runs uvicorn" -- true of a zip+Mangum
+    # deployment, but task 1 R2's measured 278 MB unpacked core+xarray
+    # ruled that out before task 6 ever ran; the controller's ruling is a
+    # CONTAINER image under AWS Lambda Web Adapter, and LWA always proxies
+    # an invocation to a REAL HTTP server listening on a real port (same
+    # mechanism engines/rasterizer's own entrypoint.sh relies on for its
+    # Node server) -- there is no ASGI-aware adapter path that skips one.
+    # `bin/serve.py`'s `create_app_factory` is what the container's own
+    # entrypoint.sh points uvicorn at; moved here from the dev-only group
+    # so `uv sync --frozen --no-dev` (Dockerfile) actually installs it.
+    "uvicorn>=0.30",
+    # Final review, C1/C3: manifest.fetch_s3 and app.py's production
+    # MosaicCache fetch both read engine-internal documents (manifest/
+    # raster.json, a cog-mosaic record's own mosaic.json) via a plain
+    # s3:GetObject against the execution role's existing grant -- the
+    # same minimum version sync already depends on (sync/pyproject.toml),
+    # for one shared, measured resolution across the two packages. No
+    # `[crt]` extra: unlike sync's own KeyValueStore SigV4A write, this is
+    # a plain SigV4 read that plain botocore signs on its own.
+    "boto3>=1.44.11",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/portolan_raster_data"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    # fastapi.testclient.TestClient is httpx-backed but does not vendor
+    # httpx itself; needed only for tests, never at runtime.
+    "httpx>=0.27",
+    # make_fixtures.py (tests/fixtures) writes a real two-level Zarr v3
+    # store with zarr-python directly, independent of titiler.xarray's own
+    # pinned zarr version, so fixture generation never silently drifts onto
+    # whatever titiler.xarray's dependency tree happens to resolve.
+    "zarr>=3.4",
+    # tests/test_e2e.py's own colour-count assertions (task 9, Review
+    # Focus 4) -- same tool and reasoning as engines/rasterizer's own e2e
+    # suite and scripts/local-tiles.sh's `check_image`, imported directly
+    # here instead of shelled out to a second `python3` process.
+    "pillow>=11",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Task 8 brief: offline by default -- `tests/test_live_zarr.py`'s real,
+# public HTTPS reads against the three live Zarr stores only run when
+# explicitly asked for (`uv run pytest -m network`), never on a plain
+# `uv run pytest`/CI run.
+markers = [
+    "network: makes real, live HTTPS requests (excluded by default)",
+    # Task 9: tests/test_e2e.py runs only against a real, already-running
+    # deployed artifact (E2E_BASE) -- never on a plain `uv run pytest`, and
+    # never through an in-process TestClient the way every other test
+    # module here does. Only `raster-data-package`'s CI job (after it has
+    # built and started the real container) ever passes `-m e2e`.
+    "e2e: runs only against a real running instance (excluded by default)",
+]
+addopts = "-m 'not network and not e2e'"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

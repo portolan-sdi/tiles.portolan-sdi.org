@@ -1,0 +1,11 @@
+tests
+scripts
+README.md
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+.python-version
+*.log
+.DS_Store

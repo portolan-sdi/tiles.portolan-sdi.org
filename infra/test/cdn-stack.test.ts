@@ -827,6 +827,311 @@ describe("CdnStack", () => {
     });
   });
 
+  describe("/raster/* behaviour (Task 12)", () => {
+    // Controller note (a): dark-by-default DOUBLE gate -- the behaviour
+    // appears only when BOTH rasterRouting === "on" AND rasterDataImageTag
+    // is set (rasterDataFunctionUrl exists). cdn-stack.ts still checks both
+    // explicitly (never relies solely on config.ts's own throw below) --
+    // these tests cover every combination cdn-stack.ts can actually reach.
+    // Task 13 polish (review): config.ts now DOES reject "rasterRouting=on"
+    // with no image tag, mirroring renderedRouting/rasterizerImageTag's
+    // own cross-field throw exactly (closes the gap this comment used to
+    // describe) -- that combination is covered separately below and can
+    // never reach cdn-stack.ts's synth at all.
+    it("adds no raster-data origin or behaviour when both switches are off (default)", () => {
+      // DEFAULT_TEST_CONTEXT sets neither rasterRouting nor
+      // rasterDataImageTag -- config.ts defaults rasterRouting to "off".
+      const distributions = template.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            Origins: Array<{ Id?: string }>;
+            CacheBehaviors: Array<{ PathPattern: string }>;
+          };
+        };
+      }>;
+      const { Origins, CacheBehaviors } =
+        distribution.Properties.DistributionConfig;
+      expect(CacheBehaviors.some((b) => b.PathPattern === "/raster/*")).toBe(
+        false,
+      );
+      expect(Origins.some((o) => o.Id === "raster-data")).toBe(false);
+    });
+
+    it("adds no raster-data origin or behaviour when rasterRouting is off but rasterDataImageTag is set", () => {
+      const { cdn: offCdn } = buildStacks({ rasterDataImageTag: "abc123" });
+      const offTemplate = Template.fromStack(offCdn);
+      const distributions = offTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            Origins: Array<{ Id?: string }>;
+            CacheBehaviors: Array<{ PathPattern: string }>;
+          };
+        };
+      }>;
+      const { Origins, CacheBehaviors } =
+        distribution.Properties.DistributionConfig;
+      expect(CacheBehaviors.some((b) => b.PathPattern === "/raster/*")).toBe(
+        false,
+      );
+      expect(Origins.some((o) => o.Id === "raster-data")).toBe(false);
+    });
+
+    // Task 13 polish (review): config.ts now rejects this combination at
+    // load time (mirroring renderedRouting/rasterizerImageTag's own
+    // cross-field throw exactly -- see test/config.test.ts, "raster-data
+    // config" describe block), so it can never reach CdnStack's synth at
+    // all. Previously (Task 12) this combination synthesized cleanly with
+    // no raster-data origin/behaviour added; that was the honest gap this
+    // throw closes.
+    it("rejects rasterRouting=on when rasterDataImageTag is unset, before CdnStack ever synthesizes", () => {
+      expect(() => buildStacks({ rasterRouting: "on" })).toThrow(
+        /rasterRouting.*rasterDataImageTag|rasterDataImageTag.*rasterRouting/,
+      );
+    });
+
+    it("keeps today's origin ids unchanged when it is on (incl. 'rasterizer')", () => {
+      const { cdn: onCdn } = buildStacks({
+        rasterizerImageTag: "abc123",
+        renderedRouting: "on",
+        rasterDataImageTag: "abc123",
+        rasterRouting: "on",
+      });
+      const onTemplate = Template.fromStack(onCdn);
+      const distributions = onTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            Origins: Array<{ Id?: string }>;
+            CacheBehaviors: Array<{ PathPattern: string }>;
+          };
+        };
+      }>;
+      const { Origins, CacheBehaviors } =
+        distribution.Properties.DistributionConfig;
+      const ids = Origins.map((o) => o.Id);
+      // The two site/gateway ids (regression-pinned above) and the
+      // non-home regional gateway origin are untouched; "rasterizer" and
+      // "raster-data" are simply appended.
+      expect(ids.slice(0, 2)).toEqual([
+        "CdnStackDistributionOrigin1486778D3",
+        "CdnStackDistributionOrigin29874163D",
+      ]);
+      expect(ids).toContain("gateway-eu-central-1");
+      expect(ids).toContain("rasterizer");
+      expect(ids).toContain("raster-data");
+      expect(CacheBehaviors.some((b) => b.PathPattern === "/raster/*")).toBe(
+        true,
+      );
+    });
+
+    it("declares the /raster/* behaviour after /rendered/* and before /__origin/...", () => {
+      const { cdn: onCdn } = buildStacks({
+        rasterizerImageTag: "abc123",
+        renderedRouting: "on",
+        rasterDataImageTag: "abc123",
+        rasterRouting: "on",
+      });
+      const onTemplate = Template.fromStack(onCdn);
+      const distributions = onTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            CacheBehaviors: Array<{ PathPattern: string }>;
+          };
+        };
+      }>;
+      const pathPatterns =
+        distribution.Properties.DistributionConfig.CacheBehaviors.map(
+          (b) => b.PathPattern,
+        );
+      expect(pathPatterns).toEqual([
+        "*.json",
+        "/vector/*",
+        "/basemaps/tiles/*",
+        "/rendered/*",
+        "/raster/*",
+        "/__origin/eu-central-1/*",
+      ]);
+    });
+
+    it("uses CachingOptimized and forwards no query string to raster-data", () => {
+      const { cdn: onCdn } = buildStacks({
+        rasterDataImageTag: "abc123",
+        rasterRouting: "on",
+      });
+      const onTemplate = Template.fromStack(onCdn);
+      const distributions = onTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            CacheBehaviors: Array<{
+              PathPattern: string;
+              CachePolicyId?: string;
+              OriginRequestPolicyId?: string;
+            }>;
+          };
+        };
+      }>;
+      const rasterBehavior =
+        distribution.Properties.DistributionConfig.CacheBehaviors.find(
+          (b) => b.PathPattern === "/raster/*",
+        );
+      expect(rasterBehavior).toBeDefined();
+      expect(rasterBehavior?.CachePolicyId).toBe(CACHING_OPTIMIZED_POLICY_ID);
+      expect(rasterBehavior?.OriginRequestPolicyId).toBeUndefined();
+    });
+
+    it("signs the raster-data origin with OAC and a 30s read timeout (above the Lambda's own 29s)", () => {
+      const { cdn: onCdn } = buildStacks({
+        rasterDataImageTag: "abc123",
+        rasterRouting: "on",
+      });
+      const onTemplate = Template.fromStack(onCdn);
+      const distributions = onTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            Origins: Array<{
+              Id?: string;
+              OriginAccessControlId?: unknown;
+              CustomOriginConfig?: {
+                OriginReadTimeout?: number;
+                OriginKeepaliveTimeout?: number;
+              };
+            }>;
+          };
+        };
+      }>;
+      const rasterDataOrigin =
+        distribution.Properties.DistributionConfig.Origins.find(
+          (o) => o.Id === "raster-data",
+        );
+      expect(rasterDataOrigin).toBeDefined();
+      expect(rasterDataOrigin?.OriginAccessControlId).toBeDefined();
+      // Timeout ladder (Task 11 review I3): app TILE_TIMEOUT_S 25s <
+      // Lambda timeout 29s < this CloudFront origin read timeout 30s.
+      expect(rasterDataOrigin?.CustomOriginConfig?.OriginReadTimeout).toBe(30);
+      expect(rasterDataOrigin?.CustomOriginConfig?.OriginKeepaliveTimeout).toBe(
+        60,
+      );
+    });
+
+    it("attaches the (second, independent) viewer-request function but not the viewer-response function", () => {
+      const { cdn: onCdn } = buildStacks({
+        rasterDataImageTag: "abc123",
+        rasterRouting: "on",
+      });
+      const onTemplate = Template.fromStack(onCdn);
+      const distributions = onTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            CacheBehaviors: Array<{
+              PathPattern: string;
+              FunctionAssociations: Array<{
+                EventType: string;
+                FunctionARN: unknown;
+              }>;
+            }>;
+          };
+        };
+      }>;
+      const rasterBehavior =
+        distribution.Properties.DistributionConfig.CacheBehaviors.find(
+          (b) => b.PathPattern === "/raster/*",
+        );
+      expect(rasterBehavior).toBeDefined();
+      const eventTypes = rasterBehavior!.FunctionAssociations.map(
+        (a) => a.EventType,
+      );
+      expect(eventTypes).toEqual(["viewer-request"]);
+
+      // It's a SECOND, independent function -- not the same resource the
+      // other behaviours' viewer-request association points at
+      // (docs/contracts.md §5's "second viewer-request function"
+      // subsection; Task 1 found no /raster branch that fits inside the
+      // main function's own 10 KB budget).
+      const vectorBehavior =
+        distribution.Properties.DistributionConfig.CacheBehaviors.find(
+          (b) => b.PathPattern === "/vector/*",
+        );
+      const rasterFunctionArn = JSON.stringify(
+        rasterBehavior!.FunctionAssociations[0].FunctionARN,
+      );
+      const vectorFunctionArn = JSON.stringify(
+        vectorBehavior!.FunctionAssociations[0].FunctionARN,
+      );
+      expect(rasterFunctionArn).not.toBe(vectorFunctionArn);
+
+      // Three AWS::CloudFront::Function resources total now:
+      // ViewerRequestFunction, ViewerResponseFunction, and the new
+      // raster-only RasterViewerRequestFunction.
+      const functionCount = Object.keys(
+        onTemplate.findResources("AWS::CloudFront::Function"),
+      ).length;
+      expect(functionCount).toBe(3);
+    });
+
+    it("serves /raster/**/tilejson.json from the site bucket via the earlier *.json behaviour", () => {
+      const { cdn: onCdn } = buildStacks({
+        rasterDataImageTag: "abc123",
+        rasterRouting: "on",
+      });
+      const onTemplate = Template.fromStack(onCdn);
+      const distributions = onTemplate.findResources(
+        "AWS::CloudFront::Distribution",
+      );
+      const [distribution] = Object.values(distributions) as Array<{
+        Properties: {
+          DistributionConfig: {
+            CacheBehaviors: Array<{ PathPattern: string }>;
+          };
+        };
+      }>;
+      const pathPatterns =
+        distribution.Properties.DistributionConfig.CacheBehaviors.map(
+          (b) => b.PathPattern,
+        );
+      // CloudFront's own glob semantics: "*" matches any character,
+      // including "/", so "*.json" matches a nested /raster path too
+      // (docs/contracts.md §2: "/raster/…/tilejson.json is caught by the
+      // earlier *.json behaviour"). Evaluated top to bottom, first match
+      // wins -- so this only holds because "*.json" is declared before
+      // "/raster/*".
+      function matchesCloudFrontPattern(pattern: string, path: string) {
+        const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+        const regexSource = `^${escaped
+          .replace(/\*/g, ".*")
+          .replace(/\?/g, ".")}$`;
+        return new RegExp(regexSource).test(path);
+      }
+      const sample = "/raster/some-catalog/coll/path/preset/tilejson.json";
+      const firstMatchIndex = pathPatterns.findIndex((pattern) =>
+        matchesCloudFrontPattern(pattern, sample),
+      );
+      expect(pathPatterns[firstMatchIndex]).toBe("*.json");
+      expect(pathPatterns.indexOf("*.json")).toBeLessThan(
+        pathPatterns.indexOf("/raster/*"),
+      );
+    });
+  });
+
   describe("regression pin: nothing the viewer sees changes (Task 7)", () => {
     // Synthesized on the commit immediately before Task 7's changes
     // (0359201, DEFAULT_TEST_CONTEXT's gatewayRegions default

@@ -20,5 +20,70 @@
 #     title: "Nicer Display Title"
 #     attribution: "Publisher Name, used with permission"
 #     read_url: "https://mirror.example.com/same-archive.pmtiles"
+#
+# Per-raster overrides (contracts.md §18's preset ladder, rung 1: this
+# always wins over the renders/classes/classes_sidecar/rgb/statistics
+# rungs below it). Keyed by stable raster ID (the key under "rasters" in
+# an existing manifest/raster.json or manifest/full.json). Each entry may
+# set any of:
+#
+# - title: replaces the record's title.
+# - attribution: replaces the record's attribution.
+# - presets: a map of preset id -> preset fields, replacing every
+#   automatically-derived preset for this raster record. A preset id must
+#   be a legal path segment (contracts.md §1: letters, digits,
+#   ". _ ~ : @ -", 1-64 characters) and may not be "tilejson" or "info"
+#   (reserved route segments). Each preset's fields are exactly:
+#     - title: a display-only label.
+#     - bidx: band indexes (1-based) to read, e.g. [1, 2, 3].
+#     - rescale: one [min, max] pair per band.
+#     - colormap: an explicit value -> color map.
+#     - colormap_name: a named colormap (e.g. "viridis").
+#     - nodata: the value(s) to treat as transparent.
+#     - resampling: the resampling method (e.g. "bilinear").
+#     - sel: for a Zarr record only, the non-spatial dimension pins
+#       (e.g. {time: "2024-01-01", band: "field"}) every preset on a
+#       multi-dimensional Zarr variable must supply.
+#
+# Example (uncomment and edit to activate):
+#
+# rasters:
+#   some-catalog/some/collection/data:
+#     title: "Nicer Raster Title"
+#     attribution: "Publisher Name, used with permission"
+#     presets:
+#       custom:
+#         colormap_name: "viridis"
+#         rescale: [[0, 255]]
 
+# Item-level COG mosaics (task-17 brief; contracts.md §18): these
+# collections' real raster data is many per-item COGs, not one
+# collection-level asset, so each opts in explicitly here by its own
+# raster ID ("{catalog}/{collection path}/mosaic/{asset key}") rather
+# than ever being auto-detected. The literal "mosaic" segment is
+# required, not decorative: without it, a mosaic id would be exactly
+# that collection's own ordinary (non-mosaic) raster id plus one
+# segment, which rasters.collisions() rejects as ambiguous for the
+# engine's own two-lookup route resolution -- confirmed live against
+# copernicus-dem/glo-30-2024-1, which also has its own top-level
+# "overview" COG raster record at the bare id (manifest.py's own
+# _attach_raster_mosaics docstring has the full explanation). NAIP is
+# deliberately absent -- it is overview-only this phase (its own
+# per-item COG count is far beyond mosaics.MAX_MOSAIC_ITEMS; see
+# contracts.md §18).
 tilesets: {}
+rasters:
+  copernicus-dem/glo-30-2024-1/mosaic/dem:
+    mosaic: true
+  copernicus-dem/glo-30-2024-1/mosaic/hem:
+    mosaic: true
+  copernicus-dem/glo-30-2024-1/mosaic/edm:
+    mosaic: true
+  copernicus-dem/glo-30-2024-1/mosaic/flm:
+    mosaic: true
+  copernicus-dem/glo-30-2024-1/mosaic/wbm:
+    mosaic: true
+  glc-fcs30d/glc_fcs30d/mosaic/data:
+    mosaic: true
+  gwl-fcs30d/gwl-fcs30d/mosaic/data:
+    mosaic: true

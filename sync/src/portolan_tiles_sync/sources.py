@@ -17,7 +17,7 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -498,11 +498,42 @@ class OverrideEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class RasterOverrideEntry:
+    """One ``overrides.yaml`` ``rasters.<raster ID>`` entry (task-4 brief,
+    contracts.md §18's preset ladder, rung 1: ``override`` wins over
+    everything).
+
+    ``title``/``attribution`` replace the raster record's display fields,
+    the same role they play for a tileset's ``OverrideEntry``.
+    ``presets`` is the raw ``{preset id: preset fields}`` mapping, already
+    validated against the schema's closed ``preset`` shape and the
+    preset-id grammar (``patternProperties`` in
+    ``schema/sources-overrides.schema.json``) -- it is handed to
+    ``presets.from_override`` unchanged by whichever later task wires the
+    ladder into ``rasters.records()``; this module never builds it into a
+    ``presets.Preset`` itself.
+    """
+
+    title: str | None
+    attribution: str | None
+    presets: dict[str, dict[str, Any]] | None
+    #: task-17 brief: opts this exact raster ID into an item-level COG
+    #: mosaic (``mosaics.mosaic_for``) instead of an ordinary probed
+    #: COG/Zarr record -- ``False`` (the schema default) for every
+    #: existing override, so nothing already written to
+    #: ``overrides.yaml`` changes behaviour.
+    mosaic: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Overrides:
     tilesets: dict[str, OverrideEntry]  # tileset id -> override
+    #: raster id -> override (task-4 brief). Defaulted so every existing
+    #: ``Overrides(tilesets=...)`` construction keeps working.
+    rasters: dict[str, RasterOverrideEntry] = field(default_factory=dict)
 
 
-EMPTY_OVERRIDES = Overrides(tilesets={})
+EMPTY_OVERRIDES = Overrides(tilesets={}, rasters={})
 
 
 @dataclass(frozen=True, slots=True)
@@ -536,10 +567,19 @@ def load_overrides_file(path: Path) -> OverridesFileResult:
             read_url=read_url, title=entry.get("title"), attribution=entry.get("attribution")
         )
 
+    rasters: dict[str, RasterOverrideEntry] = {}
+    for raster_id, entry in (data.get("rasters") or {}).items():
+        rasters[raster_id] = RasterOverrideEntry(
+            title=entry.get("title"),
+            attribution=entry.get("attribution"),
+            presets=entry.get("presets"),
+            mosaic=bool(entry.get("mosaic", False)),
+        )
+
     if id_errors:
         return OverridesFileResult(overrides=None, schema_errors=(), id_errors=tuple(id_errors))
     return OverridesFileResult(
-        overrides=Overrides(tilesets=tilesets), schema_errors=(), id_errors=()
+        overrides=Overrides(tilesets=tilesets, rasters=rasters), schema_errors=(), id_errors=()
     )
 
 

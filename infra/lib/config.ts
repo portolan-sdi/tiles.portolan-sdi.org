@@ -116,6 +116,44 @@ export interface AppConfig {
   readonly rasterizerReservedConcurrency?: number;
   /** Memory, in MB, for the rasterizer Lambda. Default 1536. */
   readonly rasterizerMemoryMb: number;
+  /**
+   * Tag (or digest) of the image in the `portolan-raster-data` ECR
+   * repository to deploy as the raster-data Lambda (Task 11/14's first
+   * switch, mirroring `rasterizerImageTag` exactly). Undefined (context
+   * unset or empty) means "repository only, no function" -- the stack
+   * stays dark by default.
+   */
+  readonly rasterDataImageTag?: string;
+  /**
+   * Whether CdnStack (Task 12) routes `/raster/*` at the raster-data
+   * function URL ("on") or not at all ("off", the default). A second,
+   * independent switch from `rasterDataImageTag`, exactly mirroring
+   * `renderedRouting`/`rasterizerImageTag` -- except this stack (Task 11)
+   * does not itself read this value or cross-validate it against
+   * `rasterDataImageTag`: it exists only so Task 12's CdnStack wiring has
+   * somewhere to read it from. The key stays dark (absent from every
+   * route) regardless of this value until that wiring lands.
+   */
+  readonly rasterRouting: "on" | "off";
+  /**
+   * Optional reserved concurrency ceiling for the raster-data Lambda.
+   * Omitted by default -- mirrors `rasterizerReservedConcurrency` exactly,
+   * for the same reason: the account's Lambda concurrent-executions quota
+   * is still 10 (as of this writing), and any reservation needs 10
+   * unreserved, so a default here would fail every `RasterDataStack`
+   * deploy once `rasterDataImageTag` is set. Until the quota is raised,
+   * see infra/README.md, "The rasterizer rollout" (same posture).
+   */
+  readonly rasterDataReservedConcurrency?: number;
+  /**
+   * Memory, in MB, for the raster-data Lambda. Default 1536 -- Task 1
+   * R3/R5's measured floor: whole-shard Zarr pulls run 64 MiB/band, and
+   * the Italy level-0 store pulls up to 1 GiB at z18 (Task 8's ledger).
+   * Validated range is narrower than `rasterizerMemoryMb`'s (512..10240,
+   * not 128..10240): this function never has a reason to run under
+   * 512 MB given that floor.
+   */
+  readonly rasterDataMemoryMb: number;
 }
 
 /** review C1b: anything else is a synth error. */
@@ -130,12 +168,18 @@ const GATEWAY_ROUTING_VALUES = ["on", "off"] as const;
 /** Mirrors RATE_LIMIT_ACTIONS: anything else is a synth error. */
 const RENDERED_ROUTING_VALUES = ["on", "off"] as const;
 
+/** Mirrors RATE_LIMIT_ACTIONS: anything else is a synth error. */
+const RASTER_ROUTING_VALUES = ["on", "off"] as const;
+
 /**
  * ECR/Docker image tag shape -- matches what `docker push`/`docker tag`
  * accept, and what Task 9's CI job (`rasterizer-image`) actually tags
  * images with (e.g. a git SHA).
  */
 const RASTERIZER_IMAGE_TAG_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+/** Mirrors RASTERIZER_IMAGE_TAG_RE exactly, for the raster-data image. */
+const RASTER_DATA_IMAGE_TAG_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 /** AWS region name shape, e.g. `us-west-2` or `eu-central-1`. */
 const GATEWAY_REGION_RE = /^[a-z]{2}(-[a-z]+)+-\d$/;
@@ -389,7 +433,7 @@ export function loadConfig(app: App): AppConfig {
     if (trimmed === "" || !Number.isInteger(parsed) || parsed < 0) {
       throw new Error(
         'CDK context "rasterizerReservedConcurrency" must be a non-negative integer when set ' +
-          "(omit it entirely for \"no ceiling\"), got: " +
+          '(omit it entirely for "no ceiling"), got: ' +
           `${JSON.stringify(rasterizerReservedConcurrencyRaw)}`,
       );
     }
@@ -415,6 +459,85 @@ export function loadConfig(app: App): AppConfig {
     rasterizerMemoryMb = parsed;
   }
 
+  // Empty string and absent are both "no function yet" -- same convention
+  // as rasterizerImageTag above.
+  const rasterDataImageTagRaw = app.node.tryGetContext("rasterDataImageTag");
+  const rasterDataImageTag =
+    rasterDataImageTagRaw === undefined || rasterDataImageTagRaw === ""
+      ? undefined
+      : String(rasterDataImageTagRaw);
+  if (
+    rasterDataImageTag !== undefined &&
+    !RASTER_DATA_IMAGE_TAG_RE.test(rasterDataImageTag)
+  ) {
+    throw new Error(
+      `CDK context "rasterDataImageTag" must match ${RASTER_DATA_IMAGE_TAG_RE}, got: ` +
+        `${JSON.stringify(rasterDataImageTagRaw)}`,
+    );
+  }
+
+  const rasterRoutingRaw = app.node.tryGetContext("rasterRouting");
+  const rasterRouting = rasterRoutingRaw ?? "off";
+  if (!RASTER_ROUTING_VALUES.includes(rasterRouting)) {
+    throw new Error(
+      `CDK context "rasterRouting" must be one of ${RASTER_ROUTING_VALUES.join(", ")}, got: ` +
+        `${JSON.stringify(rasterRoutingRaw)}`,
+    );
+  }
+
+  // Task 13 polish (review): mirrors the renderedRouting/rasterizerImageTag
+  // throw above exactly -- rasterRouting="on" with no rasterDataImageTag
+  // would have CdnStack (Task 12) wire /raster/* at a function that was
+  // never deployed. Closes the gap scripts/ci-cdk-context.sh's own header
+  // comment disclosed (it does not itself enforce this pairing -- this is
+  // the one place that actually can).
+  if (rasterRouting === "on" && rasterDataImageTag === undefined) {
+    throw new Error(
+      'CDK context "rasterRouting" is "on" but "rasterDataImageTag" is unset: ' +
+        "routing /raster/* at a raster-data image that was never deployed. " +
+        "Set rasterDataImageTag to the pushed image tag, or leave rasterRouting " +
+        "unset/off until it is.",
+    );
+  }
+
+  // Mirrors rasterizerReservedConcurrency exactly -- see that field's
+  // comment and rasterDataReservedConcurrency's own doc comment above.
+  const rasterDataReservedConcurrencyRaw = app.node.tryGetContext(
+    "rasterDataReservedConcurrency",
+  );
+  let rasterDataReservedConcurrency: number | undefined;
+  if (rasterDataReservedConcurrencyRaw !== undefined) {
+    const trimmed = String(rasterDataReservedConcurrencyRaw).trim();
+    const parsed = Number(trimmed);
+    if (trimmed === "" || !Number.isInteger(parsed) || parsed < 0) {
+      throw new Error(
+        'CDK context "rasterDataReservedConcurrency" must be a non-negative integer when set ' +
+          '(omit it entirely for "no ceiling"), got: ' +
+          `${JSON.stringify(rasterDataReservedConcurrencyRaw)}`,
+      );
+    }
+    rasterDataReservedConcurrency = parsed;
+  }
+
+  const rasterDataMemoryMbRaw = app.node.tryGetContext("rasterDataMemoryMb");
+  let rasterDataMemoryMb = 1536;
+  if (rasterDataMemoryMbRaw !== undefined) {
+    const trimmed = String(rasterDataMemoryMbRaw).trim();
+    const parsed = Number(trimmed);
+    if (
+      trimmed === "" ||
+      !Number.isInteger(parsed) ||
+      parsed < 512 ||
+      parsed > 10240
+    ) {
+      throw new Error(
+        'CDK context "rasterDataMemoryMb" must be an integer between 512 and 10240, got: ' +
+          `${JSON.stringify(rasterDataMemoryMbRaw)}`,
+      );
+    }
+    rasterDataMemoryMb = parsed;
+  }
+
   return {
     account,
     domainName,
@@ -431,6 +554,10 @@ export function loadConfig(app: App): AppConfig {
     renderedRouting,
     rasterizerReservedConcurrency,
     rasterizerMemoryMb,
+    rasterDataImageTag,
+    rasterRouting,
+    rasterDataReservedConcurrency,
+    rasterDataMemoryMb,
   };
 }
 

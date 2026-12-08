@@ -31,6 +31,15 @@ export interface OidcStackProps extends StackProps {
    * before deploying RasterizerStack itself.
    */
   readonly rasterizerRepositoryArn: string;
+  /**
+   * From RasterDataStack (same region): `rasterData.repository.repositoryArn`
+   * (Task 11). RasterDataStack already exists before OidcStack is built
+   * (build-app.ts), so taking this ARN here is not a cycle. gha-deploy
+   * will build and push the raster-data image to exactly this
+   * repository before deploying RasterDataStack itself (Task 14),
+   * mirroring rasterizerRepositoryArn exactly.
+   */
+  readonly rasterDataRepositoryArn: string;
 }
 
 const GITHUB_OIDC_URL = "https://token.actions.githubusercontent.com";
@@ -54,6 +63,7 @@ export class OidcStack extends Stack {
       distribution,
       routingKeyValueStoreArn,
       rasterizerRepositoryArn,
+      rasterDataRepositoryArn,
     } = props;
 
     const provider = new iam.OpenIdConnectProvider(this, "GithubOidcProvider", {
@@ -120,6 +130,17 @@ export class OidcStack extends Stack {
         sid: "PushRasterizerImage",
         actions: ["ecr:*"],
         resources: [rasterizerRepositoryArn],
+      }),
+    );
+
+    // Task 11: mirrors PushRasterizerImage exactly, for Task 14's
+    // "Build and push the raster-data image" deploy.yml step -- scoped
+    // to exactly the one portolan-raster-data repository ARN, never "*".
+    deployRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "PushRasterDataImage",
+        actions: ["ecr:*"],
+        resources: [rasterDataRepositoryArn],
       }),
     );
 

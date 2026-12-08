@@ -1,0 +1,274 @@
+"""Unit tests for per-raster admin overrides (task-4 brief / contracts.md
+§18): the ``rasters`` block of ``sources/overrides.yaml``, validated
+against the closed ``schema/sources-overrides.schema.json`` and loaded by
+``sources.load_overrides_file``.
+
+Offline only (global-constraints.md): no network access, no real schema
+file is needed beyond the one already committed under ``schema/``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from portolan_tiles_sync.sources import (
+    EMPTY_OVERRIDES,
+    RasterOverrideEntry,
+    load_overrides_file,
+    schema_errors_for,
+)
+
+
+def _write(tmp_path: Path, name: str, text: str) -> Path:
+    path = tmp_path / name
+    path.write_text(text)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Schema: schema/sources-overrides.schema.json's new `rasters` block
+# ---------------------------------------------------------------------------
+
+
+def test_overrides_schema_accepts_an_empty_rasters_block():
+    errors = schema_errors_for({"rasters": {}}, "sources-overrides.schema.json", filename="x")
+    assert errors == []
+
+
+def test_overrides_schema_accepts_a_well_formed_raster_override():
+    data = {
+        "rasters": {
+            "cat/col/data": {
+                "title": "Nicer Title",
+                "attribution": "Nicer Co",
+                "presets": {
+                    "custom": {
+                        "bidx": [1, 2, 3],
+                        "rescale": [[0, 255], [0, 255], [0, 255]],
+                        "colormap_name": "viridis",
+                        "colormap": {"0": [255, 0, 0, 255]},
+                        "nodata": [0],
+                        "resampling": "bilinear",
+                        "sel": {"time": "2024-01-01", "band": "field"},
+                    }
+                },
+            }
+        }
+    }
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors == []
+
+
+def test_overrides_schema_rejects_an_unknown_preset_field():
+    data = {
+        "rasters": {
+            "cat/col/data": {
+                "presets": {"custom": {"colormap_name": "viridis", "expression": "b1*2"}}
+            }
+        }
+    }
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_overrides_schema_rejects_a_preset_id_outside_the_grammar():
+    data = {
+        "rasters": {
+            "cat/col/data": {"presets": {"not a legal segment!": {"colormap_name": "viridis"}}}
+        }
+    }
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_overrides_schema_rejects_a_preset_id_with_a_trailing_newline():
+    # review round 1, C4: contracts.md §1 is explicit that "a trailing
+    # newline never passes" any id-grammar check in this codebase; a bare
+    # unanchored-for-\n "$" (jsonschema's patternProperties uses
+    # re.search, same Python semantics as .match()) would let it through.
+    data = {
+        "rasters": {"cat/col/data": {"presets": {"classes\n": {"colormap_name": "viridis"}}}}
+    }
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_overrides_schema_rejects_an_unknown_raster_override_field():
+    data = {"rasters": {"cat/col/data": {"read_url": "https://example.com/x.tif"}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_overrides_schema_rejects_an_empty_raster_override_entry():
+    data = {"rasters": {"cat/col/data": {}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_overrides_schema_accepts_a_mosaic_flag():
+    # task-17 brief: ``rasters.{id}.mosaic``.
+    data = {"rasters": {"copernicus-dem/glo-30-2024-1/dem": {"mosaic": True}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors == []
+
+
+def test_overrides_schema_rejects_a_non_boolean_mosaic_flag():
+    data = {"rasters": {"copernicus-dem/glo-30-2024-1/dem": {"mosaic": "yes"}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_overrides_schema_still_accepts_tilesets_beside_rasters():
+    data = {
+        "tilesets": {"some-catalog/some/tileset": {"title": "Nicer"}},
+        "rasters": {"cat/col/data": {"title": "Nicer Raster"}},
+    }
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors == []
+
+
+# ---------------------------------------------------------------------------
+# load_overrides_file: parsing rasters.<raster ID>
+# ---------------------------------------------------------------------------
+
+
+def test_empty_overrides_has_no_rasters():
+    assert EMPTY_OVERRIDES.rasters == {}
+
+
+def test_load_overrides_file_accepts_an_empty_mapping_with_no_rasters(tmp_path: Path):
+    path = _write(tmp_path, "overrides.yaml", "{}\n")
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    assert result.id_errors == ()
+    assert result.overrides.rasters == {}
+
+
+def test_load_overrides_file_parses_raster_presets(tmp_path: Path):
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        rasters:
+          cat/col/data:
+            title: Nicer Raster Title
+            attribution: Nicer Co
+            presets:
+              custom:
+                colormap_name: viridis
+                bidx: [1]
+              field-forecast:
+                colormap_name: magma
+                sel:
+                  time: "2024-01-01"
+                  band: field
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    assert result.id_errors == ()
+    entry = result.overrides.rasters["cat/col/data"]
+    assert isinstance(entry, RasterOverrideEntry)
+    assert entry.title == "Nicer Raster Title"
+    assert entry.attribution == "Nicer Co"
+    assert entry.presets["custom"] == {"colormap_name": "viridis", "bidx": [1]}
+    assert entry.presets["field-forecast"]["sel"] == {"time": "2024-01-01", "band": "field"}
+
+
+def test_load_overrides_file_parses_the_mosaic_flag(tmp_path: Path):
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        rasters:
+          copernicus-dem/glo-30-2024-1/dem:
+            mosaic: true
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    entry = result.overrides.rasters["copernicus-dem/glo-30-2024-1/dem"]
+    assert entry.mosaic is True
+
+
+def test_load_overrides_file_defaults_mosaic_to_false(tmp_path: Path):
+    path = _write(tmp_path, "overrides.yaml", "rasters:\n  cat/col/data:\n    title: X\n")
+    result = load_overrides_file(path)
+    assert result.overrides.rasters["cat/col/data"].mosaic is False
+
+
+def test_load_overrides_file_parses_tilesets_and_rasters_together(tmp_path: Path):
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        tilesets:
+          some-catalog/some/tileset:
+            title: Nicer Title
+        rasters:
+          cat/col/data:
+            title: Nicer Raster Title
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    assert result.overrides.tilesets["some-catalog/some/tileset"].title == "Nicer Title"
+    assert result.overrides.rasters["cat/col/data"].title == "Nicer Raster Title"
+
+
+def test_load_overrides_file_rejects_a_malformed_raster_preset(tmp_path: Path):
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        rasters:
+          cat/col/data:
+            presets:
+              custom:
+                expression: "b1*2"
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.overrides is None
+    assert result.schema_errors != ()
+
+
+def test_load_overrides_file_rejects_an_empty_raster_override_entry(tmp_path: Path):
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        rasters:
+          cat/col/data: {}
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.overrides is None
+    assert result.schema_errors != ()
+
+
+def test_the_real_overrides_yaml_still_loads():
+    """sources/overrides.yaml itself must stay well-formed against the
+    schema this task changed. ``tilesets`` stays empty, but ``rasters``
+    now carries task-17's own opt-in mosaic entries (contracts.md §18) --
+    this asserts the real file loads AND that each named raster ID is
+    still recognized as a mosaic opt-in, not that the file is empty."""
+    path = Path(__file__).parent.parent.parent / "sources" / "overrides.yaml"
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    assert result.id_errors == ()
+    assert result.overrides.tilesets == {}
+    mosaic_ids = {
+        raster_id
+        for raster_id, entry in result.overrides.rasters.items()
+        if entry.mosaic
+    }
+    assert mosaic_ids == {
+        "copernicus-dem/glo-30-2024-1/mosaic/dem",
+        "copernicus-dem/glo-30-2024-1/mosaic/hem",
+        "copernicus-dem/glo-30-2024-1/mosaic/edm",
+        "copernicus-dem/glo-30-2024-1/mosaic/flm",
+        "copernicus-dem/glo-30-2024-1/mosaic/wbm",
+        "glc-fcs30d/glc_fcs30d/mosaic/data",
+        "gwl-fcs30d/gwl-fcs30d/mosaic/data",
+    }

@@ -1,12 +1,16 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://tiles.portolan-sdi.org/schema/sources-overrides.schema.json",
-  "title": "Admin tileset overrides (sources/overrides.yaml, task-7 brief)",
+  "title": "Admin tileset and raster overrides (sources/overrides.yaml, task-7/task-4 briefs)",
   "type": "object",
   "properties": {
     "tilesets": {
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/override" }
+    },
+    "rasters": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/raster_override" }
     }
   },
   "additionalProperties": false,
@@ -17,6 +21,51 @@
         "read_url": { "type": "string", "minLength": 1 },
         "title": { "type": "string", "minLength": 1 },
         "attribution": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "raster_override": {
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1 },
+        "attribution": { "type": "string", "minLength": 1 },
+        "mosaic": { "type": "boolean" },
+        "presets": {
+          "type": "object",
+          "patternProperties": {
+            "^[A-Za-z0-9._~:@-]{1,64}\\Z": { "$ref": "#/$defs/preset" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "preset": {
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1 },
+        "bidx": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 },
+          "minItems": 1
+        },
+        "rescale": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "minItems": 1
+        },
+        "colormap": { "type": ["object", "array"] },
+        "colormap_name": { "type": "string", "minLength": 1 },
+        "nodata": { "type": ["number", "array", "null"] },
+        "resampling": { "type": "string", "minLength": 1 },
+        "sel": { "type": "object" }
       },
       "additionalProperties": false,
       "minProperties": 1

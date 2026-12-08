@@ -63,6 +63,14 @@ jobs:
       # `COMPUTE_REGION` (infra/lib/config.ts).
       RASTERIZER_ECR_REPOSITORY: portolan-rasterizer
       RASTERIZER_AWS_REGION: us-west-2
+      # Task 13: mirrors RASTERIZER_ECR_REPOSITORY/RASTERIZER_AWS_REGION
+      # exactly, the ONE source for the raster-data ECR repository's
+      # name/region, read by both the pre-create guard and the build-and-
+      # push step below. Must match RASTER_DATA_REPOSITORY_NAME
+      # (infra/lib/raster-data-stack.ts) and COMPUTE_REGION
+      # (infra/lib/config.ts).
+      RASTER_DATA_ECR_REPOSITORY: portolan-raster-data
+      RASTER_DATA_AWS_REGION: us-west-2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -384,6 +392,106 @@ jobs:
             args+=("$arg")
           done <<< "$context_args"
           pnpm exec cdk deploy RasterizerStack --require-approval never "${args[@]}"
+
+      # Task 13: mirrors "Pre-create the rasterizer ECR repository" above
+      # exactly (same fail-closed guard, same reasoning: on the very
+      # first deploy after this branch merges, the `portolan-raster-data`
+      # ECR repository does not exist yet -- it is created BY
+      # `RasterDataStack` (raster-data-stack.ts), never auto-created by
+      # `docker push`, and an unguarded/fail-open `cdk deploy
+      # RasterDataStack` once the Lambda already exists would tear it
+      # back down to repository-only the same way the rasterizer's own
+      # round-2/round-3 incidents did). This step also carries
+      # RASTERIZER_IMAGE_TAG/RENDERED_ROUTING: it runs after the
+      # rasterizer's own image push (GITHUB_ENV, set above, is plain
+      # process environment for every later step), and
+      # scripts/tests/test-deploy-rasterizer-step.sh's structural check
+      # (section 5) asserts both entries on every cdk-deploy step found
+      # after that image push, generically -- not just RasterizerStack/
+      # CdnStack/OpsStack by name. RasterDataStack itself reads neither
+      # value (it has no dependency on RasterizerStack), so this is inert
+      # context, carried only to satisfy that safety net uniformly.
+      - name: Pre-create the raster-data ECR repository (RasterDataStack, no image)
+        working-directory: infra
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          AWS_REGION: ${{ env.RASTER_DATA_AWS_REGION }}
+          ECR_REPOSITORY: ${{ env.RASTER_DATA_ECR_REPOSITORY }}
+          RASTERIZER_IMAGE_TAG: ${{ env.RASTERIZER_IMAGE_TAG }}
+          RENDERED_ROUTING: ${{ vars.RENDERED_ROUTING }}
+        run: |
+          if error_output="$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" --region "$AWS_REGION" 2>&1 1>/dev/null)"; then
+            echo "ECR repository $ECR_REPOSITORY already exists in $AWS_REGION -- skipping the repository-only RasterDataStack deploy (it would tear the live Lambda back down to repository-only)."
+          elif printf '%s' "$error_output" | grep -q 'RepositoryNotFoundException'; then
+            context_args="$(../scripts/ci-cdk-context.sh)"
+            args=()
+            while IFS= read -r arg || [ -n "$arg" ]; do
+              args+=("$arg")
+            done <<< "$context_args"
+            pnpm exec cdk deploy RasterDataStack --require-approval never "${args[@]}"
+          else
+            echo "::error::aws ecr describe-repositories failed for a reason other than RepositoryNotFoundException; refusing to guess whether the portolan-raster-data ECR repository exists, since a wrong guess here would delete the live raster-data Lambda. Captured output: $error_output"
+            exit 1
+          fi
+
+      # Task 13: mirrors "Build and push the rasterizer image" above,
+      # except for architecture -- raster-data's image is linux/arm64
+      # (Lambda Graviton; controller ruling, engines/raster-data/
+      # Dockerfile's own header comment; see also raster-data-stack.ts's
+      # `architecture: lambda.Architecture.ARM_64`), NOT the rasterizer's
+      # own linux/amd64. --provenance=false --sbom=false for the exact
+      # same reason as the rasterizer's build (de94325, Phase 2 lesson):
+      # Lambda's CreateFunction rejects an OCI image INDEX outright
+      # ("image manifest, config or layer media type ... not supported"),
+      # which is what `docker buildx` writes by default the moment either
+      # attestation is on -- these two flags are what prevents it. No
+      # GitHub expression is interpolated directly into this (or any)
+      # run: body below -- every value crosses an `env:` block first,
+      # same discipline as every other step in this file.
+      - name: Build and push the raster-data image
+        env:
+          AWS_REGION: ${{ env.RASTER_DATA_AWS_REGION }}
+          ECR_REPOSITORY: ${{ env.RASTER_DATA_ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          registry="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login --username AWS --password-stdin "$registry"
+          docker build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --sbom=false \
+            -t "$registry/$ECR_REPOSITORY:$IMAGE_TAG" \
+            -t "$registry/$ECR_REPOSITORY:latest" \
+            engines/raster-data
+          docker push "$registry/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker push "$registry/$ECR_REPOSITORY:latest"
+          echo "RASTER_DATA_IMAGE_TAG=$IMAGE_TAG" >> "$GITHUB_ENV"
+
+      # Second deploy of RasterDataStack (the first, repository-only, ran
+      # above before the image push) -- mirrors "Deploy RasterizerStack"
+      # exactly. Must run after the image push (RASTER_DATA_IMAGE_TAG, set
+      # via GITHUB_ENV above, is what reaches `cdk deploy` here) and
+      # before CdnStack (which depends on this stack's functionUrl --
+      # infra/lib/build-app.ts). Also carries RASTERIZER_IMAGE_TAG/
+      # RENDERED_ROUTING for the same inert-but-required-by-the-generic-
+      # safety-net reason as the pre-create guard above.
+      - name: Deploy RasterDataStack
+        working-directory: infra
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          RASTER_DATA_IMAGE_TAG: ${{ env.RASTER_DATA_IMAGE_TAG }}
+          RASTER_ROUTING: ${{ vars.RASTER_ROUTING }}
+          RASTERIZER_IMAGE_TAG: ${{ env.RASTERIZER_IMAGE_TAG }}
+          RENDERED_ROUTING: ${{ vars.RENDERED_ROUTING }}
+        run: |
+          context_args="$(../scripts/ci-cdk-context.sh)"
+          args=()
+          while IFS= read -r arg || [ -n "$arg" ]; do
+            args+=("$arg")
+          done <<< "$context_args"
+          pnpm exec cdk deploy RasterDataStack --require-approval never "${args[@]}"
+
       # RENDERED_ROUTING: the repository variable that decides whether
       # this step's own `-c renderedRouting=...` is "on" or "off"
       # (scripts/ci-cdk-context.sh default when unset); unset/empty means
@@ -391,12 +499,22 @@ jobs:
       # with rasterizerImageTag (via RASTERIZER_IMAGE_TAG, already in
       # this job's environment from the image-push step above) for the
       # same cross-field-validation reason as the step above.
+      #
+      # Task 13: RASTER_DATA_IMAGE_TAG/RASTER_ROUTING are carried the
+      # same way, for /raster -- CdnStack depends on RasterDataStack's
+      # functionUrl too (infra/lib/build-app.ts), so `cdk deploy CdnStack`
+      # also resynthesizes and redeploys RasterDataStack with THIS step's
+      # context; a step carrying rasterDataImageTag without rasterRouting
+      # (or vice versa) would silently redeploy it with the other context
+      # value defaulted back to cdk.json's own default.
       - name: Deploy CdnStack
         working-directory: infra
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
           RASTERIZER_IMAGE_TAG: ${{ env.RASTERIZER_IMAGE_TAG }}
           RENDERED_ROUTING: ${{ vars.RENDERED_ROUTING }}
+          RASTER_DATA_IMAGE_TAG: ${{ env.RASTER_DATA_IMAGE_TAG }}
+          RASTER_ROUTING: ${{ vars.RASTER_ROUTING }}
         run: |
           context_args="$(../scripts/ci-cdk-context.sh)"
           args=()
@@ -419,12 +537,18 @@ jobs:
       # (section 5) asserts BOTH entries on every cdk-deploy step after
       # the image push, generically -- not just this one by name -- so a
       # future step added here would be caught the same way.
+      #
+      # Task 13: RASTER_DATA_IMAGE_TAG/RASTER_ROUTING carried for the
+      # identical reason -- OpsStack's redeploy of CdnStack (above) would
+      # otherwise silently revert CdnStack's own raster-data context too.
       - name: Deploy OpsStack
         working-directory: infra
         env:
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
           RASTERIZER_IMAGE_TAG: ${{ env.RASTERIZER_IMAGE_TAG }}
           RENDERED_ROUTING: ${{ vars.RENDERED_ROUTING }}
+          RASTER_DATA_IMAGE_TAG: ${{ env.RASTER_DATA_IMAGE_TAG }}
+          RASTER_ROUTING: ${{ vars.RASTER_ROUTING }}
         run: |
           context_args="$(../scripts/ci-cdk-context.sh)"
           args=()

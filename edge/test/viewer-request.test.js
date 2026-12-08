@@ -33,13 +33,17 @@ async function expectStatus(method, uri, status) {
 
 // The real CloudFront Functions 10,240-byte code-size limit is enforced
 // against the GENERATED (compacted, comments-stripped) code, with at least
-// 1,024 bytes of headroom -- infra/test/edge-code-generated.test.ts (PR #19
-// review, finding E2). `compact()` strips every comment and blank line, so
-// they cost nothing there; this is just a loose sanity cap on the raw,
-// human-readable source so it cannot grow to something absurd by accident.
-test('source file stays under a loose 16 KiB sanity cap', () => {
+// 700 bytes of headroom -- infra/test/edge-code-generated.test.ts (PR #19
+// review, finding E2; lowered from 1,024 by Task 8's ruling, then from 896
+// by the final review's C2 ruling). `compact()` strips every comment and
+// blank line, so they cost nothing there; this is just a loose sanity cap
+// on the raw, human-readable source so it cannot grow to something absurd
+// by accident -- raised from 16 KiB to 17 KiB by the same C2 ruling (the
+// raster TileJSON branch's own code, even fully uncommented, does not fit
+// in 16 KiB's remaining ~127 B margin).
+test('source file stays under a loose 17 KiB sanity cap', () => {
   const size = fs.statSync(SOURCE_PATH).size;
-  assert.ok(size < 16 * 1024, `viewer-request.js is ${size} bytes, must stay under 16 KiB`);
+  assert.ok(size < 17 * 1024, `viewer-request.js is ${size} bytes, must stay under 17 KiB`);
 });
 
 // --- Method handling --------------------------------------------------------

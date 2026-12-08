@@ -1,0 +1,81 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://tiles.portolan-sdi.org/schema/manifest-raster.schema.json",
+  "title": "Raster manifest (manifest/raster.json, contracts.md §18)",
+  "type": "object",
+  "required": ["schema", "generated", "rasters"],
+  "properties": {
+    "schema": { "const": 1 },
+    "generated": { "type": "string" },
+    "rasters": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/record" }
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "record": {
+      "type": "object",
+      "required": ["u", "k", "z", "p"],
+      "properties": {
+        "u": { "type": "string" },
+        "k": { "enum": ["cog", "zarr", "cog-mosaic"] },
+        "a": { "type": "string" },
+        "v": { "type": "string" },
+        "c": { "type": "string" },
+        "b": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "z": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0, "maximum": 30 },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "l": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/level" }
+        },
+        "p": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/preset" }
+        }
+      },
+      "additionalProperties": true
+    },
+    "level": {
+      "type": "object",
+      "required": ["path", "factor", "zoom"],
+      "properties": {
+        "path": { "type": "string" },
+        "factor": { "type": "number" },
+        "zoom": { "type": "integer" }
+      },
+      "additionalProperties": true
+    },
+    "preset": {
+      "type": "object",
+      "properties": {
+        "i": { "type": "array", "items": { "type": "integer" } },
+        "r": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "m": {},
+        "n": { "type": "string" },
+        "d": {},
+        "s": { "type": "string" },
+        "e": { "type": "object" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

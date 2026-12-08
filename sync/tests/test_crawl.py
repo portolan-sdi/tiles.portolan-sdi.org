@@ -23,6 +23,7 @@ from portolan_tiles_sync.crawl import (
     fetch_catalogs_document,
     load_catalog_links,
     load_collection_rows,
+    metadata_asset_candidates,
     pmtiles_candidates,
     raster_asset_candidates,
     style_asset_candidates,
@@ -283,6 +284,40 @@ def test_raster_and_zarr_candidates_are_pure_functions_over_original_json():
     refs = raster_asset_candidates(original, row["href"])
     assert len(refs) == 1
     assert zarr_asset_candidates(original, row["href"]) == []
+
+
+# --- classes-sidecar asset recording (task 3 controller ruling) --------------
+
+
+def test_metadata_asset_candidates_requires_both_role_and_suffix():
+    collection_href = "https://example.com/col"
+    original = {
+        "assets": {
+            "classes": {
+                "href": "x.classes.parquet",
+                "roles": ["metadata"],
+                "type": "application/x-parquet",
+            },
+            "other_metadata": {
+                "href": "y.json",
+                "roles": ["metadata"],
+            },
+            "classes_without_role": {
+                "href": "z.classes.parquet",
+                "roles": ["data"],
+            },
+        }
+    }
+    refs = metadata_asset_candidates(original, collection_href)
+    assert len(refs) == 1
+    assert refs[0].key == "classes"
+    assert refs[0].href == "https://example.com/x.classes.parquet"
+
+
+def test_no_sidecar_in_the_committed_fixtures_today():
+    row = _row_for("pergamino-ide", "imagenes/ortofotos_10cm_2022")
+    collection = _build(row["catalog"], row)
+    assert collection.metadata_assets == ()
 
 
 # --- geoconnex ':' id ---------------------------------------------------------------

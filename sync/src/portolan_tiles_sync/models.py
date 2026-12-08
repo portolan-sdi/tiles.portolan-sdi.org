@@ -8,7 +8,9 @@ authoritative field semantics.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,8 +78,14 @@ class StyleCandidate:
 class Collection:
     """One admitted STAC collection and everything crawled from it.
 
-    ``raster_assets`` and ``zarr_assets`` are recorded for later phases
-    (COG/Zarr are out of scope for this phase) and are not otherwise processed.
+    ``raster_assets`` and ``zarr_assets`` feed Task 3's raster-record
+    discovery (``rasters.py``, contracts.md §18). ``metadata_assets``
+    (task 3's sidecar-rung controller ruling) is a narrower cut: only
+    assets with role ``metadata`` whose href ends in ``.classes.parquet``
+    -- the input to ``probe.classes_sidecar_url``. Defaulted to ``()`` so
+    every existing keyword construction (``sources.py``'s
+    ``collections_from_tilesets_source``, every test fixture) keeps
+    working unchanged.
     """
 
     catalog: str
@@ -90,3 +98,10 @@ class Collection:
     styles: tuple[StyleCandidate, ...]
     raster_assets: tuple[AssetRef, ...]
     zarr_assets: tuple[AssetRef, ...]
+    metadata_assets: tuple[AssetRef, ...] = ()
+    #: The raw STAC collection document (task 15b), kept so a later step can
+    #: run the preset ladder (``presets.presets_for``/``zarr_presets_for``)
+    #: without re-fetching or re-parsing it. Defaulted to ``{}`` so every
+    #: existing keyword construction (every test fixture, ``sources.py``'s
+    #: ``collections_from_tilesets_source``) keeps working unchanged.
+    original: Mapping[str, Any] = field(default_factory=dict)

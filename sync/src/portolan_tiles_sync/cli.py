@@ -127,6 +127,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     build.add_argument(
+        "--skip-raster",
+        dest="skip_raster",
+        action="store_true",
+        help=(
+            "Skip generating manifest/raster.json and every per-preset raster "
+            "TileJSON (for tests and development); mirrors --skip-compat exactly"
+        ),
+    )
+    build.add_argument(
         "--sources",
         type=Path,
         default=DEFAULT_SOURCES_DIR,
@@ -778,6 +787,7 @@ async def _run_build(args: argparse.Namespace) -> int:
                 or args.skip_basemaps
                 or args.skip_pages
                 or args.skip_compat
+                or args.skip_raster
             ),
         )
 
@@ -867,6 +877,7 @@ async def _run_build(args: argparse.Namespace) -> int:
                 full=document_full,
                 gateway=document_gateway,
                 skip_compat=args.skip_compat,
+                skip_raster=args.skip_raster,
             )
         except documents_mod.DocumentTooLargeError as exc:
             # Review fix round 5, ruling 6: a site without its lookup.json or

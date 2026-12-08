@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "generated": "2026-12-07T00:00:00Z",
+  "_note": "Hand-built, NOT sync output: sync's raster manifest serializer (docs/contracts.md § 18) does not exist yet as of raster-data task 7, so this file is a deliberate, acknowledged duplication of its eventual compact shape, just for these four records -- see bin/local.py's module docstring. Derived 2026-12-07 by querying the live registry (https://registry.portolan-sdi.org/v0.1/collections.parquet, 20,875 rows, via duckdb's read_parquet over HTTPS) for the 'portolan_registry:id' catalogs epoch-jrc-global-forest-cover-2020, wb-fwi, copernicus-dem and nyc-land-cover-2017, then fetching each catalog's live STAC collection.json (also plain HTTPS, no credentials) to read its 'assets'/'renders'/'classification:classes' fields by hand, applying docs/contracts.md § 18's preset ladder manually rather than with sync's (not-reused) rasters.py/presets.py code. TWO corrections to the task-7 brief's literal paths, found this way: (1) epoch-jrc-global-forest-cover-2020's real collection id is 'forest-cover-2020-v3', not 'v3' -- the brief's 'v3' does not exist as a collection id in the live registry; (2) that collection's only STAC 'renders' key is 'forest-cover', not 'classes' -- rung 2 of the ladder (STAC renders) applies, just under a different preset id than the brief named. wb-fwi/fwi-rp10, copernicus-dem/glo-30-2024-1 and nyc-land-cover-2017/land-cover-2017 all matched the brief exactly: real collection ids, and (for fwi/overview) real STAC 'renders' preset ids. nyc-land-cover-2017/land-cover-2017 carries no STAC 'renders' at all; its 'classes' preset instead comes from rung 3 (classification:classes on the data asset's one band) -- the colormap below is that band's own 'color_hint' hex values, by hand, value 0 ('nodata': true in the STAC doc) excluded and carried instead as this preset's 'd' (nodata). minzoom/maxzoom are not recomputed from each dataset's native resolution the way sync's own ladder eventually will -- set to [0, 22] (a hard floor sync has not computed for these yet), which is fine for this demo's single fixed-zoom tiles and never asserted by local-tiles.sh.",
+  "rasters": {
+    "epoch-jrc-global-forest-cover-2020/forest-cover-2020-v3": {
+      "u": "https://data.source.coop/epoch/jrc-global-forest-cover-2020/v3/JRC_GFC2020_V3_COG.tif",
+      "k": "cog",
+      "c": "EPSG:4326",
+      "b": [-180.0, -60.0, 180.0, 80.0],
+      "z": [0, 22],
+      "p": {
+        "forest-cover": {"i": [1], "m": {"1": [77, 146, 33, 255]}, "s": "nearest"}
+      }
+    },
+    "wb-fwi/fwi-rp10": {
+      "u": "https://data.source.coop/portolan-mirrors/wb-fwi/fwi-rp10/csiro_wf_max_fwi_rp10.tif",
+      "k": "cog",
+      "c": "EPSG:4326",
+      "b": [-180.0, -58.25, 180.0, 75.25],
+      "z": [0, 22],
+      "p": {
+        "fwi": {"n": "rdylgn", "r": [[50, 0]], "d": 0}
+      }
+    },
+    "copernicus-dem/glo-30-2024-1": {
+      "u": "https://data.source.coop/portolan-mirrors/copernicus-dem/glo-30-2024-1/glo-30-2024-1_overview.tif",
+      "k": "cog",
+      "c": "EPSG:3857",
+      "b": [-180.0, -89.999861111, 179.999861111, 84.000138889],
+      "z": [0, 22],
+      "p": {
+        "overview": {"i": [1, 2, 3], "r": [[0, 255], [0, 255], [0, 255]]}
+      }
+    },
+    "nyc-land-cover-2017/land-cover-2017": {
+      "u": "https://data.source.coop/betanyc/nyc-land-cover-2017/land-cover-2017/nyc-land-cover-2017.tif",
+      "k": "cog",
+      "c": "EPSG:2263",
+      "b": [-74.260381, 40.485804, -73.698025, 40.917692],
+      "z": [0, 22],
+      "p": {
+        "classes": {
+          "d": 0,
+          "m": {
+            "1": [46, 125, 50, 255],
+            "2": [166, 217, 106, 255],
+            "3": [200, 161, 101, 255],
+            "4": [74, 144, 200, 255],
+            "5": [181, 71, 58, 255],
+            "6": [63, 63, 63, 255],
+            "7": [169, 169, 169, 255],
+            "8": [126, 79, 160, 255]
+          },
+          "s": "nearest"
+        }
+      }
+    }
+  }
+}

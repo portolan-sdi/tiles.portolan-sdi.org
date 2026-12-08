@@ -9,6 +9,7 @@
     "registry_generated",
     "catalogs",
     "tilesets",
+    "rasters",
     "styles",
     "basemaps",
     "warnings"
@@ -24,6 +25,10 @@
     "tilesets": {
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/tileset" }
+    },
+    "rasters": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/raster" }
     },
     "styles": { "type": "object" },
     "basemaps": { "type": "object" },
@@ -122,6 +127,116 @@
         "retired_since": { "type": ["string", "null"] },
         "styles": { "type": "array", "items": { "type": "string" } }
       }
+    },
+    "raster": {
+      "type": "object",
+      "required": [
+        "catalog",
+        "collection_id",
+        "collection_href",
+        "title",
+        "description",
+        "kind",
+        "asset_key",
+        "variable",
+        "href",
+        "read_url",
+        "attribution",
+        "license",
+        "crs",
+        "bounds",
+        "band_count",
+        "dtype",
+        "nodata",
+        "overview_count",
+        "levels",
+        "minzoom",
+        "maxzoom",
+        "presets",
+        "status",
+        "first_seen",
+        "last_ok",
+        "last_probed",
+        "fail_count",
+        "fail_reason",
+        "warnings"
+      ],
+      "properties": {
+        "catalog": { "type": "string" },
+        "collection_id": { "type": "string" },
+        "collection_href": { "type": "string" },
+        "title": { "type": ["string", "null"] },
+        "description": { "type": ["string", "null"] },
+        "kind": { "enum": ["cog", "zarr", "cog-mosaic"] },
+        "asset_key": { "type": ["string", "null"] },
+        "variable": { "type": ["string", "null"] },
+        "href": { "type": ["string", "null"] },
+        "read_url": { "type": "string" },
+        "attribution": { "type": ["string", "null"] },
+        "license": { "type": ["string", "null"] },
+        "crs": { "type": ["string", "null"] },
+        "bounds": {
+          "type": ["array", "null"],
+          "items": { "type": "number" },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "band_count": { "type": ["integer", "null"] },
+        "dtype": { "type": ["string", "null"] },
+        "nodata": { "type": ["number", "null"] },
+        "overview_count": { "type": ["integer", "null"] },
+        "levels": {
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/raster_level" }
+        },
+        "minzoom": { "type": "integer", "minimum": 0, "maximum": 30 },
+        "maxzoom": { "type": "integer", "minimum": 0, "maximum": 30 },
+        "presets": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/raster_preset" }
+        },
+        "status": { "enum": ["ok", "degraded", "unavailable"] },
+        "first_seen": { "type": "string" },
+        "last_ok": { "type": ["string", "null"] },
+        "last_probed": { "type": ["string", "null"] },
+        "fail_count": { "type": "integer", "minimum": 0 },
+        "fail_reason": { "type": ["string", "null"] },
+        "warnings": { "type": "array", "items": { "type": "string" } },
+        "mosaic": { "type": ["object", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "raster_level": {
+      "type": "object",
+      "required": ["path", "factor", "zoom"],
+      "properties": {
+        "path": { "type": "string" },
+        "factor": { "type": "number" },
+        "zoom": { "type": "integer" }
+      },
+      "additionalProperties": false
+    },
+    "raster_preset": {
+      "type": "object",
+      "properties": {
+        "bidx": { "type": ["array", "null"], "items": { "type": "integer" } },
+        "rescale": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "colormap": {},
+        "colormap_name": { "type": ["string", "null"] },
+        "nodata": {},
+        "resampling": { "type": ["string", "null"] },
+        "sel": { "type": ["object", "null"] },
+        "title": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
     },
     "style": {
       "type": "object",

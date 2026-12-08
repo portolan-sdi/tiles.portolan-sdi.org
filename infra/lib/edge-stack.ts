@@ -134,6 +134,41 @@ export class EdgeStack extends Stack {
             metricName: "RenderedRateLimitPerIp",
           },
         },
+        // Task 12: HALF of RenderedRateLimitPerIp's 600 (300 vs 600 per 5
+        // minutes per IP) -- a COG or Zarr tile costs more to produce than
+        // a rendered vector tile (contracts.md §17's "Latency honesty"
+        // note), so the per-IP ceiling is tighter. docs/plan.md's WAF
+        // spike ("a 20-layer QGIS project stays under the per-IP limit")
+        // is satisfied with room to spare at 300/5min/IP. Scoped to
+        // `/raster/*` only via the byte-match scope-down statement, so it
+        // never throttles any other route. Same rateLimitAction switch as
+        // the other two rules above (count vs block with the same 429
+        // custom response) -- deliberately not a separate knob.
+        {
+          name: "RasterRateLimitPerIp",
+          priority: 3,
+          action: rateLimitAction,
+          statement: {
+            rateBasedStatement: {
+              limit: 300,
+              evaluationWindowSec: 300,
+              aggregateKeyType: "IP",
+              scopeDownStatement: {
+                byteMatchStatement: {
+                  fieldToMatch: { uriPath: {} },
+                  positionalConstraint: "STARTS_WITH",
+                  searchString: "/raster/",
+                  textTransformations: [{ priority: 0, type: "NONE" }],
+                },
+              },
+            },
+          },
+          visibilityConfig: {
+            sampledRequestsEnabled: true,
+            cloudWatchMetricsEnabled: true,
+            metricName: "RasterRateLimitPerIp",
+          },
+        },
       ],
     });
   }

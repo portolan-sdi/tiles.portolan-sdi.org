@@ -467,6 +467,7 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
     stats_docs = False
     wmts_docs = False
     ogc_docs = False
+    raster_docs = False
     exact_paths: set[str] = set()
 
     for key in changed_keys:
@@ -511,6 +512,15 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         if key.startswith("ogc/") and key.endswith(".json"):
             ogc_docs = True
             continue
+        # task-15 brief / contracts.md §18: manifest/raster.json and every
+        # per-preset raster TileJSON can change together on an ordinary
+        # sync (a re-probed raster record, a changed preset ladder) --
+        # collapsed to one wildcard the same way lookup/stats/wmts/ogc
+        # already are above, so a catalog with many raster presets can
+        # never approach the 15-path cap on its own.
+        if key.startswith("raster/") and key.endswith(".json"):
+            raster_docs = True
+            continue
         exact_paths.update(_raw_paths_for_key(key))
 
     paths = set(exact_paths)
@@ -546,6 +556,8 @@ def compute_invalidation_paths(changed_keys: Iterable[str]) -> list[str]:
         paths.add("/wmts/*")
     if ogc_docs:
         paths.add("/ogc/*")
+    if raster_docs:
+        paths.add("/raster/*")
 
     if len(paths) > MAX_INVALIDATION_PATHS:
         return ["/*"]

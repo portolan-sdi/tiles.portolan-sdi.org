@@ -222,6 +222,10 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "stale-archive brief: the freshness check's one HEAD per skipped "
         "archive; runs ensure_safe_to_fetch first and pins follow_redirects=False"
     ),
+    ("probe.py", "_fetch_capped_get", "client.stream"): (
+        "task-3 brief: probe_zarr's one capped GET of {href}/zarr.json; runs "
+        "ensure_safe_to_fetch first and pins follow_redirects=False"
+    ),
     ("styles.py", "fetch_capped", "client.stream"): (
         "runs ensure_safe_to_fetch at the top of this same function and pins "
         "follow_redirects=False on the request"

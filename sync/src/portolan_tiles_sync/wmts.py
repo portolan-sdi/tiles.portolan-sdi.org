@@ -393,20 +393,214 @@ def _eligible_records_and_reasons(
     return records, reasons
 
 
+# ---------------------------------------------------------------------------
+# raster records (contracts.md §15/§18, task-16 brief)
+#
+# A raster record (``full["rasters"]``) is a wholly separate manifest
+# section from a tileset -- it has no ``header``: its ``bounds``/
+# ``minzoom``/``maxzoom`` live directly on the record (``raster_header``
+# reshapes them into a ``layer_limits``-compatible dict so that function's
+# maths is reused rather than restated, exactly as the brief asks). One
+# ``<Layer>`` per raster record with at least one preset; one ``<Style>``
+# per preset, each pointing at ``/raster/{raster ID}/{preset}/...``
+# (``raster_resource_url``, itself a thin reshape of
+# ``documents.raster_tile_url``). ``raster_exclusion_reason`` is the ONE
+# place this eligibility is decided -- reused, not restated, by
+# ``ogcapi.py``'s own raster collection builder (contracts.md §16: "the
+# same ... exclusions apply here, so a raster record either appears in
+# both document families or in neither").
+# ---------------------------------------------------------------------------
+
+#: contracts.md §2/§15/§16, task-16 brief: a raster ID whose path (after
+#: its catalog prefix) contains any of these segments is excluded from
+#: BOTH document families -- "tiles"/"tileMatrixSets" disambiguate the
+#: ``/ogc/`` URL grammar (the same rule ``ogcapi.RESERVED_COLLECTION_SEGMENTS``
+#: enforces for a vector tileset's collection path), and "tilejson"/"info"
+#: disambiguate the ``/raster/...`` route itself (contracts.md §2: the
+#: ``*.json`` cache behaviour would catch a literal ``tilejson.json``
+#: segment, and ``/raster/.../info`` is the suffixless dataset-level
+#: route) -- checked at every segment depth, not just the first (the same
+#: ETS-triage lesson that fixed ``ogcapi.is_eligible``'s equivalent check).
+RESERVED_RASTER_SEGMENTS = frozenset({"tiles", "tileMatrixSets", "tilejson", "info"})
+
+#: contracts.md §15/§16: a raster record with one of these statuses is
+#: excluded from both document families (the inverse of
+#: ``documents.ELIGIBLE_TILESET_STATUSES``, applied to rasters).
+_RASTER_INELIGIBLE_STATUSES = frozenset({"unavailable", "retired"})
+
+
+def raster_header(record: Mapping[str, Any]) -> dict[str, Any]:
+    """A ``layer_limits``-compatible header-shaped dict for one raster
+    record (contracts.md §15/§18): its own ``bounds`` -- falling back to
+    the world extent exactly as ``documents.build_raster_tilejson`` does
+    when a COG record carries none (§18's own "known gap", never an
+    exclusion reason here: contracts.md §15/§16 list no "missing bounds"
+    exclusion for a raster record, unlike a tileset's header) -- and its
+    own ``minzoom``/``maxzoom``, never a PMTiles archive header, so a Zarr
+    store with no pyramid advertises only the zooms it can actually serve
+    (contracts.md §15's "WMTS half of the 204 rule")."""
+    bounds = record.get("bounds") or list(documents.DEFAULT_RASTER_BOUNDS)
+    return {
+        "bounds": bounds,
+        "minzoom": record.get("minzoom", 0),
+        "maxzoom": record.get("maxzoom", 0),
+    }
+
+
+def raster_resource_url(raster_id: str, preset_id: str) -> str:
+    """The ``ResourceURL`` template for one raster record's one preset
+    (contracts.md §15): ``documents.raster_tile_url``'s own template, with
+    its ``{z}``/``{x}``/``{y}`` placeholders renamed to WMTS's own
+    ``{TileMatrix}``/``{TileCol}``/``{TileRow}`` -- column before row, the
+    same reshape ``_raster_resource_url`` already applies for a raster
+    PMTiles tileset's ``/vector/...`` route."""
+    template = documents.raster_tile_url(raster_id, preset_id)
+    return template.format(z="{TileMatrix}", x="{TileCol}", y="{TileRow}")
+
+
+def raster_exclusion_reason(
+    full: Mapping[str, Any], raster_id: str, record: Mapping[str, Any]
+) -> str | None:
+    """Why ``raster_id`` gets neither a WMTS layer nor an OGC collection
+    (contracts.md §15/§16), or ``None`` when it is eligible for both --
+    reused as-is by ``ogcapi.raster_is_eligible`` so the two document
+    families can never disagree about which raster records are excluded."""
+    if not isinstance(record, Mapping):
+        return f"raster {raster_id!r} skipped: record is not an object"
+
+    catalog = record.get("catalog")
+    if catalog == _RESERVED_BASEMAPS_CATALOG:
+        return (
+            f"raster {raster_id!r} skipped: catalog {_RESERVED_BASEMAPS_CATALOG!r} has "
+            "no WMTS layer or OGC collection (reserved for the service's own basemaps)"
+        )
+
+    presets = record.get("presets")
+    if not isinstance(presets, Mapping) or not presets:
+        return f"raster {raster_id!r} skipped: no preset"
+
+    if isinstance(catalog, str) and raster_id.startswith(f"{catalog}/"):
+        rest = raster_id[len(catalog) + 1 :]
+    else:
+        rest = raster_id
+    segments = rest.split("/") if rest else []
+    reserved_segment = next(
+        (segment for segment in segments if segment in RESERVED_RASTER_SEGMENTS), None
+    )
+    if reserved_segment is not None:
+        return (
+            f"raster {raster_id!r} skipped: path segment {reserved_segment!r} is reserved"
+        )
+
+    tilesets = full.get("tilesets", {})
+    if isinstance(tilesets, Mapping) and raster_id in tilesets:
+        return (
+            f"raster {raster_id!r} skipped: collides with a tileset ID of the same "
+            "string; the tileset wins (contracts.md §18)"
+        )
+
+    if record.get("status") in _RASTER_INELIGIBLE_STATUSES:
+        return f"raster {raster_id!r} skipped: status is unavailable/retired"
+
+    return None
+
+
+def _layer_record_for_raster(
+    raster_id: str, record: Mapping[str, Any], full: Mapping[str, Any]
+) -> tuple[dict[str, Any] | None, str | None]:
+    """One layer record for ``raster_id``, or ``(None, reason)`` when it is
+    not eligible (contracts.md §15). Never raises on a malformed ``record``
+    -- the caller wraps this so one bad raster record skips only that
+    layer (contracts.md §8)."""
+    reason = raster_exclusion_reason(full, raster_id, record)
+    if reason is not None:
+        return None, reason
+
+    preset_ids = sorted(record["presets"])
+    styles = [
+        {"id": preset_id, "is_default": index == 0, "format": _RENDERED_STYLE_FORMAT}
+        for index, preset_id in enumerate(preset_ids)
+    ]
+    resource_urls = {
+        preset_id: raster_resource_url(raster_id, preset_id) for preset_id in preset_ids
+    }
+
+    header = raster_header(record)
+    layer = {
+        "identifier": raster_id,
+        "title": sanitize.display_text(
+            record.get("title") or raster_id,
+            sanitize.MAX_TITLE_LENGTH,
+            byte_limit=sanitize.MAX_TITLE_JSON_BYTES,
+        ),
+        "abstract": sanitize.display_text(
+            record.get("description") or "",
+            sanitize.MAX_DESCRIPTION_LENGTH,
+            byte_limit=sanitize.MAX_DESCRIPTION_JSON_BYTES,
+            preserve_newlines=True,
+        ),
+        "bbox": [float(v) for v in header["bounds"]],
+        "limits": layer_limits(header),
+        "styles": styles,
+        "resource_urls": resource_urls,
+    }
+    return layer, None
+
+
+def _eligible_raster_records_and_reasons(
+    full: Mapping[str, Any], catalog: str
+) -> tuple[list[dict[str, Any]], list[str]]:
+    rasters = full.get("rasters", {})
+    if not isinstance(rasters, Mapping):
+        return [], []
+
+    raster_ids = sorted(
+        raster_id
+        for raster_id, record in rasters.items()
+        if isinstance(record, Mapping) and record.get("catalog") == catalog
+    )
+
+    records: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    for raster_id in raster_ids:
+        record = rasters[raster_id]
+        try:
+            layer, reason = _layer_record_for_raster(raster_id, record, full)
+        except Exception as exc:  # noqa: BLE001 - one bad record skips only itself.
+            reasons.append(
+                f"raster {raster_id!r} skipped: unexpected {type(exc).__name__} "
+                "while processing it"
+            )
+            continue
+        if reason is not None:
+            reasons.append(reason)
+            continue
+        assert layer is not None
+        records.append(layer)
+    return records, reasons
+
+
 def layer_records(full: Mapping[str, Any], catalog: str) -> list[dict[str, Any]]:
-    """Every eligible layer record of ``catalog``, sorted by tileset ID
-    (contracts.md §15)."""
+    """Every eligible layer record of ``catalog`` -- tileset AND raster
+    alike -- sorted by identifier (contracts.md §15: "a raster record
+    counts toward MAX_WMTS_LAYERS_PER_DOCUMENT like any other layer", so
+    the two kinds share one combined, sorted list rather than two
+    independently-sharded ones)."""
     records, _reasons = _eligible_records_and_reasons(full, catalog)
-    return records
+    raster_records, _raster_reasons = _eligible_raster_records_and_reasons(full, catalog)
+    combined = [*records, *raster_records]
+    combined.sort(key=lambda record: record["identifier"])
+    return combined
 
 
 def excluded_reasons(full: Mapping[str, Any], catalog: str) -> list[str]:
-    """Why some of ``catalog``'s tilesets (or the catalog itself) got no
-    WMTS layer (contracts.md §15/§2): one reason per excluded tileset, or a
-    single reason when the whole catalog is excluded (``catalog`` is
-    literally ``"basemaps"``)."""
+    """Why some of ``catalog``'s tilesets/raster records (or the catalog
+    itself) got no WMTS layer (contracts.md §15/§2): one reason per
+    excluded tileset or raster record, or a single reason when the whole
+    catalog is excluded (``catalog`` is literally ``"basemaps"``)."""
     _records, reasons = _eligible_records_and_reasons(full, catalog)
-    return reasons
+    _raster_records, raster_reasons = _eligible_raster_records_and_reasons(full, catalog)
+    return [*reasons, *raster_reasons]
 
 
 # ---------------------------------------------------------------------------

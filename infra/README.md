@@ -15,15 +15,20 @@ this task: it is designed to synthesize offline and be covered by
 | `ComputeStack`              | us-west-2                      | `pmtiles-gateway` Lambda (home region), its function URL, log group, alarms                                                                                                         |
 | `GatewayStack-<region>`     | each non-home `gatewayRegions` | One per non-home region: the same `pmtiles-gateway` Lambda/function URL, reading the gateway manifest cross-region from the home-region site bucket (multi-region gateway plan, D1) |
 | `RasterizerStack`           | us-west-2                      | `portolan-rasterizer` ECR repository (always, so it's safe to deploy with no image ever pushed); the chiitiler+shim Lambda, its function URL and three self-contained alarms, added only once `rasterizerImageTag` is set (Phase 2 `/rendered`, Task 9) |
-| `CdnStack`                  | us-west-2                      | The one CloudFront distribution, OAC grants, viewer-request and viewer-response Functions, the routing KeyValueStore, DNS aliases, and (only once BOTH `renderedRouting=on` and `rasterizerImageTag` is set) the `/rendered/*` behaviour routing at `RasterizerStack`'s function URL |
-| `OpsStack`                  | us-west-2                      | Alerts SNS topic, AWS Budget, distribution-level CloudWatch alarms (including two rasterizer spend tripwires -- docs/runbook/operations.md, "Alarms")                              |
+| `RasterDataStack`           | us-west-2                      | `portolan-raster-data` ECR repository (always, same "safe to deploy with no image ever pushed" shape as `RasterizerStack`); the titiler+Lambda Web Adapter Lambda, its function URL and three self-contained alarms, added only once `rasterDataImageTag` is set (Phase 3 `/raster`, Task 11/13) |
+| `CdnStack`                  | us-west-2                      | The one CloudFront distribution, OAC grants, viewer-request and viewer-response Functions, the routing KeyValueStore, DNS aliases, (only once BOTH `renderedRouting=on` and `rasterizerImageTag` is set) the `/rendered/*` behaviour routing at `RasterizerStack`'s function URL, and (only once BOTH `rasterRouting=on` and `rasterDataImageTag` is set) the `/raster/*` behaviour routing at `RasterDataStack`'s function URL |
+| `OpsStack`                  | us-west-2                      | Alerts SNS topic, AWS Budget, distribution-level CloudWatch alarms (including rasterizer and raster-data spend tripwires -- docs/runbook/operations.md, "Alarms")                              |
 | `OidcStack`                 | us-west-2                      | GitHub OIDC provider + `gha-deploy` / `gha-sync` / `gha-plan` roles                                                                                                                 |
 | `RegionProbeStack-<region>` | every `gatewayRegions` entry   | One per region, **including the home region**: a stdlib-only Lambda the sync job invokes to time reads of archive URLs from that region (multi-region gateway plan, D4)             |
 
 Deploy order (also see "Bootstrap and deploy" below): `DnsStack` →
 `EdgeStack` → `DataStack` → `ComputeStack` → `GatewayStack-<region>` /
 `RegionProbeStack-<region>` (every region) → `RasterizerStack` →
-`CdnStack` → `OpsStack`. This is also `deploy.yml`'s own step order,
+`RasterDataStack` → `CdnStack` → `OpsStack`. This is also `deploy.yml`'s
+own step order (Task 13 inserts `RasterDataStack`'s own repo-only guard,
+image build/push and tag-carrying deploy in the same two-deploy shape as
+`RasterizerStack`'s, strictly after `RasterizerStack`'s and strictly
+before `CdnStack`'s -- see `scripts/tests/test-deploy-raster-data-step.sh`),
 which deploys the regional gateway and probe stacks, THEN, ONLY WHEN THE
 `portolan-rasterizer` ECR REPOSITORY DOES NOT YET EXIST (an
 `aws ecr describe-repositories` check guards it -- C1 round 2, final
@@ -49,15 +54,67 @@ time before `CdnStack` -- `deploy.yml`'s particular placement is a
 workflow-authoring choice, not something a CDK dependency requires; only
 the ORDER relative to the image push (repository must exist before the
 push; the Lambda-creating deploy must happen after it) is load-bearing.
-`GatewayStack-<region>` and `RasterizerStack` must both deploy before
-`CdnStack`: `CdnStack` reads each `GatewayStack-<region>`'s Lambda
-function URL through CDK's cross-region reference machinery to build
-that region's origin, and reads `RasterizerStack`'s function URL as a
-plain, same-region reference (both deploy into `COMPUTE_REGION`) to
-build the `/rendered/*` origin. `RegionProbeStack-<region>` has no such
+`GatewayStack-<region>`, `RasterizerStack` and `RasterDataStack` must all
+deploy before `CdnStack`: `CdnStack` reads each `GatewayStack-<region>`'s
+Lambda function URL through CDK's cross-region reference machinery to
+build that region's origin, and reads `RasterizerStack`'s and
+`RasterDataStack`'s function URLs as plain, same-region references (all
+three deploy into `COMPUTE_REGION`) to build the `/rendered/*` and
+`/raster/*` origins respectively. `RegionProbeStack-<region>` has no such
 dependency (nothing references it back) but is deployed in the same step
-for simplicity. `OidcStack` is deployed separately, by hand (see
-below) -- never by `deploy.yml`.
+for simplicity.
+
+`RasterDataStack` mirrors `RasterizerStack`'s own "no CDK dependency on
+anything after it in this list" shape exactly (nothing references it
+back except `CdnStack`, for `functionUrl`, and `OidcStack`, for the ECR
+repository's ARN -- both deployed later) -- **unlike** `RasterizerStack`,
+though, its repo-only fail-closed guard (`aws ecr describe-repositories`,
+skip on success, deploy only on `RepositoryNotFoundException`, `::error::`
++ exit 1 on anything else) shipped from day one (Task 13), not as a
+round-2/round-3 hotfix after an unguarded first version had already run
+in production -- Task 11's own review flagged exactly this gap ahead of
+time.
+
+`OidcStack` is deployed separately, by hand (see below) -- never by
+`deploy.yml`. **Sequencing note, the same chicken-and-egg Phase 2 hit
+(see "Why a wrapper" and the rasterizer's own ECR-guard history above):**
+`OidcStack`'s `PushRasterDataImage` statement (`lib/oidc-stack.ts`)
+references `rasterData.repository.repositoryArn`, a cross-stack
+reference to a CloudFormation export `RasterDataStack` only produces
+once it has been deployed at least once. Redeploying `OidcStack` by hand
+with `--exclusively` (as the command below does, deliberately, to never
+touch any other stack) BEFORE `RasterDataStack` has ever been deployed
+fails to resolve that export. Deploy `RasterDataStack` (repo-only is
+enough -- no image tag required) FIRST, THEN redeploy `OidcStack`.
+
+**The real first-run story (final review, I3).** This is not theoretical:
+it is exactly what the FIRST `deploy.yml` run after this phase's code
+merges hits, in this order --
+
+1. `deploy.yml`'s "Pre-create the raster-data ECR repository
+   (RasterDataStack, no image)" step runs `aws ecr describe-repositories`,
+   gets `RepositoryNotFoundException` (the repository has never existed),
+   and deploys `RasterDataStack` repo-only -- this succeeds unconditionally
+   (no dependency on `OidcStack`), and the `portolan-raster-data` ECR
+   repository, and the CloudFormation export `OidcStack`'s policy needs,
+   now exist for the first time.
+2. The very next step, "Build and push the raster-data image", runs
+   `docker push` as the `gha-deploy` role -- but that role's LIVE policy
+   (whatever `OidcStack` was last deployed with, by hand, before this
+   phase's code ever existed) has no `PushRasterDataImage` statement
+   naming this repository yet. The push fails `AccessDenied`.
+3. An administrator runs `scripts/cdk.sh deploy OidcStack --exclusively`
+   (see "Deploying OidcStack" below) -- `rasterData.repository.repositoryArn`
+   now resolves (step 1 already created it), so this redeploy picks up
+   `PushRasterDataImage`'s own statement for the first time.
+4. Re-running `deploy.yml` (or just re-running the failed job) now
+   succeeds: the repository already exists (step 1 is a no-op the second
+   time), and the push in step 2 now has the permission step 3 just
+   granted.
+
+Every later `deploy.yml` run is unaffected -- this sequence is a one-time
+cost of the first run after this phase's code merges, not a recurring
+step.
 
 ### Why the A/AAAA records and the gateway function URL live where they do
 
@@ -105,6 +162,10 @@ full reasoning):
 | `renderedRouting`            | `off`                                                           | **The second rollout switch.** Whether `CdnStack` routes `/rendered/*` at the rasterizer's function URL (`on`) or not at all (`off`, the default -- no behaviour is added to the distribution, see "RasterizerStack"/"CdnStack" in the Stacks table above). Independent of `rasterizerImageTag`: together they let the image be deployed and smoke-tested (direct `aws lambda invoke`, never through CloudFront) before any real traffic reaches it. `-c renderedRouting=on` requires `rasterizerImageTag` to also be set (routing at an image that was never deployed is a synth error); `-c renderedRouting=off`, or the `RENDERED_ROUTING` `deploy.yml` repository variable, is the documented panic switch -- see `docs/runbook/operations.md`, "Pull the rasterizer breaker". Any other value is a synth error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `rasterizerReservedConcurrency` | unset                                                       | **C2 (final review): omitted by default, mirroring the gateway's own `gatewayReservedConcurrency` exactly** (unlike the rest of this row's history before that fix, this is no longer set unconditionally). **It cannot be set while the account's Lambda concurrency limit is 10** (any reservation needs 10 unreserved, so a value here would fail every `RasterizerStack` deploy once `rasterizerImageTag` is set). Until the quota increase is granted, the ACTIVE controls against a runaway rasterizer are the `RenderedRateLimitPerIp` WAF rule (`EdgeStack`) and the `HourlyRasterizerInvocationsAlarm`/`RasterizerErrorsAlarm`/`RasterizerThrottlesAlarm`/`RasterizerP99DurationAlarm` alarms, not a concurrency ceiling -- see "The rasterizer rollout" below. Once granted, this is a named pre-launch step, the same shape as `gatewayReservedConcurrency`'s. `0` is a legal value and throttles every invocation to nothing -- the tighter, cost-focused half of the panic switch above, but NOT durable across an ordinary `deploy.yml` run, since no repository variable passes this context value through `scripts/ci-cdk-context.sh` today (see `docs/runbook/operations.md`, "Pull the rasterizer breaker" for the exact caveat and commands). `infra/cdk.json` deliberately has no default for this key.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `rasterizerMemoryMb`         | `1536`                                                          | Memory, in MB, for the rasterizer Lambda (must be an integer 128-10,240). Paired with `rasterizerReservedConcurrency` in the cost ceiling below ("The rasterizer rollout").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `rasterDataImageTag`         | unset                                                           | **The first of raster-data's two rollout switches (Phase 3 `/raster`, Task 11/13), mirroring `rasterizerImageTag` exactly.** Tag (or digest) of the image in the `portolan-raster-data` ECR repository to deploy as the raster-data Lambda. Unset/empty (the default): `RasterDataStack` creates the ECR repository only -- no function, no function URL, no alarms -- safe to deploy at any time, even with no image ever pushed. `deploy.yml` always sets this to the commit SHA of the image it just built and pushed (`RASTER_DATA_IMAGE_TAG`, never `latest`) on every run, independent of `rasterRouting` -- see "The raster-data rollout" below. Must match `/^[A-Za-z0-9._-]{1,128}$/` or synth fails.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `rasterRouting`              | `off`                                                           | **The second rollout switch.** Whether `CdnStack` routes `/raster/*` at raster-data's function URL (`on`) or not at all (`off`, the default -- no behaviour is added to the distribution, see "RasterDataStack"/"CdnStack" in the Stacks table above). Independent of `rasterDataImageTag`: together they let the image be deployed and smoke-tested (direct `aws lambda invoke`, never through CloudFront) before any real traffic reaches it. `-c rasterRouting=on` requires `rasterDataImageTag` to also be set (routing at an image that was never deployed is a synth error); `-c rasterRouting=off`, or the `RASTER_ROUTING` `deploy.yml` repository variable, is the documented panic switch -- see `docs/runbook/operations.md`, "Pull the raster-data breaker". Any other value is a synth error.                                                                                                                                                                                                                                                                                                                                                                                       |
+| `rasterDataReservedConcurrency` | unset                                                        | **Mirrors `rasterizerReservedConcurrency` exactly, for the same reason: omitted by default.** It cannot be set to a positive value while the account's Lambda concurrency limit is 10 (any reservation needs 10 unreserved, so a value here would fail every `RasterDataStack` deploy once `rasterDataImageTag` is set) -- `0` is the one exception (reserving 0 leaves all 10 unreserved) and is the documented kill switch, see `docs/runbook/operations.md`, "Pull the raster-data breaker". Until the quota increase is granted, the ACTIVE controls against a runaway raster-data Lambda are the `RasterRateLimitPerIp` WAF rule (`EdgeStack`) and the `HourlyRasterDataInvocationsAlarm`/`RasterDataErrorsAlarm`/`RasterDataThrottlesAlarm`/`RasterDataP99DurationAlarm` alarms, not a concurrency ceiling -- see "raster-data's cost ceiling" below. Once granted, this is a named pre-launch step, the same shape as `gatewayReservedConcurrency`'s. `infra/cdk.json` deliberately has no default for this key.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `rasterDataMemoryMb`         | `1536`                                                          | Memory, in MB, for the raster-data Lambda (must be an integer 512-10,240 -- a narrower floor than `rasterizerMemoryMb`'s 128, since Task 1 measured real per-tile reads, Zarr especially, that need more headroom than the rasterizer's own renders -- see `docs/runbook/operations.md`, "A Zarr tile is slow or OOMs"). Paired with `rasterDataReservedConcurrency` in "raster-data's cost ceiling" below. No `deploy.yml` repository variable reads this; `deploy.yml` always deploys with `infra/cdk.json`'s committed default unless that file itself is changed, so raising it today is a workstation-only `-c rasterDataMemoryMb=<N>` redeploy (see `docs/runbook/operations.md`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 Every resource is tagged `project=portolan-tiles` (applied once, at the `App` level, in `lib/build-app.ts`).
 
@@ -196,6 +257,120 @@ budget (`docs/plan.md`, "Budget") precisely because it is a worst-case
 mathematical ceiling, not a target -- pick the smallest value that still
 gives the rollout headroom, and let the WAF rule and the alarms above do
 the actual, practical cost control.
+
+### raster-data's cost ceiling, and why the combined ceiling exceeds $300 (Task 12)
+
+`RasterDataStack` (Task 11) ships behind the same two-independent-switch
+shape as the rasterizer -- `rasterDataImageTag` (repository-only until
+set) and `rasterRouting` (the `/raster/*` behaviour itself, `CdnStack`,
+Task 12) -- and the same "no reserved-concurrency ceiling by default"
+state, for the identical reason: the account's Lambda concurrent-
+executions quota is still 10, and any reservation needs 10 unreserved.
+Until that quota increase is granted, the ACTIVE controls against a
+runaway raster-data Lambda are the `RasterRateLimitPerIp` WAF rule (300
+requests/5 min per IP, scoped to `/raster/` only, half the rasterizer's
+600 -- a COG/Zarr tile costs more to produce than a rendered one),
+`OpsStack`'s `HourlyRasterDataInvocationsAlarm` (10,000/hour, half the
+rasterizer's 20,000) and `RasterDataThrottlesSpendAlarm`/
+`RasterDataP99DurationSpendAlarm`, plus `RasterDataStack`'s own
+self-contained `RasterDataErrorsAlarm`/`RasterDataThrottlesAlarm`/
+`RasterDataP99DurationAlarm`, and the two-switch rollout itself
+(`rasterDataImageTag`/`rasterRouting=off` is the durable panic switch).
+
+**The documented ceiling, once the quota lands** (Global Constraints,
+`docs/superpowers/plans/2026-12-06-phase-3-raster.md`): at **1,536 MB
+arm64 with reserved concurrency 3**, a saturated month is 3 × 1.5 GB ×
+2,592,000 s × $0.0000106667/GB-s ≈ **$124**; at **2,048 MB × 3** ≈
+**$166**; at **3,008 MB × 2** ≈ **$162** -- all using the cheaper
+arm64/Graviton GB-second price (`raster-data-stack.ts` sets
+`architecture: lambda.Architecture.ARM_64`, unlike the rasterizer's own
+x86_64), unlike the rasterizer's $310-389 figure above.
+
+**Phase 2's rasterizer already carries a ≈$310-389 theoretical ceiling
+on its own** (see above), so **the two breakers together exceed the
+project's $300/month design ceiling** (`docs/plan.md`, "Budget") the
+moment both reserved-concurrency values are ever set at the same time.
+
+**Ruling (Task 14 Gate D, pre-execution; `.superpowers/sdd/
+2026-12-06-phase-3-raster/progress.md`):** document this honestly, do
+not fix it by lowering concurrency pre-emptively. The alternative Gate D
+also considered -- lowering the rasterizer's reserved concurrency to 4
+(≈$207, leaving headroom under $300 combined with raster-data's smallest
+option) -- was NOT taken. The $300/month `AWS Budget` (`OpsStack`) stays
+the backstop (alerts at 50/80/100% of actual spend, "Where costs show
+up" below), and `rasterDataReservedConcurrency`/`rasterizerReservedConcurrency`
+both stay unset (no ceiling of their own) until the Lambda concurrency
+quota increase lands -- at which point setting either is a deliberate,
+separate operator decision, not a default this stack chooses for you.
+Until then, the WAF rules and alarms above are the only practical,
+day-to-day cost control for either Lambda.
+
+### The raster-data rollout (Task 14 -- PARKED for the project owner; not yet executed)
+
+**Status as of 2026-12-07: this has not happened.** Task 14 (the
+controller-run rollout task) was skipped for this phase, by the same
+"stop at push + PR unless the user says otherwise" authorization boundary
+that applies to the whole branch -- `rasterDataImageTag` is unset,
+`rasterRouting` is `off`, and every `/raster/*` request against the live
+site 404s. What follows is the sequence a human operator runs when ready
+to roll it out, written in advance so the breaker and rollback procedures
+above have something concrete to act on -- it mirrors "The rasterizer
+rollout" above exactly, substituting raster-data's own names, and no
+step in it has been executed by this task.
+
+1. **Deploy with the image tag set and routing still `off`.** An ordinary
+   `deploy.yml` run on `main` already does the first half of this on
+   every push touching `infra/**`/`edge/**`/`engines/**`: it builds and
+   pushes the `portolan-raster-data` image, tags it with the commit SHA,
+   and deploys `RasterDataStack` with that tag (`RASTER_DATA_IMAGE_TAG`)
+   -- `rasterRouting` stays `off` (the default `RASTER_ROUTING` repository
+   variable), so the function exists, dark, with no CloudFront behaviour
+   pointing at it.
+2. **Smoke-test the function directly, bypassing CloudFront entirely**
+   (`aws lambda invoke`, same approach as the rasterizer's own rollout
+   evidence log is meant to record -- not yet written for either engine
+   as of this writing). A real tile or `info` request confirms the
+   container boots, Lambda Web Adapter is proxying to the app, and the
+   manifest loaded. Include one **Italy z18 tile** in this smoke test and
+   read CloudWatch's `memory_utilization` afterwards: the `1536` MB
+   default has never been measured against that ~1 GiB single-read worst
+   case (no Docker was available pre-merge), and >~80% utilization means
+   bump `rasterDataMemoryMb` to `3008` before flipping routing on (see
+   `docs/runbook/operations.md`, "A Zarr tile is slow or OOMs"); separately, a plain unsigned HTTP request straight
+   at the function URL (`curl`, no SigV4) must come back `403` --
+   `addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM, ... })`
+   (`raster-data-stack.ts`) means only a SigV4-signed request succeeds,
+   and CloudFront's OAC grant is what signs on a viewer's behalf -- so
+   this 403 is what proves the function URL cannot be reached by anyone
+   who skips CloudFront, exactly as `RasterizerStack`'s own function URL
+   already works today.
+3. **Flip `rasterRouting=on` and redeploy `CdnStack`:**
+
+   ```sh
+   gh variable set RASTER_ROUTING --body on
+   gh workflow run deploy.yml --ref main
+   ```
+
+   (or, from a workstation, `scripts/cdk.sh deploy CdnStack --exclusively
+   -c alertEmail=<ADDR> -c rasterDataImageTag=<TAG> -c rasterRouting=on` --
+   see "Every stack deploy must carry the same, complete context" below
+   for why the full context must accompany this).
+4. **Verify with `scripts/phase3-check.sh`** (`docs/runbook/operations.md`,
+   "Phase 3 end-to-end check") against the live site, after a sync has
+   published `manifest/raster.json`. **The three Zarr checks additionally
+   depend on the not-yet-merged `ftw-overrides` branch** (sel-pinned
+   presets for the two FTW stores -- `sources/overrides.yaml` has no FTW
+   entries on this branch, or on `main`, as of this writing); until that
+   branch merges on top of wherever this one lands, and a
+   sync runs, those three checks will keep 404ing even after this rollout
+   completes, which is expected, not a rollout regression -- the COG
+   check (`wb-fwi/fwi-rp10`) does not have this dependency and is the one
+   to watch first.
+5. **Reversing this order -- wiring the route before the image has been
+   smoke-tested -- is exactly what the independence of the two switches
+   exists to prevent.** If anything looks wrong at any step, use "Pull
+   the raster-data breaker" above (`rasterRouting=off` is the durable
+   choice) rather than pressing ahead.
 
 ### Why each regional gateway's invoke permission is scoped to `distribution/*`
 
@@ -329,7 +504,12 @@ scripts/cdk.sh deploy ComputeStack --exclusively -c alertEmail=<ADDR> -c gateway
 
 `OidcStack` is deployed by an administrator with their own credentials (not
 by `gha-deploy` itself: GitHub Actions never needs to bootstrap its own
-trust). Re-run after any change to `githubRepo` or the account id:
+trust). Re-run after any change to `githubRepo` or the account id -- and,
+per the sequencing note under "Stacks" above, only after `RasterizerStack`
+and `RasterDataStack` have each been deployed at least once (repo-only is
+enough for either), since this stack's `PushRasterizerImage`/
+`PushRasterDataImage` statements reference their ECR repositories' ARNs
+as cross-stack exports:
 
 ```bash
 scripts/cdk.sh deploy OidcStack --exclusively -c alertEmail=<ADDR>
@@ -432,19 +612,26 @@ Manual steps outside CDK:
   (both send a confirmation link to `alertEmail`).
 - **Pre-launch: request a Lambda concurrent-executions quota increase**
   (Service Quotas, `lambda` -> "Concurrent executions", in `us-west-2` --
-  the quota is set PER REGION, and `ComputeStack`/`RasterizerStack` both
-  deploy into `COMPUTE_REGION`, so one request covers both) above the
-  account default of 10. Until it's granted, neither
-  `gatewayReservedConcurrency` nor `rasterizerReservedConcurrency` (C2,
-  final review -- it is now omitted by default for exactly this reason,
-  see "The rasterizer rollout" above) can be set at all: any reservation
-  needs 10 unreserved, so either would fail its stack's deploy, and both
-  Lambdas have no concurrency ceiling of their own in the meantime. Once
+  the quota is set PER REGION, and `ComputeStack`/`RasterizerStack`/
+  `RasterDataStack` all deploy into `COMPUTE_REGION`, so one request
+  covers all three) above the account default of 10. Until it's granted,
+  none of `gatewayReservedConcurrency`, `rasterizerReservedConcurrency`
+  (C2, final review -- it is now omitted by default for exactly this
+  reason, see "The rasterizer rollout" above) or `rasterDataReservedConcurrency`
+  (mirrors `rasterizerReservedConcurrency` exactly, see "raster-data's
+  cost ceiling" above) can be set to a positive value: any reservation
+  needs 10 unreserved, so a positive value for any of the three would
+  fail its own stack's deploy, and all three Lambdas have no concurrency
+  ceiling of their own in the meantime (`0` is the one exception for
+  each -- the documented kill switch, never blocked by this quota). Once
   granted, set `GATEWAY_RESERVED_CONCURRENCY=50` as a repository variable
   (`deploy.yml`'s `ComputeStack` step) and, for a workstation deploy, pass
   `-c gatewayReservedConcurrency=50` via `scripts/cdk.sh` (see "Bootstrap
-  and deploy" above); for the rasterizer, `deploy.yml` does not yet read a
-  repository variable for `rasterizerReservedConcurrency` (see
-  `docs/runbook/operations.md`, "Pull the rasterizer breaker" for the
-  exact caveat), so pass `-c rasterizerReservedConcurrency=<N>` via
-  `scripts/cdk.sh deploy RasterizerStack --exclusively` by hand instead.
+  and deploy" above); for the rasterizer and raster-data, `deploy.yml`
+  does not yet read a repository variable for either
+  `rasterizerReservedConcurrency` or `rasterDataReservedConcurrency` (see
+  `docs/runbook/operations.md`, "Pull the rasterizer breaker" / "Pull the
+  raster-data breaker" for the exact caveat), so pass
+  `-c rasterizerReservedConcurrency=<N>` / `-c rasterDataReservedConcurrency=<N>`
+  via `scripts/cdk.sh deploy RasterizerStack --exclusively` /
+  `scripts/cdk.sh deploy RasterDataStack --exclusively` by hand instead.

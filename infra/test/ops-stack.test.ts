@@ -1,4 +1,5 @@
 import { Match, Template } from "aws-cdk-lib/assertions";
+import { RASTER_DATA_FUNCTION_NAME } from "../lib/raster-data-stack";
 import { RASTERIZER_FUNCTION_NAME } from "../lib/rasterizer-stack";
 import { buildStacks } from "./helpers/build-app";
 
@@ -218,6 +219,118 @@ describe("OpsStack", () => {
       // reference -- OpsStack must not depend on RasterizerStack at all.
       const { ops, rasterizer } = buildStacks();
       expect(ops.dependencies).not.toContain(rasterizer);
+    });
+  });
+
+  describe("raster-data alarms (Task 12)", () => {
+    // Half the rasterizer's 20,000/hour, same reasoning as the WAF rule in
+    // edge-stack.ts: a COG/Zarr tile costs more than a rendered one.
+    it("alarms when raster-data exceeds 10000 invocations in an hour", () => {
+      const alarms = Object.values(
+        template.findResources("AWS::CloudWatch::Alarm"),
+      ) as Array<{
+        Properties: {
+          MetricName?: string;
+          Namespace?: string;
+          Dimensions?: Array<{ Name: string; Value: string }>;
+          Threshold: number;
+          Period?: number;
+          ComparisonOperator: string;
+        };
+      }>;
+      const invocationAlarm = alarms.find(
+        (a) =>
+          a.Properties.MetricName === "Invocations" &&
+          a.Properties.Namespace === "AWS/Lambda" &&
+          a.Properties.Dimensions?.some(
+            (d) =>
+              d.Name === "FunctionName" &&
+              d.Value === RASTER_DATA_FUNCTION_NAME,
+          ),
+      );
+      expect(invocationAlarm).toBeDefined();
+      expect(invocationAlarm?.Properties.Threshold).toBe(10000);
+      expect(invocationAlarm?.Properties.Period).toBe(3600);
+      expect(invocationAlarm?.Properties.ComparisonOperator).toBe(
+        "GreaterThanThreshold",
+      );
+    });
+
+    it("alarms on raster-data throttling, with the SNS action", () => {
+      const alarmsJson = template.toJSON().Resources as Record<
+        string,
+        {
+          Type: string;
+          Properties: {
+            MetricName?: string;
+            Namespace?: string;
+            Dimensions?: Array<{ Name: string; Value: string }>;
+            AlarmActions?: unknown[];
+          };
+        }
+      >;
+      const throttleAlarm = Object.values(alarmsJson).find(
+        (r) =>
+          r.Type === "AWS::CloudWatch::Alarm" &&
+          r.Properties.MetricName === "Throttles" &&
+          r.Properties.Namespace === "AWS/Lambda" &&
+          r.Properties.Dimensions?.some(
+            (d) =>
+              d.Name === "FunctionName" &&
+              d.Value === RASTER_DATA_FUNCTION_NAME,
+          ),
+      );
+      expect(throttleAlarm).toBeDefined();
+      expect(throttleAlarm?.Properties.AlarmActions).toBeDefined();
+      expect(throttleAlarm?.Properties.AlarmActions?.length).toBeGreaterThan(0);
+    });
+
+    // Latency honesty (contracts.md §17): the slowest measured real tile
+    // (22.5s) is within TILE_TIMEOUT_S (25s) by under 3s -- a thin margin,
+    // so this ops-level alarm (with an SNS action, unlike RasterDataStack's
+    // own self-contained p99 alarm) pages before that margin is eaten.
+    it("alarms on raster-data p99 duration over 20s, with the SNS action", () => {
+      const alarmsJson = template.toJSON().Resources as Record<
+        string,
+        {
+          Type: string;
+          Properties: {
+            MetricName?: string;
+            Namespace?: string;
+            Dimensions?: Array<{ Name: string; Value: string }>;
+            ExtendedStatistic?: string;
+            Threshold?: number;
+            ComparisonOperator?: string;
+            AlarmActions?: unknown[];
+          };
+        }
+      >;
+      const durationAlarm = Object.values(alarmsJson).find(
+        (r) =>
+          r.Type === "AWS::CloudWatch::Alarm" &&
+          r.Properties.MetricName === "Duration" &&
+          r.Properties.Namespace === "AWS/Lambda" &&
+          r.Properties.ExtendedStatistic === "p99" &&
+          r.Properties.Dimensions?.some(
+            (d) =>
+              d.Name === "FunctionName" &&
+              d.Value === RASTER_DATA_FUNCTION_NAME,
+          ),
+      );
+      expect(durationAlarm).toBeDefined();
+      expect(durationAlarm?.Properties.Threshold).toBe(20000);
+      expect(durationAlarm?.Properties.ComparisonOperator).toBe(
+        "GreaterThanThreshold",
+      );
+      expect(durationAlarm?.Properties.AlarmActions).toBeDefined();
+      expect(durationAlarm?.Properties.AlarmActions?.length).toBeGreaterThan(0);
+    });
+
+    it("does not add a cross-stack dependency on RasterDataStack", () => {
+      // RASTER_DATA_FUNCTION_NAME is a string constant import, not a stack
+      // reference -- OpsStack must not depend on RasterDataStack at all.
+      const { ops, rasterData } = buildStacks();
+      expect(ops.dependencies).not.toContain(rasterData);
     });
   });
 });

@@ -18,6 +18,10 @@ export interface TestContext {
   readonly renderedRouting?: "on" | "off";
   readonly rasterizerReservedConcurrency?: number;
   readonly rasterizerMemoryMb?: number;
+  readonly rasterDataImageTag?: string;
+  readonly rasterRouting?: "on" | "off";
+  readonly rasterDataReservedConcurrency?: number;
+  readonly rasterDataMemoryMb?: number;
 }
 
 const DEFAULT_TEST_CONTEXT: TestContext = {

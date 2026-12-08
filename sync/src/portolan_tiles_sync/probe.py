@@ -16,6 +16,10 @@ only after everything that must be probed regardless (stale-archive brief).
 from __future__ import annotations
 
 import asyncio
+import json
+import math
+import re
+import struct
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -26,6 +30,7 @@ import httpx
 
 from . import pmtiles, sanitize
 from . import sourcecoop as sourcecoop_mod
+from .models import Collection
 from .urlsafety import Resolver, ensure_safe_to_fetch
 
 #: Required by contracts.md §4 note in the task brief (the gateway's own UA
@@ -645,6 +650,62 @@ async def probe_many(
     return dict(zip(urls, results, strict=True))
 
 
+async def probe_many_rasters(
+    client: httpx.AsyncClient,
+    hrefs_by_kind: Mapping[str, str],
+    *,
+    limiter: Limiter | None = None,
+    deadline_seconds: float = DEFAULT_PROBE_DEADLINE_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    resolver: Resolver | None = None,
+) -> dict[str, CogProbe | ZarrProbe | ProbeFailure]:
+    """Probe every raster href (``probe_cog`` for ``"cog"``, ``probe_zarr``
+    for ``"zarr"``), bounded by a shared wall-clock deadline -- the raster-
+    shaped analogue of ``probe_many`` (task 15b), sharing the same
+    ``Limiter``/deadline pattern so raster probing never opens a second,
+    unbounded concurrency pool against the same hosts tileset probing
+    already uses.
+
+    ``hrefs_by_kind`` maps each distinct href to ``"cog"`` or ``"zarr"``;
+    an unrecognised kind fails that href rather than guessing.
+    """
+    limiter = limiter or Limiter()
+    deadline_at = clock() + deadline_seconds
+
+    async def _bounded(href: str, kind: str) -> CogProbe | ZarrProbe | ProbeFailure:
+        remaining = deadline_at - clock()
+        if remaining <= 0:
+            return ProbeFailure(fail_reason="probe deadline exceeded")
+        if kind == "cog":
+            probe_fn = probe_cog
+        elif kind == "zarr":
+            probe_fn = probe_zarr
+        else:
+            return ProbeFailure(fail_reason=f"unknown raster kind: {kind!r}")
+        try:
+            return await asyncio.wait_for(
+                probe_fn(client, href, limiter=limiter, resolver=resolver), timeout=remaining
+            )
+        except TimeoutError:
+            return ProbeFailure(fail_reason="probe deadline exceeded")
+        except Exception as exc:  # noqa: BLE001 - one probe's bug must not crash the batch
+            return ProbeFailure(fail_reason=f"unexpected error: {type(exc).__name__}: {exc}")
+
+    hrefs = list(hrefs_by_kind)
+    raw_results = await asyncio.gather(
+        *(_bounded(href, hrefs_by_kind[href]) for href in hrefs), return_exceptions=True
+    )
+    results: dict[str, CogProbe | ZarrProbe | ProbeFailure] = {}
+    for href, result in zip(hrefs, raw_results, strict=True):
+        if isinstance(result, BaseException):
+            results[href] = ProbeFailure(
+                fail_reason=f"unexpected error: {type(result).__name__}: {result}"
+            )
+        else:
+            results[href] = result
+    return results
+
+
 def needs_probe(
     *,
     previous_status: str | None,
@@ -992,3 +1053,761 @@ async def probe_with_freshness_checks(
         not_completed=not_completed,
     )
     return {**primary_outcomes, **secondary_outcomes}, summary
+
+
+# ---------------------------------------------------------------------------
+# COG probing (task-3 brief, contracts.md §18): exactly two ranged reads,
+# never a whole image.
+# ---------------------------------------------------------------------------
+
+#: Task-3 brief: the first read is always bytes 0-16383, same shape as
+#: PMTiles' own ``INITIAL_RANGE_LENGTH`` but named separately -- the two
+#: formats' first reads mean different things and must stay free to
+#: change independently.
+COG_INITIAL_RANGE_LENGTH = 16384
+
+#: Safety cap on the second, targeted read: never trusted blindly even
+#: though it is sized from a value this module itself computed (fix round
+#: 1 in spirit, "a declared length is still an input"). Far more generous
+#: than any real directory block; this bounds a corrupt or hostile ghost
+#: declaration, not real COGs.
+MAX_COG_IFD_CHAIN_LENGTH = 8 * 1024 * 1024
+
+#: GDAL's COG driver (``LAYOUT=IFDS_BEFORE_DATA``) writes a short ASCII
+#: comment right after the TIFF header declaring exactly how many bytes
+#: follow it before the first byte of tile/strip pixel data -- every IFD
+#: (main image and every overview) and every tag's external value array
+#: is guaranteed to live inside that span. ``probe_cog``'s second read
+#: uses this number directly rather than walking the IFD chain blind.
+_GHOST_METADATA_LINE_RE = re.compile(rb"GDAL_STRUCTURAL_METADATA_SIZE=(\d+) bytes\n")
+
+_TIFF_TYPE_SIZE = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8}
+_TIFF_TYPE_STRUCT = {1: "B", 3: "H", 4: "I", 6: "b", 8: "h", 9: "i", 11: "f", 12: "d"}
+
+TAG_IMAGE_WIDTH = 256
+TAG_IMAGE_LENGTH = 257
+TAG_BITS_PER_SAMPLE = 258
+TAG_SAMPLES_PER_PIXEL = 277
+TAG_TILE_WIDTH = 322
+TAG_TILE_LENGTH = 323
+TAG_SAMPLE_FORMAT = 339
+#: fix round 1, I1: the pixel's ground sample distance in the file's own
+#: model (CRS) units -- ``(ScaleX, ScaleY, ScaleZ)`` DOUBLEs -- is what
+#: ``zoom_from_gsd`` below turns into a COG's real ``maxzoom``.
+TAG_MODEL_PIXEL_SCALE = 33550
+TAG_GDAL_NODATA = 42113
+TAG_GEO_KEY_DIRECTORY = 34735
+
+_PROJECTED_CS_TYPE_GEO_KEY = 3072
+_GEOGRAPHIC_TYPE_GEO_KEY = 2048
+
+#: fix round 1, C1 + I1: both a COG's ``maxzoom`` and a Zarr level's zoom
+#: are derived the same way -- a ground sample distance converted to a
+#: WebMercator zoom -- rather than from any explicit "zoom" metadata field
+#: (review round 1, C1: no real zarr.json sample has one; see
+#: ``probe_zarr`` below). WGS84 equatorial radius, matching the Web
+#: Mercator (EPSG:3857) definition.
+_WEB_MERCATOR_CIRCUMFERENCE_M = 2 * math.pi * 6378137.0
+
+#: Equatorial degrees-to-metres approximation, used only to put a
+#: geographic (degree-denominated) ground sample distance on the same
+#: footing as a projected (metre-denominated) one before the zoom formula
+#: below. contracts.md §18 does not require true per-latitude geodesy;
+#: validated (fix round 1 report) against all three real Zarr stores'
+#: own documented level tables and the real jrc COG's measured ground
+#: resolution, all of which this approximation reproduces exactly or to
+#: the nearest integer zoom.
+_METERS_PER_DEGREE = _WEB_MERCATOR_CIRCUMFERENCE_M / 360.0
+
+_GEOGRAPHIC_CRS_CODES = frozenset({"EPSG:4326", "EPSG:4269", "EPSG:4267"})
+
+#: Absolute ceiling (and the fallback value when no ground sample
+#: distance is available at all) for a zoom derived by ``zoom_from_gsd``.
+#: Was ``rasters.MAX_RASTER_ZOOM`` duplicated here; same value, same
+#: reason (keep this module free of any dependency on ``rasters.py``).
+MAX_COMPUTED_ZOOM = 22
+
+
+def _is_geographic_crs(crs: str | None) -> bool:
+    return crs is not None and crs.upper() in _GEOGRAPHIC_CRS_CODES
+
+
+def _gsd_in_meters(gsd: float, crs: str | None) -> float:
+    if _is_geographic_crs(crs):
+        return gsd * _METERS_PER_DEGREE
+    return gsd
+
+
+def zoom_from_gsd(gsd: float, crs: str | None) -> int:
+    """The WebMercator zoom whose nominal resolution (``circumference /
+    (256 * 2**zoom)``) is closest to a ground sample distance of ``gsd``
+    native-CRS units, clamped to ``[0, MAX_COMPUTED_ZOOM]`` (fix round 1,
+    C1 + I1). Shared by a COG's ``maxzoom`` (from its
+    ``ModelPixelScaleTag``) and every Zarr level's zoom (from its
+    ``spatial:transform``) -- both are "pixel size in native units",
+    the only input this formula needs."""
+    meters = _gsd_in_meters(gsd, crs)
+    if meters <= 0:
+        return MAX_COMPUTED_ZOOM
+    zoom = round(math.log2(_WEB_MERCATOR_CIRCUMFERENCE_M / (256 * meters)))
+    return max(0, min(MAX_COMPUTED_ZOOM, zoom))
+
+
+@dataclass(frozen=True, slots=True)
+class CogProbe:
+    """Everything ``rasters.records`` needs from one successful COG probe
+    (contracts.md §18 ``full.json`` raster-record fields)."""
+
+    band_count: int
+    dtype: str
+    nodata: float | None
+    crs: str | None
+    overview_count: int
+    tile_width: int | None
+    tile_height: int | None
+    has_internal_tiling: bool
+    #: fix round 1, I1: ``zoom_from_gsd`` applied to ``ModelPixelScaleTag``,
+    #: or ``None`` when the COG carries no pixel-scale tag at all (a real
+    #: GDAL-written COG always does; ``rasters._build_record`` falls back
+    #: to a fixed zoom only in that unexpected case).
+    maxzoom: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ZarrLevel:
+    """One entry of a Zarr record's ``levels`` (contracts.md §18)."""
+
+    path: str
+    factor: int
+    zoom: int
+
+
+@dataclass(frozen=True, slots=True)
+class ZarrProbe:
+    """Everything ``rasters.records`` needs from one successful Zarr probe."""
+
+    zarr_format: int | None
+    consolidated: bool
+    crs: str | None
+    bounds: tuple[float, float, float, float] | None
+    levels: tuple[ZarrLevel, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeFailure:
+    """A failed COG or Zarr probe -- the shared failure shape for both
+    (contracts.md §8: every raster probe failure is a warning, never an
+    abort; ``rasters.records`` is what turns this into one)."""
+
+    fail_reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class _IfdEntry:
+    tag: int
+    type: int
+    count: int
+    raw_value_field: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _TiffFormat:
+    """Which of classic TIFF (magic 42, 4-byte offsets) or BigTIFF (magic
+    43, 8-byte offsets) a header turned out to be (fix round 1, C2: the
+    real jrc COG -- ``epoch/jrc-global-forest-cover-2020`` -- is BigTIFF,
+    confirmed from its live first bytes; the original implementation
+    only understood classic TIFF and rejected it outright)."""
+
+    endian: str
+    big: bool
+
+    @property
+    def offset_fmt(self) -> str:
+        return "Q" if self.big else "I"
+
+    @property
+    def offset_size(self) -> int:
+        return 8 if self.big else 4
+
+    @property
+    def count_field_fmt(self) -> str:
+        return "Q" if self.big else "H"
+
+    @property
+    def count_field_size(self) -> int:
+        return 8 if self.big else 2
+
+    @property
+    def header_length(self) -> int:
+        return 16 if self.big else 8
+
+    @property
+    def entry_size(self) -> int:
+        """tag(2) + type(2) + count(offset_size) + value/offset(offset_size)."""
+        return 4 + 2 * self.offset_size
+
+
+def _parse_tiff_header(buf: bytes) -> tuple[_TiffFormat, int]:
+    """``(format, ifd0_offset)`` from a classic TIFF (magic 42) or
+    BigTIFF (magic 43, fix round 1 C2) header. Any other byte-order
+    marker or magic number is reported as an ordinary parse failure,
+    not a crash."""
+    if len(buf) < 8:
+        raise ValueError("buffer too short for a TIFF header")
+    order = buf[0:2]
+    if order == b"II":
+        endian = "<"
+    elif order == b"MM":
+        endian = ">"
+    else:
+        raise ValueError(f"not a TIFF byte-order marker: {order!r}")
+    magic = struct.unpack_from(endian + "H", buf, 2)[0]
+    if magic == 42:
+        ifd0_offset = struct.unpack_from(endian + "I", buf, 4)[0]
+        return _TiffFormat(endian=endian, big=False), ifd0_offset
+    if magic == 43:
+        if len(buf) < 16:
+            raise ValueError("buffer too short for a BigTIFF header")
+        offset_byte_size = struct.unpack_from(endian + "H", buf, 4)[0]
+        if offset_byte_size != 8:
+            raise ValueError(f"unexpected BigTIFF offset byte size {offset_byte_size}")
+        ifd0_offset = struct.unpack_from(endian + "Q", buf, 8)[0]
+        return _TiffFormat(endian=endian, big=True), ifd0_offset
+    raise ValueError(f"unexpected TIFF magic number {magic}")
+
+
+def _directory_end_offset(buf: bytes, header_length: int) -> int | None:
+    """Byte offset (from file start) where the GDAL COG ghost comment's
+    own text ends, or ``None`` when the comment isn't present --
+    immediately after the header, as GDAL always places it (8 bytes for
+    classic TIFF, 16 for BigTIFF -- fix round 1, C2).
+
+    task 15b fix: despite this function's name (kept for the smallest
+    diff; callers must not trust it as "where the IFD chain ends"), the
+    returned offset lands at or one alignment byte before IFD0's own
+    offset in every real GDAL COG measured so far -- it tells a caller
+    nothing about how far the IFD chain (which starts there and
+    continues through every overview and external tag array) actually
+    extends. ``probe_cog`` only uses it, when it usefully exceeds
+    ``ifd0_offset``, as an exact second-read span for the rarer case
+    where it genuinely does cover more; otherwise it falls back to the
+    same blind, capped read a missing marker already got (fix round 1,
+    I5)."""
+    match = _GHOST_METADATA_LINE_RE.match(buf, header_length)
+    if match is None or match.start() != header_length:
+        return None
+    return match.end() + int(match.group(1))
+
+
+def _parse_ifd(buf: bytes, offset: int, fmt: _TiffFormat) -> tuple[dict[int, _IfdEntry], int]:
+    """One IFD's tag entries (by tag id) and its "next IFD" offset."""
+    count_size = fmt.count_field_size
+    if offset + count_size > len(buf):
+        raise ValueError("an IFD's entry count is outside the read buffer")
+    count = struct.unpack_from(fmt.endian + fmt.count_field_fmt, buf, offset)[0]
+    entries: dict[int, _IfdEntry] = {}
+    pos = offset + count_size
+    entry_size = fmt.entry_size
+    value_size = fmt.offset_size
+    for _ in range(count):
+        if pos + entry_size > len(buf):
+            raise ValueError("an IFD entry is outside the read buffer")
+        tag, type_ = struct.unpack_from(fmt.endian + "HH", buf, pos)
+        value_count = struct.unpack_from(fmt.endian + fmt.offset_fmt, buf, pos + 4)[0]
+        value_start = pos + 4 + value_size
+        entries[tag] = _IfdEntry(
+            tag=tag,
+            type=type_,
+            count=value_count,
+            raw_value_field=buf[value_start : value_start + value_size],
+        )
+        pos += entry_size
+    if pos + value_size > len(buf):
+        raise ValueError("an IFD's next-IFD offset is outside the read buffer")
+    next_offset = struct.unpack_from(fmt.endian + fmt.offset_fmt, buf, pos)[0]
+    return entries, next_offset
+
+
+def _entry_bytes(buf: bytes, entry: _IfdEntry, fmt: _TiffFormat) -> bytes:
+    size = _TIFF_TYPE_SIZE.get(entry.type)
+    if size is None:
+        raise ValueError(f"unsupported TIFF tag type {entry.type}")
+    total = size * entry.count
+    value_size = fmt.offset_size
+    if total <= value_size:
+        return entry.raw_value_field[:total]
+    offset = struct.unpack_from(fmt.endian + fmt.offset_fmt, entry.raw_value_field, 0)[0]
+    if offset < 0 or offset + total > len(buf):
+        raise ValueError("an external tag value is outside the read buffer")
+    return buf[offset : offset + total]
+
+
+def _entry_values(buf: bytes, entry: _IfdEntry, fmt: _TiffFormat) -> list[float]:
+    type_fmt = _TIFF_TYPE_STRUCT.get(entry.type)
+    if type_fmt is None:
+        raise ValueError(f"unsupported TIFF tag type {entry.type} for a numeric read")
+    raw = _entry_bytes(buf, entry, fmt)
+    return list(struct.unpack_from(fmt.endian + type_fmt * entry.count, raw, 0))
+
+
+def _entry_ascii(buf: bytes, entry: _IfdEntry, fmt: _TiffFormat) -> str:
+    raw = _entry_bytes(buf, entry, fmt)
+    return raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+
+
+def _crs_from_geokeys(
+    buf: bytes, entries: Mapping[int, _IfdEntry], fmt: _TiffFormat
+) -> tuple[str | None, bool]:
+    """``(crs, is_geographic)`` -- ``is_geographic`` is true only when the
+    matched key is ``GeographicTypeGeoKey`` (fix round 1, I1: needed to
+    decide whether a ``ModelPixelScaleTag`` GSD is in degrees or metres
+    before ``zoom_from_gsd`` can use it)."""
+    entry = entries.get(TAG_GEO_KEY_DIRECTORY)
+    if entry is None:
+        return None, False
+    try:
+        values = _entry_values(buf, entry, fmt)
+    except ValueError:
+        return None, False
+    if len(values) < 4:
+        return None, False
+    num_keys = int(values[3])
+    for i in range(num_keys):
+        base = 4 + i * 4
+        if base + 4 > len(values):
+            break
+        key_id, tag_location, _count, value_offset = (int(v) for v in values[base : base + 4])
+        if tag_location != 0:
+            continue
+        if key_id == _PROJECTED_CS_TYPE_GEO_KEY:
+            return f"EPSG:{value_offset}", False
+        if key_id == _GEOGRAPHIC_TYPE_GEO_KEY:
+            return f"EPSG:{value_offset}", True
+    return None, False
+
+
+def _dtype_name(bits: int, sample_format: int) -> str:
+    if sample_format == 3:
+        return f"float{bits}"
+    if sample_format == 2:
+        return f"int{bits}"
+    return f"uint{bits}"
+
+
+def _walk_ifd_chain(
+    buf: bytes, fmt: _TiffFormat, ifd0_offset: int
+) -> tuple[dict[int, _IfdEntry], int]:
+    """IFD0's own entries, plus how many further IFDs the "next IFD
+    offset" chain holds (the COG's overview count: contracts.md §18).
+
+    A cycle (a next-offset pointing back at an IFD already seen) stops
+    the walk rather than looping forever -- defensive against a corrupt
+    or hostile chain; it is never expected from a real COG.
+    """
+    entries0, next_offset = _parse_ifd(buf, ifd0_offset, fmt)
+    seen = {ifd0_offset}
+    overview_count = 0
+    offset = next_offset
+    while offset != 0 and offset not in seen:
+        seen.add(offset)
+        _, offset = _parse_ifd(buf, offset, fmt)
+        overview_count += 1
+    return entries0, overview_count
+
+
+async def probe_cog(
+    client: httpx.AsyncClient, href: str, *, limiter: Limiter, resolver: Resolver | None = None
+) -> CogProbe | ProbeFailure:
+    """Probe one COG href: exactly two ranged reads, never a whole image
+    (task-3 brief).
+
+    Read 1 is the TIFF header plus GDAL's COG "structural metadata" ghost
+    comment (module-level docs above ``_directory_end_offset``). That
+    comment's declared size covers only its own text -- it never bounds
+    the IFD chain (the main image's IFD, every overview IFD chained
+    after it, and every tag's external value array) that follows it, a
+    real-world finding task 15b's fix made (see this function's body)
+    after Task 3's own "exact span for the IFD chain" premise turned out
+    to be a misreading of what GDAL's marker promises. Read 2 is
+    therefore always a capped, blind read of the chain (fix round 1, I5
+    ruling, now applied unconditionally rather than only when no marker
+    is found at all): ``[0, MAX_COG_IFD_CHAIN_LENGTH)``, read once, never
+    guessed smaller and never a third request.
+
+    If the chain still doesn't fit in that capped read, the probe fails
+    with a reason distinct from an ordinary corrupt-chain failure, naming
+    the missing/unreliable marker as the reason a precise read wasn't
+    possible.
+    """
+    try:
+        first = await _fetch_range(
+            client, href, 0, COG_INITIAL_RANGE_LENGTH, limiter=limiter, resolver=resolver
+        )
+    except _ResponseTooLarge as exc:
+        return ProbeFailure(fail_reason=str(exc))
+    except _UnsafeUrl as exc:
+        return ProbeFailure(fail_reason=f"unsafe URL: {exc}")
+    except httpx.HTTPError as exc:
+        return ProbeFailure(fail_reason=f"request error: {_describe(exc)}")
+
+    if first.status_code != 206:
+        return ProbeFailure(fail_reason=f"unexpected status {first.status_code}")
+
+    try:
+        fmt, ifd0_offset = _parse_tiff_header(first.content)
+    except ValueError as exc:
+        return ProbeFailure(fail_reason=f"invalid TIFF header: {exc}")
+
+    directory_end = _directory_end_offset(first.content, fmt.header_length)
+    # task 15b fix: a real GDAL COG ghost comment's declared size covers
+    # only the comment's OWN text, ending at (or one alignment byte
+    # before) IFD0's own offset -- never past it. Confirmed against a
+    # live World Bank FWI COG (this fix's trigger: ``directory_end`` came
+    # out one byte *before* ``ifd0_offset``, so the "exact span" read
+    # didn't even reach IFD0's first byte) -- the same pattern Task 3's
+    # own fix round 1 saw against the real jrc COG and mis-read as
+    # harmless alignment padding, since no automated test ever ran a
+    # real network ``probe_cog`` against either to notice the second
+    # read was coming back empty. The marker therefore never actually
+    # bounds the IFD chain (main IFD + every overview + external tag
+    # arrays); whenever it doesn't even reach past IFD0, it is treated
+    # exactly like "no marker found" (fix round 1, I5's blind, capped
+    # read) rather than trusted.
+    used_ghost_marker = directory_end is not None and directory_end > ifd0_offset
+    if not used_ghost_marker:
+        directory_end = MAX_COG_IFD_CHAIN_LENGTH
+    elif directory_end > MAX_COG_IFD_CHAIN_LENGTH:
+        return ProbeFailure(
+            fail_reason=(
+                f"declared IFD chain of {directory_end} bytes exceeds the "
+                f"{MAX_COG_IFD_CHAIN_LENGTH}-byte cap"
+            )
+        )
+
+    try:
+        second = await _fetch_range(
+            client, href, 0, directory_end, limiter=limiter, resolver=resolver
+        )
+    except _ResponseTooLarge as exc:
+        return ProbeFailure(fail_reason=str(exc))
+    except _UnsafeUrl as exc:
+        return ProbeFailure(fail_reason=f"unsafe URL: {exc}")
+    except httpx.HTTPError as exc:
+        return ProbeFailure(fail_reason=f"IFD-chain request error: {_describe(exc)}")
+
+    if second.status_code != 206:
+        return ProbeFailure(
+            fail_reason=f"unexpected status {second.status_code} reading the IFD chain"
+        )
+
+    buf = second.content
+    try:
+        entries, overview_count = _walk_ifd_chain(buf, fmt, ifd0_offset)
+    except ValueError as exc:
+        if not used_ghost_marker:
+            return ProbeFailure(
+                fail_reason=(
+                    "no GDAL structural-metadata marker found, and the IFD chain "
+                    f"still extends past the {MAX_COG_IFD_CHAIN_LENGTH}-byte "
+                    f"blind-read cap: {exc}"
+                )
+            )
+        return ProbeFailure(fail_reason=f"invalid IFD chain: {exc}")
+
+    try:
+        bits_entry = entries.get(TAG_BITS_PER_SAMPLE)
+        bits = int(_entry_values(buf, bits_entry, fmt)[0]) if bits_entry is not None else 8
+        samples_entry = entries.get(TAG_SAMPLES_PER_PIXEL)
+        band_count = int(_entry_values(buf, samples_entry, fmt)[0]) if samples_entry else 1
+        format_entry = entries.get(TAG_SAMPLE_FORMAT)
+        sample_format = int(_entry_values(buf, format_entry, fmt)[0]) if format_entry else 1
+    except ValueError as exc:
+        return ProbeFailure(fail_reason=f"invalid IFD chain: {exc}")
+
+    nodata: float | None = None
+    nodata_entry = entries.get(TAG_GDAL_NODATA)
+    if nodata_entry is not None:
+        try:
+            nodata = float(_entry_ascii(buf, nodata_entry, fmt))
+        except (ValueError, UnicodeDecodeError):
+            nodata = None
+
+    crs, _is_geographic = _crs_from_geokeys(buf, entries, fmt)
+
+    tile_width = tile_height = None
+    width_entry = entries.get(TAG_TILE_WIDTH)
+    height_entry = entries.get(TAG_TILE_LENGTH)
+    if width_entry is not None and height_entry is not None:
+        try:
+            tile_width = int(_entry_values(buf, width_entry, fmt)[0])
+            tile_height = int(_entry_values(buf, height_entry, fmt)[0])
+        except ValueError:
+            tile_width = tile_height = None
+
+    # fix round 1, I1: a COG's maxzoom from its real ground resolution,
+    # not a fixed constant -- ``rasters._build_record`` derives minzoom
+    # from ``overview_count`` the same way it already does for Zarr.
+    maxzoom: int | None = None
+    pixel_scale_entry = entries.get(TAG_MODEL_PIXEL_SCALE)
+    if pixel_scale_entry is not None:
+        try:
+            scale_values = _entry_values(buf, pixel_scale_entry, fmt)
+        except ValueError:
+            scale_values = []
+        if scale_values:
+            gsd = abs(scale_values[0])
+            if gsd > 0:
+                maxzoom = zoom_from_gsd(gsd, crs)
+
+    return CogProbe(
+        band_count=band_count,
+        dtype=_dtype_name(bits, sample_format),
+        nodata=nodata,
+        crs=crs,
+        overview_count=overview_count,
+        tile_width=tile_width,
+        tile_height=tile_height,
+        has_internal_tiling=tile_width is not None and tile_height is not None,
+        maxzoom=maxzoom,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Zarr probing (task-3 brief, contracts.md §18): one capped GET of
+# ``{href}/zarr.json``.
+# ---------------------------------------------------------------------------
+
+#: Measured against the three real stores (fix round 1, C1 -- fetched
+#: 2026-12-07, see ``tests/fixtures/README.md``): Italy's ``zarr.json``
+#: is 97,679 B, FTW predictions' is 133,913 B, FTW features' is 9,500 B.
+#: 2 MiB is generous headroom over all three, not a realistic value.
+MAX_ZARR_METADATA_BYTES = 2 * 1024 * 1024
+
+ZARR_METADATA_FILENAME = "zarr.json"
+
+#: Confirmed against all three real stores (fix round 1, C1): both
+#: ``proj:code`` and ``spatial:bbox`` are present on every one of them.
+#: Checked case-insensitively, first match wins; the second key in each
+#: tuple is kept as a fallback for a store shaped differently from the
+#: three sampled so far.
+_ZARR_CRS_ATTRIBUTE_KEYS = ("proj:code", "spatial_reference")
+_ZARR_BOUNDS_ATTRIBUTE_KEYS = ("spatial:bbox", "service_extent")
+
+
+def _attr_lookup(attributes: Mapping[str, object], keys: Sequence[str]) -> object | None:
+    if not isinstance(attributes, Mapping):
+        return None
+    lowered: dict[str, object] | None = None
+    for key in keys:
+        if key in attributes:
+            return attributes[key]
+        if lowered is None:
+            lowered = {str(k).lower(): v for k, v in attributes.items()}
+        if key.lower() in lowered:
+            return lowered[key.lower()]
+    return None
+
+
+def _gsd_from_transform(entry: Mapping[str, object]) -> float | None:
+    """The ground sample distance from a ``"spatial:transform"`` affine
+    array's first element -- fix round 1, C1: the real field every
+    sampled level/dataset entry (and every store's own top-level
+    ``attributes``) actually carries, unlike the invented ``"zoom"`` key
+    this task originally assumed."""
+    transform = entry.get("spatial:transform")
+    if not isinstance(transform, (list, tuple)) or not transform:
+        return None
+    try:
+        return abs(float(transform[0]))
+    except (TypeError, ValueError):
+        return None
+
+
+def _level_from_entry(
+    entry: Mapping[str, object], *, default_crs: str | None
+) -> tuple[str, float, str | None] | None:
+    """One level's ``(identifier, ground sample distance, crs)`` (fix
+    round 1, C1): Italy's object-shaped ``multiscales.layout`` keys each
+    level ``"asset"``; the OME-NGFF list shape keys each one ``"path"``.
+    Neither real document has a "zoom" field anywhere -- the caller
+    turns the GSD into a zoom via ``zoom_from_gsd`` once every entry's
+    GSD is known (factor is relative to the finest one, computed there
+    too, not read from any per-entry field)."""
+    identifier = entry.get("path")
+    if identifier is None:
+        identifier = entry.get("asset")
+    if identifier is None:
+        return None
+    gsd = _gsd_from_transform(entry)
+    if gsd is None:
+        return None
+    crs_raw = entry.get("crs", default_crs)
+    crs = str(crs_raw) if crs_raw is not None else None
+    return str(identifier), gsd, crs
+
+
+def _raw_level_entries(multiscales: object) -> list[Mapping[str, object]] | None:
+    """Both real shapes (fix round 1, C1): Italy's ``multiscales`` is an
+    object whose ``"layout"`` key **is itself** the 12-entry level list
+    (not a sibling ``"levels"`` array, as this task originally assumed);
+    FTW's is a list whose first element carries a ``"datasets"`` array
+    (the OME-NGFF shape). ``None`` when ``multiscales`` is absent or
+    neither shape is recognised."""
+    if isinstance(multiscales, Mapping) and isinstance(multiscales.get("layout"), list):
+        return [entry for entry in multiscales["layout"] if isinstance(entry, Mapping)]
+    if isinstance(multiscales, list) and multiscales and isinstance(multiscales[0], Mapping):
+        datasets = multiscales[0].get("datasets")
+        if isinstance(datasets, list):
+            return [entry for entry in datasets if isinstance(entry, Mapping)]
+    return None
+
+
+def _levels_from_multiscales(
+    multiscales: object, *, default_crs: str | None
+) -> list[ZarrLevel] | None:
+    """``None`` when ``multiscales`` is absent or neither real shape is
+    recognised (``_raw_level_entries``); otherwise every level's zoom is
+    ``zoom_from_gsd`` of its own ground sample distance, and its factor
+    is that GSD's ratio to the finest (smallest-GSD) level's -- both
+    derived, not read from any explicit per-entry field (fix round 1,
+    C1)."""
+    raw = _raw_level_entries(multiscales)
+    if not raw:
+        return None
+    parsed = [
+        level
+        for entry in raw
+        if (level := _level_from_entry(entry, default_crs=default_crs)) is not None
+    ]
+    if not parsed:
+        return None
+    finest_gsd = min(gsd for _, gsd, _ in parsed)
+    if finest_gsd <= 0:
+        return None
+    return [
+        ZarrLevel(
+            path=identifier,
+            factor=max(1, round(gsd / finest_gsd)),
+            zoom=zoom_from_gsd(gsd, crs),
+        )
+        for identifier, gsd, crs in parsed
+    ]
+
+
+async def _fetch_capped_get(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    cap: int,
+    limiter: Limiter,
+    resolver: Resolver | None = None,
+) -> _RangeResponse:
+    """A plain (non-ranged) GET, capped and streamed like every other
+    fetch in this module: retried on 429/5xx honouring ``Retry-After``
+    (capped), the same URL-safety check run once before any request."""
+    unsafe = await ensure_safe_to_fetch(url, resolver=resolver)
+    if unsafe:
+        raise _UnsafeUrl("; ".join(unsafe))
+    headers = {"User-Agent": USER_AGENT}
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        async with limiter.acquire(url):
+            async with client.stream(
+                "GET", url, headers=headers, timeout=PER_REQUEST_TIMEOUT, follow_redirects=False
+            ) as response:
+                if response.status_code != 200:
+                    if response.status_code not in _RETRYABLE_STATUSES or attempt == MAX_ATTEMPTS:
+                        return _RangeResponse(
+                            status_code=response.status_code, headers=response.headers, content=b""
+                        )
+                    delay = _retry_delay(response)
+                    await asyncio.sleep(delay)
+                    continue
+                chunks = bytearray()
+                async for chunk in response.aiter_bytes():
+                    chunks.extend(chunk)
+                    if len(chunks) > cap:
+                        raise _ResponseTooLarge(
+                            f"{url} returned more than the requested {cap}-byte cap"
+                        )
+                return _RangeResponse(
+                    status_code=200, headers=response.headers, content=bytes(chunks)
+                )
+    raise AssertionError("unreachable: the loop above always returns or raises")
+
+
+async def probe_zarr(
+    client: httpx.AsyncClient, href: str, *, limiter: Limiter, resolver: Resolver | None = None
+) -> ZarrProbe | ProbeFailure:
+    """Probe one Zarr store: a single capped GET of ``{href}/zarr.json``
+    (task-3 brief), bounded at ``MAX_ZARR_METADATA_BYTES``."""
+    url = href.rstrip("/") + "/" + ZARR_METADATA_FILENAME
+    try:
+        response = await _fetch_capped_get(
+            client, url, cap=MAX_ZARR_METADATA_BYTES, limiter=limiter, resolver=resolver
+        )
+    except _ResponseTooLarge as exc:
+        return ProbeFailure(fail_reason=str(exc))
+    except _UnsafeUrl as exc:
+        return ProbeFailure(fail_reason=f"unsafe URL: {exc}")
+    except httpx.HTTPError as exc:
+        return ProbeFailure(fail_reason=f"request error: {_describe(exc)}")
+
+    if response.status_code != 200:
+        return ProbeFailure(fail_reason=f"unexpected status {response.status_code}")
+
+    try:
+        document = json.loads(response.content)
+    except ValueError as exc:
+        return ProbeFailure(fail_reason=f"invalid JSON: {exc}")
+    if not isinstance(document, dict):
+        return ProbeFailure(fail_reason="zarr.json is not an object")
+
+    attributes = document.get("attributes")
+    attributes = attributes if isinstance(attributes, Mapping) else {}
+
+    crs_raw = _attr_lookup(attributes, _ZARR_CRS_ATTRIBUTE_KEYS)
+    crs = str(crs_raw) if crs_raw is not None else None
+
+    bounds_raw = _attr_lookup(attributes, _ZARR_BOUNDS_ATTRIBUTE_KEYS)
+    bounds: tuple[float, float, float, float] | None = None
+    if isinstance(bounds_raw, (list, tuple)) and len(bounds_raw) == 4:
+        try:
+            bounds = tuple(float(v) for v in bounds_raw)  # type: ignore[assignment]
+        except (TypeError, ValueError):
+            bounds = None
+
+    levels = _levels_from_multiscales(attributes.get("multiscales"), default_crs=crs)
+    if levels is None:
+        # fix round 1, C1: FTW features has no multiscales at all, but
+        # carries the exact same "spatial:transform" GSD on its own
+        # top-level attributes that every multiscales level entry has --
+        # the real document's own single-level ground resolution, not an
+        # invented "raster:zoom" attribute.
+        gsd = _gsd_from_transform(attributes)
+        zoom_int = zoom_from_gsd(gsd, crs) if gsd else MAX_COMPUTED_ZOOM
+        levels = [ZarrLevel(path="0", factor=1, zoom=zoom_int)]
+
+    zarr_format_raw = document.get("zarr_format")
+    return ZarrProbe(
+        zarr_format=zarr_format_raw if isinstance(zarr_format_raw, int) else None,
+        consolidated="consolidated_metadata" in document,
+        crs=crs,
+        bounds=bounds,
+        levels=tuple(levels),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Classes-sidecar rung (task-3 controller ruling, contracts.md §18 preset
+# ladder rung 4).
+# ---------------------------------------------------------------------------
+
+
+def classes_sidecar_url(collection: Collection) -> str | None:
+    """The classes-sidecar asset's absolute href for one collection, or
+    ``None`` when it has none (``collection.metadata_assets``, populated
+    by ``crawl.metadata_asset_candidates``). The first match wins when a
+    collection somehow carries more than one -- not expected in practice,
+    and never a reason to fail the probe."""
+    assets = collection.metadata_assets
+    return assets[0].href if assets else None

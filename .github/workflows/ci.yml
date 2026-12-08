@@ -74,6 +74,9 @@ jobs:
       - name: deploy.yml rasterizer-step tests
         run: bash scripts/tests/test-deploy-rasterizer-step.sh
 
+      - name: deploy.yml raster-data-step tests
+        run: bash scripts/tests/test-deploy-raster-data-step.sh
+
       - name: sync.yml publish step tests (incl. generic unguarded-tee-pipe guard)
         run: bash scripts/tests/test-sync-publish-step.sh
 
@@ -95,6 +98,18 @@ jobs:
       # service.
       - name: phase2-check.sh self-test
         run: bash scripts/phase2-check.sh --self-test
+
+      # Task 18: phase3-check.sh's own --self-test mode, same discipline
+      # as phase2-check.sh's self-test just above -- every assertion
+      # (TileJSON field checks, {z}/{x}/{y}-and-{tileMatrix}/{TileMatrix}
+      # placeholder substitution, SHA-256 comparison, the PNG
+      # colour-count decoder, the "no lambda-url substring" check) run
+      # against the committed fixture tree
+      # (scripts/tests/fixtures/phase3-check/) with no network at all;
+      # the phase-check job's own phase3-check.sh step is what runs it
+      # for real, against the live service.
+      - name: phase3-check.sh self-test
+        run: bash scripts/phase3-check.sh --self-test
 
   edge:
     name: edge (CloudFront Function tests)
@@ -290,6 +305,148 @@ jobs:
         if: always()
         run: docker rm -f rasterizer-ci || true
 
+  raster-data:
+    name: raster-data (pytest + ruff)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+      - name: uv sync
+        working-directory: engines/raster-data
+        run: uv sync
+      - name: "pytest (offline by default, pyproject.toml's addopts)"
+        working-directory: engines/raster-data
+        run: uv run pytest
+      - name: ruff check
+        working-directory: engines/raster-data
+        run: uv run ruff check .
+
+  raster-data-package:
+    name: raster-data (container image + e2e)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      # Task 9 (raster-data's own Dockerfile and pyproject.toml carry the
+      # same reasoning at greater length): this image is linux/arm64
+      # (Lambda Graviton; controller ruling) but this runner is x86_64.
+      # Building a foreign-arch image needs no emulation at all (BuildKit
+      # cross-compiles); *running* the built image for this job's own
+      # `docker run`/e2e step below does -- QEMU is what lets this
+      # runner's Docker actually execute an arm64 container.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      # engines/raster-data/tests/test_e2e.py runs on THIS runner (not
+      # inside the container) against the container's own exposed port --
+      # it needs this project's own dev dependencies (httpx, pillow,
+      # pytest) installed here first, same as the `raster-data` job above.
+      - name: uv sync
+        working-directory: engines/raster-data
+        run: uv sync
+
+      # --platform linux/arm64: the controller's ruling (Dockerfile's own
+      # header comment). --provenance=false --sbom=false: Lambda's own
+      # image-pull step rejects a multi-platform OCI image INDEX outright
+      # -- a bare `docker buildx build` writes one the moment either
+      # attestation is on by default, and this exact failure burned Phase
+      # 2's first deploy attempt. These two flags are what actually
+      # prevents it from happening again here.
+      - name: docker build
+        working-directory: engines/raster-data
+        run: |
+          docker build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --sbom=false \
+            -t raster-data-ci .
+
+      # Task 9 brief: "prints the measured size and fails on the limit"
+      # -- the controller's own container ceiling is 1 GiB, printed
+      # either way (`docker image inspect`'s own `.Size` is this image's
+      # real, uncompressed on-disk size, the same number a `docker save`
+      # would report).
+      - name: print and assert image size (<= 1 GiB)
+        run: |
+          set -euo pipefail
+          size_bytes="$(docker image inspect raster-data-ci --format '{{.Size}}')"
+          limit_bytes=$((1024 * 1024 * 1024))
+          size_mb=$(awk -v b="$size_bytes" 'BEGIN { printf "%.1f", b / 1024 / 1024 }')
+          echo "raster-data-ci image size: ${size_mb} MB (${size_bytes} bytes; limit ${limit_bytes} bytes)"
+          if [ "$size_bytes" -gt "$limit_bytes" ]; then
+            echo "raster-data-ci is $size_bytes bytes, over the 1 GiB container limit" >&2
+            exit 1
+          fi
+
+      # scripts/e2e-manifest.json (task 9; see its own "_note") mounted
+      # read-only and named by RASTER_MANIFEST_URL as a file:// URL --
+      # manifest.py's own fetch_url handles file:// natively, so this
+      # container never needs a second HTTP server to serve its own
+      # manifest. --platform linux/arm64 here too: this image carries no
+      # multi-arch index (the build flags above guarantee that), but
+      # being explicit costs nothing and matches the build step exactly.
+      - name: docker run
+        run: |
+          set -euo pipefail
+          docker run -d --name raster-data-ci \
+            --platform linux/arm64 \
+            -p 8080:8080 \
+            -v "$PWD/engines/raster-data/scripts/e2e-manifest.json:/manifest.json:ro" \
+            -e RASTER_MANIFEST_URL=file:///manifest.json \
+            raster-data-ci
+
+      - name: wait for /healthz
+        # 300s, not the rasterizer's 60s: this container is arm64 run
+        # under QEMU on an x86_64 runner, and the Python/titiler import
+        # chain under emulation takes anywhere from under a minute to
+        # several, depending on runner load -- the 60s window passed or
+        # failed the SAME image on different days (runs 47760865894 vs
+        # 47776559398) before this was widened.
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 300); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz || true)"
+            if [ "$code" = "200" ]; then
+              echo "ready (healthz=200)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "raster-data-ci never answered 200 on /healthz" >&2
+          docker logs raster-data-ci >&2 || true
+          exit 1
+
+      - name: e2e suite
+        working-directory: engines/raster-data
+        env:
+          E2E_BASE: http://127.0.0.1:8080
+        run: uv run pytest -m e2e
+
+      - name: container logs (on failure)
+        if: failure()
+        run: docker logs raster-data-ci || true
+
+      - name: stop container
+        if: always()
+        run: docker rm -f raster-data-ci || true
+
   # Task 16: one tile through XYZ, WMTS and OGC (docs/contracts.md
   # §2/§15/§16), plus the labelled-render and foreign-style-URL checks,
   # against the LIVE service -- never on a pull_request (see the `on:`
@@ -323,6 +480,45 @@ jobs:
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           exit $code
 
+      # Task 18: a COG and a Zarr variable through XYZ, TileJSON, WMTS
+      # and OGC (docs/contracts.md §2/§15/§16/§17/§18), folded into this
+      # same job rather than a separate one -- same triggers (never a
+      # pull_request, see the `on:` block's comment above), same "no
+      # continue-on-error" discipline, and the same WAF
+      # RasterRateLimitPerIp budget phase2-check.sh's own tile fetches
+      # already share this job's one runner IP with (scripts/
+      # phase3-check.sh's own header comment tallies its own request
+      # count against that budget). Deliberately a SEPARATE step (not
+      # appended into phase2-check.sh's own run block) so either phase's
+      # log/exit code can be read independently in the job summary below
+      # -- a Phase 3 failure must never be reported as if it were
+      # phase2-check.sh's. `if: always()` is REQUIRED here (review round
+      # 1, Important): without it, GitHub Actions' default step
+      # condition is `success()`, so a live phase2-check.sh failure
+      # above would skip this step entirely -- directly contradicting
+      # "either phase's log/exit code can be read independently" one
+      # paragraph up, and starving the Job summary step below of
+      # phase3-check.log (which it now tolerates being absent, but it
+      # should not normally be missing).
+      #
+      # LIVE RUN STATUS (2026-12-07): expected to fail -- see
+      # scripts/phase3-check.sh's own header comment for exactly why
+      # (Task 14's rollout was skipped this phase, parked for the
+      # project owner; the live Zarr raster IDs additionally depend on a
+      # sources/overrides.yaml change not yet on this branch). No
+      # continue-on-error here either: once that rollout and override
+      # land and a sync has published, a real regression here must turn
+      # this job red, not silently pass.
+      - name: phase3-check.sh
+        id: check3
+        if: always()
+        run: |
+          set +e
+          bash scripts/phase3-check.sh >phase3-check.log 2>&1
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit $code
+
       - name: Job summary
         if: always()
         run: |
@@ -332,14 +528,38 @@ jobs:
             echo "exit code: ${{ steps.check.outputs.exit_code }}"
             echo
             echo '```'
-            cat phase2-check.log
+            # Review round 1, carried with the if:always() fix: a log
+            # can legitimately be missing (e.g. the checkout step itself
+            # failed, before either check ran) -- `cat` would otherwise
+            # abort this step under the default `bash -eo pipefail` run
+            # shell, losing the other section's report too.
+            cat phase2-check.log 2>/dev/null || echo "(phase2-check.log not found -- the phase2-check.sh step did not produce one)"
+            echo '```'
+            echo
+            echo "## Phase 3 end-to-end check"
+            echo
+            echo "exit code: ${{ steps.check3.outputs.exit_code }}"
+            echo
+            echo '```'
+            cat phase3-check.log 2>/dev/null || echo "(phase3-check.log not found -- the phase3-check.sh step did not produce one)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
   summary:
     name: CI summary
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
-    needs: [lint-workflows, edge, gateway, sync, infra, rasterizer, rasterizer-image]
+    needs:
+      [
+        lint-workflows,
+        edge,
+        gateway,
+        sync,
+        infra,
+        rasterizer,
+        rasterizer-image,
+        raster-data,
+        raster-data-package,
+      ]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -357,8 +577,10 @@ jobs:
             echo "| infra | ${{ needs.infra.result }} |"
             echo "| rasterizer | ${{ needs.rasterizer.result }} |"
             echo "| rasterizer-image | ${{ needs.rasterizer-image.result }} |"
+            echo "| raster-data | ${{ needs.raster-data.result }} |"
+            echo "| raster-data-package | ${{ needs.raster-data-package.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
-          for result in "${{ needs.lint-workflows.result }}" "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}" "${{ needs.rasterizer.result }}" "${{ needs.rasterizer-image.result }}"; do
+          for result in "${{ needs.lint-workflows.result }}" "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}" "${{ needs.rasterizer.result }}" "${{ needs.rasterizer-image.result }}" "${{ needs.raster-data.result }}" "${{ needs.raster-data-package.result }}"; do
             if [ "$result" != "success" ]; then
               echo "At least one component job did not succeed." >&2
               exit 1

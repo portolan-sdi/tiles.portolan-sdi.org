@@ -73,9 +73,19 @@ function startsRegex(precedingCode: string): boolean {
   const keyword = /[A-Za-z_$][A-Za-z0-9_$]*$/.exec(trimmed);
   return (
     keyword !== null &&
-    ["return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "case", "do", "else"].includes(
-      keyword[0],
-    )
+    [
+      "return",
+      "typeof",
+      "instanceof",
+      "in",
+      "of",
+      "new",
+      "delete",
+      "void",
+      "case",
+      "do",
+      "else",
+    ].includes(keyword[0])
   );
 }
 
@@ -197,6 +207,38 @@ export function viewerRequestCode(opts: {
   if (size > EDGE_CODE_LIMIT_BYTES) {
     throw new Error(
       `generated edge/viewer-request.js is ${size} bytes, exceeds the ${EDGE_CODE_LIMIT_BYTES}-byte CloudFront Functions code limit`,
+    );
+  }
+
+  return code;
+}
+
+/**
+ * Reads edge/raster-viewer-request.js and returns it with comments/blank
+ * lines stripped via `compact`, enforcing `EDGE_CODE_LIMIT_BYTES` on the
+ * result. This is the SECOND, independent viewer-request function
+ * (docs/contracts.md §5's "second viewer-request function" subsection,
+ * phase 3), attached only to the `/raster/*` cache behaviour and checked
+ * against its own 10,240-byte budget -- never combined with
+ * `viewerRequestCode`'s measurement. Like `viewerResponseCode`, there is
+ * no ROUTING marker to inject: this function does no KeyValueStore lookup
+ * and carries no per-deploy state at all.
+ */
+export function rasterViewerRequestCode(): string {
+  const sourcePath = path.join(
+    __dirname,
+    "..",
+    "..",
+    "edge",
+    "raster-viewer-request.js",
+  );
+  const source = fs.readFileSync(sourcePath, "utf8");
+  const code = compact(source);
+
+  const size = Buffer.byteLength(code, "utf8");
+  if (size > EDGE_CODE_LIMIT_BYTES) {
+    throw new Error(
+      `generated edge/raster-viewer-request.js is ${size} bytes, exceeds the ${EDGE_CODE_LIMIT_BYTES}-byte CloudFront Functions code limit`,
     );
   }
 

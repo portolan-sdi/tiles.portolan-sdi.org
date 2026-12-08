@@ -295,6 +295,9 @@ function route(uri) {
   if (uri.indexOf('/assets/') === 0) return routeAssets(uri);
   if (uri.indexOf('/catalogs/') === 0) return routeCatalogs(uri);
   if (uri.indexOf('/vector/') === 0) return routeVector(uri);
+  // Raster TileJSON (§2, final review C2): static/site-bucket, this
+  // behaviour's job, not raster-viewer-request.js's. Packed for size.
+  if(uri.indexOf('/raster/')===0){var s=uri.slice(8).split('/'),n=s.length;return s[n-1]==='tilejson.json'&&n>=4&&allValid(s.slice(0,n-2))&&SEG_RE.test(s[n-2])?uri:null;}
   if (uri.indexOf('/styles/') === 0) return routeStyles(uri);
   if (uri.indexOf('/basemaps/') === 0) return routeBasemaps(uri);
   if (uri.indexOf('/stats/') === 0) return routeStats(uri);

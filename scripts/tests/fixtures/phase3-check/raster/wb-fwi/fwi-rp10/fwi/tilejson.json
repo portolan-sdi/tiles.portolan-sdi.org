@@ -1,0 +1,12 @@
+{
+  "tilejson": "3.0.0",
+  "name": "wb-fwi/fwi-rp10",
+  "tiles": ["__BASE__/raster/wb-fwi/fwi-rp10/fwi/{z}/{x}/{y}.png"],
+  "minzoom": 0,
+  "maxzoom": 22,
+  "bounds": [-180.0, -58.25, 180.0, 75.25],
+  "center": [0.0, 8.5, 1],
+  "tileSize": 256,
+  "attribution": "World Bank",
+  "scheme": "xyz"
+}

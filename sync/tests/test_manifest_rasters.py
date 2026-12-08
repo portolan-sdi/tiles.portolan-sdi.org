@@ -434,3 +434,50 @@ def test_prepare_manifests_one_bad_raster_probe_costs_only_its_own_record(tmp_pa
     assert result.full["rasters"]["synthcat/good"]["status"] == "ok"
     assert "synthcat/bad" not in result.full["rasters"]
     assert any("probe failed" in warning for warning in result.warnings)
+
+
+# ---------------------------------------------------------------------------
+# a Zarr record carries its real variable name (task 15c, Bug 1)
+# ---------------------------------------------------------------------------
+
+
+def test_prepare_manifests_zarr_record_carries_its_real_variable_name(tmp_path):
+    # task 15c, Bug 1: ``_build_record`` used to hardcode ``"variable":
+    # None`` for every Zarr record, forever -- ``manifest/raster.json``'s
+    # compact ``"v"`` key was always omitted, and
+    # ``XarrayReader(variable=None, ...)`` raised for every single Zarr
+    # tile ever served from a sync-built manifest. The real variable name
+    # is the STAC datacube extension's own ``cube:variables`` key (FTW's
+    # real shape, live-verified: key ``"variables"``).
+    zarr_href = "https://example.com/synthcat/imagery/data.zarr"
+    zarr_json_bytes = (FIXTURES / "ftw_features_zarr.json").read_bytes()
+    original = _collection_original(assets=_zarr_asset(zarr_href))
+    original["cube:dimensions"] = {
+        "y": {"type": "spatial", "axis": "y"},
+        "x": {"type": "spatial", "axis": "x"},
+    }
+    original["cube:variables"] = {"variables": {"dimensions": ["y", "x"], "type": "data"}}
+    rows = [
+        {
+            "catalog": "synthcat",
+            "id": "imagery",
+            "href": "https://example.com/synthcat/imagery",
+            "original": original,
+        }
+    ]
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(parquet_path, rows)
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+
+    handler = _make_handler({}, {f"{zarr_href}/zarr.json": zarr_json_bytes})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/imagery"]
+    assert record["kind"] == "zarr"
+    assert record["variable"] == "variables"

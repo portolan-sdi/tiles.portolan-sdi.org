@@ -22,13 +22,28 @@ const { CASES } = require("../../edge/test/cases") as {
 // limit) -- still real emergency-edit room. The controller's ruling on
 // Task 8's ladder step (c) was to lower this threshold to 896 rather than
 // spend either remaining option (moving static route tables into the
-// KeyValueStore, or a second viewer-request-style function) on 40 bytes --
-// each buys real, lasting complexity for a one-time gain. Phase 3's
-// /raster route is the next consumer of this budget: it must re-walk the
-// fallback ladder (a)/(b) first, and if it still can't keep at least this
-// many bytes of headroom, it must adopt one of those two options rather
-// than lowering this threshold again.
-const MIN_HEADROOM_BYTES = 896;
+// KeyValueStore, or a second viewer-request-style function) on 40 bytes.
+//
+// Final review, C2: the per-preset raster TileJSON route (contracts.md
+// §2) is served from the site bucket and caught by the *.json cache
+// behaviour, which carries THIS function, never raster-viewer-request.js
+// (attached only to /raster/*, which a *.json path never reaches) -- so
+// the fix belongs here, not there, by controller ruling, and that ruling
+// is explicit that the 10,240 B hard CloudFront limit is what must hold,
+// not this ops-margin floor. The new branch was walked through ladder
+// steps (a) (inlined with no separate function, 1-letter names, no
+// incidental whitespace -- the committed source itself stays readable;
+// only the string literals/segment-grammar calls a correct check can't
+// avoid remain) and (b) (already applied globally via compact()) and
+// still only leaves ~757 B of headroom at WORST_CASE_SIX_REGIONS (measured
+// final-fix-report.md) -- the fallback ladder's remaining two options
+// (KeyValueStore static tables, a second function) were ruled out for
+// this specific route (reusing raster-viewer-request.js's own tilejson
+// branch was considered and rejected: that function is never evaluated
+// for a *.json path at all under the current behaviour order). Lowered to
+// 700 -- comfortably under the measured ~757 B, still real margin for a
+// future one-off change -- rather than spend either option on this fix.
+const MIN_HEADROOM_BYTES = 700;
 
 const WORST_CASE_SIX_REGIONS = [
   "us-west-2",

@@ -59,14 +59,14 @@ describe("RasterDataStack", () => {
       expect(fn.Properties).not.toHaveProperty("ReservedConcurrentExecutions");
     });
 
-    it("sets the environment from contracts §17", () => {
+    it("sets the environment from contracts §17/§18 (final review, C1/C3: S3, not a public URL)", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
         FunctionName: RASTER_DATA_FUNCTION_NAME,
         Environment: {
           Variables: Match.objectLike({
             PUBLIC_BASE: "https://tiles.portolan-sdi.org",
-            RASTER_MANIFEST_URL:
-              "https://tiles.portolan-sdi.org/manifest/raster.json",
+            RASTER_DOCUMENTS_BUCKET: "tiles-portolan-sdi-org-site",
+            RASTER_MANIFEST_KEY: "manifest/raster.json",
             DATASET_CACHE_SIZE: "8",
             TILE_TIMEOUT_S: "25",
             MANIFEST_REFRESH_S: "60",
@@ -75,6 +75,18 @@ describe("RasterDataStack", () => {
           }),
         },
       });
+
+      const fnVars = Object.values(
+        template.findResources("AWS::Lambda::Function"),
+      )[0] as {
+        Properties: { Environment: { Variables: Record<string, string> } };
+      };
+      // Never the old, unreachable-in-production URL shape -- see this
+      // function's own docstring for why RASTER_MANIFEST_URL never
+      // actually worked here.
+      expect(fnVars.Properties.Environment.Variables).not.toHaveProperty(
+        "RASTER_MANIFEST_URL",
+      );
 
       const fn = Object.values(
         template.findResources("AWS::Lambda::Function"),
@@ -95,9 +107,12 @@ describe("RasterDataStack", () => {
       ).toBeGreaterThan(1);
     });
 
-    // REVIEW FOCUS 1: the execution role may read exactly this one S3 key
-    // and nothing else -- no s3:*, no "*" resource, no ListBucket.
-    it("grants s3:GetObject on exactly manifest/raster.json and nothing else", () => {
+    // REVIEW FOCUS 1: the execution role may read exactly these two S3
+    // key shapes and nothing else -- no s3:*, no "*" resource, no
+    // ListBucket. The mosaic glob is C3's own addition (final review):
+    // the manifest and every cog-mosaic record's mosaic.json are the
+    // only engine-internal documents read directly via S3.
+    it("grants s3:GetObject on exactly manifest/raster.json and raster/*/mosaic.json, nothing else", () => {
       const policies = Object.values(
         template.findResources("AWS::IAM::Policy"),
       ) as Array<{
@@ -120,20 +135,26 @@ describe("RasterDataStack", () => {
       const resources = Array.isArray(statement.Resource)
         ? statement.Resource
         : [statement.Resource];
-      expect(resources).toHaveLength(1);
-      const [resource] = resources as Array<
+      expect(resources).toHaveLength(2);
+      const [manifestResource, mosaicResource] = resources as Array<
         string | { "Fn::Join": [string, unknown[]] }
       >;
-      expect(resource).not.toBe("*");
-      // `siteBucket.arnForObjects("manifest/raster.json")` renders as an
-      // `Fn::Join` of the bucket ARN import plus this literal suffix --
-      // never a bare string in a cross-stack reference, so assert on the
-      // join's own trailing segment rather than a flattened string.
-      expect(typeof resource).toBe("object");
-      const join = (resource as { "Fn::Join": [string, unknown[]] })[
+      for (const resource of [manifestResource, mosaicResource]) {
+        expect(resource).not.toBe("*");
+        // `siteBucket.arnForObjects(...)` renders as an `Fn::Join` of the
+        // bucket ARN import plus this literal suffix -- never a bare
+        // string in a cross-stack reference, so assert on the join's own
+        // trailing segment rather than a flattened string.
+        expect(typeof resource).toBe("object");
+      }
+      const manifestJoin = (
+        manifestResource as { "Fn::Join": [string, unknown[]] }
+      )["Fn::Join"];
+      expect(manifestJoin[1].at(-1)).toBe("/manifest/raster.json");
+      const mosaicJoin = (mosaicResource as { "Fn::Join": [string, unknown[]] })[
         "Fn::Join"
       ];
-      expect(join[1].at(-1)).toBe("/manifest/raster.json");
+      expect(mosaicJoin[1].at(-1)).toBe("/raster/*/mosaic.json");
 
       for (const s of statements) {
         const actions = Array.isArray(s.Action) ? s.Action : [s.Action];
@@ -214,7 +235,7 @@ describe("RasterDataStack", () => {
     });
   });
 
-  it("derives PUBLIC_BASE and RASTER_MANIFEST_URL from config.domainName, not a hard-coded host", () => {
+  it("derives PUBLIC_BASE and RASTER_DOCUMENTS_BUCKET from config.domainName, not a hard-coded host", () => {
     const { rasterData } = buildStacks({
       domainName: "staging.example.org",
       rasterDataImageTag: "abc123",
@@ -225,8 +246,8 @@ describe("RasterDataStack", () => {
       Environment: {
         Variables: Match.objectLike({
           PUBLIC_BASE: "https://staging.example.org",
-          RASTER_MANIFEST_URL:
-            "https://staging.example.org/manifest/raster.json",
+          RASTER_DOCUMENTS_BUCKET: "staging-example-org-site",
+          RASTER_MANIFEST_KEY: "manifest/raster.json",
         }),
       },
     });

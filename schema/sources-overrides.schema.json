@@ -30,6 +30,7 @@
       "properties": {
         "title": { "type": "string", "minLength": 1 },
         "attribution": { "type": "string", "minLength": 1 },
+        "mosaic": { "type": "boolean" },
         "presets": {
           "type": "object",
           "patternProperties": {

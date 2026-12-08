@@ -517,6 +517,12 @@ class RasterOverrideEntry:
     title: str | None
     attribution: str | None
     presets: dict[str, dict[str, Any]] | None
+    #: task-17 brief: opts this exact raster ID into an item-level COG
+    #: mosaic (``mosaics.mosaic_for``) instead of an ordinary probed
+    #: COG/Zarr record -- ``False`` (the schema default) for every
+    #: existing override, so nothing already written to
+    #: ``overrides.yaml`` changes behaviour.
+    mosaic: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -567,6 +573,7 @@ def load_overrides_file(path: Path) -> OverridesFileResult:
             title=entry.get("title"),
             attribution=entry.get("attribution"),
             presets=entry.get("presets"),
+            mosaic=bool(entry.get("mosaic", False)),
         )
 
     if id_errors:

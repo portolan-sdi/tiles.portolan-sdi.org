@@ -1,5 +1,6 @@
 """config.py: load_config(env) (task 6 brief's exact field list and
-defaults; docs/contracts.md §17)."""
+defaults; docs/contracts.md §17; the two engine-internal-document access
+modes added by the final review's C1 ruling, §18)."""
 
 from __future__ import annotations
 
@@ -75,3 +76,51 @@ def test_out_of_range_value_raises_naming_the_variable(name):
 def test_empty_raster_manifest_url_is_also_required():
     with pytest.raises(ValueError, match="RASTER_MANIFEST_URL"):
         load_config({"RASTER_MANIFEST_URL": ""})
+
+
+# ---------------------------------------------------------------------------
+# Final review, C1: the production S3 access mode.
+# ---------------------------------------------------------------------------
+
+
+def test_s3_mode_loads_with_bucket_and_key_and_no_url():
+    cfg = load_config(
+        {"RASTER_DOCUMENTS_BUCKET": "portolan-site", "RASTER_MANIFEST_KEY": "manifest/raster.json"}
+    )
+    assert cfg.raster_documents_bucket == "portolan-site"
+    assert cfg.raster_manifest_key == "manifest/raster.json"
+    assert cfg.raster_manifest_url is None
+
+
+def test_url_mode_leaves_bucket_and_key_none():
+    cfg = load_config(MINIMAL_ENV)
+    assert cfg.raster_documents_bucket is None
+    assert cfg.raster_manifest_key is None
+
+
+def test_bucket_without_key_raises_naming_the_variable():
+    with pytest.raises(ValueError, match="RASTER_MANIFEST_KEY"):
+        load_config({"RASTER_DOCUMENTS_BUCKET": "portolan-site"})
+
+
+def test_key_without_bucket_raises_naming_the_variable():
+    with pytest.raises(ValueError, match="RASTER_DOCUMENTS_BUCKET"):
+        load_config({"RASTER_MANIFEST_KEY": "manifest/raster.json"})
+
+
+def test_url_and_bucket_together_are_mutually_exclusive():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        load_config(
+            {
+                **MINIMAL_ENV,
+                "RASTER_DOCUMENTS_BUCKET": "portolan-site",
+                "RASTER_MANIFEST_KEY": "manifest/raster.json",
+            }
+        )
+
+
+def test_neither_url_nor_bucket_raises_naming_both():
+    with pytest.raises(ValueError, match="RASTER_MANIFEST_URL"):
+        load_config({})
+    with pytest.raises(ValueError, match="RASTER_DOCUMENTS_BUCKET"):
+        load_config({})

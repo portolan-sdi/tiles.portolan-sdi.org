@@ -99,6 +99,18 @@ jobs:
       - name: phase2-check.sh self-test
         run: bash scripts/phase2-check.sh --self-test
 
+      # Task 18: phase3-check.sh's own --self-test mode, same discipline
+      # as phase2-check.sh's self-test just above -- every assertion
+      # (TileJSON field checks, {z}/{x}/{y}-and-{tileMatrix}/{TileMatrix}
+      # placeholder substitution, SHA-256 comparison, the PNG
+      # colour-count decoder, the "no lambda-url substring" check) run
+      # against the committed fixture tree
+      # (scripts/tests/fixtures/phase3-check/) with no network at all;
+      # the phase-check job's own phase3-check.sh step is what runs it
+      # for real, against the live service.
+      - name: phase3-check.sh self-test
+        run: bash scripts/phase3-check.sh --self-test
+
   edge:
     name: edge (CloudFront Function tests)
     if: github.event_name == 'pull_request' || github.event_name == 'push'
@@ -401,9 +413,15 @@ jobs:
             raster-data-ci
 
       - name: wait for /healthz
+        # 300s, not the rasterizer's 60s: this container is arm64 run
+        # under QEMU on an x86_64 runner, and the Python/titiler import
+        # chain under emulation takes anywhere from under a minute to
+        # several, depending on runner load -- the 60s window passed or
+        # failed the SAME image on different days (runs 47760865894 vs
+        # 47776559398) before this was widened.
         run: |
           set -euo pipefail
-          for _ in $(seq 1 60); do
+          for _ in $(seq 1 300); do
             code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz || true)"
             if [ "$code" = "200" ]; then
               echo "ready (healthz=200)"
@@ -462,6 +480,45 @@ jobs:
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           exit $code
 
+      # Task 18: a COG and a Zarr variable through XYZ, TileJSON, WMTS
+      # and OGC (docs/contracts.md §2/§15/§16/§17/§18), folded into this
+      # same job rather than a separate one -- same triggers (never a
+      # pull_request, see the `on:` block's comment above), same "no
+      # continue-on-error" discipline, and the same WAF
+      # RasterRateLimitPerIp budget phase2-check.sh's own tile fetches
+      # already share this job's one runner IP with (scripts/
+      # phase3-check.sh's own header comment tallies its own request
+      # count against that budget). Deliberately a SEPARATE step (not
+      # appended into phase2-check.sh's own run block) so either phase's
+      # log/exit code can be read independently in the job summary below
+      # -- a Phase 3 failure must never be reported as if it were
+      # phase2-check.sh's. `if: always()` is REQUIRED here (review round
+      # 1, Important): without it, GitHub Actions' default step
+      # condition is `success()`, so a live phase2-check.sh failure
+      # above would skip this step entirely -- directly contradicting
+      # "either phase's log/exit code can be read independently" one
+      # paragraph up, and starving the Job summary step below of
+      # phase3-check.log (which it now tolerates being absent, but it
+      # should not normally be missing).
+      #
+      # LIVE RUN STATUS (2026-12-07): expected to fail -- see
+      # scripts/phase3-check.sh's own header comment for exactly why
+      # (Task 14's rollout was skipped this phase, parked for the
+      # project owner; the live Zarr raster IDs additionally depend on a
+      # sources/overrides.yaml change not yet on this branch). No
+      # continue-on-error here either: once that rollout and override
+      # land and a sync has published, a real regression here must turn
+      # this job red, not silently pass.
+      - name: phase3-check.sh
+        id: check3
+        if: always()
+        run: |
+          set +e
+          bash scripts/phase3-check.sh >phase3-check.log 2>&1
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit $code
+
       - name: Job summary
         if: always()
         run: |
@@ -471,7 +528,20 @@ jobs:
             echo "exit code: ${{ steps.check.outputs.exit_code }}"
             echo
             echo '```'
-            cat phase2-check.log
+            # Review round 1, carried with the if:always() fix: a log
+            # can legitimately be missing (e.g. the checkout step itself
+            # failed, before either check ran) -- `cat` would otherwise
+            # abort this step under the default `bash -eo pipefail` run
+            # shell, losing the other section's report too.
+            cat phase2-check.log 2>/dev/null || echo "(phase2-check.log not found -- the phase2-check.sh step did not produce one)"
+            echo '```'
+            echo
+            echo "## Phase 3 end-to-end check"
+            echo
+            echo "exit code: ${{ steps.check3.outputs.exit_code }}"
+            echo
+            echo '```'
+            cat phase3-check.log 2>/dev/null || echo "(phase3-check.log not found -- the phase3-check.sh step did not produce one)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

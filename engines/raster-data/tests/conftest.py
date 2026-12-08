@@ -185,8 +185,15 @@ def manifest_doc(fixture_paths) -> dict:
                     "unpinned": {},
                     # The same variable, correctly pinned -- the control
                     # case proving the store itself is fine and only the
-                    # missing sel is the fault.
-                    "pinned": {"e": [f"time={FOUR_D_TIMES[0]}", f"band={FOUR_D_BANDS[0]}"]},
+                    # missing sel is the fault. task 15c, Bug 2 (ruled):
+                    # "e" is the real §18 DICT wire shape
+                    # (``documents.compact_preset`` writes ``Preset.sel``
+                    # straight through), never a pre-formatted
+                    # "dim=value" string list -- this fixture originally
+                    # wrote the latter, which only ever worked by
+                    # coincidence with ``zarrlevels.group_and_sel``'s own
+                    # prior bug (``list(a_list)`` is a no-op).
+                    "pinned": {"e": {"time": FOUR_D_TIMES[0], "band": FOUR_D_BANDS[0]}},
                 },
             },
             ZARR_RGBA_ID: {

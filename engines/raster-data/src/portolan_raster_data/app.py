@@ -43,8 +43,9 @@ import rasterio
 import rioxarray  # noqa: F401 -- registers the `.rio` accessor on xarray.Dataset
 from fastapi import FastAPI, Request
 from rio_tiler.colormap import cmap as DEFAULT_COLORMAPS
-from rio_tiler.errors import TileOutsideBounds
+from rio_tiler.errors import EmptyMosaicError, TileOutsideBounds
 from rio_tiler.io import Reader as CogReader
+from rio_tiler.mosaic import mosaic_reader
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 from titiler.core.resources.enums import ImageType
@@ -55,7 +56,8 @@ from titiler.xarray.io import open_zarr as _open_zarr_cached
 from .cache import ReaderCache
 from .config import Config
 from .gdalenv import GDAL_ENV
-from .manifest import ManifestStore, fetch_url
+from .manifest import ManifestStore, fetch_s3, fetch_url
+from .mosaic import MosaicCache, hrefs_for_tile
 from .resolve import resolve, resolve_preset
 from .respond import (
     CACHE_CONTROL_MUTABLE,
@@ -142,6 +144,15 @@ atexit.register(_EXECUTOR.shutdown)
 class _WhollyNodata(Exception):
     """A tile read cleanly but is entirely masked (§17: a 204, same as
     outside-bounds -- never a 502)."""
+
+
+class _MosaicUnavailable(Exception):
+    """Task-17 brief: a ``cog-mosaic`` record's own ``mosaic.json`` has
+    never fetched successfully at all (``MosaicCache.get_or_fetch``
+    returned ``None`` -- there is no stale copy to fall back on either).
+    Reported as a 502 ("dataset read error", §17's table) like any other
+    upstream read failure -- never a 404, which would wrongly imply the
+    raster ID/preset themselves were the problem."""
 
 
 class _UnrenderableVariable(Exception):
@@ -268,6 +279,50 @@ def _cache_key_for(
     return record["u"], group, tuple(sel_kwargs.get("sel") or ())
 
 
+def _poison_timed_out_entries(
+    cache: ReaderCache,
+    mosaic_cache: MosaicCache,
+    record: Mapping[str, Any],
+    preset: Mapping[str, Any],
+    z: int,
+    x: int,
+    y: int,
+) -> None:
+    """Evict whichever cache entry (or entries) a timed-out tile read was
+    actually using, on a ``TILE_TIMEOUT_S`` expiry (review round 1, I5),
+    so the *next* request opens a fresh reader rather than reusing one
+    that may be stuck or left in a bad state -- never closing it here
+    (see ``ReaderCache.poison``'s own docstring for why).
+
+    A ``cog-mosaic`` record is never itself a ``ReaderCache`` key (task
+    17 review round 1, Important 2): only each CONSTITUENT item href is,
+    under its own ``(href, None, None)`` key, inside
+    ``_render_mosaic_tile``'s own ``_read_one``. Poisoning
+    ``_cache_key_for(record, ...)`` (``record["u"]``, the mosaic.json
+    URL) for a mosaic record would be a true no-op -- that key is never
+    inserted into ``cache`` at all -- leaving the real stuck constituent
+    entry, and the lock a worker thread may still be holding inside it,
+    to survive indefinitely: every later request whose quadkey includes
+    that same href would deterministically reuse, and block on, the very
+    same lock, for the same ``TILE_TIMEOUT_S`` budget, with no recovery
+    short of container recycle. So for a mosaic record, this re-derives
+    the SAME ``hrefs_for_tile`` lookup ``_render_mosaic_tile`` itself
+    used (``mosaic_cache.get_or_fetch`` is a cheap, already-warm cache
+    hit in every realistic case -- the very request that just timed out
+    already populated it, well inside its own TTL) and poisons every
+    constituent href's own key -- exactly the ones that could be the
+    stuck one, since which one actually blocked is not observable from
+    here."""
+    if record.get("k") != "cog-mosaic":
+        cache.poison(_cache_key_for(record, preset, z))
+        return
+    mosaic_doc = mosaic_cache.get_or_fetch(record["u"])
+    if mosaic_doc is None:
+        return
+    for href in hrefs_for_tile(mosaic_doc, x, y, z):
+        cache.poison((href, None, None))
+
+
 def _zarr_opener(record_crs: str | None):
     """``titiler.xarray``'s ``open_zarr``, wrapped to force-write the
     record's own declared CRS onto whatever group is opened (task 1 R4,
@@ -308,11 +363,10 @@ def _open_zarr_reader(
     )
 
 
-def _render_tile(cache, record, preset, z, x, y, ext, timings):
-    """The one function in this app that opens a dataset and reads pixels
-    (``app.py``'s whole non-policy carve-out). Build the preset into
-    rio-tiler's call arguments here, in our own code -- never anything
-    request-derived into ``expression``, ``sel``, or a URL."""
+def _render_single_reader_tile(cache, record, preset, z, x, y, timings):
+    """The COG/Zarr branch: one dataset, one cached reader, one read --
+    everything ``_render_tile`` did before task 17 added the mosaic
+    branch below, unchanged."""
     kind = record.get("k")
     key = _cache_key_for(record, preset, z)
 
@@ -359,6 +413,75 @@ def _render_tile(cache, record, preset, z, x, y, ext, timings):
             image = reader.tile(x, y, z, tilesize=256, **_part_args(preset))
             dst_colormap = getattr(reader, "colormap", None)
         timings["read"] = time.perf_counter() - t0
+    return image, dst_colormap
+
+
+#: task-17 brief: every per-asset read failure inside one mosaic's own
+#: merge degrades to the remaining assets (never aborts the tile) -- a
+#: bare ``Exception`` covers everything a broken item href can raise,
+#: including rio-tiler's own expected ``TileOutsideBounds`` ("this asset
+#: doesn't cover this tile") -- dropped from this tuple explicitly (final
+#: review, C4) since ``Exception`` already subsumes it; naming it
+#: separately read as if it narrowed something, when it did not. This is
+#: scoped to ONE mosaic_reader call, never a blanket catch around the
+#: rest of ``_render_tile`` -- a bug in this project's own code elsewhere
+#: still surfaces as the 502 it should.
+_MOSAIC_ALLOWED_EXCEPTIONS = (Exception,)
+
+
+def _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings):
+    """The ``cog-mosaic`` branch (task-17 brief): fetch (and cache) the
+    record's own ``mosaic.json``, look the tile's own ancestor quadkey up
+    in it, and merge at most ``MAX_MOSAIC_ASSETS_PER_TILE`` item COGs,
+    first-wins (``rio_tiler.mosaic.mosaic_reader``'s own default
+    ``FirstMethod``) -- never a second, inner thread pool (``threads=1``):
+    this project's own executor already parallelizes across requests."""
+    t0 = time.perf_counter()
+    mosaic_doc = mosaic_cache.get_or_fetch(record["u"])
+    timings["open"] = time.perf_counter() - t0
+    if mosaic_doc is None:
+        raise _MosaicUnavailable(record["u"])
+
+    hrefs = hrefs_for_tile(mosaic_doc, x, y, z)
+    if not hrefs:
+        raise TileOutsideBounds
+
+    def _read_one(href: str, *args, **kwargs):
+        entry_key = (href, None, None)
+
+        def opener():
+            return CogReader(href), _ESTIMATED_COG_READER_BYTES
+
+        reader, lock = cache.get_or_open(entry_key, opener)
+        with lock:
+            return reader.tile(*args, **kwargs)
+
+    t0 = time.perf_counter()
+    with rasterio.Env(**GDAL_ENV):
+        image, _assets_used = mosaic_reader(
+            hrefs,
+            _read_one,
+            x,
+            y,
+            z,
+            tilesize=256,
+            threads=1,
+            allowed_exceptions=_MOSAIC_ALLOWED_EXCEPTIONS,
+        )
+    timings["read"] = time.perf_counter() - t0
+    return image, None
+
+
+def _render_tile(cache, mosaic_cache, record, preset, z, x, y, ext, timings):
+    """The one function in this app that opens a dataset and reads pixels
+    (``app.py``'s whole non-policy carve-out). Build the preset into
+    rio-tiler's call arguments here, in our own code -- never anything
+    request-derived into ``expression``, ``sel``, or a URL."""
+    kind = record.get("k")
+    if kind == "cog-mosaic":
+        image, dst_colormap = _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings)
+    else:
+        image, dst_colormap = _render_single_reader_tile(cache, record, preset, z, x, y, timings)
 
     if bool(image.array.mask.all()):
         raise _WhollyNodata
@@ -395,8 +518,21 @@ def _json_body(obj: Any) -> bytes:
 
 
 def create_app(config: Config) -> FastAPI:  # noqa: C901
-    manifest_store = ManifestStore(fetch=lambda: fetch_url(config.raster_manifest_url))
+    # Final review, C1/C3: exactly one access mode is ever configured
+    # (config.load_config enforces it) -- S3 in production (both the
+    # manifest and every cog-mosaic record's own mosaic.json live in the
+    # same site bucket), file://`/https:// in dev/test (bin/local.py, this
+    # package's own test suite), never a mix of the two.
+    if config.raster_documents_bucket is not None:
+        bucket = config.raster_documents_bucket
+        manifest_fetch = lambda: fetch_s3(bucket, config.raster_manifest_key)  # noqa: E731
+        mosaic_fetch: Any = lambda key: fetch_s3(bucket, key)  # noqa: E731
+    else:
+        manifest_fetch = lambda: fetch_url(config.raster_manifest_url)  # noqa: E731
+        mosaic_fetch = fetch_url
+    manifest_store = ManifestStore(fetch=manifest_fetch)
     cache = ReaderCache(maxsize=config.dataset_cache_size)
+    mosaic_cache = MosaicCache(fetch=mosaic_fetch)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -411,6 +547,7 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url="/api", lifespan=_lifespan)
     app.state.manifest_store = manifest_store
     app.state.cache = cache
+    app.state.mosaic_cache = mosaic_cache
 
     def _err(request: Request, status_code: int, reason: str, cache_control: str) -> Response:
         return error_response(
@@ -486,6 +623,7 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
                     _EXECUTOR,
                     _render_tile,
                     cache,
+                    mosaic_cache,
                     record,
                     compact_preset,
                     parsed.z,
@@ -497,20 +635,35 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
                 timeout=config.tile_timeout_s,
             )
         except TimeoutError:
-            # Review round 1, I5: `asyncio.wait_for` only gave up on the
+            # Review round 1, I5 (extended for cog-mosaic records, task
+            # 17 review round 1, I2 -- see `_poison_timed_out_entries`'s
+            # own docstring): `asyncio.wait_for` only gave up on the
             # *await* -- the blocking read keeps running on its own
             # worker regardless. Evict (never close -- see
-            # `ReaderCache.poison`'s own docstring) this dataset's entry
-            # so the *next* request opens fresh rather than reusing a
-            # reader that may be stuck or left in a bad state, and log
-            # once per occurrence rather than per retry.
-            cache.poison(_cache_key_for(record, compact_preset, parsed.z))
+            # `ReaderCache.poison`'s own docstring) the entry/entries
+            # that read was actually using so the *next* request opens
+            # fresh rather than reusing a reader that may be stuck or
+            # left in a bad state, and log once per occurrence rather
+            # than per retry.
+            _poison_timed_out_entries(
+                cache, mosaic_cache, record, compact_preset, parsed.z, parsed.x, parsed.y
+            )
             logger.warning(
                 "tile read exceeded TILE_TIMEOUT_S=%s; cache entry evicted",
                 config.tile_timeout_s,
             )
             return _err(request, 502, ERROR_UPSTREAM_READ_FAILED, CACHE_CONTROL_NO_STORE)
-        except (TileOutsideBounds, _WhollyNodata):
+        except (TileOutsideBounds, _WhollyNodata, EmptyMosaicError):
+            # EmptyMosaicError (final review, C4): rio-tiler's own
+            # mosaic_reader raises this when NO constituent asset's read
+            # succeeds -- not an error condition, the mosaic equivalent
+            # of "this tile is outside the dataset's bounds" (§17's
+            # table). Routine above z8 (MOSAIC_QUADKEY_ZOOM): a quadkey's
+            # item list is built at z8 but a finer request tile is
+            # frequently NOT covered by every item that merely overlaps
+            # its ancestor quadkey (mosaic.py's own module docstring) --
+            # every one of those degrades through
+            # `_MOSAIC_ALLOWED_EXCEPTIONS` to zero successful reads here.
             return _empty_204(start)
         except _UnrenderableVariable:
             # Raised only inside the Zarr branch's own `opener()` (review

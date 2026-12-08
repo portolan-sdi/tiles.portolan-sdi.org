@@ -26,6 +26,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import guard, sanitize, siteio, urlsafety
+from . import mosaics as mosaics_mod
 from .ids import collection_path
 from .pmtiles import tile_extension
 from .styles import PUBLIC_BASE
@@ -290,6 +291,19 @@ def raster_tilejson_url_template(raster_id: str) -> str:
     left as a literal placeholder, the TileJSON twin of
     ``raster_tile_url_template``."""
     return f"{PUBLIC_BASE}/raster/{raster_id}/{{preset}}/tilejson.json"
+
+
+def raster_mosaic_url(raster_id: str) -> str:
+    """``raster/{raster_id}/mosaic.json``'s own site-bucket KEY (task-17
+    brief, contracts.md §8) -- a ``kind: "cog-mosaic"`` record's own
+    ``read_url``/compact ``"u"`` field (§18): raster-data reads this
+    document straight from the site bucket over S3 (final review, C3 --
+    the same ruling as C1's manifest fetch), never through the public
+    edge, which stays closed for it (§2). The RELATIVE key returned here
+    is exactly ``mosaics.documents_for``'s own dict key for the same
+    document -- NOT a ``PUBLIC_BASE``-prefixed URL, unlike every other
+    ``read_url`` this module builds."""
+    return f"raster/{raster_id}/mosaic.json"
 
 
 # ---------------------------------------------------------------------------
@@ -874,11 +888,26 @@ def truncated_catalog_index(doc: Mapping[str, Any], *, limit: int = MAX_DOCUMENT
 
 
 def _write_bounded(
-    out_dir: Path, key: str, doc: Any, *, keys: list[str], warnings: list[str]
+    out_dir: Path,
+    key: str,
+    doc: Any,
+    *,
+    keys: list[str],
+    warnings: list[str],
+    compact: bool = False,
 ) -> bool:
     """Write ``doc`` unless it would exceed ``MAX_DOCUMENT_BYTES``. Returns
-    whether it was written; a refusal is a warning, never an exception."""
-    body = siteio.json_body(doc)
+    whether it was written; a refusal is a warning, never an exception.
+
+    ``compact`` (task-17 brief): use ``siteio.compact_json_body`` instead
+    of the usual pretty-printed ``json_body`` -- for a mosaic.json, whose
+    size is dominated by a large array of small integers (measured live:
+    up to ~1.7x over ``MAX_DOCUMENT_BYTES`` pretty-printed, comfortably
+    under it compact) and which no human is meant to read directly. Every
+    other caller of this function leaves it ``False`` -- this is never a
+    change to the cap itself, only to which serializer's byte count is
+    checked against it."""
+    body = siteio.compact_json_body(doc) if compact else siteio.json_body(doc)
     size = len(body.encode("utf-8"))
     if size > MAX_DOCUMENT_BYTES:
         warnings.append(
@@ -1383,6 +1412,28 @@ def write_documents(
                         warnings=warnings,
                     )
         guard.finish_counts(raster_tilejson_counts, warnings)
+
+        # task-17 brief: one ``raster/{raster ID}/mosaic.json`` per
+        # opted-in item-level COG mosaic (contracts.md §8), through the
+        # SAME bounded per-item writer every other generated document
+        # already goes through -- an oversized mosaic (§8's "the
+        # document would be ~30 MB" NAIP case) is skipped with a warning
+        # here, never written or raised over, exactly like an oversized
+        # tileset TileJSON above.
+        raster_mosaic_counts: dict[str, int] = {}
+        for mosaic_key, mosaic_doc in sorted(mosaics_mod.documents_for(full).items()):
+            with guard.item_guard(
+                "raster mosaic document",
+                mosaic_key,
+                warnings,
+                skipped=skipped,
+                key=mosaic_key,
+                counts=raster_mosaic_counts,
+            ):
+                _write_bounded(
+                    out_dir, mosaic_key, mosaic_doc, keys=written, warnings=warnings, compact=True
+                )
+        guard.finish_counts(raster_mosaic_counts, warnings)
 
     #: task-15 review round 2, F2: the catalogs (per family) whose
     #: wmts/ogc BUILD failed this run -- empty when ``skip_compat`` is

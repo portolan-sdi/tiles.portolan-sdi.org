@@ -33,7 +33,9 @@ asserting it.
 
 | variable | required | default | meaning |
 |---|---|---|---|
-| `RASTER_MANIFEST_URL` | yes | -- | `https://` or `file://` URL to a `manifest/raster.json`-shaped document (§18) |
+| `RASTER_DOCUMENTS_BUCKET` | in production | -- | site-bucket name; with `RASTER_MANIFEST_KEY`, the manifest is read from S3 with the execution role (§18: internal documents never go through the public edge). Exactly one of this pair or `RASTER_MANIFEST_URL` must be set |
+| `RASTER_MANIFEST_KEY` | in production | -- | S3 key of the manifest, `manifest/raster.json`; set together with `RASTER_DOCUMENTS_BUCKET` |
+| `RASTER_MANIFEST_URL` | dev only | -- | `https://` or `file://` URL to a `manifest/raster.json`-shaped document (§18) -- the local-harness mode (`bin/local.py`, CI's container e2e); mutually exclusive with the S3 pair |
 | `PUBLIC_BASE` | no | `https://tiles.portolan-sdi.org` | base URL written into TileJSON/info self-links -- never the request's `Host` header |
 | `DATASET_CACHE_SIZE` | no | `8` | max open readers `ReaderCache` holds at once |
 | `TILE_TIMEOUT_S` | no | `25` | per-tile read timeout before a 502 |
@@ -140,20 +142,31 @@ brief's literal wording, and why.
 
 ### Where `scripts/demo-manifest.json` comes from
 
-Sync's raster manifest serializer (the thing that will one day write a
-real `manifest/raster.json`, §18) does not exist yet. Rather than
-reimplement its preset ladder here a second time -- this package must not
-depend on the `sync` package at all -- `scripts/demo-manifest.json` is a
-small, hand-built document in that same compact shape, covering exactly
-the four collections the demo above renders. It was built once, by
-querying the *live* registry (`https://registry.portolan-sdi.org/v0.1/
-collections.parquet`) and the live STAC `collection.json` documents it
-points at, both over plain HTTPS with no credentials, and reading their
-`renders`/`classification:classes` fields by hand against §18's ladder.
-Its own top-level `"_note"` field records exactly how, including two
-corrections this process found against the live data (a collection id and
-a preset id that the task's original brief named differently from what
-the live registry actually serves). This is a deliberate, acknowledged
-duplication of a document shape sync will one day generate
-programmatically -- `docs/contracts.md` §18 is the contract both sides
-must keep honoring independently, not just this file's job once.
+**Status update (task 19): sync's raster manifest serializer now exists**
+(`sync/src/portolan_tiles_sync/documents.py`'s raster-manifest step, built
+in tasks 15/15b/15c of this phase) -- the paragraph below describes why
+this file was hand-built at task 7's demo milestone, before that
+serializer was written, and it is left as-is on purpose: this package
+must not depend on the `sync` package at all, so `scripts/demo-
+manifest.json` stays a small, independently-maintained fixture rather
+than becoming a copy sync could now generate for it. A real
+`manifest/raster.json`, once the phase 3 rollout (`infra/README.md`,
+"The raster-data rollout") publishes one, is a drop-in `--manifest`
+replacement for anything below -- same compact §18 shape, same
+`ManifestStore`/`load_config`/`create_app` wiring, no code change needed
+here to point at it.
+
+`scripts/demo-manifest.json` is a small, hand-built document in the §18
+compact shape, covering exactly the four collections the demo above
+renders. It was built once, by querying the *live* registry
+(`https://registry.portolan-sdi.org/v0.1/collections.parquet`) and the
+live STAC `collection.json` documents it points at, both over plain
+HTTPS with no credentials, and reading their `renders`/
+`classification:classes` fields by hand against §18's ladder. Its own
+top-level `"_note"` field records exactly how, including two corrections
+this process found against the live data (a collection id and a preset
+id that the task's original brief named differently from what the live
+registry actually serves). This was a deliberate, acknowledged
+duplication of a document shape sync now generates programmatically --
+`docs/contracts.md` §18 is the contract both sides keep honoring
+independently, not just this file's job once.

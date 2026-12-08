@@ -561,6 +561,64 @@ def sidecar_column_map(column_names: Sequence[str]) -> dict[str, str] | None:
     return mapping
 
 
+def mosaic_record(
+    *,
+    catalog: str,
+    collection_id: str,
+    collection_href: str,
+    asset_key: str,
+    title: str | None,
+    description: str | None,
+    license: str | None,
+    attribution: str | None,
+    previous_record: Mapping[str, Any] | None,
+    now: str,
+) -> dict[str, Any]:
+    """The non-mosaic-specific skeleton of a ``kind: "cog-mosaic"`` raster
+    record (task-17 brief) -- everything ``_build_record`` already
+    carries for a COG/Zarr record except the probe-derived fields
+    (``crs``/``band_count``/``dtype``/``nodata``/``overview_count``/
+    ``levels``), which a mosaic genuinely has none of: it is never one
+    probed dataset, so those are always ``None``.
+
+    ``mosaics.mosaic_for``'s own result fills in ``read_url``/
+    ``bounds``/``minzoom``/``maxzoom``/``mosaic`` afterward (``manifest.
+    _attach_raster_mosaics``) -- this function alone never touches
+    ``items.parquet`` or any other I/O, the same discipline as every
+    other function in this module."""
+    first_seen = (previous_record or {}).get("first_seen") or now
+    return {
+        "catalog": catalog,
+        "collection_id": collection_id,
+        "collection_href": collection_href,
+        "title": title,
+        "description": description,
+        "asset_key": asset_key,
+        "variable": None,
+        "href": None,
+        "attribution": attribution,
+        "license": license,
+        "status": "ok",
+        "first_seen": first_seen,
+        "last_ok": now,
+        "last_probed": now,
+        "fail_count": 0,
+        "fail_reason": None,
+        "warnings": [],
+        "kind": "cog-mosaic",
+        "crs": None,
+        "bounds": None,
+        "band_count": None,
+        "dtype": None,
+        "nodata": None,
+        "overview_count": None,
+        "levels": None,
+        "minzoom": 0,
+        "maxzoom": MAX_RASTER_ZOOM,
+        "presets": {},
+    }
+
+
 def collisions(
     records: Mapping[str, Mapping[str, Any]], tileset_ids: AbstractSet[str]
 ) -> tuple[set[str], list[str]]:

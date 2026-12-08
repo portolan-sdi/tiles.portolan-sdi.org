@@ -412,3 +412,78 @@ def test_raster_keys_are_ordinary_deletion_candidates():
     assert not key.startswith(publish.NEVER_DELETE_PREFIXES)
     deletions = publish.plan_deletions([], [key])
     assert deletions == [key]
+
+
+# ---------------------------------------------------------------------------
+# raster/{raster ID}/mosaic.json (task-17 brief, contracts.md §8/§18)
+# ---------------------------------------------------------------------------
+
+
+def _mosaic_record(*, mosaic: dict, asset_key: str = "data") -> dict:
+    record = _raster_record(
+        kind="cog-mosaic",
+        collection_id="glo-30-2024-1",
+        asset_key=asset_key,
+        crs=None,
+        bounds=mosaic.get("bounds"),
+        minzoom=mosaic["minzoom"],
+        maxzoom=mosaic["maxzoom"],
+        href=None,
+        presets={"default": {}},
+    )
+    record["mosaic"] = mosaic
+    return record
+
+
+_MOSAIC_RASTER_ID = "copernicus-dem/glo-30-2024-1/mosaic/dem"
+_MOSAIC_KEY = f"raster/{_MOSAIC_RASTER_ID}/mosaic.json"
+
+
+def test_mosaic_json_is_written_compact_not_pretty_printed(tmp_path):
+    # task-17 brief, live-verification finding: a mosaic.json's size is
+    # dominated by a large array of small integers -- the usual 2-space
+    # indent every other generated document gets would itself push every
+    # one of this phase's three real target collections over
+    # MAX_DOCUMENT_BYTES (measured up to ~1.7x over, pretty-printed).
+    mosaic = {
+        "quadkey_zoom": 8,
+        "minzoom": 8,
+        "maxzoom": 22,
+        "bounds": [-180.0, -85.0, 180.0, 85.0],
+        "items": ["https://example.com/a.tif", "https://example.com/b.tif"],
+        "tiles": {"03032000": [0, 1]},
+        "item_count": 2,
+    }
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: _mosaic_record(mosaic=mosaic)})
+    documents.write_documents(tmp_path, full, gateway)
+
+    path = tmp_path / _MOSAIC_KEY
+    assert path.is_file()
+    text = path.read_text()
+    assert "\n" not in text, "a compact mosaic.json must be exactly one line"
+    assert json.loads(text) == mosaic
+
+
+def test_an_oversized_mosaic_json_is_skipped_with_a_warning_naming_its_compact_size(tmp_path):
+    # A document this large under json_body's pretty-printing would be
+    # even bigger -- the warning's own byte count must be the COMPACT
+    # size actually checked against the cap, not json_body's.
+    big_tiles = {f"{i:08d}": [0, 1, 2, 3] for i in range(400_000)}
+    mosaic = {
+        "quadkey_zoom": 8,
+        "minzoom": 8,
+        "maxzoom": 22,
+        "bounds": [-180.0, -85.0, 180.0, 85.0],
+        "items": ["https://example.com/a.tif"],
+        "tiles": big_tiles,
+        "item_count": 1,
+    }
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: _mosaic_record(mosaic=mosaic)})
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    assert not (tmp_path / _MOSAIC_KEY).exists()
+    assert _MOSAIC_KEY not in result.keys
+    matching = [w for w in result.warnings if "mosaic.json not written" in w]
+    assert len(matching) == 1
+    compact_size = len(documents.siteio.compact_json_body(mosaic).encode("utf-8"))
+    assert str(compact_size) in matching[0]

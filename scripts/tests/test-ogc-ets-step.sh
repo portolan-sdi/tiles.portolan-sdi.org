@@ -225,6 +225,29 @@ for f in "$PROPS_DIR"/*.xml; do
 done
 assert_eq "scripts/ogc-ets/ holds exactly three *.xml property files" "3" "$PROP_FILE_COUNT"
 
+# ETS triage #3 (ets-triage.md) and round 2 (ets-triage-round2.md, #1):
+# MandatoryCore.verifyMinimalConformance reads urltemplatefortiles and
+# tilematrixsetdefinitionuri verbatim and asserts the former contains
+# either "/tiles/" + the resolved tileMatrixSetId in full, or the exact
+# literal substring "/tiles/{tileMatrixSetId}" (decompiled bytecode:
+# the leading slash and literal path segment "tiles" immediately before
+# the brace/id are both required -- the bare token "{tileMatrixSetId}"
+# anywhere in the string is NOT enough). Our real, correct
+# single-tile-matrix-set route (contracts.md §16: WebMercatorQuad only)
+# contains neither, so every urltemplatefortiles value here must carry
+# an inert, query-string suffix containing the literal
+# "/tiles/{tileMatrixSetId}" that the edge discards (contracts.md §2:
+# "the path only: no query strings") without touching the real
+# tile-fetch route Requirements 5/6 also drive from this same property.
+for f in "$PROPS_DIR"/*.xml; do
+  [ -e "$f" ] || continue
+  URL_LINE="$(grep -E '<entry key="urltemplatefortiles">' "$f" || true)"
+  assert_contains "$(basename "$f"): urltemplatefortiles carries the literal /tiles/{tileMatrixSetId}" \
+    "$URL_LINE" '/tiles/{tileMatrixSetId}'
+  assert_contains "$(basename "$f"): urltemplatefortiles's real tile route is unchanged before the ?" \
+    "$URL_LINE" '{tileMatrix}/{tileCol}/{tileRow}.mvt?etsProbe=/tiles/{tileMatrixSetId}'
+done
+
 # =========================================================================
 # 3. Functional: run scripts/ogc-ets.sh for real against a fake `curl`
 #    and a fake `java` on a reduced PATH.

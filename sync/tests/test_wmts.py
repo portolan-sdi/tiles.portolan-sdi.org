@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from portolan_tiles_sync import wmts
+from portolan_tiles_sync import documents, wmts
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "wmts"
 
@@ -99,6 +99,55 @@ def _style(
         "is_default": is_default,
         "result": result,
         "notes": [],
+    }
+
+
+def _raster(
+    *,
+    catalog: str = "trimet",
+    collection_id: str = "imagery",
+    presets: dict[str, dict[str, Any]] | None = None,
+    bounds: list[float] | None = None,
+    minzoom: int = 0,
+    maxzoom: int = 12,
+    status: str = "ok",
+    title: str | None = "A Raster",
+    description: str | None = "A raster description.",
+) -> dict[str, Any]:
+    """A ``full["rasters"]`` entry (contracts.md §18) -- note that, unlike
+    a tileset record, there is no ``header``: ``bounds``/``minzoom``/
+    ``maxzoom`` live directly on the record, and ``bounds`` may be
+    ``None`` (every COG record today, per §18's own "known gap" note)."""
+    return {
+        "catalog": catalog,
+        "collection_id": collection_id,
+        "collection_href": "https://registry.example.com/collection.json",
+        "title": title,
+        "description": description,
+        "kind": "cog",
+        "href": "https://publisher.example.com/data/cog.tif",
+        "read_url": "https://publisher.example.com/data/cog.tif",
+        "asset_key": None,
+        "variable": None,
+        "crs": "EPSG:3857",
+        "bounds": bounds if bounds is not None else [-10.0, 35.0, 30.0, 60.0],
+        "band_count": 3,
+        "dtype": "uint8",
+        "nodata": None,
+        "overview_count": 4,
+        "levels": None,
+        "minzoom": minzoom,
+        "maxzoom": maxzoom,
+        "attribution": None,
+        "license": None,
+        "status": status,
+        "first_seen": "2026-01-01T00:00:00+00:00",
+        "last_ok": "2026-11-25T00:00:00+00:00",
+        "last_probed": "2026-11-25T00:00:00+00:00",
+        "fail_count": 0,
+        "fail_reason": None,
+        "warnings": [],
+        "presets": presets if presets is not None else {"natural": {"bidx": [1, 2, 3]}},
     }
 
 
@@ -424,6 +473,300 @@ def test_a_tiles_or_tileMatrixSets_collection_segment_is_not_excluded_from_wmts(
     assert identifiers == {"trimet/tiles", "trimet/a/tiles", "trimet/tileMatrixSets"}
     reasons = wmts.excluded_reasons(full, "trimet")
     assert not any("reserved" in reason for reason in reasons)
+
+
+# ---------------------------------------------------------------------------
+# raster records (contracts.md §15/§18, task-16 brief)
+# ---------------------------------------------------------------------------
+
+
+def test_a_raster_with_two_presets_becomes_one_layer_with_two_styles() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                presets={
+                    "natural": {"bidx": [1, 2, 3]},
+                    "classes": {"colormap_name": "viridis"},
+                }
+            )
+        },
+    )
+    records = wmts.layer_records(full, "trimet")
+    assert len(records) == 1
+    record = records[0]
+    assert record["identifier"] == "trimet/imagery"
+    style_ids = [s["id"] for s in record["styles"]]
+    assert style_ids == ["classes", "natural"]
+    for style in record["styles"]:
+        assert style["format"] == "image/png"
+
+
+def test_raster_resource_url_is_absolute_and_column_before_row() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={"trimet/imagery": _raster(presets={"natural": {"bidx": [1, 2, 3]}})},
+    )
+    records = wmts.layer_records(full, "trimet")
+    url = records[0]["resource_urls"]["natural"]
+    assert url == (
+        "https://tiles.portolan-sdi.org/raster/trimet/imagery/natural/"
+        "{TileMatrix}/{TileCol}/{TileRow}.png"
+    )
+    assert url.index("{TileCol}") < url.index("{TileRow}")
+
+
+def test_raster_layer_limits_come_from_the_record_not_an_archive_header() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                bounds=[-10.0, 35.0, 30.0, 60.0],
+                minzoom=0,
+                maxzoom=6,
+                presets={"natural": {"bidx": [1, 2, 3]}},
+            )
+        },
+    )
+    records = wmts.layer_records(full, "trimet")
+    record = records[0]
+    expected = wmts.layer_limits(
+        {"bounds": [-10.0, 35.0, 30.0, 60.0], "minzoom": 0, "maxzoom": 6}
+    )
+    assert record["limits"] == expected
+    assert record["bbox"] == [-10.0, 35.0, 30.0, 60.0]
+
+
+def test_a_zarr_store_with_no_pyramid_advertises_only_z14_and_deeper() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/predictions": _raster(
+                collection_id="predictions",
+                minzoom=14,
+                maxzoom=14,
+                presets={"default": {}},
+            )
+        },
+    )
+    records = wmts.layer_records(full, "trimet")
+    record = records[0]
+    assert [limit["tile_matrix"] for limit in record["limits"]] == [14]
+
+
+def test_a_raster_with_no_preset_is_excluded_with_a_reason() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={"trimet/imagery": _raster(presets={})},
+    )
+    records = wmts.layer_records(full, "trimet")
+    assert records == []
+    reasons = wmts.excluded_reasons(full, "trimet")
+    assert any("imagery" in r and "preset" in r for r in reasons)
+
+
+def test_a_raster_whose_id_has_a_reserved_segment_is_excluded() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/tiles": _raster(collection_id="tiles"),
+            "trimet/tileMatrixSets": _raster(collection_id="tileMatrixSets"),
+            "trimet/tilejson": _raster(collection_id="tilejson"),
+            "trimet/info": _raster(collection_id="info"),
+            "trimet/a/tiles": _raster(collection_id="a/tiles"),
+        },
+    )
+    records = wmts.layer_records(full, "trimet")
+    assert records == []
+    reasons = wmts.excluded_reasons(full, "trimet")
+    assert len(reasons) == 5
+    assert all("reserved" in r for r in reasons)
+
+
+def test_a_colliding_raster_id_is_excluded_from_both_document_families() -> None:
+    full = _minimal_full(
+        tilesets={"trimet/roads": _tileset(styles=["default"])},
+        styles={"trimet/roads/default": _style(is_default=True, result="ok")},
+        rasters={"trimet/roads": _raster(collection_id="roads")},
+    )
+    records = wmts.layer_records(full, "trimet")
+    identifiers = [r["identifier"] for r in records]
+    assert identifiers == ["trimet/roads"]
+    assert len(records) == 1
+    reasons = wmts.excluded_reasons(full, "trimet")
+    assert any("collide" in r for r in reasons)
+
+
+def test_a_raster_in_the_basemaps_catalog_is_excluded_but_still_manifest() -> None:
+    # task-16 review round 1, I1 (RULED): a 5th raster-exclusion reason,
+    # mirroring the vector precedent -- wmts/basemaps/... is reserved for
+    # the service's OWN basemaps document, so a raster record filed under
+    # a catalog literally named "basemaps" gets no WMTS layer either, even
+    # though it still serves tiles normally (contracts.md §2: "basemaps"
+    # is NOT reserved under /raster/) and still appears in
+    # manifest/raster.json (a different document, built from
+    # ``renderable_rasters``, which has no catalog check at all).
+    full = _minimal_full(
+        catalogs={
+            "basemaps": {
+                "title": "Basemaps",
+                "source": "registry",
+                "catalog_url": "https://registry.example.com/catalogs/basemaps.json",
+                "stac_valid": True,
+                "tileset_count": 0,
+                "warnings": [],
+            }
+        },
+        tilesets={},
+        styles={},
+        rasters={"basemaps/imagery": _raster(catalog="basemaps", collection_id="imagery")},
+    )
+    records = wmts.layer_records(full, "basemaps")
+    assert records == []
+
+    documents_out = wmts.documents_for(full)
+    assert not any(key.startswith("wmts/basemaps/imagery") for key in documents_out)
+    # the reserved "wmts/basemaps/1.0.0/..." document itself is still the
+    # service's OWN basemaps document (empty here, since no basemap SET is
+    # configured), never the raster record's.
+    basemaps_key = "wmts/basemaps/1.0.0/WMTSCapabilities.xml"
+    if basemaps_key in documents_out:
+        root = ET.fromstring(documents_out[basemaps_key])
+        assert root.findall(f".//{{{NS['wmts']}}}Layer") == []
+
+    manifest = documents.build_raster_manifest(full, "2026-12-07T00:00:00+00:00")
+    assert "basemaps/imagery" in manifest["rasters"]
+
+
+def test_a_raster_with_unavailable_or_retired_status_is_excluded() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/unavailable": _raster(collection_id="unavailable", status="unavailable"),
+            "trimet/retired": _raster(collection_id="retired", status="retired"),
+        },
+    )
+    records = wmts.layer_records(full, "trimet")
+    assert records == []
+
+
+def test_rasters_count_towards_MAX_WMTS_LAYERS_PER_DOCUMENT() -> None:
+    rasters: dict[str, Any] = {
+        f"many/raster-{n:03d}": _raster(catalog="many", collection_id=f"raster-{n:03d}")
+        for n in range(501)
+    }
+    full = _minimal_full(
+        catalogs={
+            "many": {
+                "title": "Many",
+                "source": "registry",
+                "catalog_url": "https://registry.example.com/catalogs/many.json",
+                "stac_valid": True,
+                "tileset_count": 0,
+                "warnings": [],
+            }
+        },
+        tilesets={},
+        styles={},
+        rasters=rasters,
+    )
+    documents = wmts.documents_for(full)
+    catalog_key = "wmts/many/1.0.0/WMTSCapabilities.xml"
+    assert catalog_key in documents
+    assert "truncated" in documents[catalog_key].lower()
+    root = ET.fromstring(documents[catalog_key])
+    assert len(root.findall(f".//{{{NS['wmts']}}}Layer")) == wmts.MAX_WMTS_LAYERS_PER_DOCUMENT
+
+
+def test_a_catalog_of_only_rasters_still_gets_a_document() -> None:
+    full = _minimal_full(
+        catalogs={
+            "pics": {
+                "title": "Pics",
+                "source": "registry",
+                "catalog_url": "https://registry.example.com/catalogs/pics.json",
+                "stac_valid": True,
+                "tileset_count": 0,
+                "warnings": [],
+            }
+        },
+        tilesets={},
+        styles={},
+        rasters={"pics/imagery": _raster(catalog="pics", collection_id="imagery")},
+    )
+    documents = wmts.documents_for(full)
+    key = "wmts/pics/1.0.0/WMTSCapabilities.xml"
+    assert key in documents
+    root = ET.fromstring(documents[key])
+    assert len(root.findall(f".//{{{NS['wmts']}}}Layer")) == 1
+
+
+def test_an_unparseable_raster_record_skips_only_its_layer() -> None:
+    full = _minimal_full(
+        tilesets={"trimet/roads": _tileset(styles=["default"])},
+        styles={"trimet/roads/default": _style(is_default=True, result="ok")},
+        rasters={
+            "trimet/imagery": _raster(),
+            "trimet/broken": "not even a dict",
+        },
+    )
+    records = wmts.layer_records(full, "trimet")
+    identifiers = {r["identifier"] for r in records}
+    assert identifiers == {"trimet/roads", "trimet/imagery"}
+
+
+def test_capabilities_xml_escapes_every_raster_publisher_string() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                title="<script>alert(1)</script>", description="A & B"
+            )
+        },
+    )
+    records = wmts.layer_records(full, "trimet")
+    xml_text = wmts.capabilities_xml(records, title="TriMet", truncated_total=None)
+    assert "<script>" not in xml_text
+    assert "&lt;script&gt;" in xml_text
+    assert "A &amp; B" in xml_text
+
+
+def test_documents_for_is_deterministic_with_rasters() -> None:
+    full = _minimal_full(
+        rasters={"trimet/imagery": _raster()},
+    )
+    first = wmts.documents_for(full)
+    second = wmts.documents_for(full)
+    assert first == second
+    assert list(first.items()) == list(second.items())
+
+
+def test_golden_raster_document_matches_the_fixture() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                presets={
+                    "natural": {"bidx": [1, 2, 3]},
+                    "classes": {"colormap_name": "viridis"},
+                }
+            )
+        },
+    )
+    documents = wmts.documents_for(full)
+    key = "wmts/trimet/1.0.0/WMTSCapabilities.xml"
+    assert key in documents
+    expected = (FIXTURES_DIR / "raster-capabilities.xml").read_text(encoding="utf-8")
+    assert documents[key] == expected
 
 
 # ---------------------------------------------------------------------------

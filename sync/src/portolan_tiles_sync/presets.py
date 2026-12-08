@@ -71,12 +71,17 @@ PRESET_ID_RE = re.compile(r"^[A-Za-z0-9._~:@-]{1,64}$")
 #: behaviour, and ``.../info`` is the suffixless dataset-level route,
 #: contracts.md §2) would make the preset unreachable or ambiguous; all
 #: three are dropped with a warning rather than served. ``default`` is
-#: here per contracts.md §1's literal "the reserved preset id is
-#: ``default``" -- this blocks only a *publisher*/*admin*-supplied preset
-#: id (``from_renders``/``from_override``), never rung 6's own
-#: hardcoded ``{"default": Preset(...)}`` output (``from_statistics``
-#: constructs that id directly, bypassing ``_accept_preset_id``
-#: entirely) -- so §18 point 6 and this reservation do not conflict.
+#: here per contracts.md §1's reservation, NARROWED by the final review's
+#: I5 ruling: the reservation blocks any rung/override from *inventing*
+#: the id "default" out of nothing, never a *publisher's own* STAC
+#: ``renders`` key that happens to be spelled "default" -- that is real
+#: render-extension data, not a fabricated id, so rung "renders" is
+#: exempted in ``_accept_preset_id`` below (every other rung, "override"
+#: included, still rejects it). This exemption is independent of rung
+#: 6's own hardcoded ``{"default": Preset(...)}`` output
+#: (``from_statistics`` constructs that id directly, bypassing
+#: ``_accept_preset_id`` entirely) -- so §18 point 6 and this reservation
+#: still do not conflict.
 RESERVED_PRESET_IDS = frozenset({"tilejson", "info", "default"})
 
 #: task-4 brief / contracts.md §6's per-record budget shape, applied to
@@ -151,6 +156,15 @@ def _accept_preset_id(preset_id: object, *, rung: str) -> bool:
         )
         return False
     if preset_id in RESERVED_PRESET_IDS:
+        # final review, I5: "default" is reserved against being INVENTED
+        # by a rung/override -- never against a publisher's own
+        # ``renders`` key that happens to be named "default", which is
+        # real STAC render-extension data reaching this exact call with
+        # rung="renders". Every other rung (including "override") still
+        # rejects it, and "tilejson"/"info" are rejected regardless of
+        # rung, same as always.
+        if preset_id == "default" and rung == "renders":
+            return True
         logger.warning("%s: preset id %r is reserved; dropped", rung, preset_id)
         return False
     return True
@@ -159,16 +173,32 @@ def _accept_preset_id(preset_id: object, *, rung: str) -> bool:
 def _asset_entry(original: Mapping[str, Any], asset_key: str | None) -> Mapping[str, Any] | None:
     """``original["assets"][asset_key]``, or the collection's sole asset
     when ``asset_key`` is omitted and there is exactly one (crawl.py reads
-    a raster record's assets from this same top-level ``assets`` mapping)."""
+    a raster record's assets from this same top-level ``assets`` mapping).
+
+    Falls back to ``original["item_assets"][asset_key]`` (the STAC item-
+    assets extension) when the collection carries no such top-level
+    asset -- task-17 brief: a mosaicked collection's real per-item assets
+    (``glc-fcs30d``/``gwl-fcs30d``'s own ``data`` asset, measured live)
+    are described there, never in the collection's own top-level
+    ``assets`` mapping, which has no entry for them at all (there is no
+    SINGLE collection-level COG for a mosaicked asset key to begin with).
+    Never consulted when ``asset_key`` is omitted -- ``item_assets`` has
+    no "sole asset" concept, unlike ``assets``."""
     assets = original.get("assets")
-    if not isinstance(assets, Mapping):
-        return None
+    if isinstance(assets, Mapping):
+        if asset_key is not None:
+            entry = assets.get(asset_key)
+            if isinstance(entry, Mapping):
+                return entry
+        elif len(assets) == 1:
+            (entry,) = assets.values()
+            return entry if isinstance(entry, Mapping) else None
     if asset_key is not None:
-        entry = assets.get(asset_key)
-        return entry if isinstance(entry, Mapping) else None
-    if len(assets) == 1:
-        (entry,) = assets.values()
-        return entry if isinstance(entry, Mapping) else None
+        item_assets = original.get("item_assets")
+        if isinstance(item_assets, Mapping):
+            entry = item_assets.get(asset_key)
+            if isinstance(entry, Mapping):
+                return entry
     return None
 
 
@@ -570,6 +600,36 @@ def _cube_variables(
     return _datacube_block(original, asset_key, "cube:variables")
 
 
+def zarr_variable(
+    original: Mapping[str, Any], *, asset_key: str | None = None, hint: str | None = None
+) -> str | None:
+    """The real Zarr data-variable name for one raster record (task 15c,
+    Bug 1; contracts.md §18's compact ``"v"`` key): the STAC datacube
+    extension's own ``cube:variables`` key (asset-level first, then the
+    collection top level -- ``_datacube_block``, review round 1 C1).
+    Live-verified against both known real shapes: FTW's top-level,
+    single-key ``cube:variables`` (key ``"variables"``, which is also the
+    store's real Zarr array name per ``xarray``'s own ``data_vars``) and
+    Italy's asset-nested one (key ``"rgba"``). ``hint`` is tried first
+    only when it is itself one of ``cube:variables``'s own keys;
+    otherwise the first (and in every real registry collection today,
+    only) key wins -- exactly the resolution ``zarr_presets_for`` already
+    trusted internally to pick the right variable for its own ladder, now
+    exposed so a record can carry the same name it renders with.
+
+    ``None`` when the collection carries no STAC-visible
+    ``cube:variables`` at all -- a real limitation, not a guess: a store
+    whose band names live only in its own, non-STAC-visible coordinate
+    (the real ``ftw features`` case) has no safe variable name to pick,
+    so the record legitimately omits ``"v"``
+    (``documents._compact_raster_record`` already treats an empty/falsy
+    ``variable`` that way) and stays override-only, same as the preset
+    ladder itself.
+    """
+    variables = _cube_variables(original, asset_key)
+    return hint if hint in variables else next(iter(variables), None)
+
+
 def _non_spatial_dims(
     original: Mapping[str, Any], asset_key: str | None, variable_dims: Sequence[str]
 ) -> list[str]:
@@ -670,7 +730,7 @@ def zarr_presets_for(
     automatic preset from any rung.
     """
     variables = _cube_variables(original, asset_key)
-    var_name = variable if variable in variables else next(iter(variables), None)
+    var_name = zarr_variable(original, asset_key=asset_key, hint=variable)
     var_meta = variables.get(var_name) if var_name is not None else None
     dims = var_meta.get("dimensions") if isinstance(var_meta, Mapping) else None
     non_spatial = _non_spatial_dims(original, asset_key, dims) if isinstance(dims, list) else []

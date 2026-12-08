@@ -43,10 +43,16 @@ def tile_bounds(z: int, x: int, y: int) -> tuple[float, float, float, float]:
     return (bounds.left, bounds.bottom, bounds.right, bounds.top)
 
 
-def write_rgb_cog(path: Path, *, size: int = 256) -> None:
-    """A 3-band uint8 COG, valid data everywhere, covering ``TILE`` exactly
-    -- the "natural" preset (bidx [1, 2, 3]) fixture."""
-    left, bottom, right, top = tile_bounds(TILE_Z, TILE_X, TILE_Y)
+def write_rgb_cog(
+    path: Path, *, size: int = 256, tile: tuple[int, int, int] = (TILE_Z, TILE_X, TILE_Y)
+) -> None:
+    """A 3-band uint8 COG, valid data everywhere, covering ``tile`` exactly
+    (default ``TILE``) -- the "natural" preset (bidx [1, 2, 3]) fixture.
+    ``tile`` is overridable (final review, C4) so a caller can write a
+    REAL COG whose true footprint is deliberately some OTHER tile (e.g.
+    ``OUTSIDE_TILE``) -- used to prove a mosaic constituent that rio-
+    tiler's own reader genuinely refuses with ``TileOutsideBounds``."""
+    left, bottom, right, top = tile_bounds(*tile)
     transform = from_bounds(left, bottom, right, top, size, size)
     data = np.zeros((3, size, size), dtype="uint8")
     data[0] = 120

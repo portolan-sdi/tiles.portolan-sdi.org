@@ -131,14 +131,39 @@ def test_level_for_zoom_clamps_at_both_ends():
 
 
 def test_group_and_sel_pins_time_and_band_from_the_preset():
+    # task 15c, Bug 2: contracts.md §18 defines the compact preset's "e"
+    # key as the Zarr time/band pin DICT (``documents.compact_preset``
+    # writes ``Preset.sel`` straight through unchanged) -- a bare
+    # ``list(sel)`` on a dict silently yields only its KEYS, discarding
+    # every pinned value. "e" must be built into "dim=value" strings
+    # here, from the real dict shape, never fed a pre-formatted list.
     record = {
         "l": [{"path": "2x", "factor": 2, "zoom": 13}, {"path": ".", "factor": 1, "zoom": 14}],
     }
-    preset = {"e": ["time=2024-01-01", "band=field"]}
+    preset = {"e": {"time": "2024-01-01", "band": "field"}}
     level = Level(path="2x", factor=2, zoom=13)
     group, kwargs = group_and_sel(record, preset, level)
     assert group == "2x"
     assert kwargs == {"sel": ["time=2024-01-01", "band=field"]}
+
+
+def test_group_and_sel_with_no_sel_in_the_preset_yields_no_sel_kwarg():
+    record = {"l": [{"path": ".", "factor": 1, "zoom": 14}]}
+    level = Level(path=".", factor=1, zoom=14)
+    group, kwargs = group_and_sel(record, {"r": [[0, 255]]}, level)
+    assert kwargs == {}
+
+
+def test_group_and_sel_never_mistakes_a_dict_sel_for_a_list_of_its_keys():
+    # The literal regression: ``list({"time": "x", "band": "y"})`` would
+    # yield ``["time", "band"]`` -- values silently dropped. Pin two
+    # single-character dim names to one-character values that collide
+    # with real dim names, so any "yielded the keys, not dim=value
+    # pairs" bug would be caught by this exact assertion, not hidden by
+    # the two strings happening to look alike.
+    preset = {"e": {"t": "2024-01-01", "b": "field"}}
+    group, kwargs = group_and_sel({"l": []}, preset, None)
+    assert kwargs == {"sel": ["t=2024-01-01", "b=field"]}
 
 
 def test_group_and_sel_never_reads_anything_from_the_request():

@@ -105,6 +105,19 @@ def test_overrides_schema_rejects_an_empty_raster_override_entry():
     assert errors != []
 
 
+def test_overrides_schema_accepts_a_mosaic_flag():
+    # task-17 brief: ``rasters.{id}.mosaic``.
+    data = {"rasters": {"copernicus-dem/glo-30-2024-1/dem": {"mosaic": True}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors == []
+
+
+def test_overrides_schema_rejects_a_non_boolean_mosaic_flag():
+    data = {"rasters": {"copernicus-dem/glo-30-2024-1/dem": {"mosaic": "yes"}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
 def test_overrides_schema_still_accepts_tilesets_beside_rasters():
     data = {
         "tilesets": {"some-catalog/some/tileset": {"title": "Nicer"}},
@@ -162,6 +175,28 @@ def test_load_overrides_file_parses_raster_presets(tmp_path: Path):
     assert entry.presets["field-forecast"]["sel"] == {"time": "2024-01-01", "band": "field"}
 
 
+def test_load_overrides_file_parses_the_mosaic_flag(tmp_path: Path):
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        rasters:
+          copernicus-dem/glo-30-2024-1/dem:
+            mosaic: true
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    entry = result.overrides.rasters["copernicus-dem/glo-30-2024-1/dem"]
+    assert entry.mosaic is True
+
+
+def test_load_overrides_file_defaults_mosaic_to_false(tmp_path: Path):
+    path = _write(tmp_path, "overrides.yaml", "rasters:\n  cat/col/data:\n    title: X\n")
+    result = load_overrides_file(path)
+    assert result.overrides.rasters["cat/col/data"].mosaic is False
+
+
 def test_load_overrides_file_parses_tilesets_and_rasters_together(tmp_path: Path):
     path = _write(
         tmp_path,
@@ -212,14 +247,31 @@ def test_load_overrides_file_rejects_an_empty_raster_override_entry(tmp_path: Pa
     assert result.schema_errors != ()
 
 
-def test_the_real_overrides_yaml_loads_and_is_schema_valid():
-    """sources/overrides.yaml must stay well-formed against the schema
-    this task changed, whatever rasters it carries."""
+def test_the_real_overrides_yaml_still_loads():
+    """sources/overrides.yaml itself must stay well-formed against the
+    schema this task changed. ``tilesets`` stays empty, but ``rasters``
+    now carries task-17's own opt-in mosaic entries (contracts.md §18) --
+    this asserts the real file loads AND that each named raster ID is
+    still recognized as a mosaic opt-in, not that the file is empty."""
     path = Path(__file__).parent.parent.parent / "sources" / "overrides.yaml"
     result = load_overrides_file(path)
     assert result.schema_errors == ()
     assert result.id_errors == ()
     assert result.overrides.tilesets == {}
+    mosaic_ids = {
+        raster_id
+        for raster_id, entry in result.overrides.rasters.items()
+        if entry.mosaic
+    }
+    assert mosaic_ids == {
+        "copernicus-dem/glo-30-2024-1/mosaic/dem",
+        "copernicus-dem/glo-30-2024-1/mosaic/hem",
+        "copernicus-dem/glo-30-2024-1/mosaic/edm",
+        "copernicus-dem/glo-30-2024-1/mosaic/flm",
+        "copernicus-dem/glo-30-2024-1/mosaic/wbm",
+        "glc-fcs30d/glc_fcs30d/mosaic/data",
+        "gwl-fcs30d/gwl-fcs30d/mosaic/data",
+    }
 
 
 def test_the_real_overrides_yaml_carries_the_four_ftw_raster_overrides():

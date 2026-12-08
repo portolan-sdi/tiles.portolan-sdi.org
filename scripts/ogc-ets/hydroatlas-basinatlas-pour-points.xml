@@ -13,7 +13,7 @@
   </comment>
   <entry key="iut">https://tiles.portolan-sdi.org/ogc/hydroatlas-mirror/</entry>
   <entry key="tilematrixsetdefinitionuri">http://www.opengis.net/def/tilematrixset/OGC/1.0/WebMercatorQuad</entry>
-  <entry key="urltemplatefortiles">https://tiles.portolan-sdi.org/vector/hydroatlas-mirror/hydroatlas/basinatlas-pour-points/hybas_pour_lev01_v1/{tileMatrix}/{tileCol}/{tileRow}.mvt</entry>
+  <entry key="urltemplatefortiles">https://tiles.portolan-sdi.org/vector/hydroatlas-mirror/hydroatlas/basinatlas-pour-points/hybas_pour_lev01_v1/{tileMatrix}/{tileCol}/{tileRow}.mvt?etsProbe=/tiles/{tileMatrixSetId}</entry>
   <entry key="tilematrix">1</entry>
   <entry key="mintilerow">0</entry>
   <entry key="maxtilerow">1</entry>

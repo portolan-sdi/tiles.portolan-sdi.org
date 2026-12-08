@@ -132,6 +132,34 @@ const CASES = [
     '/vector/abcdef012345/5/10/20.mvt'
   ],
 
+  // /raster/{catalog}/{collection path}[/{asset or variable}]/{preset}/
+  // tilejson.json (contracts §2, §5, final review C2): static, site-
+  // bucket-served, caught by this function's own *.json behaviour --
+  // never raster-viewer-request.js's (attached only to /raster/*, which a
+  // *.json path never reaches). Final review Pass 5 verified the exact
+  // URL below 404ing through this harness before the fix; it must now
+  // forward unchanged, same as /vector/'s own tilejson route above.
+  [
+    'raster tilejson forwarded unchanged (final review C2 regression)',
+    '/raster/wb-fwi/fwi-rp10/fwi/tilejson.json',
+    '/raster/wb-fwi/fwi-rp10/fwi/tilejson.json'
+  ],
+  [
+    'raster tilejson with a three-segment dataset id (asset/variable included)',
+    '/raster/copernicus-dem/glo-30-2024-1/dem/overview/tilejson.json',
+    '/raster/copernicus-dem/glo-30-2024-1/dem/overview/tilejson.json'
+  ],
+  ['raster tilejson with too few prefix segments is rejected', '/raster/a/tilejson.json', 404],
+  ['raster tilejson with an invalid-char segment is rejected', '/raster/a/b c/p/tilejson.json', 404],
+  // Final review C3/C1 ruling: mosaic.json and manifest/raster.json are
+  // engine-internal documents, read by raster-data via S3 only (contracts
+  // §18) -- never through the public edge. Both stay 404 here BY DESIGN;
+  // this is a regression guard that the S3-read fix never accidentally
+  // opens either one up at the edge. Final review Pass 5 verified both
+  // 404ing through this harness; that must still hold after the fix.
+  ['raster mosaic.json stays non-public at the edge (final review C3)', '/raster/a/b/mosaic.json', 404],
+  ['manifest/raster.json stays non-public at the edge (final review C1)', '/manifest/raster.json', 404],
+
   // /styles/{catalog}/{collection path}/{style ID}.json
   ['style route forwarded unchanged', '/styles/usgs/elevation/default.json', '/styles/usgs/elevation/default.json'],
   [

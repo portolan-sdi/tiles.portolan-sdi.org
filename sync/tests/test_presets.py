@@ -424,14 +424,26 @@ def test_a_preset_id_with_a_trailing_newline_is_rejected():
     assert presets.from_renders(original, "data") == {}
 
 
-def test_default_is_rejected_as_a_renders_or_override_id_but_still_the_statistics_rung_id():
-    # "default" is reserved for publisher/admin-supplied ids (renders,
-    # override) but is still rung 6's own hardcoded output id -- the two
-    # do not conflict (RESERVED_PRESET_IDS's own docstring explains why).
+def test_default_is_rejected_as_an_override_id_but_kept_as_a_renders_id():
+    # final review, I5: "default" is reserved against a rung/override
+    # INVENTING the id -- never against a publisher's own STAC `renders`
+    # key that happens to be spelled "default" (real render-extension
+    # data). "override" (an admin-authored id, not publisher data) still
+    # rejects it, same as before.
     original = {"renders": {"default": {"colormap_name": "viridis"}}}
-    assert presets.from_renders(original, "data") == {}
+    result = presets.from_renders(original, "data")
+    assert set(result) == {"default"}
+    assert result["default"].colormap_name == "viridis"
+
     assert presets.from_override({"default": {"colormap_name": "viridis"}}) == {}
 
+
+def test_default_is_still_rung_6s_own_hardcoded_output_id():
+    # rung 6's own hardcoded {"default": Preset(...)} output
+    # (from_statistics constructs that id directly, bypassing
+    # _accept_preset_id entirely) -- unaffected by I5's narrower renders
+    # exemption, and does not conflict with it (RESERVED_PRESET_IDS's own
+    # docstring explains why).
     stats_original = {
         "assets": {"data": {"bands": [{"statistics": {"minimum": 0.0, "maximum": 1.0}}]}}
     }
@@ -532,6 +544,45 @@ def test_zarr_cube_keys_prefer_the_asset_level_over_the_top_level():
     )
     assert set(result) == {"natural"}
     assert reasons == ["rgb rung matched"]
+
+
+def test_zarr_variable_resolves_the_top_level_cube_variables_key():
+    # task 15c, Bug 1: FTW's real shape -- cube:variables at the
+    # collection top level, single key "variables" (also the store's
+    # real Zarr array name, live-verified).
+    original = {
+        "cube:variables": {"variables": {"dimensions": ["time", "band", "y", "x"], "type": "data"}}
+    }
+    assert presets.zarr_variable(original) == "variables"
+
+
+def test_zarr_variable_resolves_the_asset_nested_cube_variables_key():
+    # task 15c, Bug 1: Italy's real shape -- cube:variables nested under
+    # assets.data, single key "rgba" (review round 1, C1, live-verified).
+    original = {"assets": {"data": _italy_cube_block()}}
+    assert presets.zarr_variable(original, asset_key="data") == "rgba"
+
+
+def test_zarr_variable_prefers_a_hint_that_is_a_real_cube_variables_key():
+    original = {
+        "cube:variables": {
+            "alpha": {"dimensions": ["y", "x"], "type": "data"},
+            "beta": {"dimensions": ["y", "x"], "type": "data"},
+        }
+    }
+    assert presets.zarr_variable(original, hint="beta") == "beta"
+
+
+def test_zarr_variable_ignores_a_hint_that_is_not_a_real_cube_variables_key():
+    original = {"cube:variables": {"alpha": {"dimensions": ["y", "x"], "type": "data"}}}
+    assert presets.zarr_variable(original, hint="nonexistent") == "alpha"
+
+
+def test_zarr_variable_is_none_with_no_cube_variables_at_all():
+    # task 15c: a real limitation, not a guess -- e.g. ftw features, whose
+    # band names live only in the store's own coordinate, never in STAC.
+    original = {"cube:dimensions": {"y": {"type": "spatial"}, "x": {"type": "spatial"}}}
+    assert presets.zarr_variable(original) is None
 
 
 def test_ftw_features_has_no_automatic_preset_and_says_why():

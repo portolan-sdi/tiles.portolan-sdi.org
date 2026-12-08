@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from test_edge_accepts_our_urls import _route as _route_through_real_edge
 
-from portolan_tiles_sync import ogcapi, siteio, wmts
+from portolan_tiles_sync import documents, ogcapi, siteio, wmts
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "ogcapi"
 
@@ -103,6 +103,54 @@ def _style(
     }
 
 
+def _raster(
+    *,
+    catalog: str = "trimet",
+    collection_id: str = "imagery",
+    presets: dict[str, dict[str, Any]] | None = None,
+    bounds: list[float] | None = None,
+    minzoom: int = 0,
+    maxzoom: int = 12,
+    status: str = "ok",
+    title: str | None = "A Raster",
+    description: str | None = "A raster description.",
+) -> dict[str, Any]:
+    """A ``full["rasters"]`` entry (contracts.md §18) -- mirrors
+    ``test_wmts.py``'s own ``_raster`` fixture builder exactly, since both
+    modules read the identical manifest shape."""
+    return {
+        "catalog": catalog,
+        "collection_id": collection_id,
+        "collection_href": "https://registry.example.com/collection.json",
+        "title": title,
+        "description": description,
+        "kind": "cog",
+        "href": "https://publisher.example.com/data/cog.tif",
+        "read_url": "https://publisher.example.com/data/cog.tif",
+        "asset_key": None,
+        "variable": None,
+        "crs": "EPSG:3857",
+        "bounds": bounds if bounds is not None else [-10.0, 35.0, 30.0, 60.0],
+        "band_count": 3,
+        "dtype": "uint8",
+        "nodata": None,
+        "overview_count": 4,
+        "levels": None,
+        "minzoom": minzoom,
+        "maxzoom": maxzoom,
+        "attribution": None,
+        "license": None,
+        "status": status,
+        "first_seen": "2026-01-01T00:00:00+00:00",
+        "last_ok": "2026-11-25T00:00:00+00:00",
+        "last_probed": "2026-11-25T00:00:00+00:00",
+        "fail_count": 0,
+        "fail_reason": None,
+        "warnings": [],
+        "presets": presets if presets is not None else {"natural": {"bidx": [1, 2, 3]}},
+    }
+
+
 def _minimal_full(**overrides: Any) -> dict[str, Any]:
     full: dict[str, Any] = {
         "schema": 1,
@@ -165,6 +213,55 @@ def test_collection_id_is_percent_encoded_in_every_href() -> None:
 
 
 # ---------------------------------------------------------------------------
+# tilesets-vector / tilesets-map link rel (ETS triage #1, contracts.md §16
+# Requirements 13/14: a collection's tiles link rel must be one of the
+# three `tilesets-*`-prefixed values, never the generic `.../rel/ogc/1.0/tiles`)
+# ---------------------------------------------------------------------------
+
+
+def test_a_vector_tilesets_collection_entry_links_tilesets_vector() -> None:
+    full = _minimal_full()
+    doc = ogcapi.collection_document(full, "trimet/roads")
+    tiles_link = next(link for link in doc["links"] if link["rel"] != "self")
+    assert tiles_link["rel"] == "http://www.opengis.net/def/rel/ogc/1.0/tilesets-vector"
+
+
+def test_a_raster_tilesets_collection_entry_links_tilesets_map() -> None:
+    full = _minimal_full(
+        tilesets={
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="png"),
+                vector_layers=[],
+            )
+        },
+        styles={},
+    )
+    doc = ogcapi.collection_document(full, "trimet/imagery")
+    tiles_link = next(link for link in doc["links"] if link["rel"] != "self")
+    assert tiles_link["rel"] == "http://www.opengis.net/def/rel/ogc/1.0/tilesets-map"
+
+
+# ---------------------------------------------------------------------------
+# tilesets_document()'s per-tileset link rel (ETS triage round 2, #2-5:
+# the OGC tileSet-item.yaml schema requires a 'self' link on each
+# tilesets[] entry; the ETS traversal in conformance.Tile matches on
+# exact rel=="self", never "item" -- "item" is reserved elsewhere in this
+# document tree for the collection -> tiles-list relationship)
+# ---------------------------------------------------------------------------
+
+
+def test_the_tilesets_document_entry_link_rel_is_self_not_item() -> None:
+    full = _minimal_full()
+    doc = ogcapi.tilesets_document(full, "trimet/roads")
+    entry_link = doc["tilesets"][0]["links"][0]
+    assert entry_link["rel"] == "self"
+    assert entry_link["href"].endswith(f"/tiles/{ogcapi.TILE_MATRIX_SET_ID}")
+
+
+# ---------------------------------------------------------------------------
 # conformance / landing / root / api
 # ---------------------------------------------------------------------------
 
@@ -224,6 +321,68 @@ def test_api_document_has_parameterised_paths_not_one_per_collection() -> None:
     assert doc["openapi"].startswith("3.0")
     assert "/collections/{collectionId}/tiles/{tileMatrixSetId}" in doc["paths"]
     assert len(doc["paths"]) == 6
+
+
+def test_api_document_tile_operations_have_table_11_operation_ids() -> None:
+    # ETS triage #2 (docs/contracts.md §16 oas30 Requirement 23 /
+    # Table 11): the two tile-related operations must have an
+    # operationId ending in the Table-11 suffix for their resource type.
+    # A catalog with any vector tileset uses the `.vector.` suffix (mvt
+    # is the universally-declared class) -- see api_document()'s own
+    # comment for the known limitation on a mixed vector/raster catalog.
+    full = _minimal_full()
+    doc = ogcapi.api_document(full, "trimet")
+    tiles_op = doc["paths"]["/collections/{collectionId}/tiles"]["get"]
+    tileset_op = doc["paths"]["/collections/{collectionId}/tiles/{tileMatrixSetId}"]["get"]
+    assert tiles_op["operationId"].endswith(".collection.vector.getTileSetsList")
+    assert tileset_op["operationId"].endswith(".collection.vector.getTileSet")
+
+
+def test_api_document_uses_map_suffix_for_an_all_raster_catalog() -> None:
+    # Ruling (ets-triage.md implementation notes): a catalog's api
+    # document is per-catalog with parameterised paths, so a single
+    # shared path can't always pick vector-vs-map correctly for a
+    # catalog that mixes both kinds -- but a catalog with NO vector
+    # tileset at all should get the map suffix, not vector.
+    full = _minimal_full(
+        tilesets={
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="png"),
+                vector_layers=[],
+            )
+        },
+        styles={},
+    )
+    doc = ogcapi.api_document(full, "trimet")
+    tiles_op = doc["paths"]["/collections/{collectionId}/tiles"]["get"]
+    tileset_op = doc["paths"]["/collections/{collectionId}/tiles/{tileMatrixSetId}"]["get"]
+    assert tiles_op["operationId"].endswith(".collection.map.getTileSetsList")
+    assert tileset_op["operationId"].endswith(".collection.map.getTileSet")
+
+
+def test_api_document_uses_vector_suffix_for_a_mixed_catalog() -> None:
+    # Same ruling: a catalog with ANY vector tileset uses the vector
+    # suffix, even when it also has raster tilesets (mvt is the
+    # universally-declared class -- contracts.md §16's conf/mvt is
+    # always declared, conf/png only describes rendered raster output).
+    full = _minimal_full(
+        tilesets={
+            "trimet/roads": _tileset(styles=["default"]),
+            "trimet/imagery": _tileset(
+                collection_id="imagery",
+                kind="raster",
+                styles=[],
+                header=_header(tile_type="png"),
+                vector_layers=[],
+            ),
+        }
+    )
+    doc = ogcapi.api_document(full, "trimet")
+    tiles_op = doc["paths"]["/collections/{collectionId}/tiles"]["get"]
+    assert tiles_op["operationId"].endswith(".collection.vector.getTileSetsList")
 
 
 # ---------------------------------------------------------------------------
@@ -475,6 +634,266 @@ def test_a_tileset_with_no_header_bounds_is_not_eligible() -> None:
 
 
 # ---------------------------------------------------------------------------
+# raster collections (contracts.md §16/§18, task-16 brief)
+# ---------------------------------------------------------------------------
+
+
+def test_ogc_raster_collection_has_dataType_map_and_one_png_item_link_per_preset() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                presets={
+                    "natural": {"bidx": [1, 2, 3]},
+                    "classes": {"colormap_name": "viridis"},
+                }
+            )
+        },
+    )
+    doc = ogcapi.raster_tileset_document(full, "trimet/imagery")
+    assert doc["dataType"] == "map"
+    links = doc["links"]
+    assert len(links) == 2
+    types = [link["type"] for link in links]
+    assert types == ["image/png", "image/png"]
+    hrefs = {link["href"] for link in links}
+    assert hrefs == {
+        "https://tiles.portolan-sdi.org/raster/trimet/imagery/classes/"
+        "{tileMatrix}/{tileCol}/{tileRow}.png",
+        "https://tiles.portolan-sdi.org/raster/trimet/imagery/natural/"
+        "{tileMatrix}/{tileCol}/{tileRow}.png",
+    }
+
+
+def test_ogc_raster_collection_has_no_mvt_item_link() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={"trimet/imagery": _raster()},
+    )
+    doc = ogcapi.raster_tileset_document(full, "trimet/imagery")
+    for link in doc["links"]:
+        assert link["type"] != "application/vnd.mapbox-vector-tile"
+
+
+def test_raster_collection_entry_is_percent_encoded_and_has_tilesets_map_rel() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={"trimet/imagery": _raster()},
+    )
+    docs = ogcapi.documents_for(full)
+    collection_doc = docs["ogc/trimet/collections/trimet/imagery/index.json"]
+    rels = {link["rel"]: link for link in collection_doc["links"]}
+    assert rels["self"]["href"].endswith("trimet%2Fimagery")
+    # ETS lesson: a collection's tiles-resource link rel must be one of the
+    # tilesets-* values (OGC API - Tiles 1.0 GeoData Tilesets Requirements
+    # 13/14), never the generic .../rel/ogc/1.0/tiles -- map, since a raster
+    # collection's dataType is always "map".
+    assert (
+        rels["http://www.opengis.net/def/rel/ogc/1.0/tilesets-map"]["href"]
+        == f"{collection_doc['links'][0]['href']}/tiles"
+    )
+
+
+def test_a_raster_with_no_preset_is_excluded_with_a_reason() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={"trimet/imagery": _raster(presets={})},
+    )
+    eligible, reason = ogcapi.raster_is_eligible(full, "trimet/imagery")
+    assert eligible is False
+    assert reason is not None and "preset" in reason
+
+
+def test_a_raster_whose_id_has_a_reserved_segment_is_excluded() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/tiles": _raster(collection_id="tiles"),
+            "trimet/tileMatrixSets": _raster(collection_id="tileMatrixSets"),
+            "trimet/tilejson": _raster(collection_id="tilejson"),
+            "trimet/info": _raster(collection_id="info"),
+            "trimet/a/tiles": _raster(collection_id="a/tiles"),
+        },
+    )
+    for raster_id in (
+        "trimet/tiles",
+        "trimet/tileMatrixSets",
+        "trimet/tilejson",
+        "trimet/info",
+        "trimet/a/tiles",
+    ):
+        eligible, reason = ogcapi.raster_is_eligible(full, raster_id)
+        assert eligible is False, raster_id
+        assert reason is not None and "reserved" in reason
+
+
+def test_a_colliding_raster_id_is_excluded_from_both_document_families() -> None:
+    full = _minimal_full(
+        tilesets={"trimet/roads": _tileset(styles=["default"])},
+        styles={"trimet/roads/default": _style(is_default=True, result="ok")},
+        rasters={"trimet/roads": _raster(collection_id="roads")},
+    )
+    tileset_eligible, _ = ogcapi.is_eligible(full, "trimet/roads")
+    assert tileset_eligible is True
+    raster_eligible, raster_reason = ogcapi.raster_is_eligible(full, "trimet/roads")
+    assert raster_eligible is False
+    assert raster_reason is not None and "collide" in raster_reason
+
+    docs = ogcapi.documents_for(full)
+    # the tileset wins: its collection document is present...
+    assert "ogc/trimet/collections/trimet/roads/index.json" in docs
+    collection_doc = docs["ogc/trimet/collections/trimet/roads/index.json"]
+    # ...and it is the VECTOR tileset's entry, never overwritten by the
+    # raster's. task-16 review round 1, M1: ``rel.startswith(".../1.0/tiles")``
+    # would ALSO match the raster's own ".../1.0/tilesets-map" rel ("tiles"
+    # is a literal prefix of "tilesets-map"), so that assertion alone would
+    # not fail even if the collision logic regressed and the raster entry
+    # won -- assert the EXACT rel string, plus ``title`` (unique to the
+    # ``_tileset``/``_raster`` fixtures: "A Tileset" vs "A Raster"), so a
+    # regression that let the raster win is actually caught.
+    assert collection_doc["title"] == "A Tileset"
+    rels = {link["rel"] for link in collection_doc["links"]}
+    assert "http://www.opengis.net/def/rel/ogc/1.0/tilesets-vector" in rels
+    assert "http://www.opengis.net/def/rel/ogc/1.0/tilesets-map" not in rels
+
+
+def test_a_raster_with_unavailable_or_retired_status_is_excluded() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/unavailable": _raster(collection_id="unavailable", status="unavailable"),
+            "trimet/retired": _raster(collection_id="retired", status="retired"),
+        },
+    )
+    assert ogcapi.raster_is_eligible(full, "trimet/unavailable")[0] is False
+    assert ogcapi.raster_is_eligible(full, "trimet/retired")[0] is False
+
+
+def test_a_raster_in_the_basemaps_catalog_is_excluded_but_still_manifest() -> None:
+    # task-16 review round 1, I1 (RULED): a 5th raster-exclusion reason,
+    # mirroring the vector precedent (``is_eligible``'s own
+    # ``_RESERVED_BASEMAPS_CATALOG`` check) -- ogc/basemaps/... is reserved
+    # for the service's OWN basemaps document, so a raster record filed
+    # under a catalog literally named "basemaps" gets no OGC collection
+    # either, even though it still serves tiles normally (contracts.md
+    # §2: "basemaps" is NOT reserved under /raster/) and still appears in
+    # manifest/raster.json (``documents.build_raster_manifest``, built
+    # from ``renderable_rasters``, which has no catalog check at all).
+    full = _minimal_full(
+        catalogs={
+            "basemaps": {
+                "title": "Basemaps",
+                "source": "registry",
+                "catalog_url": "https://registry.example.com/catalogs/basemaps.json",
+                "stac_valid": True,
+                "tileset_count": 0,
+                "warnings": [],
+            }
+        },
+        tilesets={},
+        styles={},
+        rasters={"basemaps/imagery": _raster(catalog="basemaps", collection_id="imagery")},
+    )
+    eligible, reason = ogcapi.raster_is_eligible(full, "basemaps/imagery")
+    assert eligible is False
+    assert reason is not None and "basemaps" in reason
+
+    docs = ogcapi.documents_for(full)
+    assert not any(key.startswith("ogc/basemaps/") for key in docs)
+
+    manifest = documents.build_raster_manifest(full, "2026-12-07T00:00:00+00:00")
+    assert "basemaps/imagery" in manifest["rasters"]
+
+
+def test_a_catalog_of_only_rasters_still_gets_a_document() -> None:
+    full = _minimal_full(
+        catalogs={
+            "pics": {
+                "title": "Pics",
+                "source": "registry",
+                "catalog_url": "https://registry.example.com/catalogs/pics.json",
+                "stac_valid": True,
+                "tileset_count": 0,
+                "warnings": [],
+            }
+        },
+        tilesets={},
+        styles={},
+        rasters={"pics/imagery": _raster(catalog="pics", collection_id="imagery")},
+    )
+    docs = ogcapi.documents_for(full)
+    assert "ogc/pics/index.json" in docs
+    assert "ogc/pics/collections/index.json" in docs
+    assert docs["ogc/pics/collections/index.json"]["numberMatched"] == 1
+    assert "ogc/pics/collections/pics/imagery/index.json" in docs
+    assert "ogc/pics/collections/pics/imagery/tiles/index.json" in docs
+    assert "ogc/pics/collections/pics/imagery/tiles/WebMercatorQuad/index.json" in docs
+
+
+def test_an_unparseable_raster_record_skips_only_its_three_documents() -> None:
+    full = _minimal_full(
+        tilesets={"trimet/roads": _tileset(styles=["default"])},
+        styles={"trimet/roads/default": _style(is_default=True, result="ok")},
+        rasters={
+            "trimet/imagery": _raster(),
+            "trimet/broken": "not even a dict",
+        },
+    )
+    docs = ogcapi.documents_for(full)
+    assert "ogc/trimet/collections/trimet/imagery/index.json" in docs
+    assert "ogc/trimet/collections/trimet/broken/index.json" not in docs
+    assert "ogc/trimet/index.json" in docs
+
+
+def test_collections_document_includes_raster_collections() -> None:
+    full = _minimal_full(
+        rasters={"trimet/imagery": _raster()},
+    )
+    doc = ogcapi.collections_document(full, "trimet")
+    ids_in_doc = {entry["id"] for entry in doc["collections"]}
+    assert ids_in_doc == {"trimet/roads", "trimet/imagery"}
+    assert doc["numberMatched"] == 2
+
+
+def test_api_document_operation_id_is_map_for_an_all_raster_catalog() -> None:
+    full = _minimal_full(
+        catalogs={
+            "pics": {
+                "title": "Pics",
+                "source": "registry",
+                "catalog_url": "https://registry.example.com/catalogs/pics.json",
+                "stac_valid": True,
+                "tileset_count": 0,
+                "warnings": [],
+            }
+        },
+        tilesets={},
+        styles={},
+        rasters={"pics/imagery": _raster(catalog="pics", collection_id="imagery")},
+    )
+    doc = ogcapi.api_document(full, "pics")
+    tileset_op = doc["paths"]["/collections/{collectionId}/tiles/{tileMatrixSetId}"]["get"]
+    assert tileset_op["operationId"] == "pics.collection.map.getTileSet"
+    tilesets_op = doc["paths"]["/collections/{collectionId}/tiles"]["get"]
+    assert tilesets_op["operationId"] == "pics.collection.map.getTileSetsList"
+
+
+def test_api_document_operation_id_is_vector_for_a_mixed_catalog() -> None:
+    full = _minimal_full(
+        rasters={"trimet/imagery": _raster()},
+    )
+    doc = ogcapi.api_document(full, "trimet")
+    tileset_op = doc["paths"]["/collections/{collectionId}/tiles/{tileMatrixSetId}"]["get"]
+    assert tileset_op["operationId"] == "trimet.collection.vector.getTileSet"
+
+
+# ---------------------------------------------------------------------------
 # documents_for: keys, determinism, per-item isolation, golden fixtures
 # ---------------------------------------------------------------------------
 
@@ -540,7 +959,8 @@ def test_no_document_contains_a_lambda_url_hostname() -> None:
             "trimet/imagery": _tileset(
                 collection_id="imagery", kind="raster", styles=[], header=_header(tile_type="png")
             ),
-        }
+        },
+        rasters={"trimet/cog-imagery": _raster(collection_id="cog-imagery")},
     )
     docs = ogcapi.documents_for(full)
 
@@ -569,6 +989,34 @@ def test_golden_documents_match_the_fixtures() -> None:
         ("conformance.json", "ogc/trimet/conformance/index.json"),
         ("collections.json", "ogc/trimet/collections/index.json"),
         ("tileset.json", "ogc/trimet/collections/trimet/roads/tiles/WebMercatorQuad/index.json"),
+    ):
+        expected = json.loads((FIXTURES_DIR / name).read_text())
+        assert docs[key] == expected, f"{name} does not match {key}"
+
+
+def test_golden_raster_documents_match_the_fixtures() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                presets={
+                    "natural": {"bidx": [1, 2, 3]},
+                    "classes": {"colormap_name": "viridis"},
+                }
+            )
+        },
+    )
+    docs = ogcapi.documents_for(full)
+
+    import json
+
+    for name, key in (
+        ("raster-collection.json", "ogc/trimet/collections/trimet/imagery/index.json"),
+        (
+            "raster-tileset.json",
+            "ogc/trimet/collections/trimet/imagery/tiles/WebMercatorQuad/index.json",
+        ),
     ):
         expected = json.loads((FIXTURES_DIR / name).read_text())
         assert docs[key] == expected, f"{name} does not match {key}"
@@ -619,7 +1067,13 @@ def test_every_ogc_href_round_trips_to_a_real_key_per_section_5(tmp_path: Path) 
                 header=_header(tile_type="png"),
                 vector_layers=[],
             ),
-        }
+        },
+        # task-16 brief: a COG/Zarr raster record's own collection/tiles/
+        # tileset documents (full["rasters"]) use the identical
+        # encoded_collection_id/collection_id key machinery a vector
+        # tileset's do, so their hrefs must round-trip through the real
+        # edge exactly the same way.
+        rasters={"trimet/cog-imagery": _raster(collection_id="cog-imagery")},
     )
     docs = ogcapi.documents_for(full)
 

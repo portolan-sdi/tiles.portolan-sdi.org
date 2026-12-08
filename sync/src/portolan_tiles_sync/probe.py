@@ -1785,7 +1785,14 @@ async def probe_zarr(
         # invented "raster:zoom" attribute.
         gsd = _gsd_from_transform(attributes)
         zoom_int = zoom_from_gsd(gsd, crs) if gsd else MAX_COMPUTED_ZOOM
-        levels = [ZarrLevel(path="0", factor=1, zoom=zoom_int)]
+        # "." (the store root), NEVER "0": the engine's zarrlevels module
+        # opens the manifest path literally as a zarr group, and "0" is a
+        # real subgroup name on pyramid stores (Italy's finest level) --
+        # the engine's own ROOT_LEVEL_PATH sentinel for "no subgroup" is
+        # ".". Writing "0" here sent the first live FTW-features tile
+        # reads to a group that does not exist (GroupNotFoundError -> 502,
+        # rollout 2026-12-08).
+        levels = [ZarrLevel(path=".", factor=1, zoom=zoom_int)]
 
     zarr_format_raw = document.get("zarr_format")
     return ZarrProbe(

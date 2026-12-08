@@ -674,6 +674,16 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
             # be. See `_UnrenderableVariable`'s own docstring.
             return _err(request, 404, ERROR_NOT_FOUND, CACHE_CONTROL_SHORT)
         except Exception:
+            # Log the real exception: this 502's body is a fixed string
+            # (§17), and the first live rollout spent a diagnosis round
+            # blind because nothing recorded WHY a read failed
+            # (GroupNotFoundError from a wrong manifest level path).
+            logger.exception(
+                "tile read failed: %s/%s z%d",
+                "/".join(parsed.prefix_segments),
+                parsed.preset,
+                parsed.z,
+            )
             return _err(request, 502, ERROR_UPSTREAM_READ_FAILED, CACHE_CONTROL_NO_STORE)
 
         if len(body) > config.max_image_bytes:

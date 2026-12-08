@@ -303,7 +303,7 @@ fi
 assert_contains "phase3-check.sh is bash with set -euo pipefail" "$SCRIPT_TEXT" "set -euo pipefail"
 assert_contains "phase3-check.sh supports --self-test" "$SCRIPT_TEXT" $'\t--self-test)'
 assert_contains "phase3-check.sh supports --base" "$SCRIPT_TEXT" $'\t--base)'
-assert_contains "phase3-check.sh checks the COG route wb-fwi/fwi-rp10/fwi" "$SCRIPT_TEXT" 'RASTER_ID="wb-fwi/fwi-rp10"'
+assert_contains "phase3-check.sh checks the COG route global-data/ftw-raster-2024/natural" "$SCRIPT_TEXT" 'RASTER_ID="global-data/ftw-raster-2024"'
 assert_contains "phase3-check.sh checks for the 'lambda-url' substring" "$SCRIPT_TEXT" "lambda-url"
 assert_contains "phase3-check.sh enforces TILE_TIMEOUT_S=25" "$SCRIPT_TEXT" "TILE_TIMEOUT_S=25"
 assert_contains "phase3-check.sh distinguishes a 429 (WAF rate limit) from other failures" "$SCRIPT_TEXT" '"$status" = "429"'

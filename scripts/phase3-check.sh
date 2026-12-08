@@ -7,20 +7,20 @@
 #
 # Checks (task-18-brief.md, verbatim numbering):
 #
-#   1. GET /raster/wb-fwi/fwi-rp10/fwi/tilejson.json; assert `tileSize`
+#   1. GET /raster/global-data/ftw-raster-2024/natural/tilejson.json; assert `tileSize`
 #      256, `scheme` "xyz", `bounds` present, and NO `lambda-url`
 #      substring anywhere in the raw document body (contracts.md §17:
 #      "info's self-links are built from PUBLIC_BASE, never from the
 #      function URL host").
 #   2. Fetch the tile the document's `tiles[0]` template names at
-#      z=4/x=8/y=5, and the plain /raster/wb-fwi/fwi-rp10/fwi/4/8/5.png;
+#      z=4/x=8/y=5, and the plain /raster/global-data/ftw-raster-2024/natural/4/8/5.png;
 #      assert identical bytes (SHA-256 of each printed).
-#   3. GET /wmts/wb-fwi/1.0.0/WMTSCapabilities.xml; extract the
-#      ResourceURL template of layer "wb-fwi/fwi-rp10", style "fwi";
+#   3. GET /wmts/global-data/1.0.0/WMTSCapabilities.xml; extract the
+#      ResourceURL template of layer "global-data/ftw-raster-2024", style "natural";
 #      substitute {TileMatrix}=4, {TileCol}=8, {TileRow}=5; assert its
 #      bytes equal (2)'s and that the document contains no `lambda-url`
 #      substring.
-#   4. GET /ogc/wb-fwi/collections/wb-fwi%2Ffwi-rp10/tiles/WebMercatorQuad;
+#   4. GET /ogc/global-data/collections/global-data%2Fftw-raster-2024/tiles/WebMercatorQuad;
 #      assert `dataType: map`, one `image/png` `item` link per preset,
 #      and that its templated tile matches (2) byte-for-byte.
 #   5. Zarr: one tile from each of the three live Zarr stores, each 200
@@ -35,7 +35,7 @@
 #      `?url=/etc/passwd&expression=b1*2` appended must come back
 #      byte-identical to the clean fetch (contracts.md §17: the app has
 #      no `url`, `expression`, `bidx`, ... parameter -- the dataset URL
-#      is never taken from the request); /raster/wb-fwi/fwi-rp10/fwi/
+#      is never taken from the request); /raster/global-data/ftw-raster-2024/natural/
 #      statistics -> 404 (§17: `statistics` is 404 at the edge, not
 #      registered on the factory); a raster ID whose own string is an
 #      attacker-controlled foreign URL,
@@ -61,7 +61,7 @@
 # RASTER IDS (not named by the brief; chosen below from the project's own
 # records, cited so a human can re-verify once a real sync has published):
 #
-#   - COG: wb-fwi/fwi-rp10, preset "fwi" -- named verbatim by the brief.
+#   - COG: global-data/ftw-raster-2024, preset "natural" -- named verbatim by the brief.
 #   - Zarr "Italy": agea-it-aerial-ortho/orthophoto-mosaic, preset
 #     "natural" -- the registered catalog/collection id is
 #     .superpowers/sdd/2026-12-06-phase-3-raster/task-1-brief.md's own
@@ -662,8 +662,8 @@ check_no_lambda_url() {
 # Assertion 1/2: tilejson.json + the tile it names + the plain tile
 # =============================================================================
 
-RASTER_ID="wb-fwi/fwi-rp10"
-PRESET="fwi"
+RASTER_ID="global-data/ftw-raster-2024"
+PRESET="natural"
 Z=4
 X=8
 Y=5
@@ -769,8 +769,8 @@ fi
 # Assertion 3: WMTSCapabilities.xml ResourceURL
 # =============================================================================
 
-STYLE_ID="fwi"
-WMTS_DOC_URL="$BASE/wmts/wb-fwi/1.0.0/WMTSCapabilities.xml"
+STYLE_ID="natural"
+WMTS_DOC_URL="$BASE/wmts/global-data/1.0.0/WMTSCapabilities.xml"
 WMTS_DOC_BODY="$WORK_DIR/wmts-capabilities.xml"
 log "==> GET $WMTS_DOC_URL"
 wmts_status="$(fetch "$WMTS_DOC_URL" "$WMTS_DOC_BODY")"
@@ -887,7 +887,7 @@ ogc_status="$(fetch "$OGC_DOC_URL" "$OGC_DOC_BODY")"
 OGC_TILE_TEMPLATE_FILE="$WORK_DIR/ogc-tile-template.txt"
 : >"$OGC_TILE_TEMPLATE_FILE"
 OGC_OK=0
-#: wb-fwi/fwi-rp10 has exactly one published preset ("fwi") per the live
+#: global-data/ftw-raster-2024 has exactly one published preset ("natural") per the live
 #: registry measurement this script's header comment cites -- so exactly
 #: one `image/png` `item` link is expected. If a future sync adds more
 #: presets to this record, update this constant to match.

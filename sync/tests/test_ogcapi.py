@@ -197,6 +197,23 @@ def test_a_raster_tilesets_collection_entry_links_tilesets_map() -> None:
 
 
 # ---------------------------------------------------------------------------
+# tilesets_document()'s per-tileset link rel (ETS triage round 2, #2-5:
+# the OGC tileSet-item.yaml schema requires a 'self' link on each
+# tilesets[] entry; the ETS traversal in conformance.Tile matches on
+# exact rel=="self", never "item" -- "item" is reserved elsewhere in this
+# document tree for the collection -> tiles-list relationship)
+# ---------------------------------------------------------------------------
+
+
+def test_the_tilesets_document_entry_link_rel_is_self_not_item() -> None:
+    full = _minimal_full()
+    doc = ogcapi.tilesets_document(full, "trimet/roads")
+    entry_link = doc["tilesets"][0]["links"][0]
+    assert entry_link["rel"] == "self"
+    assert entry_link["href"].endswith(f"/tiles/{ogcapi.TILE_MATRIX_SET_ID}")
+
+
+# ---------------------------------------------------------------------------
 # conformance / landing / root / api
 # ---------------------------------------------------------------------------
 

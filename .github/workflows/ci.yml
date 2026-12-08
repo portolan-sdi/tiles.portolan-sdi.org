@@ -413,9 +413,15 @@ jobs:
             raster-data-ci
 
       - name: wait for /healthz
+        # 300s, not the rasterizer's 60s: this container is arm64 run
+        # under QEMU on an x86_64 runner, and the Python/titiler import
+        # chain under emulation takes anywhere from under a minute to
+        # several, depending on runner load -- the 60s window passed or
+        # failed the SAME image on different days (runs 47760865894 vs
+        # 47776559398) before this was widened.
         run: |
           set -euo pipefail
-          for _ in $(seq 1 60); do
+          for _ in $(seq 1 300); do
             code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz || true)"
             if [ "$code" = "200" ]; then
               echo "ready (healthz=200)"

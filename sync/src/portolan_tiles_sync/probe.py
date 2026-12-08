@@ -1191,6 +1191,13 @@ class ZarrProbe:
     crs: str | None
     bounds: tuple[float, float, float, float] | None
     levels: tuple[ZarrLevel, ...]
+    #: Names of the store's own data variables -- consolidated-metadata
+    #: arrays whose dimensions include both "x" and "y" (coordinate
+    #: arrays never do). Empty when the store has no consolidated
+    #: metadata. The rollout's FTW-features fix: a store with no
+    #: STAC-visible ``cube:variables`` but exactly one data variable
+    #: still has an unambiguous name to render with.
+    data_vars: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1662,6 +1669,29 @@ def _raw_level_entries(multiscales: object) -> list[Mapping[str, object]] | None
     return None
 
 
+def _data_vars_from_consolidated(document: Mapping[str, object]) -> tuple[str, ...]:
+    """Array names whose dimensions include both ``x`` and ``y``, read
+    from zarr v3 consolidated metadata (``dimension_names``, with the
+    zarr v2 ``_ARRAY_DIMENSIONS`` attribute as the fallback spelling) --
+    the store's own data variables, as distinct from its coordinate
+    arrays. Empty tuple when there is no consolidated metadata."""
+    consolidated = document.get("consolidated_metadata")
+    metadata = consolidated.get("metadata") if isinstance(consolidated, Mapping) else None
+    if not isinstance(metadata, Mapping):
+        return ()
+    names: list[str] = []
+    for name, node in sorted(metadata.items()):
+        if not isinstance(node, Mapping) or node.get("node_type") != "array":
+            continue
+        dims = node.get("dimension_names")
+        if not isinstance(dims, (list, tuple)):
+            attrs = node.get("attributes")
+            dims = attrs.get("_ARRAY_DIMENSIONS") if isinstance(attrs, Mapping) else None
+        if isinstance(dims, (list, tuple)) and "x" in dims and "y" in dims:
+            names.append(str(name))
+    return tuple(names)
+
+
 def _levels_from_multiscales(
     multiscales: object, *, default_crs: str | None
 ) -> list[ZarrLevel] | None:
@@ -1798,6 +1828,7 @@ async def probe_zarr(
     return ZarrProbe(
         zarr_format=zarr_format_raw if isinstance(zarr_format_raw, int) else None,
         consolidated="consolidated_metadata" in document,
+        data_vars=_data_vars_from_consolidated(document),
         crs=crs,
         bounds=bounds,
         levels=tuple(levels),

@@ -471,7 +471,7 @@ describe("loadConfig", () => {
       expect(config.rasterDataImageTag).toBeUndefined();
       expect(config.rasterRouting).toBe("off");
       expect(config.rasterDataReservedConcurrency).toBeUndefined();
-      expect(config.rasterDataMemoryMb).toBe(1536);
+      expect(config.rasterDataMemoryMb).toBe(3008);
     });
 
     it.each([["-1"], ["abc"], ["0.5"]])(

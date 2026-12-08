@@ -520,7 +520,13 @@ export function loadConfig(app: App): AppConfig {
   }
 
   const rasterDataMemoryMbRaw = app.node.tryGetContext("rasterDataMemoryMb");
-  let rasterDataMemoryMb = 1536;
+  // 3008, not 1536, since the task-14 rollout measurement (2026-12-08,
+  // direct invoke): the Italy z18 Zarr tile rendered in 11.3 s at 3008 MB
+  // (~1.7 vCPU). Lambda CPU scales with memory, so 1536 MB roughly doubles
+  // that to ~22 s against the 25 s TILE_TIMEOUT_S -- the duration
+  // measurement decides here, not peak memory (886 MB, 58% of 1536, under
+  // the runbook's 80% bump rule on its own).
+  let rasterDataMemoryMb = 3008;
   if (rasterDataMemoryMbRaw !== undefined) {
     const trimmed = String(rasterDataMemoryMbRaw).trim();
     const parsed = Number(trimmed);

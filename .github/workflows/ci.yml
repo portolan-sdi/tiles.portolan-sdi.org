@@ -131,7 +131,15 @@ jobs:
   gateway:
     name: gateway (pmtiles-gateway, cargo)
     if: github.event_name == 'pull_request' || github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{
+        vars.RUNSON_ENABLED == 'true'
+        && (!github.event.pull_request
+            || github.event.pull_request.head.repo.full_name
+               == github.repository)
+        && format('runs-on={0}/runner=2cpu-linux-x64', github.run_id)
+        || 'ubuntu-latest'
+      }}
     permissions:
       contents: read
     steps:
@@ -331,7 +339,15 @@ jobs:
   raster-data-package:
     name: raster-data (container image + e2e)
     if: github.event_name == 'pull_request' || github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{
+        vars.RUNSON_ENABLED == 'true'
+        && (!github.event.pull_request
+            || github.event.pull_request.head.repo.full_name
+               == github.repository)
+        && format('runs-on={0}/runner=2cpu-linux-x64', github.run_id)
+        || 'ubuntu-latest'
+      }}
     permissions:
       contents: read
     steps:

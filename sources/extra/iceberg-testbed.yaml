@@ -1,0 +1,6 @@
+kind: catalog
+title: Iceberg testbed
+catalog_url: https://data.source.coop/portolan-mirrors/iceberg-testbed/catalog.json
+added_by: cholmes
+added: "2026-12-14"
+reason: "Static Apache Iceberg v3 test tables for exercising Iceberg support in Portolan clients, served without a registry listing."

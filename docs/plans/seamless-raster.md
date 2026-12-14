@@ -101,8 +101,28 @@ footprints, scene picking, full-res deck.gl COG).
 | Class | Tiers used | Single XYZ URL |
 |---|---|---|
 | Wall-to-wall, time-sliced (NAIP, FTW) | full ladder | ✅ one per slice; overview rendered below mosaic minzoom (#36 G3) |
-| Dense-time regular grid (S2) | overview + client scene search; no server mosaic (31.5M rows ≫ any cap) | ❌ by design |
-| Arbitrary collects (Planet, OAM) | overview + client scene search; small per-event collections may still get ordinary mosaics | per-event possible; archive-wide no |
+| Dense-time regular grid (S2) | overview (or footprint fallback) + client scene search; no server mosaic (31.5M rows ≫ any cap) | ❌ by design |
+| Arbitrary collects (Planet, OAM) | overview (or footprint fallback) + client scene search; small per-event collections may still get ordinary mosaics | per-event possible; archive-wide no |
+
+**No-overview fallback.** An overview COG is a SHOULD, not a MUST — and
+three of the five target catalogs lack one today — so the low-zoom tier
+must degrade well without it. The fallback ladder on a collection page:
+
+1. **Footprint PMTiles**, if the collection carries a footprint vector
+   tileset — cheap at any scale.
+2. Else **direct item-mirror reads**: viewport-filtered, budget-capped
+   GeoParquet footprint reads through the @cngeo query engine (row-group
+   pruning; "first X rows" as the cold-start cap), drawn as clickable
+   footprints.
+3. Zoomed in far enough, **actual COGs load** via the existing
+   client-side deck.gl path (viewport-scoped, existing 16-COG cap),
+   exactly as if the user had navigated to the items — without leaving
+   the collection page.
+
+The fallback is a first-class experience, not an error state; catalogs
+upgrade themselves by adding an overview (W4 PRs do exactly that). This
+is also what closes portolan-browser #24 for raster collections: the
+item mirror finally gets read as an item index, not just row-counted.
 
 The "latest" entry point is a small **mutable TileJSON** that points at
 the current slice's immutable tile URLs — CDN-friendly (tiles never
@@ -139,7 +159,26 @@ latest-slice TileJSON per collection. Scene-interactive catalogs are
 real future plugin work (stac-geoparquet reads from QGIS Python,
 selection UI) that reuses the same extension vocabulary.
 
-### D4 — st-louis-naip is a thin, disposable wrapper
+### D4 — One query core, many linked views
+
+The seamless layer's footprint/scene tier and the scene-query UX
+(today `ImagerySearchControl`, or any future generic query widget) are
+**two views of the same core data**: the collection's stac-geoparquet
+item mirror, read through the same @cngeo query engine
+(`extract-core`'s pruned, budgeted reads + the `stac` package's
+profile-driven filters). They must share state, not just data:
+
+- One selection/filter model: setting a date range or cloud-cover filter
+  in the query panel changes which footprints/scene the map shows;
+  clicking a footprint on the map highlights it in the query results.
+- One predicate vocabulary: the filters are the extension's
+  default-selection rule made interactive — the default view *is* a
+  saved query.
+- If they ship as separate widgets, they are linked views over one
+  shared store; divergence (different filter semantics, different
+  caps, different column handling) is treated as a bug.
+
+### D5 — st-louis-naip is a thin, disposable wrapper
 
 The St. Louis demo must not grow machinery of its own. Its catalog stays
 as-is where possible (the `natural` preset comes from this repo's
@@ -189,9 +228,11 @@ serves the same range.
 
 ### W3 — Client (`@cngeo/*` + portolan-browser)
 
-1. @cngeo: seamless-raster-layer module (tier ladder, zoom switching,
-   slice/scene state, selection-rule evaluation); profile additions as
-   needed; Vue wrapper package or recipe.
+1. @cngeo: seamless-raster-layer module (tier ladder incl. the
+   no-overview footprint fallback, zoom switching, slice/scene state,
+   selection-rule evaluation) built on the same query core as
+   `ImagerySearchControl`, with a shared selection/filter store (D4);
+   profile additions as needed; Vue wrapper package or recipe.
 2. portolan-browser: raster TileJSON + raster lookup in
    `tileServer.js`; `preferredVisualAssets` ranking; host the widget on
    collection pages; source-data indicator + scene links; temporal
@@ -225,7 +266,7 @@ stac-geoparquet-from-Python pattern is chosen.
 
 **Phase 1 — tiles service + both NAIPs (start now).**
 Rollout (W2.1) → st-louis-naip milestone: St. Louis as a single XYZ URL,
-z0 overview → z19 native, PMTiles basemap retired (W2.2 + D4) →
+z0 overview → z19 native, PMTiles basemap retired (W2.2 + D5) →
 extension drafted fully (W1.1) → sharding + slicing (W2.3) → nthh PR
 (W4) → national NAIP by year, latest prominent.
 *Done when:* issue #36's success criteria 1–4 and 6 hold; plus
@@ -242,9 +283,11 @@ criterion 5 holds.
 **Phase 3 — scene-interactive class.**
 S2, Planet, OAM: client search UX with selection predicates, their
 catalog fixes, per-event disaster mosaics where small.
-*Done when:* the S2 collection page opens on an overview, and zooming in
-shows a "good" default scene (latest, cloud < 20) with controls to
-change the selection.
+*Done when:* the S2 collection page opens on an overview — or, before
+its overview exists, on budget-capped footprints from the mirror — and
+zooming in shows a "good" default scene (latest, cloud < 20) with
+controls to change the selection, and the query panel and map stay in
+sync both directions.
 
 **Phase 4 — ecosystem.**
 QGIS plugin work; GTI vs. sharding p95 measurement before advertising
@@ -276,3 +319,6 @@ national mosaics widely; extension graduation (portolan-spec
   selection rule converge on CQL2 exactly or a constrained subset.
 - Exact home for the mirror-role checker rule (rashid vs. portolan-cli
   packaging).
+- Footprint PMTiles for the fallback tier: publisher-provided asset,
+  generated by the tiles service from the item mirror, or both — and
+  whether the spec should SHOULD it for large collections.

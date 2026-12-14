@@ -78,6 +78,24 @@ export class EdgeStack extends Stack {
               limit: 3000,
               evaluationWindowSec: 300,
               aggregateKeyType: "IP",
+              // `/raster/*` is carved out: without this, the unscoped 3,000
+              // here would throttle an interactive raster session long
+              // before RasterRateLimitPerIp's own ceiling below could, and
+              // raising THIS limit for every route would weaken the guard
+              // on documents and gateway tiles. Raster tiles answer only to
+              // their own rule.
+              scopeDownStatement: {
+                notStatement: {
+                  statement: {
+                    byteMatchStatement: {
+                      fieldToMatch: { uriPath: {} },
+                      positionalConstraint: "STARTS_WITH",
+                      searchString: "/raster/",
+                      textTransformations: [{ priority: 0, type: "NONE" }],
+                    },
+                  },
+                },
+              },
             },
           },
           visibilityConfig: {
@@ -134,23 +152,33 @@ export class EdgeStack extends Stack {
             metricName: "RenderedRateLimitPerIp",
           },
         },
-        // Task 12: HALF of RenderedRateLimitPerIp's 600 (300 vs 600 per 5
-        // minutes per IP) -- a COG or Zarr tile costs more to produce than
-        // a rendered vector tile (contracts.md §17's "Latency honesty"
-        // note), so the per-IP ceiling is tighter. docs/plan.md's WAF
-        // spike ("a 20-layer QGIS project stays under the per-IP limit")
-        // is satisfied with room to spare at 300/5min/IP. Scoped to
-        // `/raster/*` only via the byte-match scope-down statement, so it
-        // never throttles any other route. Same rateLimitAction switch as
-        // the other two rules above (count vs block with the same 429
-        // custom response) -- deliberately not a separate knob.
+        // 12,000 per 5 minutes per IP (40 req/s sustained). The original
+        // 300 (half of RenderedRateLimitPerIp's 600) was sized for
+        // docs/plan.md's WAF spike -- "a 20-layer QGIS project stays under
+        // the per-IP limit" -- a slow pull pattern, and it 429'd real
+        // browser sessions on day one of raster serving (2026-12-14): an
+        // interactive web map shows ~24-100 tiles per viewport (retina
+        // doubles the fetch), a pan-and-zoom session crosses 300 within a
+        // minute or two, and WAF evaluates BEFORE the CloudFront cache, so
+        // cache hits spend the budget too. The ceiling is sized for an
+        // aggressive human session with several year-layers open, not for
+        // scrapers: a full-pyramid bulk pull still trips it. Origin cost
+        // never depended on this rule -- the CDN caches every tile
+        // (path-only keys, contracts.md §18) and the raster Lambda's
+        // concurrency caps spend. /raster/* is carved OUT of the general
+        // RateLimitPerIp above for exactly this reason: tile browsing
+        // answers to this rule alone. Scoped to `/raster/*` via the
+        // byte-match scope-down statement, so it never throttles any other
+        // route. Same rateLimitAction switch as the other two rules above
+        // (count vs block with the same 429 custom response) --
+        // deliberately not a separate knob.
         {
           name: "RasterRateLimitPerIp",
           priority: 3,
           action: rateLimitAction,
           statement: {
             rateBasedStatement: {
-              limit: 300,
+              limit: 12000,
               evaluationWindowSec: 300,
               aggregateKeyType: "IP",
               scopeDownStatement: {

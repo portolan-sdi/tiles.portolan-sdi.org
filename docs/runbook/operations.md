@@ -597,6 +597,55 @@ all, renderable or not. If an expected raster ID is missing from the
 catalog page entirely, check that run's warnings for a collision, not
 `rasters_unrenderable`.
 
+## A catalog's WMTS capabilities document is truncated (issue #50)
+
+A run's warnings include a line like:
+
+```
+wmts/global-data/1.0.0/WMTSCapabilities.xml is truncated to 500 of 1160
+layers (auto-detected mosaics last, then by tileset ID); these are
+advertised only in their per-segment documents: global-data/..., and 640 more
+```
+
+**Nothing is unreachable.** `contracts.md` §15 gives a catalog over
+`MAX_WMTS_LAYERS_PER_DOCUMENT` (500) one document per first
+collection-path segment **in addition to** the catalog-level one, and the
+per-segment documents are never truncated. Every layer this warning names
+is advertised in `wmts/{catalog}/{segment}/1.0.0/WMTSCapabilities.xml`,
+and its XYZ and OGC endpoints are unaffected. The warning is about an
+incomplete *overview*, so do not go hunting a broken tile endpoint.
+
+**What to check when a specific layer is missing from the catalog-level
+document.** Confirm it is in its own segment's document first:
+
+```
+curl -s "$BASE/wmts/{catalog}/{first path segment}/1.0.0/WMTSCapabilities.xml" \
+  | grep -c '{the tileset or raster id}'
+```
+
+If it is there, the truncation is working as designed. If it is in
+*neither*, the layer was excluded rather than truncated — look in that
+run's warnings for its exclusion reason (no published style, reserved path
+segment, a collision, `status: unavailable`/`retired`, or a `basemaps`
+catalog), which `wmts.excluded_reasons` emits per layer.
+
+**Why the order is what it is.** Before #50 truncation was purely
+alphabetical. Item-level mosaic auto-detection (#36 G2a) then began
+proposing mosaics in bulk from third-party registry metadata, and on
+2026-12-14 `global-data`'s catalog-level document held 369
+`.../mosaic/...` layers of its 500 while `global-data/ftw-raster-2024`, an
+explicitly-published COG, had dropped out of it entirely. The document now
+admits by tier (`wmts.LAYER_TIER_*`): PMTiles tilesets, then raster
+records that are not auto-detected mosaics, then `kind: "cog-mosaic"`
+records, with the tileset ID breaking ties. A layer an admin published is
+never displaced by one nobody asked for.
+
+**Do not raise `MAX_WMTS_LAYERS_PER_DOCUMENT`** to make the warning go
+away. The limit exists because a capabilities document is parsed whole by
+every client, and `documents.MAX_DOCUMENT_BYTES` (8 MiB) will refuse the
+document outright well before a client gives up on it — at which point the
+catalog loses its overview document completely rather than most of it.
+
 ## A mosaic was deferred to a later run (issue #50)
 
 A run's warnings include lines like:

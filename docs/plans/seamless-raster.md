@@ -161,12 +161,20 @@ selection UI) that reuses the same extension vocabulary.
 
 ### D4 — One query core, many linked views
 
-The seamless layer's footprint/scene tier and the scene-query UX
-(today `ImagerySearchControl`, or any future generic query widget) are
-**two views of the same core data**: the collection's stac-geoparquet
-item mirror, read through the same @cngeo query engine
-(`extract-core`'s pruned, budgeted reads + the `stac` package's
-profile-driven filters). They must share state, not just data:
+The seamless layer's footprint/scene tier, the scene-query UX
+(`ImagerySearchControl` in @cngeo), and portolan-browser's recently
+landed GeoParquet query feature (`QueryBuilder.vue`, the condition
+builder over `ParquetViewer.vue`/`IcebergViewer.vue`'s hyparquet-backed
+`runQuery`) are **views of the same core data**: the collection's
+stac-geoparquet item mirror, read through one query engine. They must
+share state and machinery, not just data:
+
+- **Refactor the browser's query feature into @cngeo** (decided): the
+  condition model, column typing/validation, and filter execution move
+  into @cngeo core, converging with `extract-core`'s existing
+  `predicate.js` so there is exactly one predicate model; @cngeo stays
+  framework-free, so portolan-browser keeps only a thin Vue wrapper
+  around it (its §5.3 hosting pattern).
 
 - One selection/filter model: setting a date range or cloud-cover filter
   in the query panel changes which footprints/scene the map shows;
@@ -238,6 +246,11 @@ serves the same range.
    collection pages; source-data indicator + scene links; temporal
    switcher UI (year dropdown for slices; search panel for
    scene-interactive catalogs).
+3. Query refactor (D4): extract `QueryBuilder`'s condition
+   model/validation/execution from portolan-browser into @cngeo,
+   converged with `extract-core`'s predicate model; re-wrap in the
+   browser (ParquetViewer, IcebergViewer, and the new scene-query uses
+   all consume the shared core).
 
 ### W4 — Catalog metadata (after W1.1 extension is complete)
 
@@ -302,7 +315,7 @@ national mosaics widely; extension graduation (portolan-spec
 | portolan-browser | umbrella "seamless raster collections" linking #24/#135/#139/#142/#146/#147; specifics: raster TileJSON acceptance, asset ranking, widget hosting, temporal UI |
 | portolan-spec | extension adoption path (`incubating/`); renders guidance; mirror-role conformance |
 | cholmes/stac-mosaic (new) | the extension itself; incubating banner; examples for all five catalogs |
-| cng-map-widgets | seamless-raster-layer module; Vue wrapper; selection-rule evaluation |
+| cng-map-widgets | seamless-raster-layer module; Vue wrapper; selection-rule evaluation; receive the QueryBuilder refactor (one predicate model with `extract-core`) |
 | portolan-cli / rashid | PTL-AST-009 raster exemption; mirror-role check |
 | nthh/data-publications | metadata PR (after extension complete) |
 | others (FTW, tge-labs, Planet, OAM, taylor-geospatial) | drafts held until ownership/welcome confirmed |

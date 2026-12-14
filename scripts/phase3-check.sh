@@ -59,9 +59,12 @@
 #      one tile it covers; assert 200 and a well-formed PNG.
 #
 # RASTER IDS (not named by the brief; chosen below from the project's own
-# records, cited so a human can re-verify once a real sync has published):
+# records, cited so a human can re-verify them -- all five did serve a
+# live tile on 2026-12-14):
 #
-#   - COG: global-data/ftw-raster-2024, preset "natural" -- named verbatim by the brief.
+#   - COG: global-data/ftw-raster-2024, preset "natural" -- a record the
+#     live registry serves, swapped in by #32/#33 for the brief's own
+#     wb-fwi/fwi-rp10/fwi, which the registry does not carry.
 #   - Zarr "Italy": agea-it-aerial-ortho/orthophoto-mosaic, preset
 #     "natural" -- the registered catalog/collection id is
 #     .superpowers/sdd/2026-12-06-phase-3-raster/task-1-brief.md's own
@@ -79,7 +82,7 @@
 #     `ftw-global-data-2e/predictions-zarr`; this script picks the
 #     former, arbitrarily, between two manifest entries for the same
 #     underlying store). "fields" is the override preset id the
-#     (not-yet-merged-here) FTW-overrides work registers in
+#     FTW-overrides work registers in
 #     sources/overrides.yaml (sel-pinned `time=2025-01-01,
 #     band=field`, since the ladder has no automatic rung for a
 #     multi-dimensional Zarr variable). Tile (14, 3936, 6082): Iowa, the
@@ -94,8 +97,7 @@
 #     level only, z14 and deeper, 204 below").
 #   - Mosaic (assertion 9): glc-fcs30d/glc_fcs30d/mosaic/data, preset
 #     "classes" -- sources/overrides.yaml's own glc-fcs30d/glc_fcs30d/
-#     mosaic/data entry (mosaic: true, ALREADY landed on this branch,
-#     unlike the three Zarr ids below); "classes" is presets.py's
+#     mosaic/data entry (mosaic: true); "classes" is presets.py's
 #     classification-rung id via the item_assets.data fallback (the
 #     shape test_mosaic_record_classification_presets_via_item_assets_fallback
 #     proves). Tile (10, 843, 388): Beijing, inside this dataset's own
@@ -103,14 +105,11 @@
 #     MOSAIC_QUADKEY_ZOOM (8) so the engine's ancestor-quadkey lookup has
 #     a real tile to resolve.
 #
-# These three Zarr raster IDs depend on a sources/overrides.yaml change
-# that, as of this script's commit, has not yet landed on this branch
-# (tracked separately from Tasks 1-18) -- so, like the COG checks, the
-# live Zarr checks are expected to 404 (unknown raster ID, §17's
-# two-lookup miss) until that override lands, a raster-data deploy picks
-# it up, and a sync has published. If the real registered ids/presets
-# ever differ from the values measured above, this script's failures will
-# name the exact URL that 404s, which is where to start.
+# These three Zarr raster IDs depend on sources/overrides.yaml entries
+# that merged on 2026-12-08 (#26), so all three resolve against the live
+# service today, as do the COG and mosaic ids. If the real registered
+# ids/presets ever drift from the values above, this script's failures
+# will name the exact URL that 404s, which is where to start.
 #
 # WAF REQUEST BUDGET (binding carry-forward from Task 12's
 # RasterRateLimitPerIp, 300 requests/5 minutes per source IP -- Task 12
@@ -128,8 +127,9 @@
 # over the brief's own "stay under half" (150) bar. (Fewer are made whenever a
 # document fetch a later step depends on already failed -- e.g. a 404
 # tilejson.json skips the tiles[0] substitution fetch entirely rather
-# than guessing a URL; the pre-rollout live run above measured 10 for
-# exactly this reason. 16 is the count once every earlier step succeeds.)
+# than guessing a URL; the pre-rollout live run measured 10 for exactly
+# this reason. 16 is the count once every earlier step succeeds, which is
+# what a live run makes today.)
 # Every GET is wrapped by fetch(), which reports a 429 as its own
 # distinct failure naming the WAF rule, never conflated with an ordinary
 # 404/502/timeout, and tallies into the final summary's own "requests:"
@@ -150,19 +150,16 @@
 # got to the status code it expected", which a 404-vs-404 comparison
 # exercises identically to a 204-vs-204 one).
 #
-# LIVE RUN STATUS (2026-12-07): expected to fail. The COG checks (1-4,
-# 6's COG half, 7, 8's COG half) need Tasks 14 (rollout), 15 and 15b
-# (sync raster manifest serialization) and 16 (WMTS/OGC raster documents)
-# to have all landed AND a sync to have published -- Task 14 was SKIPPED
-# this phase (rollout execution, parked for the project owner per the
-# ledger), so every live COG route below 404s until that happens. The
-# Zarr checks (5, 6's Zarr half, 8's Zarr half) additionally need the
-# FTW-overrides sources/overrides.yaml entries described above, which are
-# not on this branch yet. No code-level "grace period" exists anywhere in
-# this script -- a pre-rollout 404 and a genuine post-rollout regression
-# fail exactly the same way, as phase2-check.sh's own header comment
-# already establishes for this project; telling them apart is for
-# whoever reads the failing URLs and status codes.
+# LIVE RUN STATUS (2026-12-14): passing -- 57 checks, 0 failures, 16
+# requests. Everything this check waited on has landed: the Task 14
+# rollout ran on 2026-12-08 (rasterRouting=on, the raster-data Lambda
+# deployed), Tasks 15/15b/16 shipped with the phase, the FTW-overrides
+# sources/overrides.yaml entries merged the same day (#26), and sync.yml
+# publishes manifest/raster.json daily. No code-level "grace period"
+# exists anywhere in this script -- a 404 here now means a real
+# regression, and it fails exactly the way a pre-rollout 404 used to, as
+# phase2-check.sh's own header comment already establishes for this
+# project; the failing URLs and status codes are where to start.
 #
 # Usage: scripts/phase3-check.sh [--base URL]
 #        scripts/phase3-check.sh --self-test

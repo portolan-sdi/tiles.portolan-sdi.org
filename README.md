@@ -15,6 +15,12 @@ rollout") on 2026-12-06, and the nightly OGC conformance run
 (`docs/runbook/operations.md`, "OGC compliance") exercises the live
 `/ogc/{catalog}/` routes against production every night.
 
+Phase 3 (raster tiles straight from COG and Zarr — see "Raster tiles from
+COG and Zarr" below) is **live** too: `/raster` rolled out behind its own
+pair of dark-by-default switches (`infra/README.md`, "The raster-data
+rollout") on 2026-12-08, and `scripts/phase3-check.sh` exercises the live
+COG, mosaic and Zarr routes against production daily.
+
 ## What this is
 
 [Portolan](https://www.portolan-sdi.org/) publishes geospatial catalogs as
@@ -214,10 +220,8 @@ verify, not a confirmed-working recipe.
 
 A fourth endpoint family, for a published Cloud-Optimized GeoTIFF (COG)
 or Zarr store that is not a PMTiles archive at all (`docs/contracts.md`
-§17-§18; built and tested but **not yet live** -- the raster-data
-rollout is a separate, controller-run step that has not happened yet,
-`infra/README.md`, "The raster-data rollout" -- every example URL below
-404s against the live site until then):
+§17-§18; **live since 2026-12-08**, when the raster-data rollout ran --
+`infra/README.md`, "The raster-data rollout"):
 
 ```
 https://tiles.portolan-sdi.org/raster/{raster ID}/{preset}/{z}/{x}/{y}.png
@@ -234,8 +238,8 @@ the tile renders exactly as the clean URL would. A COG preset and a
 Zarr preset look identical on the wire:
 
 ```
-# COG: wb-fwi/fwi-rp10, preset "fwi" (a World Bank fire-weather-index raster)
-https://tiles.portolan-sdi.org/raster/wb-fwi/fwi-rp10/fwi/4/8/5.png
+# COG: global-data/ftw-raster-2024, preset "natural" (FTW global field & boundary probabilities, z0-10)
+https://tiles.portolan-sdi.org/raster/global-data/ftw-raster-2024/natural/4/8/5.png
 
 # Zarr: agea-it-aerial-ortho/orthophoto-mosaic, preset "natural" (an Italian aerial orthophoto)
 https://tiles.portolan-sdi.org/raster/agea-it-aerial-ortho/orthophoto-mosaic/natural/18/140245/97756.png
@@ -255,9 +259,8 @@ the automatic ladder below); `global-data/predictions-zarr` and
 `global-data/s2-planting-harvest-composites-zarr` (two "Farm to Water"
 field-boundary stores with no pyramid, each at a single legal zoom --
 their presets are hand-written in `sources/overrides.yaml`, since
-neither store's shape lets the automatic ladder pin a preset on its own,
-and that override is on a not-yet-merged branch as of this writing, so
-these two 404 even once the rollout above lands, until it does). Every
+neither store's shape lets the automatic ladder pin a preset on its own;
+those overrides merged on 2026-12-08, so all three stores render). Every
 raster ID's available presets come from an automatic ladder (STAC
 `renders`, `classification:classes`, a `*.classes.parquet` sidecar, a
 natural 3-/4-band guess, or a single-band statistics guess -- §18) or
@@ -380,7 +383,7 @@ served correctly, just without that latency win.
 | `edge/` | The CloudFront Function (`viewer-request.js`) that routes every request, plus its tests |
 | `engines/pmtiles-gateway/` | The Rust Lambda that serves vector (and some raster) tiles out of remote PMTiles archives |
 | `engines/rasterizer/` | The chiitiler+shim container Lambda behind `/rendered` (phase 2, live — see "Rendered tiles, WMTS and OGC API - Tiles" above) |
-| `engines/raster-data/` | The titiler-based container Lambda behind `/raster` -- COG and Zarr tiles, TileJSON and info (phase 3, not yet live — see "Raster tiles from COG and Zarr" above) |
+| `engines/raster-data/` | The titiler-based container Lambda behind `/raster` -- COG and Zarr tiles, TileJSON and info (phase 3, live — see "Raster tiles from COG and Zarr" above) |
 | `infra/` | The AWS CDK (TypeScript) app defining every stack |
 | `schema/` | JSON Schemas for the `sources/` allowlist files and the two manifests |
 | `scripts/` | Account bootstrap, the `cdk` wrapper, and local end-to-end test scripts |
@@ -419,9 +422,9 @@ assigned and kept stable across runs.
 | `/rendered/basemaps/{name}/{z}/{x}/{y}[@2x].{ext}` | rasterizer | phase 2, live; `basemaps` is reserved under `/rendered` |
 | `/wmts/{catalog}/1.0.0/WMTSCapabilities.xml` (+ one per first collection-path segment over 500 layers), `/wmts/basemaps/1.0.0/WMTSCapabilities.xml` | site bucket | phase 2, live |
 | `/ogc/`, `/ogc/tileMatrixSets`, `/ogc/tileMatrixSets/WebMercatorQuad`, `/ogc/{catalog}/`, `/ogc/{catalog}/conformance`, `/ogc/{catalog}/api`, `/ogc/{catalog}/collections`, `/ogc/{catalog}/collections/{collectionId}`, `/ogc/{catalog}/collections/{collectionId}/tiles`, `/ogc/{catalog}/collections/{collectionId}/tiles/WebMercatorQuad` | site bucket | phase 2, live; `{collectionId}` is the tileset ID itself |
-| `/raster/{raster ID}/{preset}/{z}/{x}/{y}.png` | raster-data | phase 3, **not yet live** (see "Raster tiles from COG and Zarr" above) |
-| `/raster/{raster ID}/{preset}/tilejson.json`, `/raster/{raster ID}/info` | raster-data | phase 3, not yet live; `info` names no preset |
-| `/wmts/{catalog}/1.0.0/WMTSCapabilities.xml` raster `<Layer>`s, `/ogc/{catalog}/collections/{collectionId}/tiles/WebMercatorQuad` raster collections | site bucket | phase 3, not yet live; `{collectionId}` is the raster ID itself, same shape as a tileset's |
+| `/raster/{raster ID}/{preset}/{z}/{x}/{y}.png` | raster-data | phase 3, **live** (see "Raster tiles from COG and Zarr" above) |
+| `/raster/{raster ID}/{preset}/tilejson.json`, `/raster/{raster ID}/info` | raster-data | phase 3, live; `info` names no preset |
+| `/wmts/{catalog}/1.0.0/WMTSCapabilities.xml` raster `<Layer>`s, `/ogc/{catalog}/collections/{collectionId}/tiles/WebMercatorQuad` raster collections | site bucket | phase 3, live; `{collectionId}` is the raster ID itself, same shape as a tileset's |
 | anything else | 404 generated at the edge | includes `/manifest/*` |
 
 ### Running each component locally
@@ -477,10 +480,9 @@ job also runs `scripts/phase3-check.sh`, the
 Phase 3 counterpart: one COG tile and one tile from each of the three
 live Zarr stores, through the same XYZ/WMTS/OGC comparison, plus the
 `TILE_TIMEOUT_S` latency check and the `/raster`-specific hostile-input
-cases — **expected to fail until the raster-data rollout lands** (and,
-for the three Zarr checks specifically, until the not-yet-merged
-`ftw-overrides` branch also lands — see `docs/runbook/operations.md`,
-"Phase 3 end-to-end check").
+cases. Phase 3 has been live since 2026-12-08, and that check passes
+against production (57 checks, 0 failures as of 2026-12-14) — see
+`docs/runbook/operations.md`, "Phase 3 end-to-end check".
 
 `gha-sync` and `gha-deploy` are GitHub OIDC roles defined in
 `infra/lib/oidc-stack.ts` (no long-lived AWS credentials are stored in
@@ -584,20 +586,19 @@ catalog metadata, so re-publishing the metadata will not change them.
 
 ## Roadmap
 
-Phase 1 and Phase 2 are both live: vector tiles and basemaps, plus a
+Phases 1, 2 and 3 are all live: vector tiles and basemaps, plus a
 rendered PNG/WebP/JPEG endpoint, WMTS and OGC API - Tiles
 (`docs/plan.md`'s "Phase 2 as built", `docs/contracts.md` §14-§16) —
 rolled out 2026-12-06; see the rollout note near the top of this file
 and `infra/README.md`, "The rasterizer rollout". Phase 3 —
 raster tiles from COG and Zarr (`/raster`, plus raster layers in WMTS
-and OGC API - Tiles, `docs/contracts.md` §17-§18) — is likewise built
-and tested but not yet rolled out; see "Raster tiles from COG and Zarr"
-above and `infra/README.md`, "The raster-data rollout". Three live Zarr
-stores ship this phase; two of them (the "Farm to Water" field-boundary
-stores) additionally need a not-yet-merged `sources/overrides.yaml`
-change before they render anything, independent of the rollout itself
-— see `docs/runbook/operations.md`, "A raster has no preset". See
-`docs/plan.md`, "Phases", for the full sequence beyond this.
+and OGC API - Tiles, `docs/contracts.md` §17-§18) — rolled out
+2026-12-08; see "Raster tiles from COG and Zarr" above and
+`infra/README.md`, "The raster-data rollout". Three Zarr stores ship
+this phase, all three rendering: the two "Farm to Water" field-boundary
+stores need hand-written presets in `sources/overrides.yaml`, which
+merged the same day — see `docs/runbook/operations.md`, "A raster has no
+preset". See `docs/plan.md`, "Phases", for the full sequence beyond this.
 
 ## License
 

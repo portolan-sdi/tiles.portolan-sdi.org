@@ -1404,9 +1404,10 @@ dataset" differs. A mosaic record's own `read_url` ("u") names its
 fetches and caches it (§18's "last good copy wins" rule, same as the
 manifest), then the requested tile's `(x, y)` is shifted right by
 `z - quadkey_zoom` bits to find its ANCESTOR quadkey in the document's own
-`tiles` index (a request below the record's own `minzoom`, which is always
-`≥ quadkey_zoom`, never reaches this lookup at all -- the kind-agnostic
-minzoom gate above already answered 204). The ancestor quadkey's own item
+`tiles` index (a request below the item index's own floor, which is always
+`≥ quadkey_zoom`, never reaches this lookup at all -- either the
+kind-agnostic minzoom gate above already answered 204, or the overview
+fallback below already took the request). The ancestor quadkey's own item
 list, truncated to `MAX_MOSAIC_ASSETS_PER_TILE` (8) hrefs in the document's
 own first-wins order, is what `rio_tiler.mosaic.mosaic_reader` opens and
 composites -- never the whole item list, never re-sorted. Three outcomes,
@@ -1422,6 +1423,34 @@ row a plain COG miss gets (fix round 1, C4); at least one constituent
 renders → 200, composited first-wins exactly like any other
 `mosaic_reader` call.
 
+**Overview fallback below `minzoom` (#40, issue #36 G3).** A `cog-mosaic`
+record whose collection carries an `overview`-role COG (`formats.md`'s
+"Collection overviews") renders **that dataset** for every zoom below the
+item index's own floor, instead of the 204 the row below would otherwise
+answer — which is what makes one XYZ URL span z0 to native resolution. The
+record's compact `"o"` sub-object (§18) carries the overview's URL, the
+zoom the switch happens at, and optionally the preset to render it with;
+raster-data substitutes both the dataset and the preset *before* anything
+else in the render path runs, so the overview is read exactly like an
+ordinary `kind: "cog"` record (its own `ReaderCache` entry keyed by its
+own URL, its own timeout poisoning, the same status table). Resolution and
+the preset lookup are unchanged and still happen first: an unknown preset
+is a 404 below the switch zoom exactly as above it. A record with no `"o"`
+keeps §18's hard floor exactly as before — the fallback is strictly
+additive, and the rule is never "resample whatever the mosaic itself has".
+
+**Zoom ceiling (#40, issue #36 G3).** Above a `cog-mosaic` record's own
+`maxzoom` — derived from the items' real ground sample distance (§18) —
+raster-data answers 204 without opening anything. Over-zoom there is not a
+rendering question but an egress one: one such tile is up to
+`MAX_MOSAIC_ASSETS_PER_TILE` (8) fresh ranged reads into third-party COGs
+purely to upsample pixels the previous zoom already carried. The ceiling
+is enforced for `cog-mosaic` records **only**: a single-dataset COG
+record's `maxzoom` stays advertised-but-not-enforced (one upsampling read
+of a dataset this service already resolved, with no fan-out), and a Zarr
+record's own level ladder already refuses anything its levels cannot
+cover. `z > 22` remains a parse failure (404) for every kind.
+
 The dataset URL is **never** taken from the request, and the app has no
 `url`, `expression`, `bidx`, `rescale`, `colormap`, `colormap_name`,
 `nodata`, `resampling`, `sel`, `sel_method`, `variable`, `group` or
@@ -1435,7 +1464,8 @@ parameters.
 | tile rendered | 200 | image bytes | `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800` |
 | `If-None-Match` matches | 304 | empty | same |
 | tile outside the dataset's bounds, or wholly nodata | 204 | empty | same (the gateway's rule, §4) |
-| zoom below the record's `minzoom` | 204 | empty | same (kind-agnostic, fix round 1, I4: a hard floor for COG and Zarr alike, never an over-zoom-out fallback for either — §18) |
+| zoom below the record's `minzoom` | 204 | empty | same (kind-agnostic, fix round 1, I4: a hard floor for COG and Zarr alike, never an over-zoom-out fallback for either — §18. The one documented exception is a `cog-mosaic` record carrying an overview COG, above: that is a *different dataset*, not a resampled one) |
+| zoom above a `cog-mosaic` record's `maxzoom` | 204 | empty | same (#40, issue #36 G3 — mosaic records only; see "Zoom ceiling" above) |
 | path not matching §2, `z > 22`, bad coordinates, unsupported extension, unknown raster ID, unknown preset | 404 | short JSON | `public, max-age=300` |
 | dataset read error, render error, read exceeding `TILE_TIMEOUT_S` (25), image over `MAX_IMAGE_BYTES` (4 MiB) | 502 | short JSON | `no-store` |
 | manifest not yet loaded | 503 | short JSON | `no-store` |
@@ -1505,8 +1535,8 @@ glob) -- it is engine-internal exactly like the manifest, never a document
 the public edge forwards either. Shape:
 `{"schema": 1, "generated": "…", "rasters": {"<raster ID>": {"u": read_url,
 "k": kind, "a": asset_key, "v": variable, "c": crs, "b": bounds,
-"z": [minzoom, maxzoom], "l": levels, "p": {preset id: compact preset}}}}`,
-short keys for size as §3 does. Budget: **≤ 2 MB uncompressed for 1,000
+"z": [minzoom, maxzoom], "l": levels, "o": overview,
+"p": {preset id: compact preset}}}}`, short keys for size as §3 does. Budget: **≤ 2 MB uncompressed for 1,000
 raster records** (measured in Task 3 step 5; 600 records is the expected
 Phase 3 number).
 
@@ -1521,6 +1551,20 @@ and `source` do **not** survive into the compact form:
 both are display-only (the catalog page and `full.json` already carry
 them), raster-data never reads either to render a tile, and the 2 MB/1,000-
 record budget is tighter without them.
+
+**Compact overview shape (#40, issue #36 G3).** `"o"` is present only on a
+`cog-mosaic` record that has an overview fallback, and is
+`{"u": the overview COG's own URL, "z": the zoom raster-data switches from
+the overview to the item mosaic at, "p": the compact preset to render the
+overview with instead of the request's own}`. `"p"` is omitted when the
+record's own presets apply to the overview unchanged (the rule below). `"z"`
+is the item index's own `minzoom` — which is *not* the record's `"z"[0]`
+for such a record: with an overview behind it, the record's own `minzoom`
+is **0** (§18's kind-agnostic meaning, "the lowest zoom this record serves
+anything at"), so every document built from it — its static per-preset
+TileJSON (§8), its WMTS `TileMatrixLimits` (§15), its OGC collection (§16)
+and the engine's own `tilejson.json`/`info` (§17) — advertises the whole
+range from z0 without any of them needing to know about overviews.
 
 **Raster ID collisions.** Task 3's `collisions()` (Review Focus 3) detects
 two independent cases, both resolved before any document is written,
@@ -1691,6 +1735,106 @@ back to `_NEUTRAL_MOSAIC_PROBE` (the pre-#39 behaviour), and rungs 1 and 2
 (`overrides.yaml`, then the collection's own `renders`) still outrank
 whatever it finds.
 
+**A mosaic's zoom range: the overview fallback and the GSD-derived
+ceiling (#40, issue #36 G3).** A mosaic used to serve z(item floor)–z22:
+nothing at all below its floor (§17's 204) and pure upsampling above its
+items' real resolution. Both ends are now real. Three fields on the
+`full.json` record carry it — `mosaic_minzoom` (the item index's own
+floor, which `minzoom` used to be and which is now where the engine
+switches datasets), `overview_href` and `overview_preset` — and §18's
+compact `"o"` above is their serialized form.
+
+*The overview dataset.* `mosaics.overview_asset_href` resolves the
+collection's own overview COG by **role** (`overview`) and media type
+(`rasters.COG_TYPE_PREFIX`), never by key: of the two registry
+collections that carry one today, `glc-fcs30d` keys it `overview` and
+`gwl-fcs30d` keys it `overview-2022` (both roled `["visual",
+"overview"]`). Several conformant overviews resolve deterministically —
+the canonical key `overview` first, then the lexicographically greatest,
+which for the real `overview-{year}` convention is the most recent. The
+resolved href passes the SAME `rasters._cog_skip_reason` gate (https,
+`deny.yaml` hosts) a collection-level COG asset gets; the mosaic host
+*allowlist* is not applied to it, because `mosaics.item_host_allowlist`
+reads the collection's own `assets` to build that allowlist, so an
+overview href is a member of it by construction.
+
+*When it is used at all.* Only when its own probe succeeded AND it is a
+real cloud-optimized COG — internal tiling and at least one overview
+level, `rasters.records`' own `is_confirmed_cog` rule. That gate is not
+ceremony: this dataset's whole job is being read at z0–z8, and a
+pyramid-less GeoTIFF read there is the whole-file fetch §17 exists never
+to issue. Any failure leaves the record with no `overview_href` at all,
+one §8 warning, and §17's hard floor exactly as before.
+
+*The overview preset rule (the band-mismatch case).* An overview is not
+the same raster as the items it stands in for: measured live
+(2026-12-14), `gwl-fcs30d`'s items are single-band uint8 classification
+COGs while its `overview-2022.tif` is 4-band uint8 RGBA in EPSG:3857, so
+that record's own `classes` preset — a 256-entry colormap on band 1 —
+applied to the overview would render its red channel through a land-cover
+palette. So, decided once per record at sync time from the two probes
+(never per request, and never by the engine reading a dataset's
+properties — §17's "a named preset, never a query string"):
+
+- **same shape → same preset.** When the overview's probe reports the
+  same `band_count` and `dtype` as the mosaic's own representative item
+  COG (the one G2b already probes), every preset parameter (`bidx`,
+  `rescale`, `colormap`, `nodata`) means the same thing on both
+  datasets, and raster-data renders the overview with whichever preset
+  the request named. `overview_preset` stays `null` and `"o"` carries no
+  `"p"`, so a colormapped DEM or land-cover mosaic looks the same above
+  and below the switch zoom.
+- **different shape → one neutral treatment.** Otherwise the record
+  carries a single preset derived from the overview's OWN probe through
+  this ladder's existing `rgb` rung (point 5: `natural`, `bidx [1, 2,
+  3]`, for a 3-/4-band 8-bit overview — which is what a `visual`-roled
+  overview is), and every preset's below-floor tile renders with that. A
+  4-band overview's own alpha/NIR band is never read as a fourth tile
+  band, exactly as point 5 already says.
+- **neither → no fallback.** An overview that is neither
+  band-compatible nor RGB-renderable (a single-band float overview of a
+  3-band mosaic, say) gets none: the hard floor stands, with a warning
+  naming both band counts.
+
+*One overview per collection, not per asset key (known consequence).* An
+overview is a **collection**-level asset, and nothing in `formats.md`
+says which `item_assets` key it depicts, so every one of a collection's
+per-asset-key mosaics shares it. For a collection with one COG item
+asset — `glc-fcs30d`, `gwl-fcs30d`, `st-louis-naip`, i.e. every imagery
+case #36 is about — that is unambiguous. For `copernicus-dem/
+glo-30-2024-1` (five item asset keys: `dem`, `hem`, `edm`, `flm`, `wbm`,
+and one 4-band uint8 `overview` that visibly renders the DEM) it means
+the `wbm` mosaic's own below-floor tiles show that same DEM rendering,
+under the neutral treatment above, rather than a coarse water mask. The
+alternative — blank below the floor — is what #36 G3 exists to remove,
+and no publisher-visible signal distinguishes the two cases today;
+naming the item asset an overview depicts is spec vocabulary that does
+not exist yet (#36's own "Portolan-spec implications"). Revisit here if
+that field lands.
+
+*The ceiling.* `maxzoom` is `mosaics.mosaic_maxzoom` of the finest zoom
+any **surviving** row of the item mirror resolves at, clamped exactly
+as `mosaic_minzoom` clamps its own value (never above
+`rasters.MAX_RASTER_ZOOM`, never below the record's own `minzoom`, which
+would leave an empty range). Per row, `mosaics.zoom_for_gsd` reads
+`gsd` — which STAC defines in **metres**, whatever the item's CRS — else
+`proj:transform[0]`, a pixel width in the item's own CRS units, paired
+with `proj:code`; `probe.zoom_from_gsd` then converts it, at that row's
+own centre **latitude**, since a WebMercator tile's ground resolution is
+`circumference · cos(latitude) / (256 · 2**zoom)` and a collection
+spanning -60°–80° has no single latitude. The *finest* surviving row
+sets the ceiling (the mosaic can genuinely show it, so refusing above
+the coarsest would hide real pixels), and a row refused by the href gate
+never raises it. Whichever of the three columns the mirror actually
+carries is added to the one `ORDER BY id` scan `mosaic_for` already runs
+(`mosaics._present_columns`, since naming an absent column would fail
+the whole scan) — no extra query, no extra request. A mirror with none
+of them, or nothing usable in them (null, non-numeric, zero, negative),
+keeps the pre-#40 `MAX_RASTER_ZOOM`. Measured live (2026-12-14):
+`gwl-fcs30d`'s mirror carries `proj:code`/`proj:transform` (0.000269°,
+i.e. 30 m → z12); `glc-fcs30d`'s carries neither and so keeps 22;
+`nthh-data-publications/naip`'s carries all three.
+
 **`mosaic.json`'s exact shape** (review round 1, I1 — byte-exact, in
 `lookup.json`'s own §8 house style, from `sync/src/portolan_tiles_sync/
 mosaics.py::mosaic_for`):
@@ -1705,11 +1849,16 @@ mosaics.py::mosaic_for`):
   the zoom every `tiles` key's quadkey string is encoded at (never the
   request zoom; §17's "Mosaic resolution" paragraph's ancestor-quadkey
   lookup at serve time is unaffected by this).
-- `minzoom`/`maxzoom`: `mosaic_minzoom(item_bbox)` / `rasters.
-  MAX_RASTER_ZOOM` (22) — the same `z` pair shape a non-mosaic COG
+- `minzoom`/`maxzoom`: `mosaic_minzoom(item_bbox)` / `mosaic_maxzoom`
+  of the finest surviving row's own GSD-derived zoom (the paragraph
+  above; `rasters.MAX_RASTER_ZOOM`, 22, when the mirror carries no
+  usable resolution column) — the same `z` pair shape a non-mosaic COG
   record carries, nothing mosaic-specific — where `item_bbox` is the
   FIRST surviving row's own bbox hit during the `ORDER BY id` scan
-  below, never the whole collection's bbox.
+  below, never the whole collection's bbox. This document's own
+  `minzoom` is always the item index's floor, even for a record whose
+  `"z"[0]` is 0 because it has an overview: `mosaic.json` describes the
+  item index, not the record's advertised reach.
 - `bounds`: `[west, south, east, north]`, four floats straight from the
   parquet columns with no derived arithmetic (no float-drift surface,
   unlike `lookup.json`'s `urljoin`-version-pin concern) — the caller's
@@ -1806,6 +1955,14 @@ ground than the requested tile asks for) for either kind. A COG's
 check's "matching the browser's rendering" is about tile *content* at a
 zoom both render, not about a COG answering below the zoom its own
 overview pyramid actually covers.
+
+The mosaic overview fallback above does **not** weaken that rule, and is
+worth stating in its own terms: below a mosaic's `mosaic_minzoom`
+raster-data reads a *different, real dataset* the publisher wrote for
+exactly those zooms, never a resampling of the mosaic's own items. A
+record that has no such dataset still answers 204, and the floor it
+answers below is still its own `minzoom` — which for a record with an
+overview is 0, so there is nothing below it to refuse.
 
 Zarr level selection: `levels` is the record's ordered list of
 `{path, factor, zoom}`; raster-data picks the level whose `zoom` is the

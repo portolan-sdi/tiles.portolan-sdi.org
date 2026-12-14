@@ -582,10 +582,20 @@ def mosaic_record(
     probed dataset, so those are always ``None``.
 
     ``mosaics.mosaic_for``'s own result fills in ``read_url``/
-    ``bounds``/``minzoom``/``maxzoom``/``mosaic`` afterward (``manifest.
-    _attach_raster_mosaics``) -- this function alone never touches
-    ``items.parquet`` or any other I/O, the same discipline as every
-    other function in this module."""
+    ``bounds``/``minzoom``/``maxzoom``/``mosaic_minzoom``/``mosaic``
+    afterward (``manifest._attach_raster_mosaics``), and
+    ``manifest._attach_mosaic_overviews`` fills in ``overview_href``/
+    ``overview_preset`` once the overview COG has been probed -- this
+    function alone never touches ``items.parquet`` or any other I/O, the
+    same discipline as every other function in this module.
+
+    ``mosaic_minzoom`` and ``overview_href``/``overview_preset`` are #36
+    G3's own three fields. ``minzoom`` keeps its kind-agnostic §18
+    meaning -- "the lowest zoom this record serves anything at" -- so it
+    becomes 0 for a record that has an overview to render below the
+    mosaic, while ``mosaic_minzoom`` is where the item index's own floor
+    (and so the zoom the engine switches datasets at) lives. With no
+    overview the two are equal and nothing about this record changes."""
     first_seen = (previous_record or {}).get("first_seen") or now
     return {
         "catalog": catalog,
@@ -615,6 +625,9 @@ def mosaic_record(
         "levels": None,
         "minzoom": 0,
         "maxzoom": MAX_RASTER_ZOOM,
+        "mosaic_minzoom": 0,
+        "overview_href": None,
+        "overview_preset": None,
         "presets": {},
     }
 

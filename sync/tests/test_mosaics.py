@@ -16,9 +16,11 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urljoin as _urljoin
 
 import duckdb
 import httpx
+import jsonschema
 from _raster_fixtures import build_cog_bytes
 
 from portolan_tiles_sync import manifest, models, mosaics
@@ -35,20 +37,55 @@ def _all_hrefs(document: dict) -> set[str]:
     return {items[index] for indices in document["tiles"].values() for index in indices}
 
 
-def _write_items_parquet(path: Path, rows: list[dict]) -> None:
+#: The resolution columns ``mosaics.mosaic_for`` reads when a mirror
+#: carries them (#36 G3), with the DuckDB type each has in a real
+#: stac-geoparquet mirror (measured live against
+#: ``gwl-fcs30d``/``nthh-data-publications/naip``).
+_RESOLUTION_COLUMN_TYPES = {
+    "gsd": "DOUBLE",
+    "proj:transform": "DOUBLE[]",
+    "proj:code": "VARCHAR",
+}
+
+
+def _sql_literal(value: object) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, str):
+        escaped = value.replace("'", "''")
+        return f"'{escaped}'"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_sql_literal(item) for item in value) + "]"
+    return repr(value)
+
+
+def _write_items_parquet(
+    path: Path, rows: list[dict], *, resolution_columns: tuple[str, ...] = ()
+) -> None:
     """``rows`` -- each ``{"id": ..., "bbox": (xmin, ymin, xmax, ymax),
     "assets": {key: href_or_None, ...}}`` -- written as a parquet file
     shaped like a real registry items table (measured live, see module
-    docstring)."""
+    docstring).
+
+    ``resolution_columns`` (#36 G3) names which of
+    ``gsd``/``proj:transform``/``proj:code`` the table carries at all --
+    a real mirror carries some subset, never all three by default (a
+    column absent from the table is exactly what ``mosaics.
+    _present_columns`` has to detect, since naming it in the scan's own
+    SELECT would fail the whole scan). Each row may then carry that key,
+    or omit it for a NULL."""
     asset_keys = sorted({key for row in rows for key in row["assets"]})
     asset_fields = ", ".join(f"{key} STRUCT(href VARCHAR)" for key in asset_keys)
+    extra_fields = "".join(
+        f', "{name}" {_RESOLUTION_COLUMN_TYPES[name]}' for name in resolution_columns
+    )
     connection = duckdb.connect()
     connection.execute(
         f"""
         CREATE TABLE items (
             id VARCHAR,
             bbox STRUCT(xmin DOUBLE, ymin DOUBLE, xmax DOUBLE, ymax DOUBLE),
-            assets STRUCT({asset_fields})
+            assets STRUCT({asset_fields}){extra_fields}
         )
         """
     )
@@ -58,10 +95,13 @@ def _write_items_parquet(path: Path, rows: list[dict]) -> None:
             f"{key}: " + (f"{{href: '{row['assets'][key]}'}}" if row["assets"][key] else "NULL")
             for key in asset_keys
         )
+        extra_values = "".join(
+            f", {_sql_literal(row.get(name))}" for name in resolution_columns
+        )
         connection.execute(
             "INSERT INTO items VALUES (?, "
             f"{{xmin: {xmin}, ymin: {ymin}, xmax: {xmax}, ymax: {ymax}}}, "
-            f"{{{asset_values}}})",
+            f"{{{asset_values}}}{extra_values})",
             [row["id"]],
         )
     connection.execute(f"COPY items TO '{path.as_posix()}' (FORMAT PARQUET)")
@@ -324,6 +364,234 @@ def test_mosaic_minzoom_comes_from_the_items_resolution():
     # Never below the quadkey index's own zoom, even for a huge item.
     huge = mosaics.mosaic_minzoom([-180.0, -85.0, 180.0, 85.0])
     assert huge == mosaics.MOSAIC_QUADKEY_ZOOM
+
+
+# ---------------------------------------------------------------------------
+# #36 G3: the collection's own overview COG, and the GSD-derived maxzoom
+# ---------------------------------------------------------------------------
+
+
+def _overview_asset(href: str, *, roles: list[str] | None = None, type_: str = COG_TYPE) -> dict:
+    """``portolan-spec`` formats.md's "Collection overviews" shape -- the
+    one ``glc-fcs30d``/``gwl-fcs30d`` already carry, unchanged."""
+    return {
+        "href": href,
+        "type": type_,
+        "roles": roles if roles is not None else ["visual", "overview"],
+    }
+
+
+def test_overview_asset_href_resolves_the_overview_role_whatever_the_key():
+    # gwl-fcs30d's own real key (measured live 2026-12-14) is
+    # "overview-2022", not "overview" -- resolving by key alone would
+    # miss the one collection this feature was built against.
+    original = {"assets": {"overview-2022": _overview_asset("./overview-2022.tif")}}
+    assert mosaics.overview_asset_href(original) == "./overview-2022.tif"
+
+
+def test_overview_asset_href_needs_both_the_role_and_a_cog_type():
+    # A thumbnail roled "overview" is not a COG; a COG with no overview
+    # role is some other collection-level asset entirely.
+    assert (
+        mosaics.overview_asset_href(
+            {"assets": {"o": _overview_asset("./o.png", type_="image/png")}}
+        )
+        is None
+    )
+    assert (
+        mosaics.overview_asset_href({"assets": {"o": _overview_asset("./o.tif", roles=["data"])}})
+        is None
+    )
+    assert mosaics.overview_asset_href({}) is None
+
+
+def test_overview_asset_href_picks_canonical_key_then_the_greatest_one():
+    # Deterministic, never dict order: the spec's own canonical key
+    # first, else the lexicographically greatest -- which for the real
+    # "overview-{year}" convention is the most recent year.
+    original = {
+        "assets": {
+            "overview-2000": _overview_asset("./old.tif"),
+            "overview-2022": _overview_asset("./new.tif"),
+        }
+    }
+    assert mosaics.overview_asset_href(original) == "./new.tif"
+    original["assets"]["overview"] = _overview_asset("./canonical.tif")
+    assert mosaics.overview_asset_href(original) == "./canonical.tif"
+
+
+def test_zoom_for_gsd_reproduces_issue_36s_own_naip_table():
+    # #36 G3's table, derived there from
+    # 156543.03 * cos(38.6) / 2**z <= gsd: 30 cm Missouri NAIP -> z19,
+    # 60 cm Illinois NAIP -> z18, and the collection overview's 10 m
+    # -> ~z14.
+    assert mosaics.zoom_for_gsd(0.3, None, 38.6) == 19
+    assert mosaics.zoom_for_gsd(0.6, None, 38.6) == 18
+    assert mosaics.zoom_for_gsd(10.0, None, 38.6) == 14
+
+
+def test_zoom_for_gsd_reads_a_projected_and_a_geographic_crs_alike():
+    # proj:transform[0] is in the item's OWN CRS units: 0.000269494...
+    # degrees IS 30 m (gwl-fcs30d's own real value, measured live), and
+    # must land on the same zoom as 30 metres does.
+    degrees = mosaics.zoom_for_gsd(0.0002694945852358564, "EPSG:4326", 0.0)
+    metres = mosaics.zoom_for_gsd(30.0, "EPSG:32633", 0.0)
+    assert degrees == metres == 12
+
+
+def test_zoom_for_gsd_falls_with_latitude():
+    # A WebMercator tile covers less ground at higher latitude, so the
+    # same 30 m item is fully resolved one zoom earlier there -- the
+    # whole reason this function takes a latitude at all.
+    assert mosaics.zoom_for_gsd(30.0, None, 0.0) > mosaics.zoom_for_gsd(30.0, None, 70.0)
+    # Clamped, never a division by cos(90) = 0.
+    assert isinstance(mosaics.zoom_for_gsd(30.0, None, 90.0), int)
+
+
+def test_zoom_for_gsd_is_none_for_a_missing_or_degenerate_value():
+    for value in (None, 0, -1.0, float("nan"), float("inf"), True, "30"):
+        assert mosaics.zoom_for_gsd(value, None, 38.6) is None
+
+
+def test_mosaic_maxzoom_clamps_like_mosaic_minzoom_does():
+    # No usable resolution column anywhere -> exactly the pre-#40 value.
+    assert mosaics.mosaic_maxzoom(None, 8) == mosaics.MAX_RASTER_ZOOM
+    # Never above MAX_RASTER_ZOOM ...
+    assert mosaics.mosaic_maxzoom(30, 8) == mosaics.MAX_RASTER_ZOOM
+    # ... and never below the record's own minzoom, which would leave an
+    # empty zoom range serving nothing at all.
+    assert mosaics.mosaic_maxzoom(3, 8) == 8
+    assert mosaics.mosaic_maxzoom(12, 8) == 12
+
+
+#: ``gwl-fcs30d``'s own real ``proj:transform[0]`` (measured live
+#: 2026-12-14): 0.000269...° of EPSG:4326, which is 30 m.
+_GWL_GSD_DEGREES = 0.0002694945852358564
+
+
+def _gsd_rows(**extra) -> list[dict]:
+    """Two NAIP-shaped DOQQ rows near 38.5°N (#36's own use case), each
+    carrying whatever resolution columns a test passes."""
+    return [
+        {
+            "id": "a",
+            "bbox": (-90.5, 38.5, -90.4333, 38.5667),
+            "assets": {"visual": "https://example.com/a/a.tif"},
+            **extra,
+        },
+        {
+            "id": "b",
+            "bbox": (-90.4333, 38.5, -90.3666, 38.5667),
+            "assets": {"visual": "https://example.com/b/b.tif"},
+            **extra,
+        },
+    ]
+
+
+def test_mosaic_for_derives_maxzoom_from_the_gsd_column(tmp_path: Path):
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(items_url, _gsd_rows(gsd=0.3), resolution_columns=("gsd",))
+    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    assert warnings == []
+    assert document is not None
+    # 30 cm at 38.5°N, exactly #36 G3's own measured figure -- and no
+    # longer the hardcoded 22 this document used to carry.
+    assert document["maxzoom"] == 19
+    assert document["maxzoom"] < mosaics.MAX_RASTER_ZOOM
+
+
+def test_mosaic_for_falls_back_to_proj_transform_and_proj_code(tmp_path: Path):
+    # gwl-fcs30d's own real columns: no "gsd" at all, a degree-
+    # denominated proj:transform, and the proj:code that gives those
+    # degrees a meaning.
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        _gsd_rows(
+            **{
+                "proj:transform": [_GWL_GSD_DEGREES, 0.0, 0.0, 0.0, -_GWL_GSD_DEGREES, 0.0],
+                "proj:code": "EPSG:4326",
+            }
+        ),
+        resolution_columns=("proj:transform", "proj:code"),
+    )
+    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    assert warnings == []
+    assert document is not None
+    assert document["maxzoom"] == mosaics.zoom_for_gsd(_GWL_GSD_DEGREES, "EPSG:4326", 38.53335)
+
+
+def test_mosaic_for_prefers_gsd_over_proj_transform(tmp_path: Path):
+    # STAC's own "gsd" is metres by definition; proj:transform is in the
+    # item's CRS units. When both are present the simpler, unambiguous
+    # one wins -- here they disagree by a factor of 2, so which one was
+    # read is visible in the result.
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        _gsd_rows(
+            gsd=0.3,
+            **{"proj:transform": [0.6, 0, 0, 0, -0.6, 0], "proj:code": "EPSG:26915"},
+        ),
+        resolution_columns=("gsd", "proj:transform", "proj:code"),
+    )
+    document, _ = mosaics.mosaic_for(str(items_url), "visual", None)
+    assert document is not None
+    assert document["maxzoom"] == 19
+
+
+def test_mosaic_for_keeps_the_default_maxzoom_without_any_resolution_column(tmp_path: Path):
+    # glc-fcs30d's own real mirror carries none of the three (measured
+    # live 2026-12-14) -- "handle missing/degenerate gsd (keep current
+    # default)".
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(items_url, _gsd_rows())
+    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    assert warnings == []
+    assert document is not None
+    assert document["maxzoom"] == mosaics.MAX_RASTER_ZOOM
+
+
+def test_mosaic_for_ignores_null_and_degenerate_gsd_rows(tmp_path: Path):
+    items_url = tmp_path / "items.parquet"
+    rows = _gsd_rows()
+    rows[0]["gsd"] = None
+    rows[1]["gsd"] = 0.0
+    _write_items_parquet(items_url, rows, resolution_columns=("gsd",))
+    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    assert warnings == []
+    assert document is not None
+    assert document["maxzoom"] == mosaics.MAX_RASTER_ZOOM
+
+
+def test_mosaic_for_takes_the_finest_rows_gsd(tmp_path: Path):
+    # st-louis-naip's own shape: 30 cm Missouri and 60 cm Illinois items
+    # in neighbouring collections, and in principle in one. The mosaic
+    # can genuinely show the finest, so refusing above the coarsest
+    # would hide real pixels.
+    items_url = tmp_path / "items.parquet"
+    rows = _gsd_rows()
+    rows[0]["gsd"] = 0.6
+    rows[1]["gsd"] = 0.3
+    _write_items_parquet(items_url, rows, resolution_columns=("gsd",))
+    document, _ = mosaics.mosaic_for(str(items_url), "visual", None)
+    assert document is not None
+    assert document["maxzoom"] == 19
+
+
+def test_a_refused_rows_gsd_never_raises_the_ceiling(tmp_path: Path):
+    # The resolution read sits AFTER every href gate: a row this mosaic
+    # does not serve cannot advertise a zoom it cannot render.
+    items_url = tmp_path / "items.parquet"
+    rows = _gsd_rows()
+    rows[0]["assets"] = {"visual": "http://example.com/a/a.tif"}  # not https -> skipped
+    rows[0]["gsd"] = 0.3
+    rows[1]["gsd"] = 10.0
+    _write_items_parquet(items_url, rows, resolution_columns=("gsd",))
+    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    assert document is not None
+    assert any("skipped" in warning for warning in warnings)
+    assert document["maxzoom"] == mosaics.zoom_for_gsd(10.0, None, 38.53335)
 
 
 # ---------------------------------------------------------------------------
@@ -960,6 +1228,12 @@ def _naip_fixture(
     serve_items: bool = True,
     renders: dict | None = None,
     other_catalog_collection_href: str | None = None,
+    item_band_count: int = 3,
+    item_gsd: float | None = None,
+    overview: str | None = None,
+    overview_band_count: int = 3,
+    overview_overview_count: int = 1,
+    serve_overview: bool = True,
 ):
     """One ``synthcat/naip-2024`` collection shaped like the real
     ``taylor-geospatial/st-louis-naip`` one (#36's first use case): a
@@ -970,6 +1244,13 @@ def _naip_fixture(
     The only deliberate difference from the live catalog is scale -- two
     DOQQs rather than 110 -- and the mirror being a local parquet file,
     since this module stays offline (module docstring).
+
+    ``overview`` (#36 G3) is the href of a collection-level
+    ``overview``-role COG -- the one ``st-louis-naip``,
+    ``glc-fcs30d`` and ``gwl-fcs30d`` all already carry -- served with
+    its own band count, so the band-mismatch half of §18's overview
+    preset rule is exercised against real probed bytes. ``item_gsd``
+    adds the ``gsd`` column to the mirror.
     """
     tmp_path.mkdir(parents=True, exist_ok=True)
     item_ids = ("mo_30cm_38090", "mo_30cm_38091")
@@ -986,9 +1267,11 @@ def _naip_fixture(
                 "id": item_id,
                 "bbox": (-90.5 + index * 0.0667, 38.5, -90.4333 + index * 0.0667, 38.5667),
                 "assets": {key: hrefs[(item_id, key)] for key in item_assets},
+                **({"gsd": item_gsd} if item_gsd is not None else {}),
             }
             for index, item_id in enumerate(item_ids)
         ],
+        resolution_columns=("gsd",) if item_gsd is not None else (),
     )
     original: dict = {
         "title": "NAIP 2024",
@@ -998,6 +1281,12 @@ def _naip_fixture(
         "item_assets": {key: {"type": COG_TYPE, "roles": [key]} for key in item_assets},
         "extent": {"spatial": {"bbox": [[-90.5, 38.5, -90.3, 38.6]]}},
     }
+    if overview is not None:
+        original["assets"]["overview"] = {
+            "href": overview,
+            "type": COG_TYPE,
+            "roles": ["visual", "overview"],
+        }
     if renders is not None:
         original["renders"] = renders
     rows = [
@@ -1029,10 +1318,19 @@ def _naip_fixture(
     _write_registry_parquet(parquet_path, rows)
     _write_catalogs_json(catalogs_path, catalog_ids)
 
-    # Every item COG is the same 3-band 8-bit blob: what matters to the
-    # ladder is the band count and dtype one representative read finds.
-    cog_blob = build_cog_bytes(band_count=3, overview_count=1)
+    # Every item COG is the same 8-bit blob: what matters to the ladder
+    # is the band count and dtype one representative read finds.
+    cog_blob = build_cog_bytes(band_count=item_band_count, overview_count=1)
     served = {href: cog_blob for href in hrefs.values()} if serve_items else {}
+    if overview is not None and serve_overview:
+        # The overview is a DIFFERENT raster from the items it stands in
+        # for -- gwl-fcs30d's own is 4-band RGBA over single-band
+        # classification items (measured live 2026-12-14).
+        served[_urljoin(f"file://{tmp_path.as_posix()}/collection.json", overview)] = (
+            build_cog_bytes(
+                band_count=overview_band_count, overview_count=overview_overview_count
+            )
+        )
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -1377,3 +1675,133 @@ def test_a_hostless_https_item_href_is_refused_without_naming_an_empty_host(tmp_
     allowlist_warning = next(w for w in warnings if "mosaic host allowlist" in w)
     assert "1 item href(s) skipped" in allowlist_warning
     assert "no hostname at all" in allowlist_warning
+
+
+# ---------------------------------------------------------------------------
+# #36 G3 / #40 end to end: the overview fallback and the derived ceiling on a
+# real, collection-declared mosaic record (contracts.md §17/§18)
+# ---------------------------------------------------------------------------
+
+OVERVIEW_HREF = "https://example.com/naip/2024/overview.tif"
+
+
+def _naip_result(tmp_path: Path, **kwargs):
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path, **kwargs)
+    return _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+        )
+    )
+
+
+def _visual_record(result) -> dict:
+    return result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
+
+
+def test_an_overview_cog_becomes_the_records_below_minzoom_fallback(tmp_path: Path):
+    # #36 G3's first half, end to end: the collection's own overview COG
+    # is recorded, and the record's own minzoom drops to 0 -- which is
+    # what makes ONE XYZ URL span z0 to native resolution. The item
+    # index's own floor stays, under its own field, because that is the
+    # zoom the engine switches datasets at.
+    result = _naip_result(tmp_path, overview=OVERVIEW_HREF)
+    record = _visual_record(result)
+    assert record["overview_href"] == OVERVIEW_HREF
+    assert record["minzoom"] == 0
+    assert record["mosaic_minzoom"] == record["mosaic"]["minzoom"] > 0
+    # Same band count and dtype as the items -> the record's own presets
+    # apply to the overview unchanged (§18's overview preset rule).
+    assert record["overview_preset"] is None
+    # manifest-full.schema.json's raster record is additionalProperties:
+    # false, so this also pins the three new field NAMES, not just their
+    # values.
+    schema_path = Path(__file__).resolve().parents[2] / "schema" / "manifest-full.schema.json"
+    jsonschema.validate(result.full, json.loads(schema_path.read_text()))
+
+
+def test_an_overview_with_a_different_band_count_gets_a_neutral_rgb_preset(tmp_path: Path):
+    # The band-mismatch case, measured live on gwl-fcs30d: single-band
+    # classification items under a multi-band visual overview. Rendering
+    # the items' colormap preset against that overview would run its red
+    # channel through a land-cover palette, so the record carries one
+    # neutral treatment instead.
+    record = _visual_record(
+        _naip_result(
+            tmp_path,
+            overview=OVERVIEW_HREF,
+            item_band_count=1,
+            overview_band_count=4,
+        )
+    )
+    assert record["overview_href"] == OVERVIEW_HREF
+    assert record["overview_preset"]["bidx"] == [1, 2, 3]
+    assert record["minzoom"] == 0
+
+
+def test_an_overview_that_is_neither_compatible_nor_rgb_keeps_the_hard_floor(tmp_path: Path):
+    # A single-band overview of a 3-band mosaic: the ladder's rgb rung
+    # cannot render it and the items' presets do not fit it, so #17's
+    # hard floor stands rather than a guess.
+    result = _naip_result(
+        tmp_path, overview=OVERVIEW_HREF, item_band_count=3, overview_band_count=1
+    )
+    record = _visual_record(result)
+    assert record["overview_href"] is None
+    assert record["minzoom"] == record["mosaic_minzoom"] > 0
+    assert any("not used below minzoom" in warning for warning in result.warnings)
+
+
+def test_an_unreachable_overview_keeps_the_hard_floor_and_warns(tmp_path: Path):
+    result = _naip_result(tmp_path, overview=OVERVIEW_HREF, serve_overview=False)
+    record = _visual_record(result)
+    assert record["overview_href"] is None
+    assert record["minzoom"] == record["mosaic_minzoom"]
+    assert any("could not be probed" in warning for warning in result.warnings)
+
+
+def test_an_overview_without_overviews_of_its_own_is_not_used(tmp_path: Path):
+    # A pyramid-less GeoTIFF read at z0 is a whole-file fetch -- exactly
+    # what a below-minzoom fallback must never issue.
+    result = _naip_result(
+        tmp_path, overview=OVERVIEW_HREF, overview_overview_count=0
+    )
+    record = _visual_record(result)
+    assert record["overview_href"] is None
+    assert any("no overview level" in warning for warning in result.warnings)
+
+
+def test_a_non_https_overview_href_is_refused_by_the_same_gate_a_cog_asset_gets(tmp_path: Path):
+    # rasters._cog_skip_reason itself, not a copy of it: this fixture's
+    # collection href is a file:// URL, so a relative overview href
+    # resolves to file:// -- refused, with the record keeping its floor.
+    result = _naip_result(tmp_path, overview="./overview.tif")
+    record = _visual_record(result)
+    assert record["overview_href"] is None
+    assert any("overview asset skipped" in warning for warning in result.warnings)
+
+
+def test_a_mosaics_maxzoom_comes_from_its_items_gsd(tmp_path: Path):
+    # #36 G3's second half, end to end: 30 cm DOQQs near 38.5°N, so the
+    # record advertises z19 rather than the hardcoded 22 -- above which
+    # the engine refuses instead of issuing an 8x upsampling read.
+    record = _visual_record(_naip_result(tmp_path, item_gsd=0.3))
+    assert record["maxzoom"] == 19
+    assert record["mosaic"]["maxzoom"] == 19
+
+
+def test_a_mosaic_without_a_gsd_column_keeps_the_default_ceiling(tmp_path: Path):
+    record = _visual_record(_naip_result(tmp_path))
+    assert record["maxzoom"] == mosaics.MAX_RASTER_ZOOM
+
+
+def test_the_overview_and_the_derived_ceiling_survive_a_re_sync_byte_identically(
+    tmp_path: Path,
+):
+    first = _naip_result(tmp_path / "a", overview=OVERVIEW_HREF, item_gsd=0.3)
+    second = _naip_result(tmp_path / "b", overview=OVERVIEW_HREF, item_gsd=0.3)
+    first_record = _visual_record(first)
+    second_record = _visual_record(second)
+    for field in ("overview_href", "overview_preset", "minzoom", "mosaic_minzoom", "maxzoom"):
+        assert first_record[field] == second_record[field]

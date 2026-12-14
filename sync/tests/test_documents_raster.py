@@ -487,3 +487,75 @@ def test_an_oversized_mosaic_json_is_skipped_with_a_warning_naming_its_compact_s
     assert len(matching) == 1
     compact_size = len(documents.siteio.compact_json_body(mosaic).encode("utf-8"))
     assert str(compact_size) in matching[0]
+
+
+# ---------------------------------------------------------------------------
+# #36 G3 / #40: the compact "o" sub-object (contracts.md §18)
+# ---------------------------------------------------------------------------
+
+_OVERVIEW_URL = "https://publisher.example.com/overview-2022.tif"
+
+
+def _overview_mosaic_record(*, overview_preset: dict | None = None, switch_zoom: int = 8) -> dict:
+    mosaic = {
+        "quadkey_zoom": 8,
+        "minzoom": switch_zoom,
+        "maxzoom": 12,
+        "bounds": [-180.0, -60.0, 180.0, 80.0],
+        "items": ["https://example.com/a.tif"],
+        "tiles": {"03032000": [0]},
+        "item_count": 1,
+    }
+    record = _mosaic_record(mosaic=mosaic)
+    record["read_url"] = documents.raster_mosaic_url(_MOSAIC_RASTER_ID)
+    # What manifest._attach_mosaic_overviews writes: minzoom 0 (the
+    # overview serves everything below the item index's own floor), the
+    # floor itself under mosaic_minzoom, and the overview's own href.
+    record["minzoom"] = 0
+    record["mosaic_minzoom"] = switch_zoom
+    record["overview_href"] = _OVERVIEW_URL
+    record["overview_preset"] = overview_preset
+    return record
+
+
+def test_the_compact_record_carries_the_overview_sub_object(tmp_path):
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: _overview_mosaic_record()})
+    documents.write_documents(tmp_path, full, gateway)
+
+    manifest = json.loads((tmp_path / "manifest/raster.json").read_text())
+    record = manifest["rasters"][_MOSAIC_RASTER_ID]
+    assert record["o"] == {"u": _OVERVIEW_URL, "z": 8}
+    # The advertised range starts at 0: one XYZ URL, overview then mosaic.
+    assert record["z"] == [0, 12]
+    jsonschema.validate(manifest, json.loads(SCHEMA_PATH.read_text()))
+
+
+def test_the_compact_overview_carries_its_neutral_preset_when_there_is_one(tmp_path):
+    full, gateway = _full_with_rasters(
+        {_MOSAIC_RASTER_ID: _overview_mosaic_record(overview_preset={"bidx": [1, 2, 3]})}
+    )
+    documents.write_documents(tmp_path, full, gateway)
+
+    manifest = json.loads((tmp_path / "manifest/raster.json").read_text())
+    record = manifest["rasters"][_MOSAIC_RASTER_ID]
+    # Compacted through the same §18 key map every other preset uses.
+    assert record["o"]["p"] == {"i": [1, 2, 3]}
+    jsonschema.validate(manifest, json.loads(SCHEMA_PATH.read_text()))
+
+
+def test_a_record_without_an_overview_has_no_o_key_at_all(tmp_path):
+    full, gateway = _full_with_rasters({"unosat/fwi-rp10": _raster_record(presets={"fwi": {}})})
+    documents.write_documents(tmp_path, full, gateway)
+
+    manifest = json.loads((tmp_path / "manifest/raster.json").read_text())
+    assert "o" not in manifest["rasters"]["unosat/fwi-rp10"]
+
+
+def test_the_overview_tilejson_advertises_the_whole_range(tmp_path):
+    # §8's static per-preset TileJSON reads the record's own minzoom, so
+    # the overview's reach shows up in every document built from it --
+    # not only in the engine's own tilejson.json.
+    record = _overview_mosaic_record()
+    tilejson = documents.build_raster_tilejson(_MOSAIC_RASTER_ID, "default", record)
+    assert tilejson["minzoom"] == 0
+    assert tilejson["maxzoom"] == 12

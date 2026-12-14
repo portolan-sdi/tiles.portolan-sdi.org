@@ -5,14 +5,18 @@ fetched the same way ``manifest.py`` fetches ``manifest/raster.json``
 itself -- "fetched and cached like the manifest"), then looking a
 requested tile's own ancestor quadkey up in it.
 
-Every mosaic record's own ``minzoom`` is at least the document's
-``quadkey_zoom`` (``sync``'s own ``mosaics.mosaic_minzoom`` guarantees
-this, and ``app.py``'s existing kind-agnostic minzoom gate -- contracts.md
-§18 -- enforces it before any of this module ever runs), so the only
-lookup this module ever needs is the ANCESTOR one: shift the requested
-tile's ``x``/``y`` right by ``z - quadkey_zoom`` bits. A descendant-
-quadkey union (for a request coarser than the index itself) is never
-implemented -- it cannot be reached.
+A mosaic's item index is never consulted below its own floor, which
+``sync``'s ``mosaics.mosaic_minzoom`` guarantees is at least the
+document's ``quadkey_zoom``: ``app.py`` either answered 204 there
+(contracts.md §18's kind-agnostic minzoom gate) or, since #40, handed
+the request to the record's own overview COG instead (§17's "Overview
+fallback", whose switch zoom IS that floor). So the only lookup this
+module ever needs is the ANCESTOR one: shift the requested tile's
+``x``/``y`` right by ``z - quadkey_zoom`` bits. A descendant-quadkey
+union (for a request coarser than the index itself) is never implemented
+-- and ``quadkey_for_tile`` returning ``None`` for ``z < quadkey_zoom``
+keeps that unreachable case a 204 (an empty href list) rather than a
+wrong answer, whatever a future record's zoom fields say.
 """
 
 from __future__ import annotations

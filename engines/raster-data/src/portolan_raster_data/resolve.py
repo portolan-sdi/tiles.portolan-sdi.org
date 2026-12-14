@@ -15,7 +15,8 @@ from typing import Any
 
 #: One compact raster record (contracts.md §18): ``{"u": read_url, "k":
 #: kind, "a": asset_key, "v": variable, "c": crs, "b": bounds, "z":
-#: [minzoom, maxzoom], "l": levels, "p": {preset id: compact preset}}``.
+#: [minzoom, maxzoom], "l": levels, "o": overview, "p": {preset id:
+#: compact preset}}``.
 #: Deliberately an alias for the raw compact ``Mapping`` itself, not a
 #: transformation onto sync's own internal (full-key) record shape --
 #: resolve() reads only the manifest's own compact shape, never sync's.

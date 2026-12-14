@@ -39,12 +39,23 @@
           "type": "array",
           "items": { "$ref": "#/$defs/level" }
         },
+        "o": { "$ref": "#/$defs/overview" },
         "p": {
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/preset" }
         }
       },
       "additionalProperties": true
+    },
+    "overview": {
+      "type": "object",
+      "required": ["u", "z"],
+      "properties": {
+        "u": { "type": "string" },
+        "z": { "type": "integer", "minimum": 0, "maximum": 30 },
+        "p": { "$ref": "#/$defs/preset" }
+      },
+      "additionalProperties": false
     },
     "level": {
       "type": "object",

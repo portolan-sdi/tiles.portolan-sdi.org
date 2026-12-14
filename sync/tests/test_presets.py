@@ -796,3 +796,117 @@ def test_ftw_features_second_catalog_entry_matches_the_first():
 
     assert set(result) == {"planting-nir"}
     assert reasons == ["override rung matched"]
+
+
+# ---------------------------------------------------------------------------
+# no_rung_can_match: refusing a mosaic nobody can serve before it is built
+#
+# ftw-global-data-2e's nine year collections each declare a 2-band uint8
+# "data" asset (field-interior and field-boundary probability), carry no
+# renders, no classification:classes, no classes sidecar and no per-band
+# statistics -- so the rgb rung (3 or 4 bands) and the statistics rung (a
+# single band) both always missed. Each run scanned 14,593 item rows nine
+# times to find that out, and said nothing. Verified live 2026-12-14: all
+# 26 candidates this refuses already 404 in production.
+# ---------------------------------------------------------------------------
+
+
+_COG_TYPE = "image/tiff; application=geotiff; profile=cloud-optimized"
+
+
+def _bands(count: int, *, statistics: dict | None = None) -> list[dict]:
+    out: list[dict] = [{"name": f"b{i}", "data_type": "uint8"} for i in range(count)]
+    if statistics is not None and out:
+        out[0]["statistics"] = statistics
+    return out
+
+
+def _ftw_like(band_count: int, **extra) -> dict:
+    return {"item_assets": {"data": {"type": _COG_TYPE, "bands": _bands(band_count)}}, **extra}
+
+
+def test_no_rung_can_match_refuses_a_two_band_asset():
+    reason = presets.no_rung_can_match(_ftw_like(2), "data")
+    assert reason is not None
+    assert "declares 2 band(s)" in reason
+    assert "'rgb' rung" in reason
+    assert "'statistics' rung" in reason
+
+
+def test_no_rung_can_match_refuses_a_five_band_asset():
+    """5+ bands is outside every probe-shaped rung at any dtype, the same
+    way 2 is."""
+    assert presets.no_rung_can_match(_ftw_like(5), "data") is not None
+    assert presets.no_rung_can_match(_ftw_like(9), "data") is not None
+
+
+def test_no_rung_can_match_never_pre_judges_one_three_or_four_bands():
+    """Deliberately conservative: for these the declared count still
+    leaves a rung that might match once the real pixels are probed, so
+    wrong metadata must cost a build, never a servable mosaic."""
+    for count in (1, 3, 4):
+        assert presets.no_rung_can_match(_ftw_like(count), "data") is None, count
+
+
+def test_no_rung_can_match_never_pre_judges_an_asset_with_no_declared_bands():
+    assert presets.no_rung_can_match({"item_assets": {"data": {"type": _COG_TYPE}}}, "data") is None
+    assert presets.no_rung_can_match({}, "data") is None
+
+
+def test_no_rung_can_match_yields_to_every_metadata_rung():
+    """Each rung whose input lives in the collection keeps a 2-band asset
+    buildable -- the predicate only refuses what nothing could match."""
+    assert presets.no_rung_can_match(_ftw_like(2, renders={"x": {"bidx": [1]}}), "data") is None
+    classes = {
+        "item_assets": {
+            "data": {
+                "type": _COG_TYPE,
+                "bands": [
+                    {"data_type": "uint8", "classification:classes": [{"value": 1, "name": "a"}]},
+                    {"data_type": "uint8"},
+                ],
+            }
+        }
+    }
+    assert presets.no_rung_can_match(classes, "data") is None
+    stats = {
+        "item_assets": {
+            "data": {
+                "type": _COG_TYPE,
+                "bands": _bands(2, statistics={"minimum": 0, "maximum": 255}),
+            }
+        }
+    }
+    assert presets.no_rung_can_match(stats, "data") is None
+
+
+def test_no_rung_can_match_yields_to_an_override_or_a_sidecar():
+    """Ladder rung 1 is overrides.yaml, and classes_sidecar is rung 4 --
+    neither is visible in ``original``, so the caller states them."""
+    assert presets.no_rung_can_match(_ftw_like(2), "data", has_override=True) is None
+    assert presets.no_rung_can_match(_ftw_like(2), "data", has_sidecar=True) is None
+    # Both false is the refusing case, so the default must not be lenient.
+    assert presets.no_rung_can_match(_ftw_like(2), "data") is not None
+
+
+def test_no_rung_can_match_agrees_with_the_ladder_it_predicts():
+    """The predicate and ``presets_for`` must not drift: what it refuses,
+    the ladder really does earn nothing for."""
+    original = _ftw_like(2)
+    assert presets.no_rung_can_match(original, "data") is not None
+    probe = CogProbe(
+        band_count=2,
+        dtype="uint8",
+        nodata=None,
+        crs="EPSG:3857",
+        overview_count=4,
+        tile_width=512,
+        tile_height=512,
+        has_internal_tiling=True,
+        maxzoom=16,
+    )
+    found, reasons = presets.presets_for(original, probe, None, asset_key="data", sidecar_rows=[])
+    assert found == {}
+    assert "no rung matched" in reasons[0]
+    assert "not a 3- or 4-band uint8 asset" in reasons[0]
+    assert "no single-band 'statistics'" in reasons[0]

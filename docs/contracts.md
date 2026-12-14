@@ -1783,6 +1783,27 @@ agree):
 
 No rung matching means **no presets, no tiles, no TileJSON, no WMTS layer
 and no OGC collection**, and the catalog page says which field is missing.
+Note the gap this leaves between points 5 and 6: `rgb` takes 3 or 4 bands
+and `statistics` takes exactly one, so an asset with **2 bands** — or 5 or
+more — matches neither at any dtype. `ftw-global-data-2e`'s nine year
+collections are exactly that (2-band uint8 field-interior/field-boundary
+probability, no `renders`, no `classification:classes`, no sidecar), so
+each built a 14,593-item mosaic that could never serve a tile. Two rules
+follow, neither of them a new rung:
+
+- an item-level mosaic candidate whose collection METADATA proves no rung
+  can match (`presets.no_rung_can_match`) is refused **before its scan**,
+  with one warning naming the collection, the asset and the band count.
+  Deliberately conservative — an override, a sidecar, `renders`,
+  `classification:classes`, per-band `statistics`, or a declared band
+  count of 1, 3, 4 or none at all all keep it buildable — so wrong
+  metadata costs a build, never a servable mosaic;
+- a mosaic that was built and still earns nothing produces one warning
+  carrying its item count and the ladder's own missing-field reason, and
+  every run logs `raster records catalog=... built=N written=M` per
+  catalog (`manifest.log_raster_record_invariant`), at WARNING when the
+  two differ. The reason used to live only on the record, so a run could
+  publish nine unservable mosaics and report nothing at all.
 
 **Item-level COG mosaics (`kind: "cog-mosaic"`, Task 17 of the plan).**
 Opt-in through overrides (`rasters.{catalog}/{collection path}/mosaic/

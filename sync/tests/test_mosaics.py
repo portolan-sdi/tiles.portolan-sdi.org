@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2569,6 +2570,41 @@ def test_count_items_catches_a_recursion_error(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def _rewrite_originals(registry_parquet: Path, mutate) -> None:
+    """Rewrite a fixture registry export, applying ``mutate`` to each
+    collection's decoded ``original`` in place."""
+    connection = duckdb.connect()
+    posix = registry_parquet.as_posix()
+    rows = connection.execute(f"SELECT * FROM read_parquet('{posix}')").fetchall()
+    columns = [d[0] for d in connection.description]
+    original_at = columns.index("original")
+    rewritten = []
+    for row in rows:
+        values = list(row)
+        original = json.loads(values[original_at])
+        mutate(original)
+        values[original_at] = json.dumps(original)
+        rewritten.append(tuple(values))
+    connection.execute(f"CREATE TABLE out AS SELECT * FROM read_parquet('{posix}') LIMIT 0")
+    connection.executemany(
+        f"INSERT INTO out VALUES ({', '.join('?' * len(columns))})", rewritten
+    )
+    connection.execute(f"COPY out TO '{posix}' (FORMAT PARQUET)")
+
+
+def _set_item_asset_bands(registry_parquet: Path, asset_key: str, bands: list[dict]) -> None:
+    """Give one ``item_assets`` key an explicit band list -- what
+    ``presets.no_rung_can_match`` reads to refuse a candidate no rung can
+    serve."""
+
+    def mutate(original: dict) -> None:
+        entry = (original.get("item_assets") or {}).get(asset_key)
+        if isinstance(entry, dict):
+            entry["bands"] = bands
+
+    _rewrite_originals(registry_parquet, mutate)
+
+
 def _strip_item_links(registry_parquet: Path) -> None:
     """Rewrite a fixture registry export with every ``rel="item"`` link
     removed from each collection's ``original`` -- the ftw-raster-2017 /
@@ -2854,3 +2890,135 @@ def test_a_collection_with_relative_hrefs_and_no_item_links_is_warned_not_guesse
     assert len(named) == 1, result.warnings
     assert "'./visual.tif'" in named[0]
     assert 'rel="item"' in named[0]
+
+
+# ---------------------------------------------------------------------------
+# a built mosaic that earns no preset (#36 G2b follow-up)
+# ---------------------------------------------------------------------------
+
+
+def _two_band_bands() -> list[dict]:
+    return [
+        {"name": "field", "data_type": "uint8", "description": "field-interior probability"},
+        {"name": "boundary", "data_type": "uint8", "description": "field-boundary probability"},
+    ]
+
+
+def test_a_two_band_mosaic_candidate_is_refused_before_it_is_built(tmp_path: Path):
+    """ftw-global-data-2e's shape. The rgb rung takes 3 or 4 bands and the
+    statistics rung takes a single band, so a 2-band asset was always
+    going to earn nothing -- after nine collections had each scanned
+    14,593 item rows to find out, in silence. Refused up front now, with
+    the reason."""
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path)
+    _set_item_asset_bands(parquet_path, "visual", _two_band_bands())
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+
+    assert "synthcat/naip-2024/mosaic/visual" not in result.full["rasters"]
+    named = [w for w in result.warnings if "could earn no preset" in w]
+    assert len(named) == 1, result.warnings
+    assert "declares 2 band(s)" in named[0]
+    assert "'visual'" in named[0]
+    assert "synthcat" in named[0]
+
+
+def test_an_override_still_builds_a_two_band_mosaic(tmp_path: Path):
+    """Ladder rung 1 is overrides.yaml, so an admin who says how to render
+    it must still get the mosaic."""
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path)
+    _set_item_asset_bands(parquet_path, "visual", _two_band_bands())
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n"
+        "  synthcat/naip-2024/mosaic/visual:\n"
+        "    presets:\n"
+        "      probability:\n"
+        "        bidx: [1]\n"
+        "        colormap_name: viridis\n"
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+            sources_dir=sources_dir,
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
+    assert set(record["presets"]) == {"probability"}
+    assert [w for w in result.warnings if "could earn no preset" in w] == []
+
+
+def test_a_built_mosaic_that_earns_no_preset_says_so(tmp_path: Path):
+    """The other half: when the refusal above cannot prove it up front
+    (here the asset declares 3 bands but the real COG has 2), the build
+    happens and the run must still say the record serves nothing. Before
+    this, the reason lived only on the record and no warning existed."""
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path, item_band_count=2)
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
+    assert record["presets"] == {}
+    named = [w for w in result.warnings if "earned no preset" in w]
+    assert len(named) == 1, result.warnings
+    assert "serves nothing" in named[0]
+    assert "no rung matched" in named[0]
+    assert "built 2 item(s)" in named[0]
+
+
+def test_a_served_mosaic_produces_no_no_preset_warning(tmp_path: Path):
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path)
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+    assert result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]["presets"]
+    assert [w for w in result.warnings if "earned no preset" in w] == []
+    assert [w for w in result.warnings if "could earn no preset" in w] == []
+
+
+# ---------------------------------------------------------------------------
+# the built-vs-written invariant (#36 G2b follow-up, part b)
+# ---------------------------------------------------------------------------
+
+
+def test_the_record_invariant_counts_built_against_written_per_catalog():
+    rows = manifest.log_raster_record_invariant(
+        {
+            "a/one": {"catalog": "a", "presets": {"natural": {}}},
+            "a/two": {"catalog": "a", "presets": {}},
+            "a/three": {"catalog": "a", "presets": {"default": {}}},
+            "b/one": {"catalog": "b", "presets": {"default": {}}},
+            "junk": {"presets": {"default": {}}},
+        }
+    )
+    assert rows == [("a", 3, 2), ("b", 1, 1)]
+
+
+def test_the_record_invariant_warns_only_when_built_differs_from_written(caplog):
+    with caplog.at_level(logging.INFO, logger="portolan_tiles_sync.manifest"):
+        manifest.log_raster_record_invariant(
+            {
+                "gap/one": {"catalog": "gap", "presets": {}},
+                "ok/one": {"catalog": "ok", "presets": {"natural": {}}},
+            }
+        )
+    records = {
+        r.levelname: r.getMessage()
+        for r in caplog.records
+        if "raster records" in r.getMessage()
+    }
+    assert "catalog=ok built=1 written=1" in records["INFO"]
+    assert "catalog=gap built=1 written=0" in records["WARNING"]
+    assert "serve nothing" in records["WARNING"]

@@ -562,6 +562,68 @@ def _missing_field_reason(
     return "; ".join(parts)
 
 
+#: Declared band counts for which NO rung of the ladder can ever match,
+#: whatever the pixels turn out to be: ``rgb`` takes 3 or 4 bands and
+#: ``statistics`` takes exactly 1, so 2 -- and 5 or more -- is outside
+#: every probe-shaped rung at any dtype. 1, 3 and 4 are deliberately NOT
+#: here: for those the declared count agreeing with the real one still
+#: leaves a rung that might match, so they are never pre-judged.
+_UNSERVABLE_BAND_COUNTS = frozenset({2})
+
+
+def no_rung_can_match(
+    original: Mapping[str, Any],
+    asset_key: str | None,
+    *,
+    has_override: bool = False,
+    has_sidecar: bool = False,
+) -> str | None:
+    """A reason this asset can earn no preset from any rung, decided from
+    METADATA ALONE -- or ``None`` when that cannot be proven without
+    probing (#36 G2b follow-up).
+
+    Exists so an item-level mosaic nobody can serve is refused before its
+    scan is paid for, rather than after. ``ftw-global-data-2e``'s nine year
+    collections each declare a 2-band uint8 ``data`` asset (field-interior
+    and field-boundary probability), carry no ``renders``, no
+    ``classification:classes``, no classes sidecar and no per-band
+    ``statistics`` -- so every rung was always going to miss, and each run
+    scanned 14,593 item rows nine times to discover it.
+
+    **Deliberately conservative.** Every rung this checks is one whose
+    input is in ``original``; the two probe-shaped rungs are judged only by
+    the DECLARED band count, and only for counts no dtype could rescue
+    (``_UNSERVABLE_BAND_COUNTS``). A collection whose metadata declares 1,
+    3 or 4 bands, or declares none at all, is never refused here -- it is
+    built, and ``_attach_raster_presets``' own post-build warning reports
+    it if it still earns nothing. Wrong metadata can therefore cost a
+    build, never a servable mosaic.
+    """
+    if has_override or has_sidecar:
+        return None
+    renders = original.get("renders")
+    if isinstance(renders, Mapping) and renders:
+        return None
+    asset = _asset_entry(original, asset_key)
+    if _classification_classes(asset):
+        return None
+    bands = _asset_bands(asset)
+    if not bands:
+        return None
+    if isinstance(bands[0], Mapping) and isinstance(bands[0].get("statistics"), Mapping):
+        return None
+    count = len(bands)
+    if count not in _UNSERVABLE_BAND_COUNTS and count < 5:
+        return None
+    return (
+        f"declares {count} band(s), which no preset rung accepts "
+        f"(the 'rgb' rung takes {' or '.join(str(n) for n in _RGB_BAND_COUNTS)} uint8 bands "
+        "and the 'statistics' rung takes a single band with 'statistics'), and the "
+        "collection carries no 'renders', no 'classification:classes' and no classes "
+        "sidecar"
+    )
+
+
 def presets_for(
     original: Mapping[str, Any],
     probe: CogProbe | ZarrProbe,

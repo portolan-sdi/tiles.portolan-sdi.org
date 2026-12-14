@@ -2011,6 +2011,32 @@ def _attach_raster_mosaics(
                     "(role collection-mirror, or key geoparquet-items/items/quads); skipped"
                 )
                 continue
+
+            # Refused BEFORE the scan is paid for when no preset rung can
+            # possibly match (#36 G2b follow-up). ftw-global-data-2e's nine
+            # year collections each scanned 14,593 item rows, built a
+            # mosaic, and earned nothing -- contracts.md §18: "no presets,
+            # no tiles, no TileJSON, no WMTS layer and no OGC collection".
+            # Metadata alone and deliberately conservative, so wrong
+            # metadata costs a build rather than a servable mosaic; see
+            # ``presets.no_rung_can_match``. An admin override is honoured
+            # (it is ladder rung 1), as is a classes sidecar.
+            unservable = presets_mod.no_rung_can_match(
+                collection.original,
+                target.asset_key,
+                has_override=_opted_in_mosaic(raster_overrides, raster_id)
+                or (raster_overrides.get(raster_id) is not None
+                    and raster_overrides[raster_id].presets is not None),
+                has_sidecar=probe_mod.classes_sidecar_url(collection) is not None,
+            )
+            if unservable is not None:
+                warnings.append(
+                    f"mosaic raster id {raster_id!r}: collection "
+                    f"{collection.catalog!r}/{collection.id!r} asset "
+                    f"{target.asset_key!r} {unservable}; not built (it could earn no "
+                    "preset, so it would serve nothing)"
+                )
+                continue
             resolved.append(
                 (
                     target,
@@ -2383,6 +2409,54 @@ def _attach_mosaic_overviews(
             record["minzoom"] = 0
 
 
+def log_raster_record_invariant(
+    raster_records: Mapping[str, Mapping[str, Any]],
+) -> list[tuple[str, int, int]]:
+    """Log, per catalog, how many raster records this run BUILT against
+    how many of them a document will actually be written for -- and return
+    the same rows, so a test can assert on them (#36 G2b follow-up).
+
+    A record with no preset is not an error and is not dropped:
+    contracts.md §18 reads an empty ``presets`` as "no presets, no tiles,
+    no TileJSON, no WMTS layer and no OGC collection", and
+    ``documents.py`` duly lists it on the catalog page as unrenderable
+    with the reason. What was missing was any way to SEE that from a run:
+    ``ftw-global-data-2e`` logged "mosaic built ... items=14593" nine
+    times, published, and served nothing, with the whole gap invisible
+    between the two stages.
+
+    So the gap itself is the log line. Catalogs where built == written are
+    reported at INFO; a catalog where they differ is reported at WARNING,
+    which is the level a run's own log is read at.
+    """
+    built: Counter[str] = Counter()
+    written: Counter[str] = Counter()
+    for record in raster_records.values():
+        catalog = record.get("catalog")
+        if not isinstance(catalog, str):
+            continue
+        built[catalog] += 1
+        if record.get("presets"):
+            written[catalog] += 1
+    rows = [(catalog, built[catalog], written[catalog]) for catalog in sorted(built)]
+    for catalog, built_count, written_count in rows:
+        if built_count == written_count:
+            logger.info(
+                "raster records catalog=%s built=%d written=%d", catalog, built_count, written_count
+            )
+        else:
+            logger.warning(
+                "raster records catalog=%s built=%d written=%d -- %d record(s) earned no "
+                "preset and will serve nothing (contracts.md 18); see this run's mosaic/"
+                "preset warnings for which and why",
+                catalog,
+                built_count,
+                written_count,
+                built_count - written_count,
+            )
+    return rows
+
+
 def _attach_raster_presets(
     raster_records: dict[str, dict[str, Any]],
     *,
@@ -2519,6 +2593,26 @@ def _attach_raster_presets(
                     preset_id: dataclasses.asdict(preset)
                     for preset_id, preset in found_presets.items()
                 }
+                # A BUILT mosaic that earns nothing (#36 G2b follow-up).
+                # contracts.md §18 is explicit that no matching rung means
+                # "no presets, no tiles, no TileJSON, no WMTS layer and no
+                # OGC collection", and the catalog page already says which
+                # field is missing -- but that reason lived ONLY on the
+                # record, so an operator reading a run's warnings saw
+                # nothing while nine ftw-global-data-2e year collections,
+                # 14,593 items scanned each, produced no servable record
+                # at all. The scan has already been paid for by the time
+                # this is known, so the warning is the whole remedy here;
+                # ``mosaics.unservable_asset_reason`` is what stops the
+                # NEXT run paying for it again.
+                if not found_presets:
+                    warnings.append(
+                        f"mosaic {raster_id!r}: built "
+                        f"{(record.get('mosaic') or {}).get('item_count')} item(s) but "
+                        f"earned no preset, so it serves nothing "
+                        f"(asset {record.get('asset_key')!r}: "
+                        f"{'; '.join(reasons) if reasons else 'no reason recorded'})"
+                    )
                 existing_warnings = record.get("warnings")
                 record["warnings"] = [
                     *(existing_warnings if isinstance(existing_warnings, list) else []),
@@ -2889,6 +2983,7 @@ async def prepare_manifests(
             warnings=raster_preset_warnings,
             mosaic_representatives=mosaic_probe_hrefs_by_id.representatives,
         )
+        log_raster_record_invariant(raster_records)
         tileset_ids = set(result.full.get("tilesets") or {})
         excluded_raster_ids, collision_warnings = rasters_mod.collisions(
             raster_records, tileset_ids

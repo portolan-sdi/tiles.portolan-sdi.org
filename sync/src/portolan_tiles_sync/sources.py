@@ -517,12 +517,16 @@ class RasterOverrideEntry:
     title: str | None
     attribution: str | None
     presets: dict[str, dict[str, Any]] | None
-    #: task-17 brief: opts this exact raster ID into an item-level COG
-    #: mosaic (``mosaics.mosaic_for``) instead of an ordinary probed
-    #: COG/Zarr record -- ``False`` (the schema default) for every
-    #: existing override, so nothing already written to
-    #: ``overrides.yaml`` changes behaviour.
-    mosaic: bool = False
+    #: task-17 brief, as amended by #39 (#36 G2a): a THREE-state flag.
+    #: ``True`` opts this exact raster ID into an item-level COG mosaic
+    #: (``mosaics.mosaic_for``) even when auto-detection would not have
+    #: found it -- the escape hatch. ``False`` SUPPRESSES one that
+    #: auto-detection did find. ``None`` (no ``mosaic:`` key at all, the
+    #: default for every override written before #39) means neither:
+    #: ``manifest._attach_raster_mosaics`` decides from the collection's
+    #: own metadata. It was a plain ``bool`` before #39, when nothing was
+    #: ever auto-detected and "absent" and "false" could not differ.
+    mosaic: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,9 +535,16 @@ class Overrides:
     #: raster id -> override (task-4 brief). Defaulted so every existing
     #: ``Overrides(tilesets=...)`` construction keeps working.
     rasters: dict[str, RasterOverrideEntry] = field(default_factory=dict)
+    #: #36's "Host safety", #39: lowercased hostname -> reason, the
+    #: operator's own additions to the registry-derived host allowlist a
+    #: mosaic's item hrefs are restricted to
+    #: (``mosaics.item_host_allowlist``). Same ``{host, reason}`` entry
+    #: shape ``deny.yaml``'s own ``hosts`` list uses, and the same exact
+    #: (never suffix) hostname matching -- the opposite polarity.
+    mosaic_hosts: dict[str, str] = field(default_factory=dict)
 
 
-EMPTY_OVERRIDES = Overrides(tilesets={}, rasters={})
+EMPTY_OVERRIDES = Overrides(tilesets={}, rasters={}, mosaic_hosts={})
 
 
 @dataclass(frozen=True, slots=True)
@@ -569,17 +580,41 @@ def load_overrides_file(path: Path) -> OverridesFileResult:
 
     rasters: dict[str, RasterOverrideEntry] = {}
     for raster_id, entry in (data.get("rasters") or {}).items():
+        mosaic = entry.get("mosaic")
         rasters[raster_id] = RasterOverrideEntry(
             title=entry.get("title"),
             attribution=entry.get("attribution"),
             presets=entry.get("presets"),
-            mosaic=bool(entry.get("mosaic", False)),
+            # #39: ``None`` when the key is absent entirely, never
+            # collapsed to ``False`` -- "absent" and "suppressed" are
+            # different answers now that candidates are auto-detected.
+            mosaic=bool(mosaic) if mosaic is not None else None,
         )
+
+    # #39: hostnames are matched case-insensitively, so two entries that
+    # differ only in case are one entry with two reasons -- last-wins
+    # silently would hide whichever reason an operator reads the file for
+    # (review of #39, finding 4). An ID error, not a warning: duplicates
+    # are an error in every other admin file (``sources/README.md``'s own
+    # rule for ``basemaps.yaml``), and ``validate-sources`` is where they
+    # are meant to be caught, before merge.
+    mosaic_hosts: dict[str, str] = {}
+    for entry in data.get("mosaic_hosts") or []:
+        host = entry["host"].lower()
+        if host in mosaic_hosts:
+            id_errors.append(
+                f"{path.name}: mosaic_hosts lists host {host!r} more than once "
+                "(hostnames are matched case-insensitively)"
+            )
+            continue
+        mosaic_hosts[host] = entry["reason"]
 
     if id_errors:
         return OverridesFileResult(overrides=None, schema_errors=(), id_errors=tuple(id_errors))
     return OverridesFileResult(
-        overrides=Overrides(tilesets=tilesets, rasters=rasters), schema_errors=(), id_errors=()
+        overrides=Overrides(tilesets=tilesets, rasters=rasters, mosaic_hosts=mosaic_hosts),
+        schema_errors=(),
+        id_errors=(),
     )
 
 

@@ -1607,6 +1607,90 @@ document is even built — NAIP serves its collection's own national
 overview COG only (`kind: "cog"`), with item-level NAIP depth an explicit
 opt-in follow-up for a later phase.
 
+**Collection-declared mosaics (#39, issue #36 G2a — amends the paragraph
+above's "opt-in through overrides" to "opt-in through the collection's own
+metadata, with overrides as the escape hatch").** A mosaic candidate is now
+auto-detected from signals `portolan-spec` already mandates, so a
+spec-conformant imagery catalog needs no entry in this repo's `sources/` at
+all. A collection qualifies when it carries both:
+
+- an **item mirror** — `mosaics.items_asset_href`, which resolves an asset
+  with role `collection-mirror` **and** type
+  `application/vnd.apache.parquet` first (`formats.md`'s own "Item mirror"
+  MUST, whatever the asset is keyed), and only then falls back to the first
+  of `mosaics.ITEMS_ASSET_KEYS` present by key, regardless of role or type
+  (the pre-#39 lookup, kept: 3 of the 5 catalogs surveyed for #36 key their
+  mirror correctly but role it wrongly, `nthh-data-publications/naip`'s own
+  `quads`-keyed mirror among them); and
+- at least one `item_assets` entry whose `type` starts with
+  `rasters.COG_TYPE_PREFIX` (`image/tiff`).
+
+Each such `item_assets` key becomes one candidate at the same
+`{catalog}/{collection path}/mosaic/{asset key}` id the override form
+already used (`mosaics.candidates_for` × `manifest._mosaic_targets`), with
+the key sanitized by `rasters.sanitize_asset_key` exactly as every other
+raster ID's asset segment is. Nothing here reads a catalog or collection
+id, so no catalog is ever special-cased. Two `item_assets` keys that
+sanitize to the same segment (`my data` and `my-data`) are one id: the
+first in asset-key order keeps it — `rasters.assign_raster_ids`' own call
+for a colliding raster ID — and the loser is named in a warning, never
+dropped silently.
+
+Every existing gate still applies, and one is extended: an items table over
+`mosaics.MAX_MOSAIC_ITEMS` is refused inside `mosaic_for`; `deny.yaml`'s
+catalogs/collections are gone before detection runs and its `hosts` gate
+each resolved item href; and `rasters.MAX_RASTERS_PER_CATALOG` (1,000) now
+caps mosaics too, counting the catalog's ordinary probed records as
+`rasters.cap_per_catalog` does — auto-detection can propose far more
+mosaics than an admin ever typed by hand. Over the cap, a catalog's
+remaining candidates are dropped in raster-ID order with one warning.
+
+`sources/overrides.yaml`'s `rasters.{id}.mosaic` becomes **three-state**:
+`true` still builds an id auto-detection could not find (the escape hatch —
+a mirror with neither the role nor a known key, `item_assets` with no media
+types), `false` **suppresses** one it did find, and the key's absence means
+neither. A `mosaic: false` that matches nothing this run is reported, the
+same way `deny.yaml`'s own unmatched entries are.
+
+**Host allowlist for mosaic item hrefs (#39, issue #36 "Host safety").**
+`deny.yaml`'s `hosts` is a denylist, which is the right shape for a
+collection-level asset an admin has seen; up to `MAX_MOSAIC_ITEMS` rows of
+third-party parquet no admin reads are different in kind, so they also get
+an **allowlist** (`mosaics.item_host_allowlist`, applied in `mosaic_for`
+alongside — never instead of — the existing https/denied-host gate). The
+allowed set is derived from this run's own crawl, never hardcoded: every
+`https` host of a catalog entry's own href, of a collection's own href, and
+of every href those collections already hand to the probe or the gateway
+(their PMTiles archives, styles, COG/Zarr/metadata assets and their STAC
+documents' own `assets` — which is where the item mirror and the collection
+overview live, so a publisher whose items sit beside their own mirror needs
+no override). An operator adds a host with a top-level `mosaic_hosts:`
+entry (`{host, reason}`, `deny.yaml`'s own entry shape and the same exact,
+never-suffix hostname matching). A refused row is skipped exactly like a
+denied one and folded into one summary warning per `mosaic_for` call,
+naming at most `mosaics._MAX_REPORTED_HOSTS` (5) of the distinct hosts it
+refused. The allowlist is derived from the **whole** crawl even under
+`build --catalog x`, so a partial build publishes the same mosaic documents
+a full one would.
+
+**A mosaic's preset probe (#39, issue #36 G2b).** A `cog-mosaic` record is
+not one probed dataset, so the preset ladder used to run against
+`manifest._NEUTRAL_MOSAIC_PROBE`, which can never match the probe-shaped
+rungs (`rgb`/`statistics`, points 5/6 above) — and plain RGB aerial imagery
+has no `renders`, no `classification:classes` and no sidecar for the
+earlier rungs to read, so its mosaic reached `presets: {}`, which this
+section reads as "no presets, no tiles, no TileJSON, no WMTS layer and no
+OGC collection". The ladder now runs against the `CogProbe` of ONE
+**representative item COG** instead: the first href of the built
+`mosaic.json`'s own `items` (so, the `ORDER BY id` scan's first surviving
+row — as deterministic as the document itself), probed in its own
+`probe.probe_many_rasters` batch after the mosaic documents exist, sharing
+this run's one `Limiter` and wall-clock deadline. One item is assumed
+representative of a uniform scene grid; a missing or failed probe falls
+back to `_NEUTRAL_MOSAIC_PROBE` (the pre-#39 behaviour), and rungs 1 and 2
+(`overrides.yaml`, then the collection's own `renders`) still outrank
+whatever it finds.
+
 **`mosaic.json`'s exact shape** (review round 1, I1 — byte-exact, in
 `lookup.json`'s own §8 house style, from `sync/src/portolan_tiles_sync/
 mosaics.py::mosaic_for`):

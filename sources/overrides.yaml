@@ -58,19 +58,39 @@
 
 # Item-level COG mosaics (task-17 brief; contracts.md §18): these
 # collections' real raster data is many per-item COGs, not one
-# collection-level asset, so each opts in explicitly here by its own
-# raster ID ("{catalog}/{collection path}/mosaic/{asset key}") rather
-# than ever being auto-detected. The literal "mosaic" segment is
-# required, not decorative: without it, a mosaic id would be exactly
-# that collection's own ordinary (non-mosaic) raster id plus one
-# segment, which rasters.collisions() rejects as ambiguous for the
-# engine's own two-lookup route resolution -- confirmed live against
+# collection-level asset, so each gets a mosaic at its own raster ID
+# ("{catalog}/{collection path}/mosaic/{asset key}"). The literal
+# "mosaic" segment is required, not decorative: without it, a mosaic id
+# would be exactly that collection's own ordinary (non-mosaic) raster id
+# plus one segment, which rasters.collisions() rejects as ambiguous for
+# the engine's own two-lookup route resolution -- confirmed live against
 # copernicus-dem/glo-30-2024-1, which also has its own top-level
 # "overview" COG raster record at the bare id (manifest.py's own
-# _attach_raster_mosaics docstring has the full explanation). NAIP is
-# deliberately absent -- it is overview-only this phase (its own
+# _attach_raster_mosaics docstring has the full explanation).
+#
+# Since #39 (issue #36 G2a) a mosaic no longer NEEDS an entry here: a
+# collection carrying a "collection-mirror"-role parquet item mirror and
+# at least one COG-typed item_assets entry is detected automatically
+# (mosaics.candidates_for). The five entries below predate that and are
+# kept deliberately -- their collections' item_assets carry no media
+# type, so auto-detection reads nothing from them. "mosaic:" is
+# three-state now: true opts an id in (the escape hatch, as below),
+# false suppresses an auto-detected one, and leaving it out says
+# nothing either way.
+#
+# NAIP is deliberately absent -- it is overview-only this phase (its own
 # per-item COG count is far beyond mosaics.MAX_MOSAIC_ITEMS; see
 # contracts.md §18).
+#
+# mosaic_hosts (issue #36's "Host safety"): the hosts a mosaic's own
+# item hrefs may be read from are restricted to an ALLOWlist derived
+# from the registry's own catalog entries (every host their catalogs,
+# collections and assets already use). Add a host here -- same
+# {host, reason} shape deny.yaml's own "hosts" list uses, matched as an
+# exact hostname, never a suffix -- when a publisher's items live
+# somewhere their own catalog never points at. Starts empty; a build
+# warning names the refused host(s) when a mosaic needs one.
+mosaic_hosts: []
 tilesets: {}
 rasters:
   # FTW (Fields of The World) Zarr stores, registered under both the

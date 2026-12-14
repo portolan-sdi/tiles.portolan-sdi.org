@@ -1,11 +1,20 @@
 """Item-level COG mosaics for the large grid catalogs (task-17 brief;
-``docs/contracts.md`` §6/§8/§17/§18). Opt-in through
-``sources/overrides.yaml`` (``rasters.{raster ID}.mosaic``) for a
-collection whose real raster data is many per-item COGs, not one
-collection-level asset -- ``copernicus-dem/glo-30-2024-1`` (five mosaics,
-one per item asset key: ``dem``, ``hem``, ``edm``, ``flm``, ``wbm``),
-``glc-fcs30d`` and ``gwl-fcs30d`` (one each, asset key ``data``) this
-phase.
+``docs/contracts.md`` §6/§8/§17/§18), for a collection whose real raster
+data is many per-item COGs, not one collection-level asset --
+``copernicus-dem/glo-30-2024-1`` (five mosaics, one per item asset key:
+``dem``, ``hem``, ``edm``, ``flm``, ``wbm``), ``glc-fcs30d`` and
+``gwl-fcs30d`` (one each, asset key ``data``) in task 17's own phase.
+
+**Collection-declared since #39 (#36 G2a).** A collection no longer
+needs an admin to merge an ``overrides.yaml`` entry into this repo to be
+mosaiced: ``candidates_for`` detects a candidate from the metadata
+``portolan-spec`` already mandates -- a ``collection-mirror``-role
+``application/vnd.apache.parquet`` item mirror (``items_asset_href``,
+role first and ``ITEMS_ASSET_KEYS`` as the fallback) crossed with each
+``item_assets`` entry whose media type is a COG's. ``overrides.yaml``
+keeps both of its other jobs: ``mosaic: true`` is still the escape hatch
+for a collection whose metadata auto-detection cannot read, and
+``mosaic: false`` is how one auto-detected candidate is suppressed.
 
 **NAIP is overview-only, by measurement, not by name (carried ruling,
 contracts.md §18).** ``nthh-data-publications``' own ``naip`` collection
@@ -54,14 +63,16 @@ parses it), so there is no external format contract to preserve.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import duckdb
 
-from .rasters import MAX_RASTER_ZOOM, _denied_host_reason, _is_https
+from .models import Catalog, Collection
+from .rasters import COG_TYPE_PREFIX, MAX_RASTER_ZOOM, _denied_host_reason, _is_https
 from .textio import is_http_url
 
 #: task-17 brief: the hard cap on a collection's item count for mosaicing
@@ -86,27 +97,208 @@ MOSAIC_QUADKEY_ZOOM = 8
 #: never mosaiced -- see module docstring).
 ITEMS_ASSET_KEYS = ("geoparquet-items", "items", "quads")
 
+#: ``portolan-spec`` ``formats.md`` ("Item mirror") makes exactly this
+#: role/type pair a MUST for a scene collection's own item mirror, so it
+#: -- not the asset KEY -- is what ``items_asset_href`` resolves first
+#: (#36 G2a). The key lookup above stays as the fallback: 3 of the 5
+#: catalogs surveyed for #36 key their mirror correctly but role it
+#: wrongly (``nthh-data-publications/naip``'s mirror is keyed ``quads``
+#: and found only by that fallback), so dropping it would un-mosaic
+#: collections this service already serves.
+MIRROR_ROLE = "collection-mirror"
+MIRROR_TYPE = "application/vnd.apache.parquet"
+
+#: How many distinct refused hostnames one allowlist summary warning
+#: names before it elides the rest -- a hostile items.parquet can name a
+#: different host on every one of its ``MAX_MOSAIC_ITEMS`` rows, and §8's
+#: warning budget is not the place to echo 50,000 of them.
+_MAX_REPORTED_HOSTS = 5
+
 #: contracts.md §4's slippy-tile Web Mercator latitude limit -- clamped
 #: here for the same reason rio-tiler/morecantile clamp it: the tangent
 #: in ``_tile_y`` diverges at the poles.
 _MAX_WEB_MERCATOR_LAT = 85.05112878
 
 
+def _asset_href(asset: object) -> str | None:
+    if not isinstance(asset, Mapping):
+        return None
+    href = asset.get("href")
+    return href if isinstance(href, str) and href else None
+
+
+def _is_mirror_asset(asset: object) -> bool:
+    """Whether ``asset`` is a spec-conformant item mirror: role
+    ``collection-mirror`` AND media type ``application/vnd.apache.
+    parquet`` (any media-type parameters ignored), with an href."""
+    if not isinstance(asset, Mapping) or _asset_href(asset) is None:
+        return False
+    roles = asset.get("roles")
+    if not (isinstance(roles, (list, tuple)) and MIRROR_ROLE in roles):
+        return False
+    asset_type = asset.get("type")
+    if not isinstance(asset_type, str):
+        return False
+    return asset_type.split(";")[0].strip().lower() == MIRROR_TYPE
+
+
+def _mirror_key_rank(key: str) -> tuple[int, str]:
+    """Tie-break order for a collection carrying more than one conformant
+    mirror asset: ``ITEMS_ASSET_KEYS``' own priority first, then the key
+    itself -- never input (dict) order, so a re-sync is byte-identical."""
+    try:
+        return (ITEMS_ASSET_KEYS.index(key), key)
+    except ValueError:
+        return (len(ITEMS_ASSET_KEYS), key)
+
+
 def items_asset_href(collection_original: Mapping[str, Any]) -> str | None:
-    """The collection's own items-table asset href: the first of
-    ``ITEMS_ASSET_KEYS`` present on ``collection_original["assets"]``, or
-    ``None`` when it carries none of them -- a collection with no items
-    table simply cannot be mosaiced."""
+    """The collection's own items-table (item mirror) asset href, or
+    ``None`` when it carries none -- a collection with no items table
+    simply cannot be mosaiced.
+
+    Resolution order (#36 G2a, "resolve by role first, then fall back to
+    ``ITEMS_ASSET_KEYS`` by key -- today the lookup is key-only, so the
+    spec-mandated role is ignored"):
+
+    1. any asset with role ``collection-mirror`` and type
+       ``application/vnd.apache.parquet`` (``portolan-spec``
+       ``formats.md``'s own MUST), whatever its key -- several such
+       assets are ordered by ``_mirror_key_rank``, never by dict order;
+    2. the first of ``ITEMS_ASSET_KEYS`` present, regardless of role or
+       type -- the pre-#39 behaviour, kept because real registry
+       catalogs do key their mirror correctly while rolling it wrongly.
+    """
     assets = collection_original.get("assets")
     if not isinstance(assets, Mapping):
         return None
+    by_role = sorted(
+        (key for key, asset in assets.items() if isinstance(key, str) and _is_mirror_asset(asset)),
+        key=_mirror_key_rank,
+    )
+    if by_role:
+        return _asset_href(assets[by_role[0]])
     for key in ITEMS_ASSET_KEYS:
-        asset = assets.get(key)
-        if isinstance(asset, Mapping):
-            href = asset.get("href")
-            if isinstance(href, str) and href:
-                return href
+        href = _asset_href(assets.get(key))
+        if href is not None:
+            return href
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class MosaicCandidate:
+    """One auto-detected mosaic candidate (#36 G2a): the collection's own
+    item mirror crossed with ONE of its ``item_assets`` keys whose media
+    type is a COG's. ``asset_key`` is the raw STAC key (what the DuckDB
+    scan reads out of the mirror's ``assets`` struct), never the
+    sanitized raster-ID segment -- the caller sanitizes that itself
+    (``rasters.sanitize_asset_key``)."""
+
+    items_href: str
+    asset_key: str
+    asset_type: str
+
+
+def candidates_for(collection_original: Mapping[str, Any]) -> list[MosaicCandidate]:
+    """Every mosaic candidate this collection declares by itself, with no
+    ``overrides.yaml`` entry of any kind (#36 G2a): the item mirror
+    (``items_asset_href``) crossed with each ``item_assets`` entry whose
+    ``type`` starts with ``rasters.COG_TYPE_PREFIX``, in asset-key order.
+
+    Empty (no candidate at all, and no items table ever read) for a
+    collection with no mirror, with no ``item_assets``, or whose
+    ``item_assets`` describe no COG -- which is every vector collection
+    in the registry, and every scene collection whose per-item assets are
+    something else entirely. Nothing here looks at a catalog or
+    collection id, exactly as the rest of this module does not: a
+    collection qualifies purely by the metadata ``portolan-spec`` already
+    mandates for it.
+    """
+    items_href = items_asset_href(collection_original)
+    if items_href is None:
+        return []
+    item_assets = collection_original.get("item_assets")
+    if not isinstance(item_assets, Mapping):
+        return []
+    out: list[MosaicCandidate] = []
+    for key in sorted(k for k in item_assets if isinstance(k, str)):
+        entry = item_assets[key]
+        if not isinstance(entry, Mapping):
+            continue
+        asset_type = entry.get("type")
+        if not (isinstance(asset_type, str) and asset_type.lower().startswith(COG_TYPE_PREFIX)):
+            continue
+        out.append(MosaicCandidate(items_href=items_href, asset_key=key, asset_type=asset_type))
+    return out
+
+
+def _hostname(href: object) -> str | None:
+    """The lowercased hostname of an ``https://`` href -- ``None`` for
+    anything else, so a plain-``http``/``file`` href never silently adds
+    its host to an allowlist."""
+    if not isinstance(href, str) or not _is_https(href):
+        return None
+    return (urlsplit(href).hostname or "").lower() or None
+
+
+def item_host_allowlist(
+    catalogs: Sequence[Catalog],
+    collections: Sequence[Collection],
+    *,
+    extra_hosts: Iterable[str] = (),
+) -> frozenset[str]:
+    """The hosts a mosaic's own item hrefs may be read from (#36's "Host
+    safety" paragraph): every host the registry's own catalog entries
+    already use, plus ``overrides.yaml``'s own additions
+    (``extra_hosts``).
+
+    ``deny.yaml``'s ``hosts`` is a DENYlist, and for a collection-level
+    asset that is the right shape: an admin saw the asset. A mosaic's
+    item hrefs are different in kind -- up to ``MAX_MOSAIC_ITEMS``
+    (50,000) rows of third-party parquet no admin ever reads -- so they
+    get an ALLOWlist instead, and a compromised or sloppy
+    ``items.parquet`` cannot point this service's Lambda at a host the
+    registry does not already serve from.
+
+    Derived from what this run actually crawled, never hardcoded: each
+    catalog's own href, each collection's own href, and every href
+    those collections already hand to the probe or the gateway (their
+    PMTiles archives, styles, COG/Zarr/metadata assets) plus every
+    ``assets`` href on their own STAC documents -- which is where the
+    item mirror and the collection overview live, so a publisher whose
+    items sit next to their own mirror needs no override at all. Only
+    ``https`` hrefs contribute (``_hostname``).
+    """
+    hosts: set[str] = set()
+
+    def _add(href: object) -> None:
+        host = _hostname(href)
+        if host is not None:
+            hosts.add(host)
+
+    for catalog in catalogs:
+        _add(catalog.href)
+    for collection in collections:
+        _add(collection.href)
+        for tileset in collection.tilesets:
+            _add(tileset.href)
+        for style in collection.styles:
+            _add(style.href)
+        for asset in (
+            *collection.raster_assets,
+            *collection.zarr_assets,
+            *collection.metadata_assets,
+        ):
+            _add(asset.href)
+        original = collection.original if isinstance(collection.original, Mapping) else {}
+        assets = original.get("assets")
+        if isinstance(assets, Mapping):
+            for asset_entry in assets.values():
+                _add(_asset_href(asset_entry))
+    for host in extra_hosts:
+        if isinstance(host, str) and host.strip():
+            hosts.add(host.strip().lower())
+    return frozenset(hosts)
 
 
 def collection_bbox(collection_original: Mapping[str, Any]) -> list[float] | None:
@@ -232,6 +424,7 @@ def mosaic_for(
     *,
     max_items: int = MAX_MOSAIC_ITEMS,
     denied_hosts: AbstractSet[str] = frozenset(),
+    allowed_hosts: AbstractSet[str] | None = None,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Build one MosaicJSON-shaped document for ``asset_key`` of every
     item in ``items_url``'s table (task-17 brief).
@@ -260,6 +453,16 @@ def mosaic_for(
     rows, and this phase's §8 "one item costs only itself" convention
     assumes a handful of collection-level assets, not that many.
 
+    **Host allowlist (#36's "Host safety").** ``allowed_hosts``, when it
+    is not ``None``, is the set of hostnames a resolved item href may be
+    served from (``item_host_allowlist``) -- a row on any other host is
+    skipped exactly like a denied one, and folded into its own summary
+    warning naming up to ``_MAX_REPORTED_HOSTS`` of the hosts it refused
+    so an operator can decide whether to add one to ``overrides.yaml``.
+    ``None`` (the default) runs the denylist alone, the pre-#39
+    behaviour, so a caller that has no registry-derived host set -- a
+    unit test, a one-off -- is never silently emptied.
+
     A document actually built is never checked against contracts.md §8's
     byte cap here -- that happens for free at write time, through the
     same bounded writer every other generated document already goes
@@ -267,10 +470,16 @@ def mosaic_for(
     only its own write, exactly like one oversized tileset TileJSON.
     """
     warnings: list[str] = []
-    connection = _connect(items_url)
     url_literal = _quoted_literal(items_url)
 
     try:
+        # #39: opening the connection is inside the guard too. Auto-
+        # detection means this runs for collections nobody opted in, so
+        # ``INSTALL httpfs`` failing (no extension repository reachable,
+        # a read-only extension directory) must degrade to this
+        # function's documented "(None, warnings)", never raise out of
+        # it.
+        connection = _connect(items_url)
         count = connection.execute(
             f"SELECT count(*) FROM read_parquet({url_literal})"
         ).fetchone()[0]
@@ -312,6 +521,8 @@ def mosaic_for(
     item_bbox: list[float] | None = None
     used = 0
     denied = 0
+    not_allowed = 0
+    refused_hosts: set[str] = set()
     for item_id, xmin, ymin, xmax, ymax, href in rows:
         if (
             href is None
@@ -335,6 +546,24 @@ def mosaic_for(
         if not _is_https(resolved) or _denied_host_reason(resolved, denied_hosts) is not None:
             denied += 1
             continue
+        # #36 "Host safety": the allowlist half of the same gate -- a
+        # denylist cannot keep 50,000 publisher-supplied rows from
+        # naming a host nothing in the registry has ever served.
+        if allowed_hosts is not None:
+            host = _hostname(resolved)
+            # ``host is None`` is reachable even here, where ``_is_https``
+            # has already passed (review of #39, finding 5): that check is
+            # a scheme prefix test, so a row whose resolved href is
+            # ``https:///a.tif`` -- no authority at all, which ``urljoin``
+            # preserves -- is https with NO hostname. Refused like any
+            # other host outside the allowlist, and deliberately not added
+            # to ``refused_hosts``: there is no host to name, and an
+            # empty string in that warning's own list would read as one.
+            if host is None or host not in allowed_hosts:
+                not_allowed += 1
+                if host is not None:
+                    refused_hosts.add(host)
+                continue
         index = href_index.get(resolved)
         if index is None:
             index = len(items)
@@ -348,6 +577,18 @@ def mosaic_for(
         warnings.append(
             f"mosaic for {items_url!r} asset {asset_key!r}: {denied} item href(s) "
             "skipped (not https, or a denied host)"
+        )
+    if not_allowed:
+        reported = sorted(refused_hosts)[:_MAX_REPORTED_HOSTS]
+        suffix = ", ..." if len(refused_hosts) > _MAX_REPORTED_HOSTS else ""
+        # No named host at all when every refused row was hostless (see
+        # the ``host is None`` comment above) -- never an empty list,
+        # which would read as a host whose name is the empty string.
+        named = f"{', '.join(reported)}{suffix}" if reported else "no hostname at all"
+        warnings.append(
+            f"mosaic for {items_url!r} asset {asset_key!r}: {not_allowed} item href(s) "
+            f"skipped (host not in the mosaic host allowlist: {named}) -- "
+            "add it under overrides.yaml's mosaic_hosts to allow it"
         )
 
     if used == 0 or item_bbox is None:

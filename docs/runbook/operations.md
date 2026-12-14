@@ -597,6 +597,49 @@ all, renderable or not. If an expected raster ID is missing from the
 catalog page entirely, check that run's warnings for a collision, not
 `rasters_unrenderable`.
 
+## A collection's mosaic serves nothing, or its items could not be placed
+
+Two warnings cover the way a mosaic used to fail in silence.
+
+**"N item href(s) skipped -- relative (e.g. './x.tif') with no resolvable
+base".** The mirror stores relative asset hrefs and the collection has no
+`rel="item"` link naming where its items live, so nothing can say where
+the asset is. The rows are refused rather than pointed at a guessed URL.
+Relative hrefs are legal (stac-geoparquet: "Relative and absolute URI are
+both allowed"), so this is not a spec violation to report upstream as one
+— the fix is for the publisher to list the collection's item links, or to
+store absolute asset hrefs. Live examples:
+`ftw-global-data-2e/ftw-raster-2017` and
+`madrid-datos-abiertos/urbanismo/modelo-digital-superficies-2023`.
+
+**"representative item '...' could not be probed (...)".** The one item
+COG the preset ladder reads (#36 G2b) did not answer. The ladder falls
+back to a neutral probe, which usually yields no preset, and
+`contracts.md` §18 reads an empty `presets` as "no tiles, no TileJSON, no
+WMTS layer and no OGC collection" — so the collection's mosaics are built
+but serve nothing. The warning carries the url and the probe's own reason,
+which includes the status (`unexpected status 404`). One warning per
+collection, not per `item_assets` key.
+
+**How to diagnose.** Take the url from the warning and fetch it:
+
+```
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Range: bytes=0-1023' '<url>'
+```
+
+A `404` on a url that looks almost right — the item id present but a path
+segment missing or extra — is the resolution problem above. Compare it
+with the collection's own item links:
+
+```
+curl -s '<collection.json>' | jq -r '.links[] | select(.rel=="item") | .href' | head -3
+```
+
+If those links exist and the probed url does not match their directory,
+the sync did not use them: check that the collection's `original` in the
+registry export still carries its `links` array. If they do not exist, the
+mirror's asset hrefs must be absolute for the collection to be mosaicable.
+
 ## A catalog's WMTS capabilities document is truncated (issue #50)
 
 A run's warnings include a line like:

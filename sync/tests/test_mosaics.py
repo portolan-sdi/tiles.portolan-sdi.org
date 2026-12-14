@@ -1583,6 +1583,7 @@ def _naip_fixture(
     overview_nodata: str | None = "0",
     overview_overview_count: int = 1,
     serve_overview: bool = True,
+    relative_items: bool = False,
 ):
     """One ``synthcat/naip-2024`` collection shaped like the real
     ``taylor-geospatial/st-louis-naip`` one (#36's first use case): a
@@ -1603,11 +1604,26 @@ def _naip_fixture(
     """
     tmp_path.mkdir(parents=True, exist_ok=True)
     item_ids = ("mo_30cm_38090", "mo_30cm_38091")
-    hrefs = {
-        (item_id, key): f"https://{item_host}/naip/2024/{item_id}/{key}.tif"
-        for item_id in item_ids
-        for key in item_assets
-    }
+    # ``relative_items`` is the colombia-earthquake-2026-08-10 shape: the
+    # mirror stores a RELATIVE asset href and the item itself lives two
+    # levels below the collection, under items/<item id>/ -- so the only
+    # thing that can place the asset is the collection's own rel="item"
+    # link. The links are absolute here because this fixture's collection
+    # is a file:// URL while its COGs are served over https.
+    if relative_items:
+        hrefs = {
+            (item_id, key): f"https://{item_host}/naip/2024/items/{item_id}/{key}.tif"
+            for item_id in item_ids
+            for key in item_assets
+        }
+        stored = {(item_id, key): f"./{key}.tif" for item_id in item_ids for key in item_assets}
+    else:
+        hrefs = {
+            (item_id, key): f"https://{item_host}/naip/2024/{item_id}/{key}.tif"
+            for item_id in item_ids
+            for key in item_assets
+        }
+        stored = dict(hrefs)
     items_path = tmp_path / "items.parquet"
     _write_items_parquet(
         items_path,
@@ -1615,7 +1631,7 @@ def _naip_fixture(
             {
                 "id": item_id,
                 "bbox": (-90.5 + index * 0.0667, 38.5, -90.4333 + index * 0.0667, 38.5667),
-                "assets": {key: hrefs[(item_id, key)] for key in item_assets},
+                "assets": {key: stored[(item_id, key)] for key in item_assets},
                 **({"gsd": item_gsd} if item_gsd is not None else {}),
             }
             for index, item_id in enumerate(item_ids)
@@ -1638,6 +1654,15 @@ def _naip_fixture(
         }
     if renders is not None:
         original["renders"] = renders
+    if relative_items:
+        original["links"] = [
+            {
+                "rel": "item",
+                "href": f"https://{item_host}/naip/2024/items/{item_id}/{item_id}.json",
+                "type": "application/json",
+            }
+            for item_id in item_ids
+        ]
     rows = [
         {
             "catalog": "synthcat",
@@ -1750,6 +1775,38 @@ def test_a_mosaic_whose_representative_item_cannot_be_probed_falls_back(tmp_path
     record = result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
     assert record["kind"] == "cog-mosaic"
     assert record["presets"] == {}
+
+
+def test_an_unprobeable_representative_item_is_named_in_a_warning(tmp_path: Path):
+    """The step that used to be invisible. A 404 representative leaves the
+    ladder on the neutral probe, which yields no preset, which leaves the
+    record serving nothing (the test above) -- and the only trace anywhere
+    was an INFO-level httpx line naming a URL, with nothing saying which
+    collection it belonged to. colombia-earthquake-2026-08-10 lost every
+    one of its mosaics exactly this way."""
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path, serve_items=False)
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+    named = [w for w in result.warnings if "representative item" in w]
+    assert len(named) == 1, result.warnings
+    assert "synthcat/naip-2024/mosaic/visual" in named[0]
+    # The url and the probe's own reason (which carries the status).
+    assert ".tif" in named[0]
+    assert "could not be probed" in named[0]
+    assert "serve nothing" in named[0]
+
+
+def test_a_probeable_representative_item_produces_no_such_warning(tmp_path: Path):
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path)
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+    assert [w for w in result.warnings if "representative item" in w] == []
 
 
 def test_an_overrides_preset_still_outranks_the_representative_probe(tmp_path: Path):
@@ -2496,3 +2553,304 @@ def test_count_items_catches_a_recursion_error(monkeypatch):
     count, warnings = mosaics.count_items("https://example.com/items.parquet")
     assert count is None
     assert "RecursionError" in warnings[0]
+
+
+# ---------------------------------------------------------------------------
+# relative asset hrefs and the item's own location
+#
+# colombia-earthquake-2026-08-10 (planet-disasterdata) priced fine and
+# published a mosaic of 404s in total silence: its items.parquet stores
+# "./20260811_..._visual.tif" and the real file is two levels below the
+# collection, under items/<item id>/, not one. Measured across all 472
+# registry mirrors on 2026-12-14: 414 carry absolute hrefs; of the 58 that
+# carry relative ones, resolving through the collection's own rel="item"
+# links reproduced the old answer for all 37 that already worked and
+# corrected all 19 that 404ed (every one of those 19 verified 206 after).
+# ---------------------------------------------------------------------------
+
+
+def _strip_item_links(registry_parquet: Path) -> None:
+    """Rewrite a fixture registry export with every ``rel="item"`` link
+    removed from each collection's ``original`` -- the ftw-raster-2017 /
+    madrid shape, where nothing anywhere says where an item lives."""
+    connection = duckdb.connect()
+    rows = connection.execute(
+        f"SELECT * FROM read_parquet('{registry_parquet.as_posix()}')"
+    ).fetchall()
+    columns = [d[0] for d in connection.description]
+    original_at = columns.index("original")
+    rewritten = []
+    for row in rows:
+        values = list(row)
+        original = json.loads(values[original_at])
+        original["links"] = [
+            link
+            for link in (original.get("links") or [])
+            if not (isinstance(link, dict) and link.get("rel") == "item")
+        ]
+        values[original_at] = json.dumps(original)
+        rewritten.append(tuple(values))
+    connection.execute(
+        f"CREATE TABLE out AS SELECT * FROM read_parquet('{registry_parquet.as_posix()}') LIMIT 0"
+    )
+    connection.executemany(
+        f"INSERT INTO out VALUES ({', '.join('?' * len(columns))})", rewritten
+    )
+    connection.execute(f"COPY out TO '{registry_parquet.as_posix()}' (FORMAT PARQUET)")
+
+
+def _collection_with_item_links(*item_hrefs: str) -> dict:
+    return {
+        "links": [
+            {"rel": "root", "href": "../../catalog.json"},
+            *({"rel": "item", "href": href} for href in item_hrefs),
+            {"rel": "items", "href": "./items.parquet"},
+        ]
+    }
+
+
+def test_item_bases_maps_each_item_id_to_its_own_directory():
+    bases = mosaics.item_bases(
+        _collection_with_item_links(
+            "./items/20260811_124452_ssc1_u0001/20260811_124452_ssc1_u0001.json",
+            "./items/20260811_124452_ssc1_u0002/20260811_124452_ssc1_u0002.json",
+        ),
+        "https://example.com/col/skysat-2026-08-11/collection.json",
+    )
+    assert bases == {
+        "20260811_124452_ssc1_u0001": (
+            "https://example.com/col/skysat-2026-08-11/items/20260811_124452_ssc1_u0001/"
+        ),
+        "20260811_124452_ssc1_u0002": (
+            "https://example.com/col/skysat-2026-08-11/items/20260811_124452_ssc1_u0002/"
+        ),
+    }
+
+
+def test_item_bases_ignores_links_that_are_not_items():
+    bases = mosaics.item_bases(
+        {
+            "links": [
+                {"rel": "parent", "href": "../collection.json"},
+                {"rel": "self", "href": "./collection.json"},
+                {"rel": "item", "href": "./items/a/a.json"},
+                {"rel": "item"},
+                {"rel": "item", "href": ""},
+                "not a mapping",
+            ]
+        },
+        "https://example.com/col/collection.json",
+    )
+    assert bases == {"a": "https://example.com/col/items/a/"}
+
+
+def test_item_bases_is_empty_without_usable_links():
+    assert mosaics.item_bases({}, "https://example.com/col/collection.json") == {}
+    assert mosaics.item_bases({"links": "nope"}, "https://example.com/c.json") == {}
+    assert mosaics.item_bases({"links": []}, "https://example.com/c.json") == {}
+
+
+def test_item_bases_keeps_the_first_link_for_a_duplicated_item_id():
+    """Deterministic on a malformed collection that names one item twice:
+    the document's own order decides, nothing else."""
+    bases = mosaics.item_bases(
+        _collection_with_item_links("./first/a.json", "./second/a.json"),
+        "https://example.com/col/collection.json",
+    )
+    assert bases == {"a": "https://example.com/col/first/"}
+
+
+def test_item_bases_resolves_an_absolute_item_link_too():
+    bases = mosaics.item_bases(
+        _collection_with_item_links("https://other.example/x/a/a.json"),
+        "https://example.com/col/collection.json",
+    )
+    assert bases == {"a": "https://other.example/x/a/"}
+
+
+def test_mosaic_for_resolves_a_relative_href_against_the_item_link_base(tmp_path: Path):
+    """The colombia shape: the item is TWO levels below the collection,
+    under items/<item id>/, which the old {collection dir}/{item id}/
+    guess resolved one level short -- every href a 404."""
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {
+                "id": "u0001",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"visual": "./u0001_visual.tif"},
+            }
+        ],
+    )
+    bases = mosaics.item_bases(
+        _collection_with_item_links("./items/u0001/u0001.json"),
+        "https://example.com/col/skysat/collection.json",
+    )
+    document, warnings = mosaics.mosaic_for(
+        str(items_url), "visual", None, item_bases_by_id=bases
+    )
+
+    assert warnings == []
+    assert document is not None
+    assert _all_hrefs(document) == {
+        "https://example.com/col/skysat/items/u0001/u0001_visual.tif"
+    }
+
+
+def test_mosaic_for_skips_a_relative_href_with_no_base_and_says_why(tmp_path: Path):
+    """No rel="item" link names this item, so where its asset lives cannot
+    be known. The row is refused -- never resolved against a guess -- and
+    one warning names the href and the reason."""
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "./a.tif"}}],
+    )
+    document, warnings = mosaics.mosaic_for(str(items_url), "data", None, item_bases_by_id={})
+
+    assert document is None
+    skipped = [w for w in warnings if "no resolvable base" in w]
+    assert len(skipped) == 1
+    assert "'./a.tif'" in skipped[0]
+    assert 'rel="item"' in skipped[0]
+    # Relative hrefs are LEGAL -- stac-geoparquet says of an asset href
+    # "Relative and absolute URI are both allowed" -- so the warning must
+    # not claim a spec violation.
+    assert "should be absolute" not in skipped[0]
+    assert "must be absolute" not in skipped[0]
+
+
+def test_mosaic_for_builds_no_guessed_url_when_a_base_is_missing(tmp_path: Path):
+    """The point of the skip: not one wrong URL reaches the document (and
+    so not one representative probe goes to a URL nobody published)."""
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "./a.tif"}},
+            {
+                "id": "b",
+                "bbox": (1.0, 1.0, 2.0, 2.0),
+                "assets": {"data": "https://example.com/real/b.tif"},
+            },
+        ],
+    )
+    document, warnings = mosaics.mosaic_for(str(items_url), "data", None, item_bases_by_id={})
+
+    assert document is not None
+    # Only the absolute row survives; nothing named "a.tif" was invented.
+    assert _all_hrefs(document) == {"https://example.com/real/b.tif"}
+    assert any("no resolvable base" in w for w in warnings)
+
+
+def test_mosaic_for_leaves_an_absolute_href_alone_with_an_empty_base_map(tmp_path: Path):
+    """414 of the 472 live mirrors carry absolute hrefs: they need no base
+    and must never be refused for lacking one."""
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {
+                "id": "a",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"data": "https://example.com/abs/a.tif"},
+            }
+        ],
+    )
+    document, warnings = mosaics.mosaic_for(str(items_url), "data", None, item_bases_by_id={})
+
+    assert warnings == []
+    assert document is not None
+    assert _all_hrefs(document) == {"https://example.com/abs/a.tif"}
+
+
+def test_mosaic_for_still_gates_an_absolute_href_that_overrides_the_base(tmp_path: Path):
+    """The I1 gate runs on the RESOLVED href, and an href with its own
+    scheme is now returned directly rather than through urljoin -- so the
+    gate must still catch a hostile row that way."""
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "http://evil.example/a.tif"}}],
+    )
+    bases = mosaics.item_bases(
+        _collection_with_item_links("./items/a/a.json"), "https://example.com/c/collection.json"
+    )
+    document, warnings = mosaics.mosaic_for(
+        str(items_url), "data", None, item_bases_by_id=bases
+    )
+    assert document is None
+    assert any("1 item href(s) skipped" in warning for warning in warnings)
+
+
+def test_resolve_item_href_without_a_base_map_keeps_the_legacy_convention():
+    """``item_bases_by_id=None`` means the caller has no collection
+    context, so the pre-existing {collection dir}/{item id}/ convention
+    applies and nothing is refused -- the same precedent
+    ``allowed_hosts=None`` sets, so a unit test or one-off is never
+    silently emptied."""
+    assert (
+        mosaics._resolve_item_href(
+            "https://example.com/col/items.parquet", "N00_E006", "./N00_E006_DEM.tif"
+        )
+        == "https://example.com/col/N00_E006/N00_E006_DEM.tif"
+    )
+
+
+def test_resolve_item_href_refuses_a_relative_href_with_an_authoritative_empty_map():
+    assert (
+        mosaics._resolve_item_href(
+            "https://example.com/col/items.parquet", "a", "./a.tif", {}
+        )
+        is None
+    )
+
+
+def test_a_collection_with_relative_item_hrefs_is_served_end_to_end(tmp_path: Path):
+    """The whole colombia bug, through ``prepare_manifests``: a mirror of
+    relative asset hrefs whose items live under items/<item id>/. Before
+    this fix the run built a mosaic of URLs nobody published, every
+    representative probe 404ed, the record reached ``presets: {}`` -- which
+    contracts.md §18 reads as "no tiles, no TileJSON, no WMTS layer" -- and
+    not one warning said so. It also proves the base map is actually WIRED
+    through ``_build_mosaics``, which a ``mosaic_for``-level test cannot."""
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path, relative_items=True)
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
+    assert record["kind"] == "cog-mosaic"
+    assert record["mosaic"]["item_count"] == 2
+    # Resolved through the collection's rel="item" links, so every href
+    # names the real items/<item id>/ location and the representative
+    # probe reaches real bytes.
+    for href in _all_hrefs(record["mosaic"]):
+        assert "/items/mo_30cm_" in href, href
+    assert set(record["presets"]) == {"natural"}
+    assert [w for w in result.warnings if "representative item" in w] == []
+    assert [w for w in result.warnings if "no resolvable base" in w] == []
+
+
+def test_a_collection_with_relative_hrefs_and_no_item_links_is_warned_not_guessed(tmp_path: Path):
+    """The ftw-raster-2017 / madrid shape: relative hrefs and no
+    rel="item" link anywhere. 7,466 rows used to become 7,466 404s; now
+    the run refuses them and says why, and no record claims to serve
+    tiles it cannot."""
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path, relative_items=True)
+    # Strip the links the fixture adds, leaving nothing to place the item.
+    _strip_item_links(parquet_path)
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+
+    assert "synthcat/naip-2024/mosaic/visual" not in result.full["rasters"]
+    named = [w for w in result.warnings if "no resolvable base" in w]
+    assert len(named) == 1, result.warnings
+    assert "'./visual.tif'" in named[0]
+    assert 'rel="item"' in named[0]

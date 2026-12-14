@@ -1873,6 +1873,14 @@ def _build_mosaics(
                 bbox,
                 denied_hosts=denied_hosts,
                 allowed_hosts=allowed_item_hosts,
+                # Where each item actually lives, from the collection's own
+                # rel="item" links: a relative asset href resolved against a
+                # GUESSED base is what made colombia-earthquake-2026-08-10
+                # publish a mosaic of 404s in silence. Read from
+                # ``original``, already in hand, so this costs no request.
+                item_bases_by_id=mosaics_mod.item_bases(
+                    target.collection.original, target.collection.href
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - re-raised under item_guard.
             return None, [], exc
@@ -2415,6 +2423,11 @@ def _attach_raster_presets(
     """
     mosaic_representatives = mosaic_representatives or {}
     sidecar_rows_by_collection: dict[tuple[str, str], list[presets_mod.SidecarRow]] = {}
+    # One representative-probe warning per COLLECTION, not per raster id:
+    # auto-detection proposes a mosaic per COG-typed ``item_assets`` key,
+    # up to 9 for one collection, and they all share the same mirror and
+    # the same reason for failing. See the warning itself below.
+    reported_representatives: set[tuple[object, object]] = set()
 
     def _sidecar_rows_for(collection: Collection | None) -> list[presets_mod.SidecarRow] | None:
         if collection is None:
@@ -2468,6 +2481,33 @@ def _attach_raster_presets(
                     if isinstance(representative_probe, probe_mod.CogProbe)
                     else _NEUTRAL_MOSAIC_PROBE
                 )
+                # The step that used to be invisible. A representative item
+                # that 404s leaves this falling back to
+                # ``_NEUTRAL_MOSAIC_PROBE``, which usually yields no preset,
+                # which leaves the record unservable -- and until now the
+                # only trace anywhere was an INFO-level httpx line naming a
+                # URL, with nothing saying which collection it belonged to
+                # or that a mosaic had been lost. Warned once per
+                # collection, naming the url and the probe's own reason
+                # (which carries the status, e.g. "unexpected status 404").
+                if representative_href is not None and not isinstance(
+                    representative_probe, probe_mod.CogProbe
+                ):
+                    collection_key = (record.get("catalog"), record.get("collection_id"))
+                    if collection_key not in reported_representatives:
+                        reported_representatives.add(collection_key)
+                        reason = (
+                            representative_probe.fail_reason
+                            if isinstance(representative_probe, probe_mod.ProbeFailure)
+                            else "not probed this run"
+                        )
+                        warnings.append(
+                            f"mosaic {raster_id!r}: representative item "
+                            f"{representative_href!r} could not be probed ({reason}); "
+                            "the preset ladder falls back to a neutral probe, so this "
+                            "collection's mosaic(s) may end up with no preset and serve "
+                            "nothing"
+                        )
                 found_presets, reasons = presets_mod.presets_for(
                     original,
                     mosaic_probe,

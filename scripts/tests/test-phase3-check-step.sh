@@ -321,7 +321,12 @@ else
   cat /tmp/phase3-check-self-test.out >&2
 fi
 assert_contains "'phase3-check.sh --self-test' output reports OK" "$(cat /tmp/phase3-check-self-test.out)" "OK"
-assert_contains "'phase3-check.sh --self-test' reports a request tally within the WAF budget" "$(cat /tmp/phase3-check-self-test.out)" "requests:    16 "
+# 18, not 16: assertion 10 (mosaic zoom range, #40) has always run under
+# --self-test, so its two tiles have always been in the self-test tally.
+# This assertion was left at 16 when #49 added them and has been failing
+# ever since (reproduced on origin/main); corrected here because #50 makes
+# 18 the live default too.
+assert_contains "'phase3-check.sh --self-test' reports a request tally within the WAF budget" "$(cat /tmp/phase3-check-self-test.out)" "requests:    18 "
 rm -f /tmp/phase3-check-self-test.out
 
 if bash "$SCRIPT_SH" --help >/dev/null 2>&1; then

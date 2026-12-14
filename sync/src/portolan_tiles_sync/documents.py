@@ -1720,7 +1720,9 @@ def write_documents(
                 warnings,
                 counts=wmts_build_counts,
             ):
-                wmts_docs, wmts_dropped = wmts_mod.documents_for_catalog(full, catalog)
+                wmts_docs, wmts_dropped, wmts_notes = wmts_mod.documents_for_catalog(
+                    full, catalog
+                )
                 for key in sorted(wmts_docs):
                     with guard.item_guard(
                         "wmts capabilities document",
@@ -1743,6 +1745,10 @@ def write_documents(
                         f"{dropped_key} not written: exceeds the "
                         f"{MAX_DOCUMENT_BYTES}-byte per-document limit"
                     )
+                # #50: the catalog-level document's own truncation, named
+                # here for the same reason -- documents_for_catalog makes
+                # that decision, so nothing else can report it.
+                warnings.extend(wmts_notes)
                 wmts_build_ok = True
             if not wmts_build_ok:
                 incomplete_wmts_catalogs.append(catalog)

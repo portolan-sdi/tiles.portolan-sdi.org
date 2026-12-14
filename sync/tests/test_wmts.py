@@ -113,6 +113,7 @@ def _raster(
     status: str = "ok",
     title: str | None = "A Raster",
     description: str | None = "A raster description.",
+    kind: str = "cog",
 ) -> dict[str, Any]:
     """A ``full["rasters"]`` entry (contracts.md §18) -- note that, unlike
     a tileset record, there is no ``header``: ``bounds``/``minzoom``/
@@ -124,7 +125,7 @@ def _raster(
         "collection_href": "https://registry.example.com/collection.json",
         "title": title,
         "description": description,
-        "kind": "cog",
+        "kind": kind,
         "href": "https://publisher.example.com/data/cog.tif",
         "read_url": "https://publisher.example.com/data/cog.tif",
         "asset_key": None,
@@ -976,3 +977,151 @@ def test_rendered_template_shape() -> None:
         "https://tiles.portolan-sdi.org/rendered/basemaps/protomaps-light/"
         "{TileMatrix}/{TileCol}/{TileRow}.png"
     )
+
+
+# ---------------------------------------------------------------------------
+# tiered truncation of a catalog-level document (#50)
+# ---------------------------------------------------------------------------
+
+
+def _many_catalogs() -> dict[str, Any]:
+    return {
+        "many": {
+            "title": "Many",
+            "source": "registry",
+            "catalog_url": "https://registry.example.com/catalogs/many.json",
+            "stac_valid": True,
+            "tileset_count": 0,
+            "warnings": [],
+        }
+    }
+
+
+def _crowded_full(mosaics: int, explicit: int) -> dict[str, Any]:
+    """A catalog whose auto-detected mosaics all sort BEFORE its
+    explicitly-published rasters by tileset ID, which is the shape that
+    broke ``global-data`` live: ``aaa-...`` stands in for the 369
+    ``.../mosaic/...`` identifiers that took the document's slots, and
+    ``zzz-...`` for ``global-data/ftw-raster-2024`` which they pushed
+    out."""
+    rasters: dict[str, Any] = {
+        f"many/aaa-mosaic-{n:04d}": _raster(
+            catalog="many", collection_id=f"aaa-mosaic-{n:04d}", kind="cog-mosaic"
+        )
+        for n in range(mosaics)
+    }
+    rasters.update(
+        {
+            f"many/zzz-explicit-{n:04d}": _raster(
+                catalog="many", collection_id=f"zzz-explicit-{n:04d}", kind="cog"
+            )
+            for n in range(explicit)
+        }
+    )
+    return _minimal_full(catalogs=_many_catalogs(), tilesets={}, styles={}, rasters=rasters)
+
+
+def _catalog_identifiers(documents: dict[str, str]) -> list[str]:
+    root = ET.fromstring(documents["wmts/many/1.0.0/WMTSCapabilities.xml"])
+    return [
+        layer.find(f"{{{NS['ows']}}}Identifier").text
+        for layer in root.findall(f".//{{{NS['wmts']}}}Layer")
+    ]
+
+
+def test_an_auto_detected_mosaic_never_displaces_an_explicit_raster() -> None:
+    """#50, the WMTS half. Auto-detection (#36 G2a) proposed 369
+    ``.../mosaic/...`` layers for ``global-data``; they sort early by
+    tileset ID, so purely alphabetical truncation gave them 369 of the
+    catalog document's 500 slots and pushed
+    ``global-data/ftw-raster-2024`` -- an explicitly-published COG, and
+    what phase3-check assertion 3 reads -- out of the live document
+    entirely (verified 2026-12-14)."""
+    full = _crowded_full(mosaics=400, explicit=200)
+    identifiers = _catalog_identifiers(wmts.documents_for(full))
+
+    assert len(identifiers) == wmts.MAX_WMTS_LAYERS_PER_DOCUMENT
+    # Every explicit raster is in, even though all 400 mosaics sort first.
+    assert sum(1 for i in identifiers if "zzz-explicit" in i) == 200
+    assert sum(1 for i in identifiers if "aaa-mosaic" in i) == 300
+
+
+def test_a_truncated_catalog_document_still_lists_layers_in_identifier_order() -> None:
+    """The tier decides MEMBERSHIP only. Layer ORDER is unchanged from
+    what contracts.md §15 has always described, so no published document's
+    layer sequence moves as a result of this fix."""
+    identifiers = _catalog_identifiers(wmts.documents_for(_crowded_full(400, 200)))
+    assert identifiers == sorted(identifiers)
+
+
+def test_tiering_does_not_change_a_catalog_that_fits() -> None:
+    """A catalog at or under the limit never chooses between layers, so
+    its document is byte-identical to what it was before #50."""
+    full = _crowded_full(mosaics=10, explicit=10)
+    identifiers = _catalog_identifiers(wmts.documents_for(full))
+    assert len(identifiers) == 20
+    assert identifiers == sorted(identifiers)
+
+
+def test_tilesets_outrank_rasters_in_a_truncated_document() -> None:
+    """A PMTiles tileset is always something an admin published, so it
+    takes a slot ahead of any raster record."""
+    full = _crowded_full(mosaics=600, explicit=0)
+    tilesets = dict(full["tilesets"])
+    styles = dict(full["styles"])
+    tileset_id = "many/zzz-vector"
+    tilesets[tileset_id] = _tileset(
+        catalog="many", collection_id="zzz-vector", styles=["default"]
+    )
+    styles["many/zzz-vector/default"] = _style(tileset_ids=[tileset_id])
+    full = {**full, "tilesets": tilesets, "styles": styles}
+
+    identifiers = _catalog_identifiers(wmts.documents_for(full))
+    assert tileset_id in identifiers
+
+
+def test_a_mosaic_left_out_of_the_catalog_document_is_still_in_its_segment_document():
+    """contracts.md §15 shards a catalog over the limit "in addition to,
+    never instead of" the catalog-level document, and the per-segment
+    documents are not truncated -- so the tier costs an overview entry,
+    never an advertisement. Verified live: the layer missing from
+    ``wmts/global-data/1.0.0/...`` was present in
+    ``wmts/global-data/ftw-raster-2024/1.0.0/...``."""
+    documents = wmts.documents_for(_crowded_full(mosaics=600, explicit=0))
+    catalog_identifiers = set(_catalog_identifiers(documents))
+    omitted = "many/aaa-mosaic-0599"
+    assert omitted not in catalog_identifiers
+    shard_key = "wmts/many/aaa-mosaic-0599/1.0.0/WMTSCapabilities.xml"
+    assert shard_key in documents
+    assert omitted in documents[shard_key]
+
+
+def test_documents_for_catalog_names_what_the_truncation_left_out() -> None:
+    """#50 asks a cap to say what it dropped, the same rule the mosaic
+    item budget follows -- and to say the layer is still reachable, so an
+    operator does not go hunting a tile endpoint that works."""
+    _out, _dropped, notes = wmts.documents_for_catalog(_crowded_full(400, 200), "many")
+
+    assert len(notes) == 1
+    note = notes[0]
+    assert "wmts/many/1.0.0/WMTSCapabilities.xml is truncated to 500 of 600 layers" in note
+    assert "per-segment documents" in note
+    # The layers it names are the ones actually left out: the LAST mosaics
+    # by identifier, never an explicit raster.
+    assert "many/aaa-mosaic-0300" in note
+    assert "zzz-explicit" not in note
+    # Bounded, with the remainder counted rather than listed.
+    assert f"and {100 - wmts.MAX_NAMED_TRUNCATED_LAYERS} more" in note
+
+
+def test_documents_for_catalog_has_no_note_when_nothing_is_truncated() -> None:
+    _out, _dropped, notes = wmts.documents_for_catalog(_crowded_full(10, 10), "many")
+    assert notes == []
+
+
+def test_layer_tier_classifies_each_kind_of_layer() -> None:
+    full = _crowded_full(mosaics=1, explicit=1)
+    assert wmts.layer_tier(full, "many/aaa-mosaic-0000") == wmts.LAYER_TIER_AUTO_MOSAIC
+    assert wmts.layer_tier(full, "many/zzz-explicit-0000") == wmts.LAYER_TIER_EXPLICIT_RASTER
+    # Not a raster record at all, so it came from full["tilesets"].
+    assert wmts.layer_tier(full, "many/some-vector-tileset") == wmts.LAYER_TIER_TILESET

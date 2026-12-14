@@ -145,9 +145,9 @@ Reverting either fix now fails `--self-test`.
 
 ## Phase 3 end-to-end check (`scripts/phase3-check.sh`)
 
-Proves a COG (`wb-fwi/fwi-rp10`, preset `fwi`) and a Zarr variable (one
-tile from each of the three live Zarr stores -- Italy, FTW predictions,
-FTW features) draw correctly through `/raster`'s own TileJSON, the WMTS
+Proves a COG (`global-data/ftw-raster-2024`, preset `natural`) and a Zarr
+variable (one tile from each of the three live Zarr stores -- Italy, FTW
+predictions, FTW features) draw correctly through `/raster`'s own TileJSON, the WMTS
 `ResourceURL` template and the OGC API - Tiles `item` link template
 (`docs/contracts.md` §2/§15/§16/§17/§18), same "read the published
 document, extract its template, substitute, fetch, compare bytes"
@@ -182,36 +182,39 @@ trigger, including pull requests.
 
 **WAF request budget.** `/raster/*` is rate-limited by `EdgeStack`'s
 `RasterRateLimitPerIp` WAF rule (300 requests/5 min per source IP --
-"Where costs show up" below). `phase3-check.sh` makes at most 14 HTTP
-requests per run (its own header comment itemizes them), under 5% of
+"Where costs show up" below). `phase3-check.sh` makes at most 16 HTTP
+requests per run (its own header comment itemizes them), under 6% of
 that budget -- comfortably clear of a CI runner's single IP tripping the
 rule on its own. A 429 is reported as its own distinct failure naming the
 rule, never silently conflated with an ordinary 404/502.
 
-**Expected to fail live for now.** As of 2026-12-07, Task 14 (rollout)
-was skipped this phase -- parked for the project owner, same as
-`phase2-check.sh`'s own rollout dependency -- so every live `/raster/*`
-route 404s until it deploys and a sync publishes. The three Zarr checks
-additionally depend on a `sources/overrides.yaml` change (sel-pinned
-presets for the two FTW stores) that, as of this script's commit, is not
-yet on this branch. Same rule as `phase2-check.sh`: no `continue-on-error`
-and no code-level grace period anywhere in the script, on purpose -- once
-the rollout and the override both land, a real regression here must turn
-this job red exactly like a pre-rollout 404 does today, and the failing
-URLs printed are how to tell the two apart.
+**Passing live.** Both prerequisites this check used to wait on have
+landed: the raster-data rollout ran on 2026-12-08 (`infra/README.md`, "The
+raster-data rollout") and the FTW preset overrides merged the same day
+(#26), so a live run is green -- 57 checks, 0 failures as of 2026-12-14.
+Same rule as `phase2-check.sh`: no `continue-on-error` and no code-level
+grace period anywhere in the script, on purpose -- a failure here is now a
+real regression, not a pre-rollout 404, and the failing URLs printed are
+where to start.
 
-**Raster IDs are measured, not assumed.** The brief names the COG route
-verbatim (`wb-fwi/fwi-rp10`/`fwi`); the three Zarr raster IDs
+**Raster IDs are measured, not assumed.** The COG route
+(`global-data/ftw-raster-2024`/`natural`) is a record the live registry
+serves (#32/#33 moved it there from the brief's own
+`wb-fwi/fwi-rp10`/`fwi`); the three Zarr raster IDs
 (`agea-it-aerial-ortho/orthophoto-mosaic`/`natural`,
 `global-data/predictions-zarr`/`fields`,
 `global-data/s2-planting-harvest-composites-zarr`/`planting-nir`) are
 not named anywhere in the task brief and were reconstructed from the
 project's own records (`.superpowers/sdd/2026-12-06-phase-3-raster/
 task-1-brief.md`'s measured catalog/collection table, plus the
-not-yet-merged FTW-overrides branch's preset ids) -- `phase3-check.sh`'s
-own header comment cites exactly where each one came from. **Re-verify
-these against the real `manifest/raster.json` once a sync has published**
-and update the script if any of them differ.
+FTW-overrides branch's preset ids) -- `phase3-check.sh`'s own header
+comment cites exactly where each one came from. All four, plus the mosaic
+record, served real tiles through the live routes on 2026-12-14, which is
+the available proof that each id resolves: `manifest/raster.json` itself
+is private (docs/contracts.md §18 -- the edge never routes `/manifest/*`),
+so a served tile, not a manifest read, is what confirms a raster ID. If a
+future sync ever renames one, that is how the rename shows up: as a 404
+naming the exact URL.
 
 ## OGC compliance (`ets-ogcapi-tiles10`) nightly run
 
@@ -421,10 +424,10 @@ to hold.
 
 ## Pull the raster-data breaker (`/raster` panic switch)
 
-**Not live yet.** As of 2026-12-07, the raster-data rollout
-(`infra/README.md`, "The raster-data rollout") is PARKED for the project
-owner -- nothing below has a real `/raster/*` route or Lambda to act on
-until it runs. Written now so the breaker is ready the moment it does.
+**Live.** The raster-data rollout (`infra/README.md`, "The raster-data
+rollout") ran on 2026-12-08: `RASTER_ROUTING` is `on`, the Lambda is
+deployed, and `/raster/*` serves real tiles -- so everything below acts on
+a real route and a real function, and a viewer feels every switch here.
 
 Same two independent switches as the rasterizer's own breaker above
 (`infra/README.md`, "The raster-data rollout"; docs/contracts.md §17),
@@ -723,10 +726,13 @@ uv run --project sync portolan-tiles-sync publish --site /tmp/rebuild \
   --bucket <SITE_BUCKET_NAME> --distribution <DISTRIBUTION_ID> --allow-partial
 ```
 
-**Not live yet**, same caveat as "Pull the raster-data breaker" above:
-until the raster-data rollout lands, no `manifest/raster.json` object
-exists in production for a viewer-facing fetch to go stale in the first
-place.
+**Live**, same as "Pull the raster-data breaker" above: since the
+2026-12-08 rollout, `manifest/raster.json` exists in production and the
+Lambda reads it on every tile, so everything here acts on a real
+object. It stays private either way (docs/contracts.md §18 -- the edge
+never routes `/manifest/*`), so a 404 for it at `PUBLIC_BASE` is the
+route allowlist, not a missing or stale manifest; what a stale manifest
+looks like to a viewer is a 404 on a raster ID that should resolve.
 
 ## WMTS and OGC API - Tiles documents: staleness, invalidation, and forcing a rebuild
 

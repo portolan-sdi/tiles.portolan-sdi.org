@@ -428,6 +428,7 @@ def _mosaic_record(
     asset_key: str = "data",
     items_url: str | None = _ITEMS_URL,
     presets: dict | None = None,
+    raster_id: str | None = None,
 ) -> dict:
     record = _raster_record(
         kind="cog-mosaic",
@@ -442,7 +443,9 @@ def _mosaic_record(
     )
     # contracts.md §6/§8: a mosaic's read_url is the private site-bucket
     # key, never a public URL -- so it is never a lookup key either.
-    record["read_url"] = documents.raster_mosaic_url(_MOSAIC_RASTER_ID)
+    record["read_url"] = documents.raster_mosaic_url(
+        _MOSAIC_RASTER_ID if raster_id is None else raster_id
+    )
     record["items_url"] = items_url
     record["mosaic"] = mosaic
     return record
@@ -634,7 +637,9 @@ def test_by_raster_href_groups_two_mosaics_of_one_item_mirror_by_asset_key():
     full, gateway = _full_with_rasters(
         {
             "copernicus-dem/glo-30-2024-1/mosaic/hem": _mosaic_record(
-                mosaic=mosaic, asset_key="hem"
+                mosaic=mosaic,
+                asset_key="hem",
+                raster_id="copernicus-dem/glo-30-2024-1/mosaic/hem",
             ),
             _MOSAIC_RASTER_ID: _mosaic_record(mosaic=mosaic, asset_key="dem"),
         }

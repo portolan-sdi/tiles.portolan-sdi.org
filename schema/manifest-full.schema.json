@@ -171,6 +171,7 @@
         "asset_key": { "type": ["string", "null"] },
         "variable": { "type": ["string", "null"] },
         "href": { "type": ["string", "null"] },
+        "items_url": { "type": ["string", "null"] },
         "read_url": { "type": "string" },
         "attribution": { "type": ["string", "null"] },
         "license": { "type": ["string", "null"] },

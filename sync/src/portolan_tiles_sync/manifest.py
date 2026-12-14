@@ -1882,6 +1882,15 @@ def _attach_raster_mosaics(
                 now=now,
             )
             record["read_url"] = documents_mod.raster_mosaic_url(raster_id)
+            # issue #41: the item-mirror URL is the only href a client can
+            # hold for a mosaic (its own ``href`` is None, its ``read_url``
+            # a private site-bucket key), so it is this record's
+            # ``lookup.json`` ``by_raster_href`` key -- stored here, where
+            # it has just been resolved, rather than re-derived from the
+            # collection by every reader (contracts.md §6, §8). Inside the
+            # one ``targets`` loop, so an AUTO-DETECTED mosaic (#36 G2a)
+            # is keyed into the lookup exactly like an override-opted one.
+            record["items_url"] = items_url
             record["bounds"] = mosaic_doc.get("bounds")
             record["minzoom"] = mosaic_doc["minzoom"]
             record["maxzoom"] = mosaic_doc["maxzoom"]

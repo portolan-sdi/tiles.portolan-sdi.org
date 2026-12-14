@@ -271,8 +271,11 @@ def test_item_host_allowlist_includes_the_collections_own_asset_hosts():
         raster_assets=(overview,),
     )
     hosts = mosaics.item_host_allowlist([_catalog(None)], [collection])
-    assert "data.example.org" in hosts
-    assert "cogs.example.org" in hosts
+    # Exact set, not a membership check: ``hosts`` is hostnames, so
+    # nothing in it is ever matched as a substring of a URL.
+    assert hosts == frozenset(
+        {"collections.example.com", "data.example.org", "cogs.example.org"}
+    )
 
 
 def test_item_host_allowlist_ignores_non_https_hrefs():

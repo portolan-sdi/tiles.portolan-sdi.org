@@ -653,3 +653,280 @@ def test_prepare_manifests_an_auto_detected_mosaic_is_keyed_into_the_lookup_too(
             "presets": ["natural"],
         }
     ]
+
+
+# ---------------------------------------------------------------------------
+# #50: the bounded pool, the per-run item budget, and its admission tiers
+#
+# The outage: auto-detection (#36 G2a, PR #46) made ``candidates_for``
+# propose 3,158 mosaics across the live registry instead of
+# ``overrides.yaml``'s seven, and each one cost a serial, networked
+# item-mirror scan (measured 1.2-3.7 s, latency-bound). The resulting ~53
+# minutes overran ``sync.yml``'s 45-minute ``timeout-minutes``, so no sync
+# published anything from 2026-12-13 20:04 UTC until this change. These
+# cover the ``manifest`` half: the pool, and the tier a target is priced
+# under.
+# ---------------------------------------------------------------------------
+
+
+class _Override:
+    """Just the ``mosaic`` attribute ``_opted_in_mosaic`` reads."""
+
+    def __init__(self, mosaic):
+        self.mosaic = mosaic
+
+
+def test_opted_in_mosaic_reads_the_override_entry_not_the_target_source():
+    """The bug the live measurement caught: ``_mosaic_targets`` records
+    ``source="overrides.yaml"`` only for an id auto-detection did NOT
+    already propose, and since #46 all seven real ``mosaic: true`` ids ARE
+    auto-detected -- so keying the opted-in tier off ``target.source``
+    left every one of them in ``ADMIT_NEW`` and deferred."""
+    overrides = {
+        "cat/coll/mosaic/dem": _Override(True),
+        "cat/coll/mosaic/off": _Override(False),
+        "cat/coll/mosaic/none": _Override(None),
+    }
+    assert manifest._opted_in_mosaic(overrides, "cat/coll/mosaic/dem") is True
+    assert manifest._opted_in_mosaic(overrides, "cat/coll/mosaic/off") is False
+    assert manifest._opted_in_mosaic(overrides, "cat/coll/mosaic/none") is False
+    assert manifest._opted_in_mosaic(overrides, "cat/coll/mosaic/absent") is False
+
+
+def test_in_pool_runs_a_single_key_without_starting_a_pool():
+    """One mosaic (every fixture in this module, and a ``--catalog`` run)
+    stays single-threaded, so a failure is debuggable in the caller's own
+    thread."""
+    import threading
+
+    seen: list[int] = []
+
+    def work(key: str) -> str:
+        seen.append(threading.get_ident())
+        return key.upper()
+
+    assert manifest._in_pool(["a"], work, workers=16) == {"a": "A"}
+    assert seen == [threading.get_ident()]
+
+
+def test_in_pool_keys_every_result_by_its_own_input():
+    """Results are keyed, never positional: the caller merges them
+    sequentially afterwards, so nothing may depend on completion order."""
+    results = manifest._in_pool(["a", "b", "c"], lambda key: key * 2, workers=4)
+    assert results == {"a": "aa", "b": "bb", "c": "cc"}
+
+
+def test_count_mirrors_prices_each_distinct_mirror_and_collects_its_warnings(tmp_path):
+    good = tmp_path / "good.parquet"
+    _write_items_parquet(
+        good, [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "a.tif"}}]
+    )
+    good_url = f"file://{good.as_posix()}"
+    missing_url = f"file://{(tmp_path / 'missing.parquet').as_posix()}"
+    warnings: list[str] = []
+
+    counts = manifest._count_mirrors([good_url, missing_url], warnings=warnings)
+
+    assert counts == {good_url: 1, missing_url: None}
+    assert len(warnings) == 1
+    assert "could not read item count" in warnings[0]
+
+
+def _mosaic_collection_original(*, asset_keys: tuple[str, ...], bbox: tuple) -> dict:
+    """A collection that auto-detection proposes one mosaic per
+    ``asset_keys`` entry for (#36 G2a): a conformant item mirror plus
+    COG-typed ``item_assets``."""
+    original = _collection_original(
+        assets={
+            "geoparquet-items": {
+                "href": "./items.parquet",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["collection-mirror"],
+            }
+        },
+    )
+    original["item_assets"] = {
+        key: {"type": "image/tiff; application=geotiff; profile=cloud-optimized"}
+        for key in asset_keys
+    }
+    original["extent"] = {"spatial": {"bbox": [list(bbox)]}}
+    return original
+
+
+def _prepare_two_mosaic_collections(tmp_path, *, small_rows: int, big_rows: int):
+    """Two auto-detected single-asset mosaic collections in one synthetic
+    registry: ``big`` (``big_rows`` items) and ``small`` (``small_rows``),
+    each with its own mirror. Returns the ``prepare_manifests`` kwargs."""
+    for name, count in (("big", big_rows), ("small", small_rows)):
+        directory = tmp_path / name
+        directory.mkdir()
+        _write_items_parquet(
+            directory / "items.parquet",
+            [
+                {
+                    "id": f"{name}-{index}",
+                    "bbox": (0.0, 0.0, 1.0, 1.0),
+                    "assets": {"data": f"https://example.com/{name}/{index}.tif"},
+                }
+                for index in range(count)
+            ],
+        )
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "synthcat",
+                "id": name,
+                "href": f"file://{(tmp_path / name).as_posix()}/collection.json",
+                "original": _mosaic_collection_original(
+                    asset_keys=("data",), bbox=(0.0, 0.0, 1.0, 1.0)
+                ),
+            }
+            for name in ("big", "small")
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+    return str(parquet_path), str(catalogs_path)
+
+
+def _no_network_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404)))
+
+
+def test_prepare_manifests_defers_a_mosaic_past_the_per_run_item_budget(tmp_path, monkeypatch):
+    """The volume half of the #50 fix, end to end: the 1,283 candidates
+    that survive ``MAX_RASTERS_PER_CATALOG`` against the live registry
+    carry 24,303,563 item rows between them (measured 2026-12-14), at
+    148-545 bytes of ``full.json`` each -- several GB that no
+    ``timeout-minutes`` raise can fix. Past the budget, a mosaic is
+    deferred to a later run and NAMED, never silently dropped."""
+    monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 3)
+    registry_parquet, registry_catalogs = _prepare_two_mosaic_collections(
+        tmp_path, small_rows=2, big_rows=5
+    )
+
+    result = _run(
+        _prepare(
+            registry_parquet=registry_parquet,
+            registry_catalogs=registry_catalogs,
+            client=_no_network_client(),
+        )
+    )
+
+    rasters = result.full["rasters"]
+    # Smallest first within the tier: the 2-item mosaic fits the budget of
+    # 3, the 5-item one cannot and waits for a later run.
+    assert "synthcat/small/mosaic/data" in rasters
+    assert "synthcat/big/mosaic/data" not in rasters
+    assert any(
+        "'synthcat/big/mosaic/data' deferred to a later run" in warning
+        for warning in result.warnings
+    ), result.warnings
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+def test_prepare_manifests_keeps_an_opted_in_mosaic_when_the_budget_is_tight(
+    tmp_path, monkeypatch
+):
+    """``ADMIT_OPTED_IN`` end to end: with room for only one of the two,
+    the id ``overrides.yaml`` names wins even though it is the larger --
+    the regression the live measurement caught, where the budget deferred
+    all three collections this feature was built for in favour of
+    auto-detected ML-training-chip mosaics."""
+    monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 5)
+    registry_parquet, registry_catalogs = _prepare_two_mosaic_collections(
+        tmp_path, small_rows=2, big_rows=5
+    )
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n  synthcat/big/mosaic/data:\n    mosaic: true\n"
+    )
+
+    result = _run(
+        _prepare(
+            registry_parquet=registry_parquet,
+            registry_catalogs=registry_catalogs,
+            client=_no_network_client(),
+            sources_dir=sources_dir,
+        )
+    )
+
+    rasters = result.full["rasters"]
+    assert "synthcat/big/mosaic/data" in rasters
+    assert "synthcat/small/mosaic/data" not in rasters
+
+
+def test_prepare_manifests_keeps_an_already_served_mosaic_when_the_budget_is_tight(
+    tmp_path, monkeypatch
+):
+    """``ADMIT_SERVING``: a mosaic the previous manifest already carries
+    is being served right now, so a newly auto-detected cheaper one never
+    displaces it -- which is also what keeps the admitted set stable
+    between runs instead of churning as mirrors grow."""
+    monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 5)
+    registry_parquet, registry_catalogs = _prepare_two_mosaic_collections(
+        tmp_path, small_rows=2, big_rows=5
+    )
+    previous_path = tmp_path / "previous.json"
+    previous_path.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "generated": "2026-12-13T20:04:22Z",
+                "rasters": {
+                    "synthcat/big/mosaic/data": {
+                        "catalog": "synthcat",
+                        "collection_id": "big",
+                        "kind": "cog-mosaic",
+                        "asset_key": "data",
+                        "href": None,
+                        "status": "ok",
+                        "first_seen": "2026-12-01T00:00:00Z",
+                    }
+                },
+            }
+        )
+    )
+
+    result = _run(
+        _prepare(
+            registry_parquet=registry_parquet,
+            registry_catalogs=registry_catalogs,
+            client=_no_network_client(),
+            previous_path=previous_path,
+        )
+    )
+
+    rasters = result.full["rasters"]
+    assert "synthcat/big/mosaic/data" in rasters
+    assert "synthcat/small/mosaic/data" not in rasters
+
+
+def test_prepare_manifests_builds_several_mosaics_through_the_pool_deterministically(tmp_path):
+    """The time half of the fix: more than one admitted mosaic goes
+    through ``_in_pool``, and the records it produces must not depend on
+    how the pool scheduled anything -- every mutation happens in the
+    sequential phase afterwards, in target order."""
+    registry_parquet, registry_catalogs = _prepare_two_mosaic_collections(
+        tmp_path, small_rows=2, big_rows=5
+    )
+
+    runs = [
+        _run(
+            _prepare(
+                registry_parquet=registry_parquet,
+                registry_catalogs=registry_catalogs,
+                client=_no_network_client(),
+            )
+        ).full["rasters"]
+        for _ in range(2)
+    ]
+
+    assert set(runs[0]) >= {"synthcat/big/mosaic/data", "synthcat/small/mosaic/data"}
+    # Byte-identical between runs, key order included.
+    assert json.dumps(runs[0], sort_keys=False) == json.dumps(runs[1], sort_keys=False)
+    assert runs[0]["synthcat/big/mosaic/data"]["mosaic"]["item_count"] == 5
+    assert runs[0]["synthcat/small/mosaic/data"]["mosaic"]["item_count"] == 2

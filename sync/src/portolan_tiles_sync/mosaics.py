@@ -94,6 +94,7 @@ parses it), so there is no external format contract to preserve.
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -135,6 +136,66 @@ from .textio import is_http_url
 #: Option B (GDAL ``GTI``) or client-side search, not a bigger ceiling
 #: here. Never a hardcoded catalog/collection name (see module docstring).
 MAX_MOSAIC_ITEMS = 1_000_000
+
+#: The whole RUN's item budget across every mosaic it builds (#50) -- the
+#: ceiling ``MAX_MOSAIC_ITEMS`` above is NOT, because it bounds one mosaic
+#: and the run builds as many as the registry proposes.
+#:
+#: **Measured, not guessed** (live registry, 2026-12-14; the measurement
+#: that diagnosed the #50 outage). Auto-detection (#36 G2a, PR #46) made
+#: the candidate set the whole registry's rather than ``overrides.yaml``'s
+#: ~7 ids: ``candidates_for`` proposes **3,158 mosaic raster ids** across
+#: 461 collections, of which **1,283** survive
+#: ``rasters.MAX_RASTERS_PER_CATALOG`` and reach ``mosaic_for``, carrying
+#: **24,303,563 item rows** between them. Every one of those rows is
+#: scanned, materialized by ``fetchall()``, turned into an ``items``/
+#: ``tiles`` entry, embedded in ``manifest/full.json``
+#: (``rasters.{id}.mosaic``, pretty-printed) and sharded into documents --
+#: measured at 148-545 bytes of ``full.json`` per item
+#: (``global-data/it_1_2020`` 148 B/item, ``gwl-fcs30d`` 545 B/item), so
+#: that set projects to **several GB of ``full.json`` alone**. No timeout
+#: raise fixes that; the volume has to be bounded.
+#:
+#: What produces it is not the grid catalogs this feature is for: it is ML
+#: training-chip collections, whose metadata is indistinguishable from a
+#: grid catalog's (a conformant item mirror, COG ``item_assets``) but whose
+#: items are hundreds of thousands of tiny chips --
+#: ``global-data``/``ftw`` benchmark data alone is 2,875 of the 3,158
+#: candidates, at up to 624,030 chips per collection across 9 asset keys
+#: (``decode_boundary_mask``, ``decode_distance_mask``, ...). Such a
+#: mosaic is not servable even when built: measured,
+#: ``global-data/it_1_2020``'s 4,963 items land in **7** quadkeys at
+#: ``MOSAIC_QUADKEY_ZOOM``, and the engine reads at most
+#: ``MAX_MOSAIC_ASSETS_PER_TILE`` (8) of a quadkey's items per tile.
+#:
+#: 2,000,000 is ~10x the real pre-#46 volume (the seven
+#: ``overrides.yaml`` mosaics total ~190,000 items), which admits every
+#: genuine grid catalog in the registry with an order of magnitude of
+#: headroom, and bounds ``full.json``'s mosaic payload to roughly a GB in
+#: the 545 B/item worst case rather than leaving it unbounded. Never a
+#: catalog or collection name: a collection is deferred by what it costs,
+#: and ``admit_within_budget`` says which, by name, in a warning.
+MAX_MOSAIC_ITEMS_PER_RUN = 2_000_000
+
+#: How many mosaic item-mirror reads may be in flight at once (#50).
+#:
+#: **Measured, not guessed.** One ``mosaic_for`` call costs 1.2-3.7 s
+#: against a live ``data.source.coop`` mirror and barely scales with row
+#: count -- a 1-row mirror costs 1.22 s and a 105,175-row one costs
+#: 2.95 s -- so the cost is HTTPS round trips (connect, ``count(*)``,
+#: ``LIMIT 0`` schema read, the ``ORDER BY id`` scan), not bytes or CPU.
+#: Run serially, as PR #46 left it, the 1,283 candidates above cost
+#: ~53 minutes, which is what the job's 45-minute ``timeout-minutes``
+#: killed. Measured against all 450 distinct live mirrors at this width:
+#: 268.1 s of per-call time in **17.0 s** of wall clock, a **15.7x**
+#: speedup -- near-linear, which is the signature of pure latency.
+#:
+#: 16 is deliberately modest next to that: the reads are spread over the
+#: registry's own publisher hosts (overwhelmingly one, Source
+#: Cooperative), so this is also a politeness ceiling on a third party,
+#: and it is the width the 15.7x was actually measured at rather than an
+#: extrapolation from a wider one.
+MOSAIC_SCAN_WORKERS = 16
 
 #: The per-SHARD byte target ``shard_mosaic`` sizes ``prefix_len``
 #: against: half of ``documents.MAX_DOCUMENT_BYTES`` (8 MiB), kept as a
@@ -597,11 +658,37 @@ def _quoted_ident(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
 
 
+#: Serializes the ``INSTALL``/``LOAD httpfs`` pair across the mosaic scan
+#: pool (#50).
+#:
+#: **Measured twice, not defensive.** Both statements touch one shared
+#: file -- ``~/.duckdb/extensions/{version}/{platform}/httpfs.
+#: duckdb_extension.info`` -- and take a lock on it even when the
+#: extension is already installed and the calls are otherwise no-ops. Run
+#: from several threads at once, which is exactly what
+#: ``manifest._in_pool`` does now, one of them loses that lock and raises
+#: ``IOException: Could not set lock on file ... Conflicting lock is held
+#: ...``. The first parallel run of this code failed 6 of 450 live
+#: mirrors that way; guarding ``INSTALL`` alone cut it to 3, because
+#: ``LOAD`` races the same file -- so the lock covers the pair.
+#:
+#: Each failure degrades to ``count_items``' "could not read item count",
+#: which costs that collection its mosaic for the run: a silent, random
+#: subset of the catalog, which is precisely the failure mode a parallel
+#: rewrite must not introduce.
+#:
+#: The guarded section is the extension handshake only -- microseconds
+#: once the extension is cached -- never the ``count(*)`` or the scan,
+#: which are the round trips the pool exists to overlap.
+_INSTALL_LOCK = threading.Lock()
+
+
 def _connect(url: str) -> duckdb.DuckDBPyConnection:
     connection = duckdb.connect()
     if is_http_url(url):
-        connection.execute("INSTALL httpfs")
-        connection.execute("LOAD httpfs")
+        with _INSTALL_LOCK:
+            connection.execute("INSTALL httpfs")
+            connection.execute("LOAD httpfs")
     return connection
 
 
@@ -659,6 +746,172 @@ def _resolve_item_href(items_url: str, item_id: str, href: str) -> str:
     the parquet file's own directory directly)."""
     base = items_url.rsplit("/", 1)[0] + "/"
     return urljoin(f"{base}{item_id}/", href)
+
+
+def count_items(items_url: str) -> tuple[int | None, list[str]]:
+    """How many rows the item mirror at ``items_url`` has, or ``(None,
+    warnings)`` when it cannot be read (#50).
+
+    Exactly the ``count(*)`` ``mosaic_for`` runs first, and nothing else --
+    split out so the run can price every candidate BEFORE committing to
+    building any of it (``admit_within_budget``). Measured against the
+    live registry: 0.60 s per mirror, versus 1.2-3.7 s for a whole
+    ``mosaic_for``, so pricing the full candidate set costs a small
+    fraction of building it -- and because a mirror is priced once while
+    several of its own ``item_assets`` keys may each be a candidate
+    (measured: 3,158 candidates over 450 distinct mirrors), the caller
+    caches it per URL and asks ~7x less often than it has candidates.
+
+    A failure is this function's own documented ``None``, never an
+    exception: ``_connect``'s ``INSTALL httpfs`` and the count itself are
+    both inside the guard for the same reason ``mosaic_for`` puts them
+    there -- auto-detection (#36 G2a) runs this for collections nobody
+    opted in, so an unreachable or malformed third-party mirror must cost
+    its own candidate and no more.
+    """
+    warnings: list[str] = []
+    url_literal = _quoted_literal(items_url)
+    try:
+        connection = _connect(items_url)
+        count = connection.execute(
+            f"SELECT count(*) FROM read_parquet({url_literal})"
+        ).fetchone()[0]
+    except duckdb.Error as exc:
+        warnings.append(f"mosaic for {items_url!r}: could not read item count: {exc}")
+        return None, warnings
+    return int(count), warnings
+
+
+#: ``admit_within_budget``'s admission tiers, lowest admitted first (#50).
+#: Not a style preference: measured. The first cut of the budget ordered
+#: candidates smallest-first alone, and against the live registry that
+#: admitted 937 ML training-chip mosaics and **deferred all three of the
+#: collections this feature was built for** -- ``copernicus-dem``,
+#: ``glc-fcs30d`` and ``gwl-fcs30d``, the ids ``overrides.yaml`` names
+#: explicitly and the ones production serves today. A budget that retires
+#: a live dataset to make room for a new auto-detected one is worse than
+#: the timeout it replaced, so admission is tiered before it is sized.
+#:
+#: ``ADMIT_OPTED_IN``: an ``overrides.yaml`` ``mosaic: true`` id. An admin
+#: typed it, so it outranks anything auto-detection proposed; this is the
+#: tier that keeps the three collections above.
+#: ``ADMIT_SERVING``: an id the PREVIOUS manifest already carries. It is
+#: being served right now, and dropping it would retire a live tileset to
+#: free budget for a new one. This also makes the admitted set STABLE
+#: between runs: once a mosaic is in, it stays in, instead of the set
+#: churning as mirrors grow and shrink.
+#: ``ADMIT_NEW``: everything auto-detection proposed for the first time.
+#: Fills whatever budget the two tiers above leave, smallest first.
+ADMIT_OPTED_IN = 0
+ADMIT_SERVING = 1
+ADMIT_NEW = 2
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetCandidate:
+    """One priced mosaic candidate, as ``admit_within_budget`` takes it
+    (#50)."""
+
+    #: The caller's own key for the candidate, passed through untouched
+    #: (``manifest`` passes the mosaic raster id).
+    key: str
+    #: How many items its mirror holds (``count_items``) -- ``None`` when
+    #: the count could not be read.
+    item_count: int | None
+    #: One of ``ADMIT_OPTED_IN``/``ADMIT_SERVING``/``ADMIT_NEW``.
+    tier: int = ADMIT_NEW
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetDecision:
+    """``admit_within_budget``'s answer for one candidate (#50)."""
+
+    key: str
+    item_count: int | None
+    #: Whether this run builds it.
+    admitted: bool
+
+
+def admit_within_budget(
+    priced: Sequence[BudgetCandidate],
+    *,
+    budget: int = MAX_MOSAIC_ITEMS_PER_RUN,
+) -> tuple[list[BudgetDecision], list[str]]:
+    """Which priced candidates this run builds, within ``budget`` total
+    items, and one warning naming each one it defers (#50).
+
+    Returns a decision per candidate **in ``priced``'s own order** (so the
+    caller's deterministic key order survives) plus the deferral
+    warnings.
+
+    **Admission order: tier first, then smallest, then key.** The tiers
+    are ``ADMIT_OPTED_IN``/``ADMIT_SERVING``/``ADMIT_NEW`` above -- an
+    admin-opted or already-served mosaic can never be crowded out by a
+    newly auto-detected one, which is the regression the first cut of this
+    function actually caused and the measurement caught. Within a tier,
+    smallest first: that maximizes how many distinct datasets one budget
+    serves and means a 5-item mosaic is never displaced by a 600,000-item
+    one. ``key`` breaks every remaining tie, so two runs over the same
+    registry admit the same set in the same order -- ``item_count`` is a
+    measured property of the mirror, not of this process.
+
+    **A candidate over ``MAX_MOSAIC_ITEMS`` is not admitted and not
+    charged**: ``mosaic_for`` would refuse it anyway, so paying a scan to
+    be told that, or charging the budget for items that will never be
+    built, would both be wrong. It is reported by ``mosaic_for``'s own
+    refusal warning, not by a second one here.
+
+    **A candidate whose count could not be read is admitted and charged
+    nothing.** There is nothing to price it with, and the alternative --
+    deferring it -- would turn one transient mirror failure into a
+    silently missing dataset. ``mosaic_for`` runs its own ``count(*)``
+    and reports the failure itself.
+    """
+    order = sorted(
+        range(len(priced)),
+        key=lambda i: (priced[i].tier, priced[i].item_count or 0, priced[i].key),
+    )
+    admitted: set[int] = set()
+    spent = 0
+    deferred: list[tuple[str, int]] = []
+    for index in order:
+        candidate = priced[index]
+        count = candidate.item_count
+        if count is None:
+            admitted.add(index)
+            continue
+        if count > MAX_MOSAIC_ITEMS:
+            continue
+        if spent + count > budget:
+            deferred.append((candidate.key, count))
+            continue
+        spent += count
+        admitted.add(index)
+
+    decisions = [
+        BudgetDecision(
+            key=candidate.key, item_count=candidate.item_count, admitted=index in admitted
+        )
+        for index, candidate in enumerate(priced)
+    ]
+    warnings: list[str] = []
+    if deferred:
+        # Named individually, never as a bare count (#50's own rule for a
+        # cap: "it silently defers datasets -- if used, log what was
+        # deferred"), and in key order rather than admission order so the
+        # list reads like the manifest does. ``guard``'s per-kind warning
+        # ceiling bounds the list itself.
+        for key, count in sorted(deferred):
+            warnings.append(
+                f"mosaic {key!r} deferred to a later run: its {count} items do not fit "
+                f"this run's remaining mosaic item budget ({spent} of "
+                f"{budget} spent, MAX_MOSAIC_ITEMS_PER_RUN)"
+            )
+        warnings.append(
+            f"mosaic item budget: {len(admitted)} mosaic(s) built with {spent} of "
+            f"{budget} items; {len(deferred)} deferred"
+        )
+    return decisions, warnings
 
 
 def mosaic_for(

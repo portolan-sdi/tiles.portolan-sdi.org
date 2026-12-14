@@ -597,6 +597,58 @@ all, renderable or not. If an expected raster ID is missing from the
 catalog page entirely, check that run's warnings for a collision, not
 `rasters_unrenderable`.
 
+## A mosaic was deferred to a later run (issue #50)
+
+A run's warnings include lines like:
+
+```
+mosaic 'some-catalog/some/collection/mosaic/data' deferred to a later run:
+its 412903 items do not fit this run's remaining mosaic item budget
+(1994550 of 2000000 spent, MAX_MOSAIC_ITEMS_PER_RUN)
+mosaic item budget: 933 mosaic(s) built with 1994550 of 2000000 items;
+350 deferred
+```
+
+**This is expected, not a failure.** Since #46 a collection no longer
+needs an `overrides.yaml` entry to be mosaiced -- `mosaics.
+candidates_for` proposes one for every registry collection carrying a
+conformant item mirror crossed with each COG-typed `item_assets` key.
+Measured against the live registry (2026-12-14) that is **3,158
+candidates**, of which 1,283 survive `rasters.MAX_RASTERS_PER_CATALOG`,
+carrying **24.3 million item rows** between them -- several GB of
+`manifest/full.json`, which embeds every mosaic's payload. `mosaics.
+MAX_MOSAIC_ITEMS_PER_RUN` (2,000,000) is the ceiling on what one run
+builds; anything past it waits, and is named individually so nothing is
+dropped silently.
+
+**Which mosaics are kept when the budget is tight** (`mosaics.
+admit_within_budget`), in order:
+
+1. `ADMIT_OPTED_IN` -- an id with `mosaic: true` in
+   `sources/overrides.yaml`. An admin typed it, so it always wins.
+2. `ADMIT_SERVING` -- an id the previous `manifest/full.json` already
+   carries. It is being served right now, so a newly auto-detected
+   mosaic never displaces it; this is also what keeps the built set
+   stable between runs rather than churning as mirrors grow.
+3. `ADMIT_NEW` -- everything else, smallest first, filling whatever
+   budget is left.
+
+**To make sure a specific mosaic is always built,** add it under
+`rasters:` in `sources/overrides.yaml` with `mosaic: true` -- that moves
+it to tier 1, ahead of every auto-detected candidate. (`mosaic: false`
+is the opposite: it suppresses a candidate entirely and frees its items
+back into the budget.)
+
+**Do not raise `MAX_MOSAIC_ITEMS_PER_RUN` to clear the warnings.** The
+deferred tail is overwhelmingly ML training-chip collections, whose
+metadata is indistinguishable from a grid catalog's but whose items are
+hundreds of thousands of tiny chips -- and such a mosaic is not usefully
+servable even when built (measured: one such collection's 4,963 items
+land in **7** quadkeys at `MOSAIC_QUADKEY_ZOOM`, and the engine reads at
+most 8 of a quadkey's items per tile, `contracts.md` §17). Narrowing
+which collections qualify is tracked on issue #36, not solved by a bigger
+number here.
+
 ## A Zarr tile is slow or OOMs
 
 **The level ladder and the min-zoom rule (`docs/contracts.md` §18,

@@ -2221,3 +2221,200 @@ def test_the_real_naip_parquet_shards_under_the_document_cap():
     assert len(compact_json_body(root).encode("utf-8")) < MAX_DOCUMENT_BYTES
     # The unsharded document is what #36 G5 measured as impossible.
     assert len(compact_json_body(document).encode("utf-8")) > MAX_DOCUMENT_BYTES
+
+
+# ---------------------------------------------------------------------------
+# #50: pricing, the per-run item budget and its admission tiers
+#
+# The outage these cover: auto-detection (#36 G2a, PR #46) turned
+# ``overrides.yaml``'s seven mosaic ids into 3,158 auto-detected candidates
+# across the live registry, whose serial item-mirror scans measured ~53
+# minutes -- past the job's own 45-minute ``timeout-minutes``, so every
+# ``sync.yml`` run from 2026-12-13 20:04 UTC on was killed mid-build and
+# published nothing. ``count_items`` + ``admit_within_budget`` are the
+# half of the fix that bounds the run's VOLUME (the 1,283 candidates that
+# survive ``MAX_RASTERS_PER_CATALOG`` carry 24,303,563 item rows between
+# them, measured at 148-545 bytes of ``full.json`` each); the bounded pool
+# in ``manifest`` is the half that bounds its TIME.
+# ---------------------------------------------------------------------------
+
+
+def test_count_items_reads_the_row_count(tmp_path: Path):
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {"id": f"i{index}", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "a.tif"}}
+            for index in range(5)
+        ],
+    )
+    count, warnings = mosaics.count_items(f"file://{items_path.as_posix()}")
+    assert count == 5
+    assert warnings == []
+
+
+def test_count_items_reports_an_unreadable_mirror_instead_of_raising(tmp_path: Path):
+    """Auto-detection prices collections nobody opted in, so a mirror that
+    is missing or not parquet at all must cost its own candidate and no
+    more -- the same degradation ``mosaic_for`` already documents."""
+    missing = f"file://{(tmp_path / 'nope.parquet').as_posix()}"
+    count, warnings = mosaics.count_items(missing)
+    assert count is None
+    assert len(warnings) == 1
+    assert "could not read item count" in warnings[0]
+
+
+def _priced(*rows: tuple[str, int | None, int]) -> list[mosaics.BudgetCandidate]:
+    return [
+        mosaics.BudgetCandidate(key=key, item_count=count, tier=tier) for key, count, tier in rows
+    ]
+
+
+def test_admit_within_budget_admits_everything_that_fits():
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(("a", 10, mosaics.ADMIT_NEW), ("b", 20, mosaics.ADMIT_NEW)), budget=100
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [("a", True), ("b", True)]
+    # No deferral, so not one budget warning either: a run that fits says
+    # nothing, exactly as it did before this budget existed.
+    assert warnings == []
+
+
+def test_admit_within_budget_defers_what_does_not_fit_and_names_each_one():
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(
+            ("small", 10, mosaics.ADMIT_NEW),
+            ("huge", 500, mosaics.ADMIT_NEW),
+            ("also-huge", 400, mosaics.ADMIT_NEW),
+        ),
+        budget=100,
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [
+        ("small", True),
+        ("huge", False),
+        ("also-huge", False),
+    ]
+    # #50's own rule for a cap: a deferred dataset is never a bare count.
+    assert any("'also-huge' deferred" in warning and "400 items" in warning for warning in warnings)
+    assert any("'huge' deferred" in warning and "500 items" in warning for warning in warnings)
+    assert warnings[-1] == (
+        "mosaic item budget: 1 mosaic(s) built with 10 of 100 items; 2 deferred"
+    )
+
+
+def test_admit_within_budget_keeps_the_callers_order_in_its_decisions():
+    """Admission is reordered internally (tier, then size); the decisions
+    are not -- the caller zips them against its own target list."""
+    decisions, _ = mosaics.admit_within_budget(
+        _priced(("z", 1, mosaics.ADMIT_NEW), ("a", 2, mosaics.ADMIT_NEW)), budget=100
+    )
+    assert [d.key for d in decisions] == ["z", "a"]
+
+
+def test_admit_within_budget_admits_an_opted_in_mosaic_over_a_cheaper_new_one():
+    """The regression the live measurement caught in this function's own
+    first cut: ordering by size alone admitted 937 auto-detected
+    ML-training-chip mosaics and deferred all three of the collections
+    ``overrides.yaml`` opts in by name (``copernicus-dem``,
+    ``glc-fcs30d``, ``gwl-fcs30d``) -- a budget that retires a live
+    dataset to make room for a new one is worse than the timeout it
+    replaced."""
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(
+            ("cheap-newcomer", 10, mosaics.ADMIT_NEW),
+            ("opted-in", 100, mosaics.ADMIT_OPTED_IN),
+        ),
+        budget=100,
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [
+        ("cheap-newcomer", False),
+        ("opted-in", True),
+    ]
+    assert any("'cheap-newcomer' deferred" in warning for warning in warnings)
+
+
+def test_admit_within_budget_admits_an_already_served_mosaic_over_a_new_one():
+    """``ADMIT_SERVING``: an id the previous manifest already carries is
+    being served right now, so it outranks anything auto-detection just
+    proposed -- which also makes the admitted set stable between runs
+    instead of churning as mirrors grow."""
+    decisions, _ = mosaics.admit_within_budget(
+        _priced(
+            ("newcomer", 10, mosaics.ADMIT_NEW),
+            ("already-serving", 100, mosaics.ADMIT_SERVING),
+        ),
+        budget=100,
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [
+        ("newcomer", False),
+        ("already-serving", True),
+    ]
+
+
+def test_admit_within_budget_prefers_an_opted_in_mosaic_over_a_serving_one():
+    decisions, _ = mosaics.admit_within_budget(
+        _priced(("serving", 100, mosaics.ADMIT_SERVING), ("opted", 100, mosaics.ADMIT_OPTED_IN)),
+        budget=100,
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [("serving", False), ("opted", True)]
+
+
+def test_admit_within_budget_takes_the_smallest_first_within_one_tier():
+    """Smallest-first inside a tier maximizes how many distinct datasets
+    one budget serves, and means a 5-item mosaic is never displaced by a
+    600,000-item one."""
+    decisions, _ = mosaics.admit_within_budget(
+        _priced(
+            ("big", 90, mosaics.ADMIT_NEW),
+            ("tiny-a", 10, mosaics.ADMIT_NEW),
+            ("tiny-b", 10, mosaics.ADMIT_NEW),
+        ),
+        budget=100,
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [
+        ("big", False),
+        ("tiny-a", True),
+        ("tiny-b", True),
+    ]
+
+
+def test_admit_within_budget_breaks_size_ties_by_key_deterministically():
+    first, _ = mosaics.admit_within_budget(
+        _priced(("b", 10, mosaics.ADMIT_NEW), ("a", 10, mosaics.ADMIT_NEW)), budget=10
+    )
+    second, _ = mosaics.admit_within_budget(
+        _priced(("a", 10, mosaics.ADMIT_NEW), ("b", 10, mosaics.ADMIT_NEW)), budget=10
+    )
+    # 'a' wins the single slot whichever order it was handed in.
+    assert {d.key for d in first if d.admitted} == {"a"}
+    assert {d.key for d in second if d.admitted} == {"a"}
+
+
+def test_admit_within_budget_does_not_admit_or_charge_a_mosaic_over_max_mosaic_items():
+    """``mosaic_for`` would refuse it anyway, so paying a scan to be told
+    that -- or charging the budget for items that will never be built --
+    would both be wrong. Its refusal is ``mosaic_for``'s own warning, not
+    a second one here."""
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(
+            ("oversized", mosaics.MAX_MOSAIC_ITEMS + 1, mosaics.ADMIT_NEW),
+            ("ordinary", 10, mosaics.ADMIT_NEW),
+        ),
+        budget=100,
+    )
+    by_key = {d.key: d.admitted for d in decisions}
+    assert by_key == {"oversized": False, "ordinary": True}
+    # Not counted as a deferral: it is refused outright, not postponed.
+    assert not any("oversized" in warning for warning in warnings)
+
+
+def test_admit_within_budget_admits_an_unpriced_mosaic_free_of_charge():
+    """A mirror whose count could not be read has nothing to price it
+    with, and deferring it would turn one transient failure into a
+    silently missing dataset."""
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(("unpriced", None, mosaics.ADMIT_NEW), ("priced", 100, mosaics.ADMIT_NEW)),
+        budget=100,
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [("unpriced", True), ("priced", True)]
+    assert warnings == []

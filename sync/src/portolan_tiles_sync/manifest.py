@@ -17,9 +17,12 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
+import logging
 import os
+import time
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,7 +34,7 @@ import duckdb
 import httpx
 import jsonschema
 
-from . import crawl, guard, ids, pmtiles, sanitize, siteio
+from . import crawl, guard, ids, pmtiles, sanitize, siteio, stages
 from . import mosaics as mosaics_mod
 from . import presets as presets_mod
 from . import probe as probe_mod
@@ -42,6 +45,8 @@ from .ids import NaturalKey
 from .models import AssetRef, Catalog, Collection, TilesetCandidate
 from .probe import ProbeOutcome
 from .textio import is_http_url
+
+logger = logging.getLogger(__name__)
 
 #: Retirement rule (contracts.md §7).
 RETIREMENT_PERIOD = timedelta(days=30)
@@ -1768,6 +1773,114 @@ def _mosaic_targets(
     return [targets[raster_id] for raster_id in sorted(targets)]
 
 
+#: One built mosaic's outcome as a worker hands it back: the payload (or
+#: ``None`` for ``mosaic_for``'s own documented refusals), its warnings,
+#: and any exception the worker caught -- re-raised inside
+#: ``guard.item_guard`` on the sequential side so a failure costs exactly
+#: one mosaic and produces exactly the warning it produced inline.
+_MosaicOutcome = tuple[dict[str, Any] | None, list[str], Exception | None]
+
+
+def _in_pool(keys: Sequence[str], work: Callable[[str], Any], *, workers: int) -> dict[str, Any]:
+    """Run ``work`` over ``keys`` in a bounded thread pool, keyed by
+    ``keys`` (#50).
+
+    A thread pool, not ``asyncio``: the work is ``duckdb``'s own
+    synchronous ``httpfs`` reads, which hold no event loop and release
+    the GIL while they wait on the socket -- so the pool buys the same
+    near-linear latency overlap the probe batches get from
+    ``probe.Limiter`` (measured 15.7x over 450 live mirrors at
+    ``MOSAIC_SCAN_WORKERS``) without a second I/O model inside
+    ``mosaic_for``.
+
+    ``work`` must not touch shared state: nothing it returns is applied
+    here, and every caller merges the results sequentially afterwards, so
+    the manifest never depends on scheduling order. One worker is used
+    for a single key so a one-mosaic run (every test fixture) stays
+    single-threaded and deterministic to debug.
+    """
+    if len(keys) <= 1:
+        return {key: work(key) for key in keys}
+    with ThreadPoolExecutor(max_workers=min(workers, len(keys))) as pool:
+        return dict(zip(keys, pool.map(work, keys), strict=True))
+
+
+def _opted_in_mosaic(
+    raster_overrides: Mapping[str, sources_mod.RasterOverrideEntry], raster_id: str
+) -> bool:
+    """Whether ``overrides.yaml`` opts this mosaic id in explicitly
+    (``mosaic: true``) -- ``mosaics.ADMIT_OPTED_IN``'s own test (#50)."""
+    entry = raster_overrides.get(raster_id)
+    return entry is not None and entry.mosaic is True
+
+
+def _count_mirrors(mirror_urls: Sequence[str], *, warnings: list[str]) -> dict[str, int | None]:
+    """``{items URL: row count or None}`` for every distinct candidate
+    mirror, read in parallel (#50).
+
+    Keyed by URL rather than by raster id on purpose: several of one
+    collection's ``item_assets`` keys are each their own candidate while
+    sharing one mirror (measured live: 3,158 candidates over 450 distinct
+    mirrors, and one FTW collection contributes 9 candidates against a
+    single ``items.parquet``), so pricing per URL asks ~7x fewer
+    questions than pricing per candidate.
+    """
+    results: dict[str, int | None] = {}
+    counted = _in_pool(
+        mirror_urls, mosaics_mod.count_items, workers=mosaics_mod.MOSAIC_SCAN_WORKERS
+    )
+    for url in mirror_urls:
+        count, count_warnings = counted[url]
+        results[url] = count
+        warnings.extend(count_warnings)
+        logger.info("mosaic mirror priced url=%s items=%s", url, count)
+    return results
+
+
+def _build_mosaics(
+    admitted: Sequence[tuple[_MosaicTarget, str, list[float] | None]],
+    *,
+    denied_hosts: frozenset[str],
+    allowed_item_hosts: frozenset[str] | None,
+) -> dict[str, _MosaicOutcome]:
+    """Build every admitted mosaic in parallel, keyed by raster id (#50).
+
+    Nothing is applied here -- ``_attach_raster_mosaics``' own sequential
+    phase does that in target order. An exception is caught and returned
+    rather than propagated: it is re-raised inside that phase's
+    ``guard.item_guard``, which is what keeps one publisher's malformed
+    mirror costing one mosaic instead of the pool (and the run).
+    """
+    by_id = {target.raster_id: (target, items_url, bbox) for target, items_url, bbox in admitted}
+
+    def one(raster_id: str) -> _MosaicOutcome:
+        target, items_url, bbox = by_id[raster_id]
+        started = time.monotonic()
+        try:
+            document, build_warnings = mosaics_mod.mosaic_for(
+                items_url,
+                target.asset_key,
+                bbox,
+                denied_hosts=denied_hosts,
+                allowed_hosts=allowed_item_hosts,
+            )
+        except Exception as exc:  # noqa: BLE001 - re-raised under item_guard.
+            return None, [], exc
+        # Per-collection timing at INFO (#50): the line that would have
+        # told the cancelled runs which collection the build was inside.
+        logger.info(
+            "mosaic built id=%s catalog=%s asset=%s items=%s elapsed=%.1fs",
+            raster_id,
+            target.collection.catalog,
+            target.asset_key,
+            (document or {}).get("item_count"),
+            time.monotonic() - started,
+        )
+        return document, build_warnings, None
+
+    return _in_pool(sorted(by_id), one, workers=mosaics_mod.MOSAIC_SCAN_WORKERS)
+
+
 def _attach_raster_mosaics(
     raster_records: dict[str, dict[str, Any]],
     *,
@@ -1827,7 +1940,9 @@ def _attach_raster_mosaics(
     the caller right after this) already treats every raster ID the same
     way regardless of ``kind``.
     """
-    targets = _mosaic_targets(run_collections, raster_overrides, warnings=warnings)
+    with stages.stage("mosaic detection", collections=len(run_collections)) as detect_fields:
+        targets = _mosaic_targets(run_collections, raster_overrides, warnings=warnings)
+        detect_fields["targets"] = len(targets)
     probe_hrefs = _MosaicProbeHrefs(representatives={}, overviews={})
     if not targets:
         return probe_hrefs
@@ -1849,11 +1964,25 @@ def _attach_raster_mosaics(
     )
     capped_catalogs: set[str] = set()
 
+    # ---- Phase 1 (sequential, no network): resolve each target's mirror
+    # URL and apply the per-catalog cap, so the networked phases below
+    # only ever see work this run would actually keep.
+    #
+    # **The cap now counts ATTEMPTS, not completed builds** (#50, the one
+    # deliberate behaviour narrowing here). Before, it was incremented
+    # after a mosaic built successfully, which meant a catalog whose
+    # candidates failed kept trying further ones -- affordable when the
+    # candidate set was ``overrides.yaml``'s seven ids, and not when
+    # auto-detection proposes 3,158 and each attempt is a networked scan.
+    # The cap's purpose is bounding one catalog's share of the run; a
+    # catalog at the ceiling may now end a run with slightly fewer than
+    # ``MAX_RASTERS_PER_CATALOG`` records if some of its mirrors failed,
+    # which is conservative in the same direction the cap already points.
+    resolved: list[tuple[_MosaicTarget, str, list[float] | None]] = []
     for target in targets:
         raster_id = target.raster_id
         with guard.item_guard("raster mosaic", raster_id, warnings):
             collection = target.collection
-            asset_key = target.asset_key
 
             if per_catalog[collection.catalog] >= rasters_mod.MAX_RASTERS_PER_CATALOG:
                 if collection.catalog not in capped_catalogs:
@@ -1873,17 +2002,112 @@ def _attach_raster_mosaics(
                     "(role collection-mirror, or key geoparquet-items/items/quads); skipped"
                 )
                 continue
-            items_url = _urljoin(collection.href, items_href)
-            bbox = mosaics_mod.collection_bbox(collection.original)
-
-            mosaic_doc, mosaic_warnings = mosaics_mod.mosaic_for(
-                items_url,
-                asset_key,
-                bbox,
-                denied_hosts=denied_hosts,
-                allowed_hosts=allowed_item_hosts,
+            per_catalog[collection.catalog] += 1
+            resolved.append(
+                (
+                    target,
+                    _urljoin(collection.href, items_href),
+                    mosaics_mod.collection_bbox(collection.original),
+                )
             )
+
+    # ---- Phase 2 (parallel): price every distinct mirror, then admit
+    # what fits the run's own item budget. Both halves exist because
+    # auto-detection made the candidate set the registry's rather than
+    # ``overrides.yaml``'s -- see ``mosaics.MAX_MOSAIC_ITEMS_PER_RUN`` for
+    # the measurement.
+    mirror_urls = sorted({items_url for _, items_url, _ in resolved})
+    with stages.stage("mosaic pricing", mirrors=len(mirror_urls), candidates=len(resolved)):
+        counts = _count_mirrors(mirror_urls, warnings=warnings)
+    decisions, budget_warnings = mosaics_mod.admit_within_budget(
+        [
+            mosaics_mod.BudgetCandidate(
+                key=target.raster_id,
+                item_count=counts.get(items_url),
+                # The two tiers that keep the budget from retiring a live
+                # dataset to make room for a new one: an admin-opted id
+                # (``overrides.yaml``'s ``mosaic: true``) outranks
+                # everything, then any id the previous manifest already
+                # carries -- which is the ``previous`` the rest of this
+                # module reads for sticky ids and carry-forward, used here
+                # for the same reason: what is already being served wins.
+                #
+                # Read from ``raster_overrides``, NOT from
+                # ``target.source`` (measured: the first cut used
+                # ``source`` and the three opted-in collections were still
+                # deferred). ``_mosaic_targets`` records
+                # ``source="overrides.yaml"`` only for an id auto-
+                # detection did NOT already propose -- and all seven real
+                # ``mosaic: true`` ids ARE auto-detected since #46, so
+                # every one of them carries ``source="collection"``. What
+                # matters here is whether an admin opted the id in, which
+                # is this entry, whichever proposer won the id.
+                tier=(
+                    mosaics_mod.ADMIT_OPTED_IN
+                    if _opted_in_mosaic(raster_overrides, target.raster_id)
+                    else mosaics_mod.ADMIT_SERVING
+                    if target.raster_id in previous_rasters
+                    else mosaics_mod.ADMIT_NEW
+                ),
+            )
+            for target, items_url, _ in resolved
+        ],
+        # Read here, not left to ``admit_within_budget``'s own default: a
+        # default argument is bound once at def time, so the module
+        # attribute is the single source of truth only if the call site
+        # reads it per run (which is also what lets a test narrow it).
+        budget=mosaics_mod.MAX_MOSAIC_ITEMS_PER_RUN,
+    )
+    warnings.extend(budget_warnings)
+    admitted = [
+        (target, items_url, bbox)
+        for (target, items_url, bbox), decision in zip(resolved, decisions, strict=True)
+        if decision.admitted
+    ]
+
+    # ---- Phase 3 (parallel): build every admitted mosaic. Pure network
+    # latency (measured 15.7x at MOSAIC_SCAN_WORKERS), so the pool is what
+    # keeps the whole stage in minutes instead of the ~53 it took
+    # serially.
+    with stages.stage(
+        "mosaic build", admitted=len(admitted), deferred=len(resolved) - len(admitted)
+    ):
+        # Per-catalog counts at INFO before the work, so a cancelled run's
+        # log still says which catalogs this stage was about to scan and
+        # how much each was going to cost (#50).
+        by_catalog: Counter[str] = Counter(target.collection.catalog for target, _, _ in admitted)
+        for catalog, count in sorted(by_catalog.items()):
+            logger.info(
+                "mosaic build catalog=%s mosaics=%d items=%d",
+                catalog,
+                count,
+                sum(
+                    counts.get(items_url) or 0
+                    for target, items_url, _ in admitted
+                    if target.collection.catalog == catalog
+                ),
+            )
+        outcomes = _build_mosaics(
+            admitted, denied_hosts=denied_hosts, allowed_item_hosts=allowed_item_hosts
+        )
+
+    # ---- Phase 4 (sequential, target order): apply the results. Every
+    # mutation of ``raster_records``/``probe_hrefs``/``warnings`` happens
+    # here, in the same deterministic order the single loop used before,
+    # so the manifest this produces does not depend on how the pool
+    # scheduled anything.
+    for target, items_url, _bbox in admitted:
+        raster_id = target.raster_id
+        with guard.item_guard("raster mosaic", raster_id, warnings):
+            collection = target.collection
+            asset_key = target.asset_key
+            mosaic_doc, mosaic_warnings, failure = outcomes[raster_id]
             warnings.extend(f"mosaic {raster_id!r}: {warning}" for warning in mosaic_warnings)
+            if failure is not None:
+                # Raised inside the guard, so a build that blew up in a
+                # worker produces exactly the warning and the logged
+                # traceback it would have produced inline.
+                raise failure
             if mosaic_doc is None:
                 continue
 
@@ -1922,7 +2146,8 @@ def _attach_raster_mosaics(
             record["mosaic_minzoom"] = mosaic_doc["minzoom"]
             record["mosaic"] = mosaic_doc
             raster_records[raster_id] = record
-            per_catalog[collection.catalog] += 1
+            # (``per_catalog`` is charged in phase 1 now, before any
+            # network: see the cap note there.)
             # #36 G2b: the representative item COG the preset ladder
             # probes -- "the first href in the built mosaic.json's
             # items", which is the id-sorted scan's own first surviving
@@ -2301,10 +2526,13 @@ async def prepare_manifests(
     # https-only/timeout/size-cap/redirect checks, and malformed JSON, each
     # raise a plain OSError/ValueError naming the URL).
     try:
-        catalogs_document = crawl.fetch_catalogs_document(registry_catalogs)
-        all_catalogs, collections, crawl_warnings = crawl.crawl(
-            registry_parquet, registry_catalogs, catalogs_document=catalogs_document
-        )
+        with stages.stage("registry crawl") as crawl_fields:
+            catalogs_document = crawl.fetch_catalogs_document(registry_catalogs)
+            all_catalogs, collections, crawl_warnings = crawl.crawl(
+                registry_parquet, registry_catalogs, catalogs_document=catalogs_document
+            )
+            crawl_fields["catalogs"] = len(all_catalogs)
+            crawl_fields["collections"] = len(collections)
     except (OSError, ValueError) as exc:
         raise RegistryUnreadableError(str(exc)) from exc
 
@@ -2411,21 +2639,27 @@ async def prepare_manifests(
         raster_candidates, raster_candidate_warnings = _collect_raster_candidates(
             run_collections, denied_hosts=denied_hosts
         )
-        raster_probes = await probe_mod.probe_many_rasters(
-            active_client,
-            {candidate.href: candidate.kind for candidate in raster_candidates},
-            limiter=limiter,
-            deadline_seconds=probe_deadline_seconds,
-        )
+        with stages.stage("raster probes", candidates=len(raster_candidates)):
+            raster_probes = await probe_mod.probe_many_rasters(
+                active_client,
+                {candidate.href: candidate.kind for candidate in raster_candidates},
+                limiter=limiter,
+                deadline_seconds=probe_deadline_seconds,
+            )
 
-        outcomes, freshness = await probe_mod.probe_with_freshness_checks(
-            active_client,
-            must_probe=sorted(must_probe_hrefs),
-            freshness_candidates=freshness_candidates,
-            limiter=limiter,
-            deadline_seconds=probe_deadline_seconds,
-            mirror_lookup=mirror_lookup,
-        )
+        with stages.stage(
+            "tileset probes",
+            must_probe=len(must_probe_hrefs),
+            freshness=len(freshness_candidates),
+        ):
+            outcomes, freshness = await probe_mod.probe_with_freshness_checks(
+                active_client,
+                must_probe=sorted(must_probe_hrefs),
+                freshness_candidates=freshness_candidates,
+                limiter=limiter,
+                deadline_seconds=probe_deadline_seconds,
+                mirror_lookup=mirror_lookup,
+            )
         source_coop_summary = probe_mod.summarize_source_coop_outcomes(
             outcomes,
             lookup_failures=mirror_lookup.lookup_failures if mirror_lookup is not None else 0,
@@ -2529,12 +2763,13 @@ async def prepare_manifests(
             str, probe_mod.CogProbe | probe_mod.ZarrProbe | probe_mod.ProbeFailure
         ] = {}
         if mosaic_probe_hrefs:
-            mosaic_probes = await probe_mod.probe_many_rasters(
-                active_client,
-                {href: "cog" for href in mosaic_probe_hrefs},
-                limiter=limiter,
-                deadline_seconds=probe_deadline_seconds,
-            )
+            with stages.stage("mosaic probes", hrefs=len(mosaic_probe_hrefs)):
+                mosaic_probes = await probe_mod.probe_many_rasters(
+                    active_client,
+                    {href: "cog" for href in mosaic_probe_hrefs},
+                    limiter=limiter,
+                    deadline_seconds=probe_deadline_seconds,
+                )
         # raster_probes last: a collection-level probe of the same href
         # always wins over the mosaic batch's own (finding 3). A
         # collection's overview COG is routinely ALSO its own ordinary

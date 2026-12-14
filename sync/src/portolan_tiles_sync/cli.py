@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -24,7 +25,7 @@ from botocore.config import Config as BotoConfig
 
 from . import basemaps as basemaps_mod
 from . import documents as documents_mod
-from . import guard, manifest, siteio
+from . import guard, manifest, siteio, stages
 from . import pages as pages_mod
 from . import probe as probe_mod
 from . import publish as publish_mod
@@ -692,18 +693,19 @@ async def _run_build(args: argparse.Namespace) -> int:
     # pages.py read for the landing page's basemap links.
     async with httpx.AsyncClient(follow_redirects=False) as client:
         try:
-            result = await manifest.prepare_manifests(
-                registry_parquet=args.registry_parquet,
-                registry_catalogs=args.registry_catalogs,
-                previous_path=args.previous,
-                catalog_filter=catalog_filter,
-                full_probe=args.full_probe,
-                probe_deadline_seconds=args.probe_deadline_seconds,
-                now=now,
-                client=client,
-                sources_dir=args.sources,
-                no_freshness_check=args.no_freshness_check,
-            )
+            with stages.stage("prepare manifests"):
+                result = await manifest.prepare_manifests(
+                    registry_parquet=args.registry_parquet,
+                    registry_catalogs=args.registry_catalogs,
+                    previous_path=args.previous,
+                    catalog_filter=catalog_filter,
+                    full_probe=args.full_probe,
+                    probe_deadline_seconds=args.probe_deadline_seconds,
+                    now=now,
+                    client=client,
+                    sources_dir=args.sources,
+                    no_freshness_check=args.no_freshness_check,
+                )
         except manifest.UnusablePreviousManifestError as exc:
             # contracts.md §6 / fix round 2, M3: a previous manifest that
             # cannot be parsed, or whose root is not an object, is a clean
@@ -795,19 +797,21 @@ async def _run_build(args: argparse.Namespace) -> int:
 
         style_files: dict[str, bytes] = {}
         if can_write and not args.skip_styles:
-            style_files = await styles_mod.build_styles(
-                collections=result.collections,
-                full=result.full,
-                previous_full=result.previous_full,
-                client=client,
-                # contracts.md §6: with ``--catalog``, the style records of
-                # the catalogs this run did not process are carried forward
-                # from the previous manifest, exactly as their tileset
-                # records are.
-                carry_styles=manifest.previous_styles_outside(
-                    result.previous_full, catalog_filter
-                ),
-            )
+            with stages.stage("styles", collections=len(result.collections)) as style_fields:
+                style_files = await styles_mod.build_styles(
+                    collections=result.collections,
+                    full=result.full,
+                    previous_full=result.previous_full,
+                    client=client,
+                    # contracts.md §6: with ``--catalog``, the style records
+                    # of the catalogs this run did not process are carried
+                    # forward from the previous manifest, exactly as their
+                    # tileset records are.
+                    carry_styles=manifest.previous_styles_outside(
+                        result.previous_full, catalog_filter
+                    ),
+                )
+                style_fields["files"] = len(style_files)
         elif can_write:
             # ``--skip-styles`` processed none of them, so every previous
             # style record is carried forward (contracts.md §6) rather than
@@ -872,13 +876,17 @@ async def _run_build(args: argparse.Namespace) -> int:
         else:
             document_full, document_gateway = result.full, result.gateway
         try:
-            documents = documents_mod.write_documents(
-                out_dir=args.out,
-                full=document_full,
-                gateway=document_gateway,
-                skip_compat=args.skip_compat,
-                skip_raster=args.skip_raster,
-            )
+            with stages.stage(
+                "documents", rasters=len(document_full.get("rasters") or {})
+            ) as document_fields:
+                documents = documents_mod.write_documents(
+                    out_dir=args.out,
+                    full=document_full,
+                    gateway=document_gateway,
+                    skip_compat=args.skip_compat,
+                    skip_raster=args.skip_raster,
+                )
+                document_fields["keys"] = len(documents.keys)
         except documents_mod.DocumentTooLargeError as exc:
             # Review fix round 5, ruling 6: a site without its lookup.json or
             # index.json is worse than no new site at all, so the run stops
@@ -1258,9 +1266,46 @@ def _run_stats(args: argparse.Namespace) -> int:
     return 1 if not result.uploaded else 0
 
 
+#: The log level ``main`` configures when the environment says nothing
+#: (#50). INFO, not WARNING: the stage lines ``stages.stage`` emits are
+#: the whole point -- a run killed by ``sync.yml``'s ``timeout-minutes``
+#: used to leave no trace of which step it died in, because nothing in
+#: this package ever installed a handler and ``logging``'s own last-resort
+#: one only passes WARNING and above. ``PORTOLAN_SYNC_LOG_LEVEL`` is the
+#: override (``DEBUG`` while developing, ``WARNING`` to get the old quiet
+#: behaviour back).
+DEFAULT_LOG_LEVEL = "INFO"
+LOG_LEVEL_ENV = "PORTOLAN_SYNC_LOG_LEVEL"
+
+
+def _configure_logging() -> None:
+    """Install one stderr handler at ``DEFAULT_LOG_LEVEL`` (#50).
+
+    ``force=False`` (the ``basicConfig`` default) means this is a no-op
+    when the root logger already has a handler, so an embedding caller's
+    own logging configuration always wins and the test suite's
+    ``caplog``/``capsys`` behaviour is unchanged.
+
+    **stderr, not stdout, and why that matters here.** Python
+    block-buffers stdout when it is a pipe (an 8 KiB buffer -- which is
+    why every ``print`` in this module vanished from the runs the job
+    timeout cancelled) but line-buffers stderr. Logging to stderr means
+    stage lines reach the CI log as they happen even if nothing sets
+    ``PYTHONUNBUFFERED``; ``sync.yml`` sets it anyway, so the ``print``
+    summaries are live too.
+    """
+    level = os.environ.get(LOG_LEVEL_ENV, DEFAULT_LOG_LEVEL).strip() or DEFAULT_LOG_LEVEL
+    logging.basicConfig(
+        level=logging.getLevelNamesMapping().get(level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        stream=sys.stderr,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    _configure_logging()
     if args.command == "build":
         return asyncio.run(_run_build(args))
     if args.command == "validate-sources":

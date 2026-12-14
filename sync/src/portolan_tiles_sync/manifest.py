@@ -1662,6 +1662,21 @@ def _mosaic_targets(
       whichever proposer found it. A suppressor that matches nothing
       this run is reported, the same way ``sources.apply_deny`` reports
       a deny entry that matches no tileset.
+
+    Nothing here is ever dropped silently (review of #39, finding 1). Two
+    distinct ``item_assets`` keys can sanitize to the same raster-ID
+    segment -- ``rasters.sanitize_asset_key`` replaces every character
+    outside §1's grammar with ``-``, so ``my data`` and ``my-data`` are
+    one segment (case is NOT folded, so ``Data`` and ``data`` are two;
+    an over-long key's truncation suffix hashes its whole sanitized form,
+    so two of those collide only when that form is identical) -- and two
+    collection ids can likewise sanitize to one ``ids.collection_path``.
+    Either way the FIRST in ``(catalog, collection id, asset key)`` order
+    wins the id, and the loser gets its own warning naming both sides,
+    exactly as a capped or suppressed candidate does. Keeping the first,
+    rather than refusing both, is the call ``rasters.assign_raster_ids``
+    already makes for a colliding raster ID: one served mosaic beats
+    none, and the warning says which asset key is NOT being served.
     """
     targets: dict[str, _MosaicTarget] = {}
 
@@ -1675,14 +1690,21 @@ def _mosaic_targets(
             for candidate in mosaics_mod.candidates_for(collection.original):
                 asset_segment = rasters_mod.sanitize_asset_key(candidate.asset_key)
                 raster_id = f"{prefix}/mosaic/{asset_segment}"
-                targets.setdefault(
-                    raster_id,
-                    _MosaicTarget(
-                        raster_id=raster_id,
-                        collection=collection,
-                        asset_key=candidate.asset_key,
-                        source="collection",
-                    ),
+                existing = targets.get(raster_id)
+                if existing is not None:
+                    warnings.append(
+                        f"mosaic raster id {raster_id!r}: collection "
+                        f"{collection.catalog!r}/{collection.id!r} item asset "
+                        f"{candidate.asset_key!r} sanitizes to the id already claimed by "
+                        f"{existing.collection.catalog!r}/{existing.collection.id!r} item "
+                        f"asset {existing.asset_key!r}; only the latter is mosaiced"
+                    )
+                    continue
+                targets[raster_id] = _MosaicTarget(
+                    raster_id=raster_id,
+                    collection=collection,
+                    asset_key=candidate.asset_key,
+                    source="collection",
                 )
 
     by_prefix: dict[str, Collection] = {
@@ -2261,6 +2283,20 @@ async def prepare_manifests(
         # registry's own catalog entries already use, plus whatever
         # ``overrides.yaml``'s ``mosaic_hosts`` adds -- an ALLOWlist,
         # alongside (never instead of) ``deny.yaml``'s denylist.
+        #
+        # Both arguments are the WHOLE crawl, never the ``--catalog``
+        # subset (review of #39, finding 2). ``run_collections`` is
+        # narrowed by ``catalog_filter`` above, so the allowlist reads the
+        # ``all_crawled_collections`` snapshot taken before that;
+        # ``run_catalogs`` needs no snapshot, and that is an invariant
+        # worth stating rather than a coincidence: it is assigned exactly
+        # twice in this function -- the registry crawl's own
+        # ``all_catalogs``, then ``merge_sources``' ``all_catalogs``
+        # (registry + ``sources/extra``, with ``deny.yaml``'s catalogs
+        # removed, which SHOULD narrow this allowlist) -- and
+        # ``catalog_filter`` is never applied to it, here or anywhere
+        # below. Keep it that way: filtering it would make a partial build
+        # refuse item hrefs a full build keeps.
         allowed_item_hosts = mosaics_mod.item_host_allowlist(
             run_catalogs,
             all_crawled_collections,
@@ -2283,13 +2319,21 @@ async def prepare_manifests(
         # has run -- so it is its own batch, sharing the same ``limiter``
         # and wall-clock budget as every other probe this run (fix round
         # 1, item 7's "exactly one Limiter" rule).
+        #
+        # An href this run ALREADY probed as a collection-level raster
+        # candidate is never re-probed here, and never overwrites that
+        # result below (review of #39, finding 3): the batch's ``"cog"``
+        # kind is a hardcoded assumption about an item asset, so letting
+        # it replace a real ``zarr`` probe of the same href would both
+        # cost a redundant request and downgrade what the ladder sees.
+        mosaic_probe_hrefs = sorted(set(mosaic_representatives.values()) - set(raster_probes))
         mosaic_probes: dict[
             str, probe_mod.CogProbe | probe_mod.ZarrProbe | probe_mod.ProbeFailure
         ] = {}
-        if mosaic_representatives:
+        if mosaic_probe_hrefs:
             mosaic_probes = await probe_mod.probe_many_rasters(
                 active_client,
-                {href: "cog" for href in sorted(set(mosaic_representatives.values()))},
+                {href: "cog" for href in mosaic_probe_hrefs},
                 limiter=limiter,
                 deadline_seconds=probe_deadline_seconds,
             )
@@ -2297,7 +2341,9 @@ async def prepare_manifests(
         _attach_raster_presets(
             raster_records,
             collection_by_key=collection_by_key,
-            raster_probes={**raster_probes, **mosaic_probes},
+            # raster_probes last: a collection-level probe of the same
+            # href always wins over the mosaic batch's own (finding 3).
+            raster_probes={**mosaic_probes, **raster_probes},
             raster_overrides=sources_overrides.rasters,
             warnings=raster_preset_warnings,
             mosaic_representatives=mosaic_representatives,

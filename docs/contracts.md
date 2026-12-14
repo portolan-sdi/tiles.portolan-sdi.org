@@ -1630,7 +1630,11 @@ Each such `item_assets` key becomes one candidate at the same
 already used (`mosaics.candidates_for` × `manifest._mosaic_targets`), with
 the key sanitized by `rasters.sanitize_asset_key` exactly as every other
 raster ID's asset segment is. Nothing here reads a catalog or collection
-id, so no catalog is ever special-cased.
+id, so no catalog is ever special-cased. Two `item_assets` keys that
+sanitize to the same segment (`my data` and `my-data`) are one id: the
+first in asset-key order keeps it — `rasters.assign_raster_ids`' own call
+for a colliding raster ID — and the loser is named in a warning, never
+dropped silently.
 
 Every existing gate still applies, and one is extended: an items table over
 `mosaics.MAX_MOSAIC_ITEMS` is refused inside `mosaic_for`; `deny.yaml`'s

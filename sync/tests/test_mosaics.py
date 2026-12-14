@@ -823,13 +823,15 @@ def _grid_fixture(tmp_path: Path, *, with_renders: bool = True):
     return parquet_path, catalogs_path, client
 
 
-async def _prepare(*, registry_parquet, registry_catalogs, client, sources_dir=None):
+async def _prepare(
+    *, registry_parquet, registry_catalogs, client, sources_dir=None, catalog_filter=None
+):
     async with client:
         return await manifest.prepare_manifests(
             registry_parquet=registry_parquet,
             registry_catalogs=registry_catalogs,
             previous_path=None,
-            catalog_filter=None,
+            catalog_filter=catalog_filter,
             full_probe=False,
             probe_deadline_seconds=30.0,
             now=NOW,
@@ -957,6 +959,7 @@ def _naip_fixture(
     item_host: str = "example.com",
     serve_items: bool = True,
     renders: dict | None = None,
+    other_catalog_collection_href: str | None = None,
 ):
     """One ``synthcat/naip-2024`` collection shaped like the real
     ``taylor-geospatial/st-louis-naip`` one (#36's first use case): a
@@ -1005,10 +1008,26 @@ def _naip_fixture(
             "original": original,
         }
     ]
+    catalog_ids = ["synthcat"]
+    if other_catalog_collection_href is not None:
+        # A second catalog whose own collection is served from the host
+        # this fixture's item COGs live on -- the only thing putting that
+        # host in the allowlist, and a collection a ``--catalog synthcat``
+        # build filters out of ``run_collections`` (review of #39,
+        # finding 2).
+        catalog_ids.append("othercat")
+        rows.append(
+            {
+                "catalog": "othercat",
+                "id": "othercol",
+                "href": other_catalog_collection_href,
+                "original": {"title": "Another catalog's collection"},
+            }
+        )
     parquet_path = tmp_path / "collections.parquet"
     catalogs_path = tmp_path / "catalogs.json"
     _write_registry_parquet(parquet_path, rows)
-    _write_catalogs_json(catalogs_path, ["synthcat"])
+    _write_catalogs_json(catalogs_path, catalog_ids)
 
     # Every item COG is the same 3-band 8-bit blob: what matters to the
     # ladder is the band count and dtype one representative read finds.
@@ -1267,3 +1286,94 @@ def test_an_auto_detected_mosaic_re_syncs_byte_identically(tmp_path: Path):
     # which is not part of the document at all -- compare the documents
     # themselves, byte for byte.
     assert json.dumps(first_docs, sort_keys=True) == json.dumps(second_docs, sort_keys=True)
+
+
+# ---------------------------------------------------------------------------
+# Review of #39: nothing is dropped silently, and the host allowlist is
+# derived from the whole crawl even under --catalog
+# ---------------------------------------------------------------------------
+
+
+def test_two_item_asset_keys_that_sanitize_alike_warn_instead_of_vanishing():
+    # Finding 1: contracts.md §1's asset-key grammar replaces every
+    # character outside it with "-", so "q1 image" and "q1-image" are one
+    # raster-ID segment. The first in asset-key order keeps the id (one
+    # served mosaic beats none, the same call rasters.assign_raster_ids
+    # makes) and the loser is NAMED, never silently gone.
+    collection = _collection(
+        catalog="synthcat",
+        id="naip-2024",
+        original={
+            "assets": {"geoparquet-items": _mirror_asset("https://example.com/items.parquet")},
+            "item_assets": {"q1-image": {"type": COG_TYPE}, "q1 image": {"type": COG_TYPE}},
+        },
+    )
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets([collection], {}, warnings=warnings)
+    assert [target.raster_id for target in targets] == ["synthcat/naip-2024/mosaic/q1-image"]
+    assert [target.asset_key for target in targets] == ["q1 image"]
+    assert len(warnings) == 1
+    assert "'q1-image'" in warnings[0]
+    assert "only the latter is mosaiced" in warnings[0]
+
+
+def test_distinct_item_asset_keys_still_both_become_targets():
+    collection = _collection(
+        catalog="synthcat",
+        id="naip-2024",
+        original={
+            "assets": {"geoparquet-items": _mirror_asset("https://example.com/items.parquet")},
+            "item_assets": {"data": {"type": COG_TYPE}, "visual": {"type": COG_TYPE}},
+        },
+    )
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets([collection], {}, warnings=warnings)
+    assert [target.raster_id for target in targets] == [
+        "synthcat/naip-2024/mosaic/data",
+        "synthcat/naip-2024/mosaic/visual",
+    ]
+    assert warnings == []
+
+
+def test_a_catalog_filtered_build_keeps_another_catalogs_hosts_in_the_allowlist(tmp_path: Path):
+    # Finding 2: ``--catalog synthcat`` narrows run_collections, so the
+    # allowlist is built from the pre-filter snapshot of the crawl (and
+    # from run_catalogs, which catalog_filter never touches). Here the
+    # ONLY thing admitting the item host is a collection belonging to the
+    # other catalog -- if the filtered list were used, this mosaic would
+    # lose every item.
+    parquet_path, catalogs_path, client = _naip_fixture(
+        tmp_path,
+        item_host="items.other.example",
+        other_catalog_collection_href="https://items.other.example/othercol/collection.json",
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+            catalog_filter={"synthcat"},
+        )
+    )
+    record = result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
+    assert record["mosaic"]["item_count"] == 2
+    assert not any("mosaic host allowlist" in warning for warning in result.warnings)
+
+
+def test_a_hostless_https_item_href_is_refused_without_naming_an_empty_host(tmp_path: Path):
+    # Finding 5: ``_is_https`` is a scheme-prefix test, so a row resolving
+    # to "https:///a.tif" (no authority at all) reaches the allowlist with
+    # no hostname. It is refused like any other, and the warning says so
+    # rather than listing an empty host name.
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https:///a.tif"}}],
+    )
+    document, warnings = mosaics.mosaic_for(
+        str(items_url), "data", None, allowed_hosts=frozenset({"known.example"})
+    )
+    assert document is None
+    allowlist_warning = next(w for w in warnings if "mosaic host allowlist" in w)
+    assert "1 item href(s) skipped" in allowlist_warning
+    assert "no hostname at all" in allowlist_warning

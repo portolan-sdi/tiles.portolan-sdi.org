@@ -227,7 +227,9 @@ mosaic_hosts:
 ```
 
 Same `{host, reason}` shape as `deny.yaml`'s `hosts`, matched as an exact
-hostname (never a suffix), opposite polarity. A refused row is skipped
+hostname (never a suffix), opposite polarity. Listing one host twice --
+including twice in different cases, since the match ignores case -- is an
+error `validate-sources` reports, not a silent last-wins. A refused row is skipped
 rather than failing the mosaic, and the build warning names the hosts it
 refused, so an unmosaiced imagery collection is diagnosable from the run
 warnings alone.

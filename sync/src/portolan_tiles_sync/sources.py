@@ -591,9 +591,23 @@ def load_overrides_file(path: Path) -> OverridesFileResult:
             mosaic=bool(mosaic) if mosaic is not None else None,
         )
 
-    mosaic_hosts = {
-        entry["host"].lower(): entry["reason"] for entry in data.get("mosaic_hosts") or []
-    }
+    # #39: hostnames are matched case-insensitively, so two entries that
+    # differ only in case are one entry with two reasons -- last-wins
+    # silently would hide whichever reason an operator reads the file for
+    # (review of #39, finding 4). An ID error, not a warning: duplicates
+    # are an error in every other admin file (``sources/README.md``'s own
+    # rule for ``basemaps.yaml``), and ``validate-sources`` is where they
+    # are meant to be caught, before merge.
+    mosaic_hosts: dict[str, str] = {}
+    for entry in data.get("mosaic_hosts") or []:
+        host = entry["host"].lower()
+        if host in mosaic_hosts:
+            id_errors.append(
+                f"{path.name}: mosaic_hosts lists host {host!r} more than once "
+                "(hostnames are matched case-insensitively)"
+            )
+            continue
+        mosaic_hosts[host] = entry["reason"]
 
     if id_errors:
         return OverridesFileResult(overrides=None, schema_errors=(), id_errors=tuple(id_errors))

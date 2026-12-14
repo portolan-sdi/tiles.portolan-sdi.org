@@ -551,6 +551,14 @@ def mosaic_for(
         # naming a host nothing in the registry has ever served.
         if allowed_hosts is not None:
             host = _hostname(resolved)
+            # ``host is None`` is reachable even here, where ``_is_https``
+            # has already passed (review of #39, finding 5): that check is
+            # a scheme prefix test, so a row whose resolved href is
+            # ``https:///a.tif`` -- no authority at all, which ``urljoin``
+            # preserves -- is https with NO hostname. Refused like any
+            # other host outside the allowlist, and deliberately not added
+            # to ``refused_hosts``: there is no host to name, and an
+            # empty string in that warning's own list would read as one.
             if host is None or host not in allowed_hosts:
                 not_allowed += 1
                 if host is not None:
@@ -573,9 +581,13 @@ def mosaic_for(
     if not_allowed:
         reported = sorted(refused_hosts)[:_MAX_REPORTED_HOSTS]
         suffix = ", ..." if len(refused_hosts) > _MAX_REPORTED_HOSTS else ""
+        # No named host at all when every refused row was hostless (see
+        # the ``host is None`` comment above) -- never an empty list,
+        # which would read as a host whose name is the empty string.
+        named = f"{', '.join(reported)}{suffix}" if reported else "no hostname at all"
         warnings.append(
             f"mosaic for {items_url!r} asset {asset_key!r}: {not_allowed} item href(s) "
-            f"skipped (host not in the mosaic host allowlist: {', '.join(reported)}{suffix}) -- "
+            f"skipped (host not in the mosaic host allowlist: {named}) -- "
             "add it under overrides.yaml's mosaic_hosts to allow it"
         )
 

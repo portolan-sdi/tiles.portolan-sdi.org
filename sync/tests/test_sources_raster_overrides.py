@@ -154,6 +154,31 @@ def test_load_overrides_file_parses_mosaic_hosts_lowercased(tmp_path: Path):
     }
 
 
+def test_load_overrides_file_rejects_case_insensitive_duplicate_mosaic_hosts(tmp_path: Path):
+    # Review of #39, finding 4: hostnames are matched case-insensitively,
+    # so these two entries are one host with two reasons -- last-wins
+    # would hide whichever reason an operator reads the file for. An ID
+    # error, the same way every other admin file treats a duplicate, so
+    # validate-sources catches it before merge.
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        mosaic_hosts:
+          - host: imagery.example.com
+            reason: first reason
+          - host: Imagery.Example.COM
+            reason: second reason
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    assert result.overrides is None
+    assert len(result.id_errors) == 1
+    assert "imagery.example.com" in result.id_errors[0]
+    assert "more than once" in result.id_errors[0]
+
+
 def test_load_overrides_file_leaves_mosaic_hosts_empty_when_absent(tmp_path: Path):
     path = _write(tmp_path, "overrides.yaml", "rasters:\n  cat/col/data:\n    title: X\n")
     result = load_overrides_file(path)

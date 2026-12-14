@@ -57,6 +57,14 @@
 #      was fixed): GET a cog-mosaic record's own tilejson.json; assert
 #      the same tileSize/scheme/bounds/no-lambda-url shape as (1); fetch
 #      one tile it covers; assert 200 and a well-formed PNG.
+#  10. Mosaic zoom range (#36 success criterion 6, #40 -- also not part
+#      of the brief's numbering): one tile BELOW a mosaic's item floor
+#      -> 200 and a well-formed PNG, rendered from the collection's own
+#      overview COG (contracts.md §17's "Overview fallback"), and one
+#      tile ABOVE its GSD-derived maxzoom -> 204 with no read at all
+#      (§17's "Zoom ceiling"). Always run under --self-test; against a
+#      live --base only when PHASE3_CHECK_ZOOM_RANGE=1 -- see the long
+#      note at that assertion for why, and when to flip the default.
 #
 # RASTER IDS (not named by the brief; chosen below from the project's own
 # records, cited so a human can re-verify them -- all five did serve a
@@ -104,6 +112,10 @@
 #     native (Chinese Academy of Sciences) coverage, above
 #     MOSAIC_QUADKEY_ZOOM (8) so the engine's ancestor-quadkey lookup has
 #     a real tile to resolve.
+#   - Mosaic zoom range (assertion 10): gwl-fcs30d/gwl-fcs30d/mosaic/data,
+#     preset "classes" -- the only live record carrying BOTH an
+#     overview-role COG and the items' own resolution columns. Tiles
+#     (4, 11, 4) and (14, 11264, 4096); full reasoning at that assertion.
 #
 # These three Zarr raster IDs depend on sources/overrides.yaml entries
 # that merged on 2026-12-08 (#26), so all three resolve against the live
@@ -123,7 +135,10 @@
 #   + 1 hostile query-string tile + 1 statistics 404 + 1 evil-raster-id 404
 #     (assertion 7)
 #   + 1 mosaic tilejson.json + 1 mosaic tile (assertion 9, final review C3)
-#   = 16 requests, under 6% of the 300-request/5-minute budget -- comfortably
+#   + 2 mosaic zoom-range tiles (assertion 10, #40 -- only when
+#     PHASE3_CHECK_ZOOM_RANGE=1 or --self-test; 0 on a default live run)
+#   = 16 requests (18 with assertion 10 enabled), under 6% of the
+# 300-request/5-minute budget -- comfortably
 # over the brief's own "stay under half" (150) bar. (Fewer are made whenever a
 # document fetch a later step depends on already failed -- e.g. a 404
 # tilejson.json skips the tiles[0] substitution fetch entirely rather
@@ -144,14 +159,17 @@
 # plain `python3 -m http.server` cannot be told to set
 # Access-Control-Allow-Origin or a custom Cache-Control (assertion 8 is
 # skipped, noted once), and it cannot be told to answer one specific path
-# with a bare 204 (assertion 5's below-minzoom case checks for 404
-# instead in self-test only, noted at that check -- the comparison logic
-# being proven is "does this script correctly compare the status code it
-# got to the status code it expected", which a 404-vs-404 comparison
-# exercises identically to a 204-vs-204 one).
+# with a bare 204 (assertion 5's below-minzoom case, and assertion 10's
+# over-zoom case, check for 404 instead in self-test only, noted at each
+# check -- the comparison logic being proven is "does this script
+# correctly compare the status code it got to the status code it
+# expected", which a 404-vs-404 comparison exercises identically to a
+# 204-vs-204 one).
 #
 # LIVE RUN STATUS (2026-12-14): passing -- 57 checks, 0 failures, 16
-# requests. Everything this check waited on has landed: the Task 14
+# requests (assertion 10, added later by #40, is not part of that run:
+# it is gated off against a live base until #40's own rollout -- see its
+# own note). Everything this check waited on has landed: the Task 14
 # rollout ran on 2026-12-08 (rasterRouting=on, the raster-data Lambda
 # deployed), Tasks 15/15b/16 shipped with the phase, the FTW-overrides
 # sources/overrides.yaml entries merged the same day (#26), and sync.yml
@@ -1219,6 +1237,108 @@ elif [ "$mosaic_tile_status" = "429" ]; then
 	: # already recorded once by fetch() via RATE_LIMITED_FILE -- review round 1, Minor (dedupe)
 else
 	fail "$MOSAIC_TILE_URL: status $mosaic_tile_status, expected 200"
+fi
+
+# =============================================================================
+# Assertion 10: a mosaic's zoom-range edges (#36 success criterion 6, #40 --
+# the overview fallback below the item floor and the refusal above the
+# GSD-derived ceiling, contracts.md §17's "Overview fallback" / "Zoom
+# ceiling").
+#
+# RASTER ID: gwl-fcs30d/gwl-fcs30d/mosaic/data, preset "classes" -- the one
+# live record that exercises BOTH halves (verified against the live service
+# and the publisher's own documents, 2026-12-14):
+#   - its collection carries `overview-2022.tif`, roled ["visual",
+#     "overview"], a real 4-band uint8 EPSG:3857 COG with 6 overview levels
+#     (so #40's role-first resolution finds it, and its own native max zoom
+#     is ~7 -- one below the mosaic's z8 floor, i.e. the two tiers abut);
+#   - its items.parquet carries `proj:code` (EPSG:4326) and
+#     `proj:transform` (0.000269494...°, i.e. 30 m), so the derived ceiling
+#     is z12 rather than the hardcoded 22.
+# (`glc-fcs30d`, assertion 9's own record, has the overview but NOT the
+# resolution columns -- it keeps maxzoom 22 and so cannot exercise the
+# over-zoom half at all.)
+#
+# TILES: (4, 11, 4) is the West Siberian Lowland -- lon 67.5-90, lat
+# 55.8-66.5, the largest wetland complex on Earth, so a GWL overview tile
+# there is emphatically not blank -- four zooms below the mosaic's own z8
+# floor, where this record answered 204 before #40. (14, 11264, 4096) is
+# the same footprint two zooms above the derived z12 ceiling; the refusal
+# is content-independent (no dataset is opened at all), so the tile's own
+# geography does not matter for that half.
+#
+# NOT YET LIVE. Both behaviours need this repo's #40 code DEPLOYED and one
+# sync run after it (the overview href and the derived ceiling are
+# manifest/raster.json fields, written by sync, not computed at request
+# time). Production today serves this record as minzoom 8 / maxzoom 22, so
+# a live run of these two checks would fail for a reason that is not a
+# regression. They therefore run:
+#   - always under --self-test, against the committed fixture tree, which
+#     is what proves this block's own comparison logic;
+#   - against a live --base only when PHASE3_CHECK_ZOOM_RANGE=1, which the
+#     operator sets on the first run after the deploy + sync. Once that run
+#     is green, flip the default below to 1 and delete this paragraph: this
+#     script has no standing "grace period" for anything (see the header),
+#     and this is a rollout gate, not one.
+# =============================================================================
+
+ZOOM_RANGE_ENABLED="${PHASE3_CHECK_ZOOM_RANGE:-0}"
+if [ "$SELF_TEST" -eq 1 ]; then
+	ZOOM_RANGE_ENABLED=1
+fi
+
+ZOOM_RANGE_RASTER_ID="gwl-fcs30d/gwl-fcs30d/mosaic/data"
+ZOOM_RANGE_PRESET="classes"
+
+if [ "$ZOOM_RANGE_ENABLED" -eq 1 ]; then
+	# (a) below the item floor: the overview COG renders, where §17's hard
+	# floor used to answer 204.
+	OVERVIEW_TILE_URL="$BASE/raster/$ZOOM_RANGE_RASTER_ID/$ZOOM_RANGE_PRESET/4/11/4.png"
+	OVERVIEW_TILE_BODY="$WORK_DIR/overview-tile.png"
+	log "==> GET $OVERVIEW_TILE_URL (below the mosaic's item floor: the overview COG)"
+	overview_tile_status="$(fetch "$OVERVIEW_TILE_URL" "$OVERVIEW_TILE_BODY")"
+	check_raster_headers "$OVERVIEW_TILE_URL" "$OVERVIEW_TILE_BODY.headers" "$MUTABLE_CACHE_CONTROL" "$overview_tile_status"
+	if [ "$overview_tile_status" = "200" ]; then
+		overview_tile_valid="$(check_tile_body "$OVERVIEW_TILE_BODY")"
+		if [ "$overview_tile_valid" = "OK" ]; then
+			pass
+		else
+			fail "$OVERVIEW_TILE_URL: $overview_tile_valid"
+		fi
+	elif [ "$overview_tile_status" = "429" ]; then
+		: # already recorded once by fetch() via RATE_LIMITED_FILE
+	else
+		fail "$OVERVIEW_TILE_URL: status $overview_tile_status, expected 200 (the overview fallback below minzoom, #36 G3)"
+	fi
+
+	# (b) above the GSD-derived ceiling: refused, with no read at all.
+	# --self-test note: same limitation assertion 5's below-minzoom check
+	# documents -- plain `python3 -m http.server` cannot answer one path
+	# with a bare 204, and the fixture tree deliberately has no file here,
+	# so self-test compares against 404 instead of the live 204. The logic
+	# under test (does this script compare the status it got to the status
+	# it expected) is identical either way.
+	OVER_ZOOM_TILE_URL="$BASE/raster/$ZOOM_RANGE_RASTER_ID/$ZOOM_RANGE_PRESET/14/11264/4096.png"
+	OVER_ZOOM_TILE_BODY="$WORK_DIR/over-zoom-tile.png"
+	log "==> GET $OVER_ZOOM_TILE_URL (above the GSD-derived maxzoom)"
+	over_zoom_tile_status="$(fetch "$OVER_ZOOM_TILE_URL" "$OVER_ZOOM_TILE_BODY")"
+	if [ "$SELF_TEST" -eq 1 ]; then
+		expected_over_zoom_status="404"
+		log "    (--self-test: expecting 404, not the live 204 -- see the comment above this check)"
+	else
+		expected_over_zoom_status="204"
+		check_raster_headers "$OVER_ZOOM_TILE_URL" "$OVER_ZOOM_TILE_BODY.headers" "$MUTABLE_CACHE_CONTROL" "$over_zoom_tile_status"
+	fi
+	if [ "$over_zoom_tile_status" = "$expected_over_zoom_status" ]; then
+		pass
+	elif [ "$over_zoom_tile_status" = "429" ]; then
+		: # already recorded once by fetch() via RATE_LIMITED_FILE
+	else
+		fail "$OVER_ZOOM_TILE_URL: status $over_zoom_tile_status, expected $expected_over_zoom_status (the zoom ceiling, #36 G3)"
+	fi
+else
+	log "==> SKIP assertion 10 (mosaic zoom range, #36 G3/#40): not live until the"
+	log "    first sync run after #40 deploys -- set PHASE3_CHECK_ZOOM_RANGE=1 to run it"
 fi
 
 # --- summary ------------------------------------------------------------------

@@ -1155,6 +1155,32 @@ def compact_preset(preset: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _compact_overview(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """contracts.md §18's compact ``"o"`` sub-object -- a ``cog-mosaic``
+    record's below-``minzoom`` overview fallback (#36 G3) -- or ``None``
+    for every record that has none (every COG and Zarr record, and every
+    mosaic whose collection carries no usable ``overview``-role COG).
+
+    ``{"u": the overview COG's URL, "z": the zoom the engine switches
+    from the overview to the item mosaic at (the mosaic index's own
+    floor), "p": the compact preset to render the overview with instead
+    of the request's own}``. ``"p"`` is omitted when the record's own
+    presets apply to the overview unchanged -- ``manifest.
+    _attach_mosaic_overviews`` decides that from the two probes, never
+    the engine at request time."""
+    href = record.get("overview_href")
+    if not isinstance(href, str) or not href:
+        return None
+    switch_zoom = record.get("mosaic_minzoom")
+    if not isinstance(switch_zoom, int) or isinstance(switch_zoom, bool):
+        return None
+    out: dict[str, Any] = {"u": href, "z": switch_zoom}
+    preset = record.get("overview_preset")
+    if isinstance(preset, Mapping):
+        out["p"] = compact_preset(preset)
+    return out
+
+
 def _compact_raster_record(record: Mapping[str, Any]) -> dict[str, Any]:
     """One full.json raster record, compacted to contracts.md §18's
     ``manifest/raster.json`` shape. Every preset in ``record["presets"]``
@@ -1179,6 +1205,9 @@ def _compact_raster_record(record: Mapping[str, Any]) -> dict[str, Any]:
     if bounds:
         out["b"] = list(bounds)
     out["z"] = [record["minzoom"], record["maxzoom"]]
+    overview = _compact_overview(record)
+    if overview is not None:
+        out["o"] = overview
     levels = record.get("levels")
     if levels:
         out["l"] = [dict(level) for level in levels]

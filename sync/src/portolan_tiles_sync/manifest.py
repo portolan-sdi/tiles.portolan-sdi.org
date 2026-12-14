@@ -39,7 +39,7 @@ from . import rasters as rasters_mod
 from . import sourcecoop as sourcecoop_mod
 from . import sources as sources_mod
 from .ids import NaturalKey
-from .models import Catalog, Collection, TilesetCandidate
+from .models import AssetRef, Catalog, Collection, TilesetCandidate
 from .probe import ProbeOutcome
 from .textio import is_http_url
 
@@ -1621,6 +1621,26 @@ _NEUTRAL_MOSAIC_PROBE = probe_mod.CogProbe(
 
 
 @dataclass(frozen=True, slots=True)
+class _MosaicProbeHrefs:
+    """What ``_attach_raster_mosaics`` leaves for the one extra probe
+    batch after it (``prepare_manifests``), keyed by raster ID in both
+    cases.
+
+    ``representatives``: the mosaic's own representative item COG (#36
+    G2b -- the first href of the built ``mosaic.json``'s ``items``),
+    whose probe stands in for the mosaic in the preset ladder.
+    ``overviews``: the collection's own ``overview``-role COG (#36 G3),
+    whose probe decides whether it can serve below the mosaic's floor
+    and with which preset (``_attach_mosaic_overviews``)."""
+
+    representatives: dict[str, str]
+    overviews: dict[str, str]
+
+    def hrefs(self) -> set[str]:
+        return {*self.representatives.values(), *self.overviews.values()}
+
+
+@dataclass(frozen=True, slots=True)
 class _MosaicTarget:
     """One mosaic this run intends to build, whatever proposed it."""
 
@@ -1758,7 +1778,7 @@ def _attach_raster_mosaics(
     warnings: list[str],
     denied_hosts: frozenset[str] = frozenset(),
     allowed_item_hosts: frozenset[str] | None = None,
-) -> dict[str, str]:
+) -> _MosaicProbeHrefs:
     """Item-level COG mosaics (task-17 brief, as amended by #39/#36 G2a).
     Every target ``_mosaic_targets`` proposes -- auto-detected from a
     collection's own item mirror and COG ``item_assets``, or named by an
@@ -1768,9 +1788,10 @@ def _attach_raster_mosaics(
     collection's own items-table asset (``mosaics.items_asset_href``) --
     mutates ``raster_records`` in place, adding one entry per mosaic.
 
-    Returns ``{raster ID: the first href in its built mosaic}``: the
-    representative item COG ``_attach_raster_presets`` probes for the
-    preset ladder (#36 G2b). Only ids actually built appear there.
+    Returns the two href maps the one extra probe batch after this needs
+    (``_MosaicProbeHrefs``): the representative item COG per mosaic (#36
+    G2b) and the collection's own overview COG per mosaic (#36 G3). Only
+    ids actually built appear in either.
 
     **Gates** (every one of them already load-bearing elsewhere, none
     mosaic-specific): ``mosaics.MAX_MOSAIC_ITEMS`` refuses an oversized
@@ -1807,9 +1828,9 @@ def _attach_raster_mosaics(
     way regardless of ``kind``.
     """
     targets = _mosaic_targets(run_collections, raster_overrides, warnings=warnings)
-    representative_hrefs: dict[str, str] = {}
+    probe_hrefs = _MosaicProbeHrefs(representatives={}, overviews={})
     if not targets:
-        return representative_hrefs
+        return probe_hrefs
 
     # Deferred import (styles.py imports manifest.py at module level, and
     # documents.py imports styles.py for PUBLIC_BASE at module level too
@@ -1894,6 +1915,11 @@ def _attach_raster_mosaics(
             record["bounds"] = mosaic_doc.get("bounds")
             record["minzoom"] = mosaic_doc["minzoom"]
             record["maxzoom"] = mosaic_doc["maxzoom"]
+            # #36 G3: the item index's own floor, kept apart from
+            # ``minzoom`` because an overview fallback moves ``minzoom``
+            # to 0 while the zoom the engine switches datasets at stays
+            # here (``rasters.mosaic_record``'s own docstring).
+            record["mosaic_minzoom"] = mosaic_doc["minzoom"]
             record["mosaic"] = mosaic_doc
             raster_records[raster_id] = record
             per_catalog[collection.catalog] += 1
@@ -1903,9 +1929,169 @@ def _attach_raster_mosaics(
             # row, so it is as deterministic as the document itself.
             items = mosaic_doc.get("items")
             if isinstance(items, list) and items and isinstance(items[0], str):
-                representative_hrefs[raster_id] = items[0]
+                probe_hrefs.representatives[raster_id] = items[0]
+            # #36 G3: the collection's own overview COG, gated exactly
+            # like a collection-level COG asset -- ``rasters.
+            # _cog_skip_reason`` itself, not a copy of its two checks, so
+            # an ``http://`` or ``deny.yaml``-denied overview is refused
+            # here rather than handed to GDAL at request time. The
+            # mosaic host ALLOWlist is not applied: an overview href
+            # comes from the collection's own STAC document, which
+            # ``mosaics.item_host_allowlist`` reads to BUILD that
+            # allowlist, so it is a member by construction.
+            overview_href = mosaics_mod.overview_asset_href(collection.original)
+            if overview_href is not None:
+                resolved_overview = _urljoin(collection.href, overview_href)
+                skip_reason = rasters_mod._cog_skip_reason(
+                    AssetRef(key="overview", href=resolved_overview, type=None), denied_hosts
+                )
+                if skip_reason is not None:
+                    warnings.append(
+                        f"mosaic {raster_id!r}: overview asset skipped ({skip_reason}); "
+                        "the record keeps its hard minzoom floor"
+                    )
+                else:
+                    probe_hrefs.overviews[raster_id] = resolved_overview
 
-    return representative_hrefs
+    return probe_hrefs
+
+
+def _attach_mosaic_overviews(
+    raster_records: dict[str, dict[str, Any]],
+    *,
+    probe_hrefs: _MosaicProbeHrefs,
+    raster_probes: Mapping[str, probe_mod.CogProbe | probe_mod.ZarrProbe | probe_mod.ProbeFailure],
+    warnings: list[str],
+) -> None:
+    """The below-``minzoom`` overview fallback (#36 G3, contracts.md
+    §17/§18): record the collection's own ``overview``-role COG on each
+    ``cog-mosaic`` record that has one, decide which preset params it
+    renders with, and drop that record's ``minzoom`` to 0 -- which is
+    what turns a mosaic into one XYZ URL spanning z0 to native
+    resolution. Mutates ``raster_records`` in place.
+
+    **Three gates, every one of them a reason to keep §17's hard floor
+    instead** (a record with no ``overview_href`` keeps exactly the
+    pre-#40 behaviour: 204 below its own ``minzoom``):
+
+    1. the overview's own probe must have SUCCEEDED -- an unreachable or
+       unparseable overview is a warning, never a 502 at request time;
+    2. it must be a real cloud-optimized COG (internal tiling AND at
+       least one overview level, ``rasters.records``' own
+       ``is_confirmed_cog`` rule): the whole point of this dataset is
+       being read at z0-z8, and a pyramid-less GeoTIFF read there is the
+       whole-file fetch §17 exists to never issue;
+    3. its bands must be renderable under this record's presets -- the
+       rule below.
+
+    **The overview preset rule (the band-mismatch question #40 asks).**
+    An overview is NOT the same raster as the items it stands in for:
+    measured live (2026-12-14), ``gwl-fcs30d``'s items are single-band
+    uint8 classification COGs while its ``overview-2022.tif`` is a
+    4-band uint8 RGBA rendering of them in EPSG:3857 -- so this
+    record's own ``classes`` preset (a 256-entry colormap on band 1)
+    applied to that overview would render its red channel through a
+    land-cover palette. So:
+
+    - **same shape, same preset.** When the overview's probe reports the
+      same ``band_count``, ``dtype`` AND ``nodata`` as the mosaic's
+      representative item COG, every preset parameter (``bidx``,
+      ``rescale``, ``colormap``, ``nodata``) means the same thing on
+      both datasets, and the engine renders the overview with whichever
+      preset the request named. No per-record preset is stored
+      (``overview_preset`` stays ``None``), so a colormapped DEM or
+      land-cover mosaic looks the same above and below the switch zoom.
+    - **different shape, neutral treatment.** Otherwise the record
+      carries ONE neutral preset derived from the overview's OWN probe
+      through the ladder's existing ``rgb`` rung
+      (``presets.from_rgb`` -- ``natural``, ``bidx [1, 2, 3]``, for a
+      3-/4-band 8-bit overview, which is what a ``visual``-roled
+      overview is), and the engine renders every preset's below-floor
+      tile with that instead. A 4-band overview's own alpha band is
+      never read as a fourth tile band, exactly as §18 point 5 already
+      says for any other RGB dataset.
+    - **neither.** An overview that is neither band-compatible nor
+      RGB-renderable (a single-band float overview of a 3-band mosaic,
+      say) gets no fallback at all: the hard floor stands, with a
+      warning naming both band counts.
+
+    Deciding this once per record at sync time, rather than per request,
+    is deliberate: the engine must never choose render parameters from a
+    dataset's own properties (§17 -- "a named preset, never a query
+    string"), and it cannot know an overview's band count without
+    opening it anyway.
+
+    An overview is a COLLECTION-level asset, so every one of a
+    collection's per-asset-key mosaics shares the same one -- see
+    contracts.md §18 ("One overview per collection, not per asset key")
+    for what that means for ``copernicus-dem``'s five-asset collection
+    specifically, and why it is accepted rather than guessed around.
+    """
+    for raster_id in sorted(probe_hrefs.overviews):
+        record = raster_records.get(raster_id)
+        if record is None or record.get("kind") != "cog-mosaic":
+            continue
+        if record.get("fail_reason") is not None:
+            continue
+        with guard.item_guard("mosaic overview", raster_id, warnings):
+            href = probe_hrefs.overviews[raster_id]
+            overview_probe = raster_probes.get(href)
+            if not isinstance(overview_probe, probe_mod.CogProbe):
+                warnings.append(
+                    f"mosaic {raster_id!r}: overview COG could not be probed; the record "
+                    "keeps its hard minzoom floor"
+                )
+                continue
+            if not (overview_probe.has_internal_tiling and overview_probe.overview_count >= 1):
+                warnings.append(
+                    f"mosaic {raster_id!r}: overview COG has no internal tiling or no "
+                    "overview level; not used below minzoom (a z0 read of it would fetch "
+                    "the whole file)"
+                )
+                continue
+
+            representative_probe = raster_probes.get(
+                probe_hrefs.representatives.get(raster_id) or ""
+            )
+            # Band count, dtype AND nodata (review of #40 for the last
+            # one): a preset's own ``nodata`` override -- whether it came
+            # from a ``renders`` entry or from the classes rung -- is a
+            # PIXEL VALUE, so reusing it on an overview whose own nodata
+            # differs would either punch holes in real data or paint
+            # nodata as data. All three probes are already in hand here,
+            # so this costs nothing.
+            same_shape = (
+                isinstance(representative_probe, probe_mod.CogProbe)
+                and representative_probe.band_count == overview_probe.band_count
+                and representative_probe.dtype == overview_probe.dtype
+                and representative_probe.nodata == overview_probe.nodata
+            )
+            overview_preset: dict[str, Any] | None = None
+            if not same_shape:
+                neutral = presets_mod.from_rgb(overview_probe)
+                preset = neutral.get("natural")
+                if preset is None:
+                    item_bands = (
+                        representative_probe.band_count
+                        if isinstance(representative_probe, probe_mod.CogProbe)
+                        else None
+                    )
+                    warnings.append(
+                        f"mosaic {raster_id!r}: overview COG "
+                        f"({overview_probe.band_count} band(s), {overview_probe.dtype!r}) "
+                        f"does not match the items ({item_bands} band(s)) and is not "
+                        "RGB-renderable; not used below minzoom"
+                    )
+                    continue
+                overview_preset = dataclasses.asdict(preset)
+
+            record["overview_href"] = href
+            record["overview_preset"] = overview_preset
+            # §18's kind-agnostic "minzoom is the lowest zoom this record
+            # serves": with an overview behind it, that is 0, and every
+            # document built from this record (its TileJSON, its WMTS
+            # TileMatrixLimits, its OGC collection) says so.
+            record["minzoom"] = 0
 
 
 def _attach_raster_presets(
@@ -2311,7 +2497,7 @@ async def prepare_manifests(
             all_crawled_collections,
             extra_hosts=sources_overrides.mosaic_hosts,
         )
-        mosaic_representatives = _attach_raster_mosaics(
+        mosaic_probe_hrefs_by_id = _attach_raster_mosaics(
             raster_records,
             run_collections=run_collections,
             raster_overrides=sources_overrides.rasters,
@@ -2321,13 +2507,16 @@ async def prepare_manifests(
             denied_hosts=denied_hosts,
             allowed_item_hosts=allowed_item_hosts,
         )
-        # #36 G2b: one ranged header read per mosaic, for the one item COG
-        # that stands in for the whole mosaic in the preset ladder. It
-        # cannot join the raster probe batch above -- the mosaic document
-        # naming the href does not exist until ``_attach_raster_mosaics``
-        # has run -- so it is its own batch, sharing the same ``limiter``
-        # and wall-clock budget as every other probe this run (fix round
-        # 1, item 7's "exactly one Limiter" rule).
+        # #36 G2b/G3: one ranged header read per mosaic for the one item
+        # COG that stands in for the whole mosaic in the preset ladder,
+        # and one for the collection's own overview COG (the
+        # below-minzoom fallback dataset, whose band count decides which
+        # preset it renders with). Neither can join the raster probe
+        # batch above -- the mosaic document naming the representative
+        # href does not exist until ``_attach_raster_mosaics`` has run --
+        # so they share one batch, on the same ``limiter`` and
+        # wall-clock budget as every other probe this run (fix round 1,
+        # item 7's "exactly one Limiter" rule).
         #
         # An href this run ALREADY probed as a collection-level raster
         # candidate is never re-probed here, and never overwrites that
@@ -2335,7 +2524,7 @@ async def prepare_manifests(
         # kind is a hardcoded assumption about an item asset, so letting
         # it replace a real ``zarr`` probe of the same href would both
         # cost a redundant request and downgrade what the ladder sees.
-        mosaic_probe_hrefs = sorted(set(mosaic_representatives.values()) - set(raster_probes))
+        mosaic_probe_hrefs = sorted(mosaic_probe_hrefs_by_id.hrefs() - set(raster_probes))
         mosaic_probes: dict[
             str, probe_mod.CogProbe | probe_mod.ZarrProbe | probe_mod.ProbeFailure
         ] = {}
@@ -2346,16 +2535,28 @@ async def prepare_manifests(
                 limiter=limiter,
                 deadline_seconds=probe_deadline_seconds,
             )
+        # raster_probes last: a collection-level probe of the same href
+        # always wins over the mosaic batch's own (finding 3). A
+        # collection's overview COG is routinely ALSO its own ordinary
+        # raster candidate (``copernicus-dem``/``glc-fcs30d``/
+        # ``gwl-fcs30d`` all serve one as a ``kind: "cog"`` record), so
+        # for #36 G3 that is the common case, not a corner: the overview
+        # is probed once per run however many records read it.
+        all_raster_probes = {**mosaic_probes, **raster_probes}
         raster_preset_warnings: list[str] = []
+        _attach_mosaic_overviews(
+            raster_records,
+            probe_hrefs=mosaic_probe_hrefs_by_id,
+            raster_probes=all_raster_probes,
+            warnings=raster_mosaic_warnings,
+        )
         _attach_raster_presets(
             raster_records,
             collection_by_key=collection_by_key,
-            # raster_probes last: a collection-level probe of the same
-            # href always wins over the mosaic batch's own (finding 3).
-            raster_probes={**mosaic_probes, **raster_probes},
+            raster_probes=all_raster_probes,
             raster_overrides=sources_overrides.rasters,
             warnings=raster_preset_warnings,
-            mosaic_representatives=mosaic_representatives,
+            mosaic_representatives=mosaic_probe_hrefs_by_id.representatives,
         )
         tileset_ids = set(result.full.get("tilesets") or {})
         excluded_raster_ids, collision_warnings = rasters_mod.collisions(

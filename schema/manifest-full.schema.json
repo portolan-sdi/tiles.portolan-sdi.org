@@ -203,7 +203,10 @@
         "fail_count": { "type": "integer", "minimum": 0 },
         "fail_reason": { "type": ["string", "null"] },
         "warnings": { "type": "array", "items": { "type": "string" } },
-        "mosaic": { "type": ["object", "null"] }
+        "mosaic": { "type": ["object", "null"] },
+        "mosaic_minzoom": { "type": ["integer", "null"], "minimum": 0, "maximum": 30 },
+        "overview_href": { "type": ["string", "null"] },
+        "overview_preset": { "type": ["object", "null"] }
       },
       "additionalProperties": false
     },

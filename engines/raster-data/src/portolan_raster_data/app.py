@@ -19,10 +19,14 @@ Request order, fixed, never any other (brief): method gate (FastAPI's own
 405 for anything but GET/HEAD/OPTIONS on a matched route) -> parse the path
 (``route.parse_raster_path``) -> resolve the raster ID and preset from the
 manifest (``resolve.resolve``/``resolve_preset``) -> check the zoom against
-the record's ``minzoom`` (204 below; ``z > 22`` is already a parse failure)
--> open through ``ReaderCache`` inside ``GDAL_ENV`` -> read (holding that
-entry's own lock) with a timeout -> respond. This module is only ever
-policy -- every pixel-producing call lives in ``_render_tile``.
+the record's ``minzoom``/``maxzoom`` (204 below the floor and, for a
+``cog-mosaic`` record, above its GSD-derived ceiling; ``z > 22`` is
+already a parse failure) -> for a mosaic below its own item-index floor
+that carries an overview COG, swap in that dataset and its preset
+(``_overview_target``, #36 G3) -> open through ``ReaderCache`` inside
+``GDAL_ENV`` -> read (holding that entry's own lock) with a timeout ->
+respond. This module is only ever policy -- every pixel-producing call
+lives in ``_render_tile``.
 """
 
 from __future__ import annotations
@@ -364,6 +368,48 @@ def _open_zarr_reader(
     )
 
 
+def _overview_target(
+    record: Mapping[str, Any], preset: Mapping[str, Any], z: int
+) -> tuple[Mapping[str, Any], Mapping[str, Any]] | None:
+    """The ``(record, preset)`` pair to render tile zoom ``z`` with when
+    it falls below a ``cog-mosaic`` record's own item-index floor (#36
+    G3; §17's "Overview fallback") -- or ``None`` when §17's hard-floor
+    204 stands instead, which is every record that carries no ``"o"``.
+
+    The substitute record is an ordinary single-COG one (``"k": "cog"``,
+    ``"u"`` the overview's own URL), so it goes down exactly the
+    ``_render_single_reader_tile`` path a ``kind: "cog"`` record does --
+    including its own ``ReaderCache`` entry, keyed by the overview's URL
+    rather than by the mosaic document's, and including
+    ``_poison_timed_out_entries``' plain (non-mosaic) branch, which that
+    key is correct for.
+
+    The preset is the request's own unless the record carries ``o.p`` --
+    sync's verdict that this overview's bands cannot carry the mosaic's
+    preset parameters (§18's "overview preset rule"), in which case that
+    neutral preset is used for every preset id the record advertises.
+    Nothing here is request-derived: both the URL and the preset come
+    from the manifest."""
+    overview = record.get("o")
+    if record.get("k") != "cog-mosaic" or not isinstance(overview, Mapping):
+        return None
+    url = overview.get("u")
+    switch_zoom = overview.get("z")
+    if not isinstance(url, str) or not url or not isinstance(switch_zoom, int):
+        return None
+    if z >= switch_zoom:
+        return None
+    overview_preset = overview.get("p")
+    # Exactly the two fields the COG render path reads (``"k"`` to pick
+    # the branch, ``"u"`` to open and to key the cache) -- deliberately
+    # not the mosaic's own ``"z"``/``"b"``, which describe the mosaic,
+    # not this dataset, and which nothing below ever reads for a COG.
+    return (
+        {"k": "cog", "u": url},
+        overview_preset if isinstance(overview_preset, Mapping) else preset,
+    )
+
+
 def _render_single_reader_tile(cache, record, preset, z, x, y, timings):
     """The COG/Zarr branch: one dataset, one cached reader, one read --
     everything ``_render_tile`` did before task 17 added the mosaic
@@ -609,8 +655,30 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         if compact_preset is None:
             return _err(request, 404, ERROR_NOT_FOUND, CACHE_CONTROL_SHORT)
 
-        if parsed.z < (record.get("z") or [0, 22])[0]:
+        zmin, zmax = record.get("z") or [0, 22]
+        if parsed.z < zmin:
             return _empty_204(start)
+
+        # §17's "Zoom ceiling" (#36 G3): above a mosaic's own GSD-derived
+        # maxzoom there is no information left to read -- every tile up
+        # there is a pure upsample costing up to
+        # MAX_MOSAIC_ASSETS_PER_TILE ranged reads into third-party COGs.
+        # Mosaic records only: a single-dataset COG record's maxzoom is
+        # advertised but not enforced (§17's table says so explicitly),
+        # and a Zarr record's own level ladder already refuses below and
+        # above its levels.
+        if record.get("k") == "cog-mosaic" and parsed.z > zmax:
+            return _empty_204(start)
+
+        # §17's "Overview fallback" (#36 G3): below a mosaic's own item
+        # floor, render the collection's overview COG instead of 204 --
+        # for every record that has one. Swapping both the record and
+        # the preset here, before any of the render path runs, is what
+        # keeps the rest of this route (the timeout handler, the
+        # poisoning, the error table) identical for both datasets.
+        overview_target = _overview_target(record, compact_preset, parsed.z)
+        if overview_target is not None:
+            record, compact_preset = overview_target
 
         # §18's minzoom floor, enforced a second time at the level-ladder
         # layer itself (defense in depth, not redundant policy): a Zarr

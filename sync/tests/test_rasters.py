@@ -301,6 +301,41 @@ def test_probe_cog_maxzoom_from_the_jrc_cogs_real_ground_resolution():
     assert result.overview_count == 13
 
 
+def test_zoom_from_gsd_without_a_latitude_is_unchanged_by_the_g3_work():
+    # #36 G3 added an optional ``latitude`` to this one formula. Every
+    # pre-existing caller (a COG probe's own ModelPixelScaleTag, a Zarr
+    # level's spatial:transform) passes none and must keep its exact
+    # previous value -- the equatorial one.
+    from portolan_tiles_sync.probe import zoom_from_gsd
+
+    assert zoom_from_gsd(30.0, None) == 12
+    assert zoom_from_gsd(360.0 / 4_320_000.0, "EPSG:4326") == 14
+    assert zoom_from_gsd(0.0, None) == 22
+
+
+def test_zoom_from_gsd_with_a_latitude_follows_web_mercators_own_scale_factor():
+    # A WebMercator pixel covers cos(latitude) as much ground at
+    # latitude as at the equator, so the same raster is fully resolved
+    # earlier the further from it you are -- and a pole is clamped, never
+    # a cos of zero.
+    from portolan_tiles_sync.probe import zoom_from_gsd
+
+    assert zoom_from_gsd(30.0, None, latitude=0.0) == 12
+    assert zoom_from_gsd(30.0, None, latitude=60.0) == 11
+    assert zoom_from_gsd(30.0, None, latitude=-60.0) == 11
+    assert zoom_from_gsd(30.0, None, latitude=90.0) == zoom_from_gsd(30.0, None, latitude=85.05)
+    # ... and a GEOGRAPHIC gsd does not move, because the latitude
+    # enters its degrees->metres conversion too and the two cosines
+    # cancel (review of #40): one zoom everywhere, from the definition
+    # round(log2(360 / (256 * degrees))).
+    import math
+
+    degrees = 0.0002694945852358564
+    assert round(math.log2(360.0 / (256.0 * degrees))) == 12
+    for latitude in (0.0, 38.5, 66.5, 85.05, 90.0):
+        assert zoom_from_gsd(degrees, "EPSG:4326", latitude=latitude) == 12
+
+
 def test_probe_cog_without_a_pixel_scale_tag_has_no_maxzoom():
     blob = build_cog_bytes(pixel_scale=None)
     result = _run_probe_cog(blob)

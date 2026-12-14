@@ -1121,6 +1121,12 @@ _METERS_PER_DEGREE = _WEB_MERCATOR_CIRCUMFERENCE_M / 360.0
 
 _GEOGRAPHIC_CRS_CODES = frozenset({"EPSG:4326", "EPSG:4269", "EPSG:4267"})
 
+#: contracts.md §4's slippy-tile Web Mercator latitude limit -- the one
+#: definition in this package (``mosaics`` imports it for its own tile
+#: math), clamped here for the same reason rio-tiler/morecantile clamp
+#: it: ``cos``/``tan`` of a pole is useless to every formula below.
+MAX_WEB_MERCATOR_LAT = 85.05112878
+
 #: Absolute ceiling (and the fallback value when no ground sample
 #: distance is available at all) for a zoom derived by ``zoom_from_gsd``.
 #: Was ``rasters.MAX_RASTER_ZOOM`` duplicated here; same value, same
@@ -1132,24 +1138,65 @@ def _is_geographic_crs(crs: str | None) -> bool:
     return crs is not None and crs.upper() in _GEOGRAPHIC_CRS_CODES
 
 
-def _gsd_in_meters(gsd: float, crs: str | None) -> float:
-    if _is_geographic_crs(crs):
-        return gsd * _METERS_PER_DEGREE
-    return gsd
+def _gsd_in_meters(gsd: float, crs: str | None, latitude: float | None = None) -> float:
+    """``gsd`` in metres on the ground.
+
+    A degree of LONGITUDE is ``_METERS_PER_DEGREE`` only on the equator;
+    at ``latitude`` it is that times ``cos(latitude)`` (review of #40:
+    the correction that stops a geographic-CRS zoom double-counting the
+    same cosine -- see ``zoom_from_gsd``). ``latitude=None`` keeps the
+    equatorial conversion every pre-#40 caller already gets."""
+    if not _is_geographic_crs(crs):
+        return gsd
+    meters = gsd * _METERS_PER_DEGREE
+    if latitude is None:
+        return meters
+    clamped = max(-MAX_WEB_MERCATOR_LAT, min(MAX_WEB_MERCATOR_LAT, latitude))
+    return meters * math.cos(math.radians(clamped))
 
 
-def zoom_from_gsd(gsd: float, crs: str | None) -> int:
+def zoom_from_gsd(gsd: float, crs: str | None, *, latitude: float | None = None) -> int:
     """The WebMercator zoom whose nominal resolution (``circumference /
     (256 * 2**zoom)``) is closest to a ground sample distance of ``gsd``
     native-CRS units, clamped to ``[0, MAX_COMPUTED_ZOOM]`` (fix round 1,
     C1 + I1). Shared by a COG's ``maxzoom`` (from its
     ``ModelPixelScaleTag``) and every Zarr level's zoom (from its
     ``spatial:transform``) -- both are "pixel size in native units",
-    the only input this formula needs."""
-    meters = _gsd_in_meters(gsd, crs)
+    the only input this formula needs.
+
+    ``latitude`` (#36 G3, used by ``mosaics.zoom_for_gsd``) is the
+    latitude the ground sample distance was measured at. A WebMercator
+    tile's own ground resolution is ``circumference · cos(latitude) /
+    (256 · 2**zoom)`` -- the equatorial form this function used before,
+    and still uses when ``latitude`` is ``None``, overstates the zoom a
+    mid-latitude dataset needs to reach its native resolution (a z19
+    pixel is 30 cm at the equator but 23 cm at 38.6°N). ``None`` keeps
+    the previous value byte-for-byte for every existing caller: a COG
+    probe reads a pixel scale without ever knowing where on the globe
+    the file sits, and a Zarr store's levels are compared to each other
+    rather than to a ground truth.
+
+    ``latitude`` enters in BOTH places or neither (review of #40): the
+    ground resolution above, and the degrees→metres conversion of a
+    geographic ``gsd`` (``_gsd_in_meters``), because a degree of
+    longitude shrinks with the same cosine. For a geographic CRS the two
+    cancel exactly and the answer is latitude-INDEPENDENT:
+    ``round(log2(360 / (256 · gsd_degrees)))`` -- which is correct,
+    since a degree pixel and a WebMercator pixel are stretched by the
+    same factor at every latitude. Applying the cosine only to the
+    resolution (the first cut of #40 did) made every high-latitude
+    geographic mosaic refuse real pixels: ``gwl-fcs30d``'s 0.0002695°
+    items came out z11 at 66.5°N instead of the z12 they resolve at
+    everywhere. For a PROJECTED (metre) ``gsd`` only the resolution
+    factor applies, and the zoom does fall with latitude."""
+    meters = _gsd_in_meters(gsd, crs, latitude)
     if meters <= 0:
         return MAX_COMPUTED_ZOOM
-    zoom = round(math.log2(_WEB_MERCATOR_CIRCUMFERENCE_M / (256 * meters)))
+    circumference = _WEB_MERCATOR_CIRCUMFERENCE_M
+    if latitude is not None:
+        clamped = max(-MAX_WEB_MERCATOR_LAT, min(MAX_WEB_MERCATOR_LAT, latitude))
+        circumference *= math.cos(math.radians(clamped))
+    zoom = round(math.log2(circumference / (256 * meters)))
     return max(0, min(MAX_COMPUTED_ZOOM, zoom))
 
 

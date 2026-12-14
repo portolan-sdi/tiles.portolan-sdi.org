@@ -51,10 +51,21 @@ no new one): read every item's ``id``, ``bbox`` and the one asset's
 Python -- a dict keyed by quadkey string at ``MOSAIC_QUADKEY_ZOOM``, each
 holding the ordered (first-wins), deterministic list of item hrefs whose
 footprint overlaps that quadkey. No per-item COG is ever opened or
-probed: a mosaic's own ``minzoom`` is therefore derived from its items'
-bbox span (the only "resolution" proxy the one query's column list
-leaves available), not from a real ground sample distance the way
-``rasters.CogProbe.maxzoom`` is -- see ``mosaic_minzoom``.
+probed for the index itself: a mosaic's own ``minzoom`` is therefore
+derived from its items' bbox span, not from a real ground sample
+distance the way ``rasters.CogProbe.maxzoom`` is -- see
+``mosaic_minzoom``.
+
+**Zoom range (#36 G3, since #40).** Both ends of that range moved. The
+same scan now also reads whichever of ``gsd``/``proj:transform``/
+``proj:code`` the mirror carries, so ``maxzoom`` is the finest zoom the
+items actually resolve at (``zoom_for_gsd``/``mosaic_maxzoom``) rather
+than a hardcoded 22 -- above it the engine answers 204 instead of
+issuing an upsampling range read into someone else's COG. And the
+collection's own ``overview``-role COG (``overview_asset_href``) is
+recorded on the mosaic record so the engine can render THAT below
+``minzoom``, where §17's hard floor used to answer 204 -- which is what
+makes one XYZ URL span z0 to native resolution.
 
 **Why ``tiles`` holds indices, not hrefs (live-verification finding, not
 in the original brief).** A grid item's bbox is routinely NOT aligned to
@@ -92,6 +103,8 @@ from urllib.parse import urljoin, urlsplit
 import duckdb
 
 from .models import Catalog, Collection
+from .probe import MAX_WEB_MERCATOR_LAT as _MAX_WEB_MERCATOR_LAT
+from .probe import zoom_from_gsd
 from .rasters import COG_TYPE_PREFIX, MAX_RASTER_ZOOM, _denied_host_reason, _is_https
 from .siteio import compact_json_body
 from .textio import is_http_url
@@ -176,16 +189,34 @@ ITEMS_ASSET_KEYS = ("geoparquet-items", "items", "quads")
 MIRROR_ROLE = "collection-mirror"
 MIRROR_TYPE = "application/vnd.apache.parquet"
 
+#: ``portolan-spec`` ``formats.md`` ("Collection overviews") SHOULD-s a
+#: collection-level COG covering the whole collection at a coarse
+#: resolution, roled ``overview`` -- what ``overview_asset_href`` resolves
+#: for #36 G3's below-``minzoom`` fallback. Measured live (2026-12-14):
+#: ``glc-fcs30d`` keys it ``overview`` and ``gwl-fcs30d`` keys it
+#: ``overview-2022``, both roled ``["visual", "overview"]``, both real
+#: COGs -- so the ROLE, never the key, is what this resolves on.
+OVERVIEW_ROLE = "overview"
+
+#: The STAC property names an items table may carry a ground sample
+#: distance under, in the order ``mosaic_for`` prefers them (#36 G3):
+#: ``gsd`` directly -- which STAC defines as METRES, whatever the item's
+#: own CRS is -- then ``proj:transform``'s first element, which is a
+#: pixel width in the item's OWN CRS units and so is paired with
+#: ``proj:code``. Measured live (2026-12-14): ``gwl-fcs30d``'s mirror
+#: carries ``proj:code``/``proj:transform`` and no ``gsd``;
+#: ``glc-fcs30d``'s carries neither (it keeps the default ``maxzoom``);
+#: ``nthh-data-publications/naip``'s carries all three.
+GSD_COLUMN = "gsd"
+PROJ_TRANSFORM_COLUMN = "proj:transform"
+PROJ_CODE_COLUMN = "proj:code"
+
 #: How many distinct refused hostnames one allowlist summary warning
 #: names before it elides the rest -- a hostile items.parquet can name a
 #: different host on every one of its ``MAX_MOSAIC_ITEMS`` rows, and §8's
 #: warning budget is not the place to echo a million of them.
 _MAX_REPORTED_HOSTS = 5
 
-#: contracts.md §4's slippy-tile Web Mercator latitude limit -- clamped
-#: here for the same reason rio-tiler/morecantile clamp it: the tangent
-#: in ``_tile_y`` diverges at the poles.
-_MAX_WEB_MERCATOR_LAT = 85.05112878
 
 
 def _asset_href(asset: object) -> str | None:
@@ -251,6 +282,51 @@ def items_asset_href(collection_original: Mapping[str, Any]) -> str | None:
         if href is not None:
             return href
     return None
+
+
+def _is_overview_asset(asset: object) -> bool:
+    """Whether ``asset`` is a collection overview COG: role ``overview``
+    AND a ``image/tiff`` media type (``rasters.COG_TYPE_PREFIX``, the
+    same prefix every other COG in this service is detected by), with an
+    href. The ``profile=cloud-optimized`` parameter is NOT required here
+    for the same reason ``rasters.candidates`` does not require it: a
+    plain-``image/tiff`` asset is still probed, and a probe that finds no
+    internal tiling is what rejects it (``_attach_mosaic_overviews``
+    keeps an overview only when its probe succeeded)."""
+    if not isinstance(asset, Mapping) or _asset_href(asset) is None:
+        return False
+    roles = asset.get("roles")
+    if not (isinstance(roles, (list, tuple)) and OVERVIEW_ROLE in roles):
+        return False
+    asset_type = asset.get("type")
+    return isinstance(asset_type, str) and asset_type.lower().startswith(COG_TYPE_PREFIX)
+
+
+def overview_asset_href(collection_original: Mapping[str, Any]) -> str | None:
+    """The collection's own overview COG href (``portolan-spec``
+    ``formats.md``, "Collection overviews"), or ``None`` when it carries
+    none -- #36 G3's below-``minzoom`` fallback dataset.
+
+    Resolved by ROLE (``overview``) and media type, never by key: the two
+    real registry collections that carry one key it differently
+    (``overview`` for ``glc-fcs30d``, ``overview-2022`` for
+    ``gwl-fcs30d``). A collection carrying several conformant overviews
+    is resolved deterministically, never by dict order: the exact key
+    ``overview`` first (the spec's own canonical key), then the
+    lexicographically GREATEST key -- for the real ``overview-{year}``
+    convention above that is the most recent year, which is the right
+    default for a fallback meant to look like the mosaic underneath it.
+    """
+    assets = collection_original.get("assets")
+    if not isinstance(assets, Mapping):
+        return None
+    keys = sorted(
+        key for key, asset in assets.items() if isinstance(key, str) and _is_overview_asset(asset)
+    )
+    if not keys:
+        return None
+    key = OVERVIEW_ROLE if OVERVIEW_ROLE in keys else keys[-1]
+    return _asset_href(assets[key])
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,6 +487,61 @@ def mosaic_minzoom(bbox: Sequence[float]) -> int:
     return max(MOSAIC_QUADKEY_ZOOM, min(MAX_RASTER_ZOOM, zoom))
 
 
+def zoom_for_gsd(gsd: float | None, crs: str | None, latitude: float) -> int | None:
+    """The WebMercator zoom at which a raster of ground sample distance
+    ``gsd`` (in ``crs``'s own units) at ``latitude`` is read at its native
+    resolution -- a mosaic's own ``maxzoom`` before clamping (#36 G3),
+    and ``None`` for a missing or degenerate ``gsd`` (null, non-numeric,
+    zero or negative), which is how ``mosaic_for`` keeps the previous
+    default (``MAX_RASTER_ZOOM``) for a mirror that carries no usable
+    resolution column at all.
+
+    The formula itself is ``probe.zoom_from_gsd``, the one this package
+    already derives a COG's ``maxzoom`` and a Zarr level's zoom with --
+    with ``latitude`` passed, which an item mirror can supply and a COG
+    header cannot (every row carries its own footprint). Latitude matters
+    for a gsd in METRES, because a WebMercator tile's ground resolution
+    is ``circumference · cos(latitude) / (256 · 2**zoom)``: 30 cm NAIP at
+    38.6°N is fully resolved at z19, where a z19 pixel covers 23 cm, and
+    #36's own table derives exactly that from
+    ``156543.03 · cos(38.6°) / 2**z ≤ gsd``.
+
+    For a gsd in DEGREES it deliberately does not: a degree of longitude
+    and a WebMercator pixel shrink by the same cosine, so the answer is
+    ``round(log2(360 / (256 · gsd)))`` at every latitude (review of #40 --
+    ``zoom_from_gsd`` applies the factor to the degrees→metres conversion
+    as well, where it cancels; the first cut applied it only once and so
+    refused a real zoom of ``gwl-fcs30d``'s own pixels above ~60°).
+    """
+    if not isinstance(gsd, (int, float)) or isinstance(gsd, bool):
+        return None
+    if gsd <= 0 or gsd != gsd or gsd in (float("inf"), float("-inf")):
+        return None
+    return zoom_from_gsd(float(gsd), crs, latitude=latitude)
+
+
+def mosaic_maxzoom(gsd_zoom: int | None, minzoom: int) -> int:
+    """A mosaic's own ``maxzoom`` (#36 G3): the finest zoom any of its
+    items resolves at (``gsd_zoom``, from ``zoom_for_gsd``), clamped the
+    same way ``mosaic_minzoom`` clamps its own value -- never above
+    ``rasters.MAX_RASTER_ZOOM``, and never below the record's own
+    ``minzoom`` (a degenerately coarse items table would otherwise
+    produce an empty zoom range, serving nothing at all where it used to
+    serve its index zoom).
+
+    ``gsd_zoom is None`` (no mirror column, or nothing usable in it)
+    keeps the pre-#40 value, ``MAX_RASTER_ZOOM`` (22) -- "handle missing/
+    degenerate gsd (keep current default)". Deriving the ceiling is what
+    stops over-zoom reads (#36 G3: "z20-z22 are advertised and served,
+    each one a real range read into a 30 cm COG for an 8x upsample --
+    pure upstream egress for no information"), so a mosaic that cannot
+    derive one is left exactly as it was rather than guessed at.
+    """
+    if gsd_zoom is None:
+        return MAX_RASTER_ZOOM
+    return max(minzoom, min(MAX_RASTER_ZOOM, gsd_zoom))
+
+
 def _clamp_lat(lat: float) -> float:
     return max(-_MAX_WEB_MERCATOR_LAT, min(_MAX_WEB_MERCATOR_LAT, lat))
 
@@ -474,6 +605,51 @@ def _connect(url: str) -> duckdb.DuckDBPyConnection:
     return connection
 
 
+def _present_columns(
+    connection: duckdb.DuckDBPyConnection, url_literal: str, wanted: Sequence[str]
+) -> tuple[str, ...]:
+    """Whichever of ``wanted`` the items table actually has as a
+    TOP-LEVEL column, in ``wanted``'s own order (#36 G3). A
+    stac-geoparquet mirror flattens an item's properties to top-level
+    columns, which is where ``gsd``/``proj:transform``/``proj:code``
+    live when they are present at all -- and three of the four real
+    mirrors measured for #36 are missing at least one of them, so
+    naming a column that does not exist in the ``SELECT`` would turn
+    every one of those collections' mosaics into a caught-but-fatal
+    ``duckdb.Error``. Asked once per mosaic, against ``LIMIT 0`` (no
+    rows read, no bytes beyond the parquet footer this scan already
+    pays for)."""
+    try:
+        description = connection.execute(
+            f"SELECT * FROM read_parquet({url_literal}) LIMIT 0"
+        ).description
+    except duckdb.Error:
+        return ()
+    present = {entry[0] for entry in (description or ())}
+    return tuple(name for name in wanted if name in present)
+
+
+def _row_gsd(
+    gsd_value: object, transform_value: object, code_value: object
+) -> tuple[float | None, str | None]:
+    """One row's ``(ground sample distance, the CRS its units are in)``
+    (#36 G3): STAC's own ``gsd`` first -- which the STAC spec defines in
+    METRES regardless of the item's CRS, hence a ``None`` crs, so
+    ``probe._gsd_in_meters`` leaves it alone -- else
+    ``proj:transform[0]`` (a pixel width in the item's own CRS units)
+    paired with ``proj:code``. ``(None, None)`` when neither is usable:
+    a null, a non-numeric, or a ``proj:transform`` that is not a
+    non-empty sequence."""
+    if isinstance(gsd_value, (int, float)) and not isinstance(gsd_value, bool):
+        return float(gsd_value), None
+    if isinstance(transform_value, (list, tuple)) and transform_value:
+        first = transform_value[0]
+        if isinstance(first, (int, float)) and not isinstance(first, bool):
+            code = code_value if isinstance(code_value, str) and code_value else None
+            return abs(float(first)), code
+    return None, None
+
+
 def _resolve_item_href(items_url: str, item_id: str, href: str) -> str:
     """An item asset's own (usually relative) href, resolved against that
     item's own directory -- ``{items_url's own directory}/{item id}/``,
@@ -533,6 +709,17 @@ def mosaic_for(
     behaviour, so a caller that has no registry-derived host set -- a
     unit test, a one-off -- is never silently emptied.
 
+    **GSD-derived ``maxzoom`` (#36 G3).** The one scan below also reads
+    whichever of ``gsd``/``proj:transform``/``proj:code`` the mirror
+    actually carries (``_present_columns`` -- naming an absent column
+    would fail the whole scan), and the document's ``maxzoom`` becomes
+    ``mosaic_maxzoom`` of the finest zoom any SURVIVING row resolves at
+    (``zoom_for_gsd``, at that row's own centre latitude) instead of a
+    hardcoded ``MAX_RASTER_ZOOM``. A mirror with no usable resolution
+    column anywhere keeps ``MAX_RASTER_ZOOM``, exactly as before. No
+    extra query and no extra request: the columns ride along on the
+    ``ORDER BY id`` scan this function already runs.
+
     A document actually built is never checked against contracts.md §8's
     byte cap here -- that happens for free at write time, through the
     same bounded writer every other generated document already goes
@@ -565,11 +752,18 @@ def mosaic_for(
         return None, warnings
 
     asset_ident = _quoted_ident(asset_key)
+    # #36 G3: whichever resolution columns this mirror actually has, added
+    # to the ONE scan this module already runs (never a second query).
+    gsd_columns = _present_columns(
+        connection, url_literal, (GSD_COLUMN, PROJ_TRANSFORM_COLUMN, PROJ_CODE_COLUMN)
+    )
+    gsd_select = "".join(f", {_quoted_ident(name)}" for name in gsd_columns)
+    gsd_at = {name: 6 + offset for offset, name in enumerate(gsd_columns)}
     try:
         rows = connection.execute(
             f"""
             SELECT id, bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax,
-                   assets.{asset_ident}.href
+                   assets.{asset_ident}.href{gsd_select}
             FROM read_parquet({url_literal})
             ORDER BY id
             """
@@ -593,7 +787,15 @@ def mosaic_for(
     denied = 0
     not_allowed = 0
     refused_hosts: set[str] = set()
-    for item_id, xmin, ymin, xmax, ymax, href in rows:
+    # #36 G3: the FINEST zoom any surviving row resolves at -- the finest
+    # item is what the mosaic can genuinely show, so refusing above the
+    # coarsest or the average would hide real pixels. Each row is
+    # converted at its OWN centre latitude (``zoom_for_gsd``): a
+    # collection spanning -60..80 has no single latitude, and the same
+    # 30 m item resolves at z12 near the equator and z11 at 60°.
+    gsd_zoom: int | None = None
+    for row in rows:
+        item_id, xmin, ymin, xmax, ymax, href = row[:6]
         if (
             href is None
             or xmin is None
@@ -642,6 +844,16 @@ def mosaic_for(
         for key in quadkeys_for_bbox(row_bbox, MOSAIC_QUADKEY_ZOOM):
             tiles.setdefault(key, []).append(index)
         used += 1
+        # #36 G3, after every gate above: a row this mosaic does not
+        # actually serve never raises its ceiling either.
+        row_gsd, row_crs = _row_gsd(
+            row[gsd_at[GSD_COLUMN]] if GSD_COLUMN in gsd_at else None,
+            row[gsd_at[PROJ_TRANSFORM_COLUMN]] if PROJ_TRANSFORM_COLUMN in gsd_at else None,
+            row[gsd_at[PROJ_CODE_COLUMN]] if PROJ_CODE_COLUMN in gsd_at else None,
+        )
+        row_zoom = zoom_for_gsd(row_gsd, row_crs, (row_bbox[1] + row_bbox[3]) / 2.0)
+        if row_zoom is not None:
+            gsd_zoom = row_zoom if gsd_zoom is None else max(gsd_zoom, row_zoom)
 
     if denied:
         warnings.append(
@@ -673,7 +885,7 @@ def mosaic_for(
     document = {
         "quadkey_zoom": MOSAIC_QUADKEY_ZOOM,
         "minzoom": minzoom,
-        "maxzoom": MAX_RASTER_ZOOM,
+        "maxzoom": mosaic_maxzoom(gsd_zoom, minzoom),
         "bounds": document_bounds,
         "items": items,
         "tiles": {key: tiles[key] for key in sorted(tiles)},

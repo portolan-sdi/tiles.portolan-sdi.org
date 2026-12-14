@@ -1415,10 +1415,16 @@ record's own `read_url` ("u") names its ROOT `mosaic.json` document
    own `.json` replaced by `/{prefix}.json`
    (`mosaic.shard_url`; `raster/{id}/mosaic/{prefix}.json`, §18), cached
    per shard with the same last-good-copy rule, and skipped entirely
-   when the root's own `shards` list does not name that prefix. A root
-   carrying NO `prefix_len` is a pre-#42 monolithic document and is read
-   directly, which is what keeps already-published documents serving
-   until the next sync rewrites them.
+   when the root's own `shards` list does not name that prefix. That
+   list is **required** on the sharded path: it is the only thing that
+   tells "no shard was ever written for this prefix" (204) apart from
+   "the shard that should exist did not load" (502), so a root with a
+   usable `prefix_len` and no usable `shards` list — a document this
+   build never writes — answers 502 without attempting a shard fetch,
+   rather than inventing emptiness. A root whose `prefix_len` is absent
+   or is not a positive integer is a pre-#42 monolithic document and is
+   read directly, which is what keeps already-published documents
+   serving until the next sync rewrites them.
 
 The resolved quadkey's own item list, truncated to
 `MAX_MOSAIC_ASSETS_PER_TILE` (8) hrefs in the document's own first-wins
@@ -1864,11 +1870,15 @@ Only prefixes that have content are written — a mosaic does not emit
 `4^prefix_len` empty shards the way `lookup/{prefix}.json` emits all 256.
 The root's own `shards` list is what makes that safe and is the reason it
 exists: a tile whose prefix is absent is answered 204 with **no** second
-fetch, which for a continental mosaic is most of the world's tiles.
+fetch, which for a continental mosaic is most of the world's tiles. A
+sharded root therefore always carries it, and §17 reads a sharded root
+without it as unreadable (502) rather than as empty (204) — the two
+cannot be told apart once the list is gone.
 
 **Reading a pre-#42 document (rollout compatibility, #42).** A root
-document carrying no `prefix_len` IS the index: the engine reads its own
-`items`/`tiles` directly and never constructs a shard URL. An engine
+document whose `prefix_len` is absent, or is anything other than a
+positive integer, IS the index: the engine reads its own `items`/`tiles`
+directly and never constructs a shard URL. An engine
 image ships ahead of the sync run that rewrites documents, so without
 this the three live mosaics would serve 502s for a day. The path is
 expected to go cold after the first full sync and can be deleted once no

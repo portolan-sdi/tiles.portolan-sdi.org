@@ -413,7 +413,9 @@ def test_a_tile_whose_prefix_has_no_shard_is_204_with_no_shard_fetch(tmp_path: P
     """The root's own ``shards`` list answers "outside this mosaic" with
     no second fetch at all -- the common case for any continental mosaic,
     where most of the world's tiles name a prefix no shard was written
-    for."""
+    for. Asserted on the mosaic cache's own ``fetches`` counter (fetch
+    ATTEMPTS, so a doomed shard read would show): exactly one, the root.
+    """
     rgb_path = tmp_path / "a.tif"
     write_rgb_cog(rgb_path)
     quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
@@ -425,8 +427,71 @@ def test_a_tile_whose_prefix_has_no_shard_is_204_with_no_shard_fetch(tmp_path: P
 
     resp = client.get(_request_path())
     assert resp.status_code == 204
+    assert resp.content == b""
+    assert app.state.cache.opens == 0
+    assert app.state.mosaic_cache.fetches == 1
+    app.state.cache.close_all()
+
+
+def test_a_covered_tile_fetches_exactly_the_root_and_one_shard(tmp_path: Path):
+    """The counter's other half, so the test above cannot pass merely
+    because nothing is ever fetched: a tile the mosaic DOES cover costs
+    the root plus exactly one shard, and a second request for the same
+    tile costs neither (both are cached, well inside the TTL)."""
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    root = _write_sharded(tmp_path, quadkey, [str(rgb_path)])
+    app = _make_app(tmp_path, root, presets={"natural": {"i": [1, 2, 3]}})
+    client = TestClient(app)
+
+    assert client.get(_request_path(preset="natural")).status_code == 200
+    assert app.state.mosaic_cache.fetches == 2
+    assert client.get(_request_path(preset="natural")).status_code == 200
+    assert app.state.mosaic_cache.fetches == 2
+    app.state.cache.close_all()
+
+
+def test_a_sharded_root_with_no_shards_list_is_a_502_and_fetches_no_shard(tmp_path: Path):
+    """Review of #42: a root with a usable ``prefix_len`` but no
+    ``shards`` list is a document this build never writes. Without the
+    list, "no shard for this prefix" and "the shard did not load" cannot
+    be told apart -- and they are different status codes -- so the read
+    error is reported (502) rather than coverage invented (204), and no
+    shard fetch that could only be doomed is attempted at all."""
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    root = _write_sharded(tmp_path, quadkey, [str(rgb_path)])
+    del root["shards"]
+    app = _make_app(tmp_path, root)
+    client = TestClient(app)
+
+    # Even for a tile the written shard DOES cover: the root is the thing
+    # this build cannot trust, not the tile.
+    resp = client.get(_request_path())
+    assert resp.status_code == 502
+    assert app.state.mosaic_cache.fetches == 1
     assert app.state.cache.opens == 0
     app.state.cache.close_all()
+
+
+def test_a_sharded_root_whose_shards_field_is_not_a_list_is_a_502(tmp_path: Path):
+    from portolan_raster_data.mosaic import MosaicCache, resolve_hrefs
+
+    root = {
+        "quadkey_zoom": 8,
+        "prefix_len": 2,
+        "minzoom": REQUEST_Z,
+        "maxzoom": 22,
+        "bounds": [-180, -85, 180, 85],
+        "item_count": 0,
+        "shard_count": 0,
+        "shards": "03",
+    }
+    cache = MosaicCache(fetch=lambda _url: json.dumps(root).encode())
+    assert resolve_hrefs(cache, "raster/a/b/mosaic.json", REQUEST_X, REQUEST_Y, REQUEST_Z) is None
+    assert cache.fetches == 1
 
 
 def test_a_missing_shard_is_a_502_never_a_404(tmp_path: Path):
@@ -450,8 +515,9 @@ def test_a_missing_shard_is_a_502_never_a_404(tmp_path: Path):
 
 def test_a_monolithic_document_makes_no_shard_fetch_at_all(tmp_path: Path):
     """Rollout compatibility, asserted rather than implied: with no
-    ``prefix_len`` the root IS the index, and no shard URL is ever
-    constructed (there is no ``mosaic/`` directory here to find one in)."""
+    positive-integer ``prefix_len`` the root IS the index, and no shard
+    URL is ever constructed (there is no ``mosaic/`` directory here to
+    find one in)."""
     from portolan_raster_data.mosaic import MosaicCache, resolve_hrefs
 
     quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
@@ -468,6 +534,18 @@ def test_a_monolithic_document_makes_no_shard_fetch_at_all(tmp_path: Path):
         "b.tif",
     ]
     assert fetched == ["s3key/mosaic.json"]
+    assert cache.fetches == 1
+
+    # ... and the same for a ``prefix_len`` that is present but not a
+    # positive integer (0, a float, a string): the discriminator is the
+    # VALUE, not the key's presence, so these read as monolithic too
+    # rather than deriving a nonsense shard URL.
+    for bad in (0, -1, 1.5, "2", None):
+        doc["prefix_len"] = bad
+        fresh = MosaicCache(fetch=fetch)
+        resolved = resolve_hrefs(fresh, "s3key/mosaic.json", REQUEST_X, REQUEST_Y, REQUEST_Z)
+        assert resolved == ["a.tif", "b.tif"], bad
+        assert fresh.fetches == 1, bad  # the root alone, never a shard
 
 
 def test_shard_url_is_the_root_url_with_the_prefix_appended():

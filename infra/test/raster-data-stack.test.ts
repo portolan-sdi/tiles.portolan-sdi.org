@@ -107,12 +107,16 @@ describe("RasterDataStack", () => {
       ).toBeGreaterThan(1);
     });
 
-    // REVIEW FOCUS 1: the execution role may read exactly these three S3
-    // key shapes and nothing else -- no s3:*, no "*" resource, no
+    // REVIEW FOCUS 1: the execution role may read these three S3 key
+    // patterns and nothing else -- no s3:*, no "*" resource, no
     // ListBucket. The mosaic globs are C3's own addition (final review)
     // plus #42's shard twin: the manifest, every cog-mosaic record's
     // root mosaic.json and its quadkey-prefix shards are the only
-    // engine-internal documents read directly via S3.
+    // engine-internal documents read directly via S3. The globs match
+    // across `/` (so they cover more than the keys sync writes, as
+    // MOSAIC_SHARD_OBJECT_KEY_PATTERN's comment records); this test
+    // pins the patterns and the absence of a wildcard resource, which
+    // is what a reader of the policy needs to trust.
     it("grants s3:GetObject on exactly manifest/raster.json, raster/*/mosaic.json and raster/*/mosaic/*.json, nothing else", () => {
       const policies = Object.values(
         template.findResources("AWS::IAM::Policy"),

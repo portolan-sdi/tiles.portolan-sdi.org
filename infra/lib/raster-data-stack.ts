@@ -53,6 +53,20 @@ const MOSAIC_OBJECT_KEY_PATTERN = "raster/*/mosaic.json";
  * `mosaic.json`, which a shard key never does, so without this line the
  * engine reads the root document and then gets `AccessDenied` on every
  * shard it tries -- i.e. every mosaic tile.
+ *
+ * Breadth, stated rather than implied: an IAM `*` matches across `/`, so
+ * this grants `s3:GetObject` on ANY key under `raster/` that has a
+ * `/mosaic/` segment somewhere and ends in `.json` -- strictly more than
+ * the keys `sync` writes (whose prefix segment is 1-8 base-4 digits and
+ * whose raster id has a bounded shape). The same is true of the root
+ * pattern above, whose `*` likewise spans `/`. Narrowing it further
+ * would mean enumerating one statement per prefix length, which buys
+ * nothing real here: the grant is read-only, confined to the `raster/`
+ * prefix of a bucket whose entire contents are documents this service
+ * publishes, and every other document family the bucket holds lives
+ * under a different top-level prefix. What matters -- and what the test
+ * asserts -- is that it is never `grantRead`, never `s3:*` and never a
+ * `"*"` resource.
  */
 const MOSAIC_SHARD_OBJECT_KEY_PATTERN = "raster/*/mosaic/*.json";
 
@@ -173,7 +187,7 @@ export class RasterDataStack extends Stack {
       roleName: "portolan-raster-data-execution",
       assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
       description:
-        "portolan-raster-data: CloudWatch Logs plus s3:GetObject on exactly manifest/raster.json, raster/*/mosaic.json and raster/*/mosaic/*.json -- nothing else.",
+        "portolan-raster-data: CloudWatch Logs plus s3:GetObject on manifest/raster.json, raster/*/mosaic.json and raster/*/mosaic/*.json (IAM globs span /, so broader than the keys sync writes) -- nothing else.",
       managedPolicies: [
         iam.ManagedPolicy.fromAwsManagedPolicyName(
           "service-role/AWSLambdaBasicExecutionRole",
@@ -181,14 +195,15 @@ export class RasterDataStack extends Stack {
       ],
     });
 
-    // REVIEW FOCUS 1: scoped to exactly these three object-key shapes --
-    // never `grantRead` (which would also add `s3:List*` on the bucket
-    // ARN itself), never `s3:*`, never a `"*"` resource. The mosaic
-    // globs (final review, C3; #42's shard twin) are still a long way
-    // from "every object in the bucket": every other document the site
-    // bucket holds lives under a different top-level prefix than
-    // `raster/`, or is not named `mosaic.json` and does not sit under a
-    // `mosaic/` directory of a raster id.
+    // REVIEW FOCUS 1: scoped to these three object-key PATTERNS -- never
+    // `grantRead` (which would also add `s3:List*` on the bucket ARN
+    // itself), never `s3:*`, never a `"*"` resource. The two mosaic
+    // globs (final review, C3; #42's shard twin) match across `/`, so
+    // they are broader than the keys `sync` actually writes -- see
+    // MOSAIC_SHARD_OBJECT_KEY_PATTERN's own comment -- but still a long
+    // way from "every object in the bucket": read-only, under the
+    // `raster/` prefix alone, and every other document family the site
+    // bucket holds lives under a different top-level prefix.
     role.addToPolicy(
       new iam.PolicyStatement({
         sid: "ReadRasterManifestAndMosaicObjects",

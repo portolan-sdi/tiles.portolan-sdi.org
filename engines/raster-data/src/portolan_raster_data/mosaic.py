@@ -27,14 +27,15 @@ fetch at all -- the common case for any continental mosaic, where most
 of the world's tiles name a prefix that was never written.
 
 **Backward compatibility, deliberately kept (#42).** A root document
-carrying no ``prefix_len`` is read as a pre-#42 MONOLITHIC document: its
-own ``items``/``tiles`` are used directly, exactly as before. Rollout
+whose ``prefix_len`` is absent, or is anything other than a positive
+integer, is read as a pre-#42 MONOLITHIC document: its own
+``items``/``tiles`` are used directly, exactly as before. Rollout
 order here is image-then-sync (an engine image ships ahead of the sync
 run that rewrites documents), and the published documents of three live
 mosaics would otherwise 404 their way to a blank map for a day. The
-field is the discriminator rather than a schema version because it is
-the one field the sharded reader actually needs: no ``prefix_len``, no
-shard to find. The compatibility path is expected to go cold after the
+field's VALUE is the discriminator rather than a schema version because
+it is the one value the sharded reader actually needs: no usable
+``prefix_len``, no shard to find. The compatibility path is expected to go cold after the
 first full sync and can be dropped once no monolithic document remains
 in the bucket.
 """
@@ -163,6 +164,11 @@ class MosaicCache:
         self._lock = Lock()
         self._docs: dict[str, Mapping[str, Any]] = {}
         self._fetched_at: dict[str, float] = {}
+        #: Fetch ATTEMPTS (not successes), the same role ``cache.
+        #: ReaderCache.opens`` plays for datasets: the "no shard fetch at
+        #: all" tests assert on this, and a failed attempt counts --
+        #: counting successes only would let a doomed fetch hide.
+        self.fetches = 0
 
     def get_or_fetch(self, url: str) -> Mapping[str, Any] | None:
         with self._lock:
@@ -173,6 +179,8 @@ class MosaicCache:
             return cached
 
         try:
+            with self._lock:
+                self.fetches += 1
             raw = self._fetch(url)
             parsed = json.loads(raw)
             if not isinstance(parsed, Mapping):
@@ -233,11 +241,17 @@ def resolve_hrefs(
       has no entry for this quadkey, or the request is coarser than the
       index (unreachable past ``app.py``'s minzoom gate). The caller's
       204, same as a plain COG miss.
+    * ``None`` also for a sharded root that carries no usable ``shards``
+      list at all -- see the comment on that branch: a document this
+      build never wrote, where no-coverage and a failed read cannot be
+      told apart, so it reports the read error rather than inventing
+      emptiness.
     * a non-empty list -- the ancestor quadkey's own first-wins hrefs,
       truncated to ``MAX_MOSAIC_ASSETS_PER_TILE`` by ``hrefs_for_tile``.
 
-    A root with no ``prefix_len`` is a pre-#42 monolithic document and is
-    read directly (module docstring: the rollout-compatibility path)."""
+    A root whose ``prefix_len`` is absent or is not a POSITIVE INTEGER is
+    a pre-#42 monolithic document and is read directly (module docstring:
+    the rollout-compatibility path)."""
     root = cache.get_or_fetch(root_url)
     if root is None:
         return None
@@ -254,13 +268,20 @@ def resolve_hrefs(
         return []
     prefix = key[:prefix_len]
 
-    # The root's own shard list, when it carries one, answers "outside
-    # this mosaic entirely" without a request: most of the world's tiles
-    # name a prefix no shard was ever written for, and fetching a 404
-    # per such tile (never cached -- only successful fetches are) would
-    # be a real per-request cost at the edge's cache-miss rate.
+    # The root's own shard list is what distinguishes "outside this
+    # mosaic entirely" (204, and no request at all -- most of the world's
+    # tiles, for a continental mosaic) from "this shard should exist and
+    # did not load" (502). It is therefore REQUIRED on the sharded path,
+    # not optional: without it a missing shard is indistinguishable from
+    # an unwritten one, and the two answers are different status codes.
+    # ``sync`` always writes it (``mosaics.shard_mosaic``), so a sharded
+    # root without one is a document this build never wrote -- reported
+    # as a read error, never as coverage, and never followed by a shard
+    # fetch that could only be doomed.
     shards = root.get("shards")
-    if isinstance(shards, list) and prefix not in shards:
+    if not isinstance(shards, list):
+        return None
+    if prefix not in shards:
         return []
 
     url = shard_url(root_url, prefix)

@@ -934,6 +934,22 @@ def test_a_malformed_mosaic_payload_is_published_unsharded():
     assert set(docs) == {"raster/c/x/mosaic/d/mosaic.json"}
 
 
+def test_the_shard_target_stays_half_the_document_cap():
+    """``MOSAIC_SHARD_TARGET_BYTES``' docstring says "half of
+    ``documents.MAX_DOCUMENT_BYTES``", and nothing in the modules can
+    enforce it (``documents`` imports ``mosaics``, so the constant cannot
+    be derived from the cap without a cycle). This is the enforcement:
+    raise the cap and this fails until the target is reconsidered
+    deliberately, rather than silently leaving a shard target that is no
+    longer the fraction it claims to be."""
+    from portolan_tiles_sync.documents import MAX_DOCUMENT_BYTES
+
+    assert mosaics.MOSAIC_SHARD_TARGET_BYTES * 2 == MAX_DOCUMENT_BYTES
+    # And the relationship that actually matters at write time: a shard
+    # sized to the target can never be refused by the §8 writer.
+    assert mosaics.MOSAIC_SHARD_TARGET_BYTES < MAX_DOCUMENT_BYTES
+
+
 def test_shard_keys_are_the_root_key_with_the_prefix_appended():
     """The one string contract between the two sides: the engine derives
     a shard's location from the root URL it already holds

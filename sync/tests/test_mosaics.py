@@ -966,6 +966,26 @@ def test_an_out_of_range_index_in_tiles_is_dropped_rather_than_raising():
     assert shards["0"]["items"] == ["https://example.com/a.tif"]
 
 
+def test_a_payload_with_odd_key_or_href_types_cannot_raise_out_of_the_step():
+    """``documents_for`` runs ONCE, before ``write_documents``' own
+    per-document guard, so a carried-forward or hand-written payload with
+    a non-string quadkey or a null href must be dropped here rather than
+    aborting the whole documents step (contracts.md §8)."""
+    payload = {
+        "quadkey_zoom": 2,
+        "minzoom": 2,
+        "maxzoom": 22,
+        "bounds": [0, 0, 1, 1],
+        "items": ["https://example.com/a.tif", None],
+        "tiles": {"00": [0, 1], 7: [0]},
+        "item_count": 2,
+    }
+    root, shards = mosaics.shard_mosaic(payload)
+    assert root["shards"] == ["0"]
+    assert shards["0"]["tiles"] == {"00": [0]}
+    assert shards["0"]["items"] == ["https://example.com/a.tif"]
+
+
 # ---------------------------------------------------------------------------
 # End-to-end through manifest.prepare_manifests: opt-in, absent by default
 # ---------------------------------------------------------------------------

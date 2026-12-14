@@ -730,7 +730,14 @@ def _shards_at(
     it saw before sharding."""
     shards: dict[str, dict[str, Any]] = {}
     local_indices: dict[str, dict[str, int]] = {}
-    for key in sorted(tiles):
+    # Non-string keys and non-string hrefs are dropped rather than
+    # carried: ``mosaic_for`` never writes either, the engine's own
+    # ``hrefs_for_tile`` already refuses both, and this function runs
+    # OUTSIDE ``write_documents``' per-document guard (``documents_for``
+    # is called once, before the loop), so a carried-forward or
+    # hand-written oddity must not be able to raise out of the whole
+    # documents step.
+    for key in sorted(k for k in tiles if isinstance(k, str)):
         prefix = key[:prefix_len]
         shard = shards.get(prefix)
         if shard is None:
@@ -744,6 +751,8 @@ def _shards_at(
             if not (isinstance(index, int) and 0 <= index < len(items)):
                 continue
             href = items[index]
+            if not isinstance(href, str):
+                continue
             local_index = index_map.get(href)
             if local_index is None:
                 local_index = len(shard_items)

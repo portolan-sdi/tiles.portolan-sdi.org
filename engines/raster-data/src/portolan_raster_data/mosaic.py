@@ -35,9 +35,9 @@ run that rewrites documents), and the published documents of three live
 mosaics would otherwise 404 their way to a blank map for a day. The
 field's VALUE is the discriminator rather than a schema version because
 it is the one value the sharded reader actually needs: no usable
-``prefix_len``, no shard to find. The compatibility path is expected to go cold after the
-first full sync and can be dropped once no monolithic document remains
-in the bucket.
+``prefix_len``, no shard to find. The compatibility path is expected to
+go cold after the first full sync and can be dropped once no monolithic
+document remains in the bucket.
 """
 
 from __future__ import annotations

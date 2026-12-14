@@ -93,6 +93,7 @@ parses it), so there is no external format contract to preserve.
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 from collections.abc import Iterable, Mapping, Sequence
@@ -109,6 +110,8 @@ from .probe import zoom_from_gsd
 from .rasters import COG_TYPE_PREFIX, MAX_RASTER_ZOOM, _denied_host_reason, _is_https
 from .siteio import compact_json_body
 from .textio import is_http_url
+
+logger = logging.getLogger(__name__)
 
 #: The cap on a collection's item count for mosaicing at all -- a
 #: TUNABLE policy ceiling since #42 (#36 G5), not the document-size wall
@@ -779,6 +782,26 @@ def count_items(items_url: str) -> tuple[int | None, list[str]]:
     there -- auto-detection (#36 G2a) runs this for collections nobody
     opted in, so an unreachable or malformed third-party mirror must cost
     its own candidate and no more.
+
+    **``Exception``, not ``duckdb.Error`` (review of #50, finding 1).**
+    This runs inside ``manifest._in_pool``, a bare
+    ``ThreadPoolExecutor.map`` with no ``guard.item_guard`` around the
+    worker -- the serial path this replaced had one around every item.
+    ``map`` re-raises a worker's exception in the CALLER, so anything not
+    caught here (an ``OSError`` from the extension directory, a
+    ``RecursionError`` or ``TypeError`` from a malformed footer, a
+    ``MemoryError``) would propagate out of the pool and abort the whole
+    of ``prepare_manifests`` -- precisely the "one publisher's bad mirror
+    ends the run" failure this change exists to remove. ``guard``'s own
+    rule applies for the same reason it does there: ``Exception`` is
+    caught (``RecursionError`` included, which is the point for a
+    maliciously nested document) while ``KeyboardInterrupt`` and
+    ``SystemExit`` are ``BaseException`` and still stop a run.
+
+    The warning names the exception's TYPE for a non-``duckdb`` failure
+    rather than its message, the same convention ``guard.failure_warning``
+    uses: a ``duckdb.Error``'s text is a parser/IO diagnostic worth
+    showing, an arbitrary exception's may quote publisher bytes.
     """
     warnings: list[str] = []
     url_literal = _quoted_literal(items_url)
@@ -789,6 +812,13 @@ def count_items(items_url: str) -> tuple[int | None, list[str]]:
         ).fetchone()[0]
     except duckdb.Error as exc:
         warnings.append(f"mosaic for {items_url!r}: could not read item count: {exc}")
+        return None, warnings
+    except Exception as exc:  # noqa: BLE001 - see the docstring: no guard in the pool.
+        logger.exception("unexpected error counting items for %s", items_url)
+        warnings.append(
+            f"mosaic for {items_url!r}: could not read item count: unexpected "
+            f"{type(exc).__name__} while reading it"
+        )
         return None, warnings
     return int(count), warnings
 
@@ -892,11 +922,17 @@ def admit_within_budget(
     admit the same set in the same order -- ``item_count`` is a measured
     property of the mirror, not of this process.
 
-    **A candidate over ``MAX_MOSAIC_ITEMS`` is not admitted and not
-    charged**: ``mosaic_for`` would refuse it anyway, so paying a scan to
+    **A candidate over ``MAX_MOSAIC_ITEMS`` is not admitted, not charged,
+    and warned about HERE** (review of #50, finding 2). Not admitting it
+    is right -- ``mosaic_for`` would refuse it anyway, so paying a scan to
     be told that, or charging the budget for items that will never be
-    built, would both be wrong. It is reported by ``mosaic_for``'s own
-    refusal warning, not by a second one here.
+    built, would both be wrong. But an earlier cut of this docstring said
+    the refusal "is reported by ``mosaic_for``'s own refusal warning",
+    which was simply false: ``mosaic_for`` only ever runs for an ADMITTED
+    candidate, so refusing one here meant it was dropped in total silence
+    -- the one thing #50's own rule for a cap forbids. The warning is
+    emitted in this function instead, and still only once per candidate
+    (never both this and a deferral line).
 
     **A candidate whose count could not be read is admitted and charged
     nothing.** There is nothing to price it with, and the alternative --
@@ -911,6 +947,7 @@ def admit_within_budget(
     admitted: set[int] = set()
     spent = 0
     deferred: list[tuple[str, int]] = []
+    oversized: list[tuple[str, int]] = []
     for index in order:
         candidate = priced[index]
         count = candidate.item_count
@@ -918,6 +955,7 @@ def admit_within_budget(
             admitted.add(index)
             continue
         if count > MAX_MOSAIC_ITEMS:
+            oversized.append((candidate.key, count))
             continue
         if candidate.tier in _BUDGET_EXEMPT_TIERS:
             # Exempt, not merely preferred: see _BUDGET_EXEMPT_TIERS.
@@ -936,6 +974,14 @@ def admit_within_budget(
         for index, candidate in enumerate(priced)
     ]
     warnings: list[str] = []
+    # Finding 2: refused outright, not postponed -- so its own wording,
+    # never a deferral line (it will not fit a LATER run either), and
+    # never silence. In key order, like the deferral list below.
+    for key, count in sorted(oversized):
+        warnings.append(
+            f"mosaic {key!r} refused: its {count} items exceed MAX_MOSAIC_ITEMS "
+            f"({MAX_MOSAIC_ITEMS}); no later run will build it either"
+        )
     if deferred:
         # Named individually, never as a bare count (#50's own rule for a
         # cap: "it silently defers datasets -- if used, log what was

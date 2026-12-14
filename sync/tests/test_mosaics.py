@@ -2397,9 +2397,8 @@ def test_admit_within_budget_breaks_size_ties_by_key_deterministically():
 def test_admit_within_budget_does_not_admit_or_charge_a_mosaic_over_max_mosaic_items():
     """``mosaic_for`` would refuse it anyway, so paying a scan to be told
     that -- or charging the budget for items that will never be built --
-    would both be wrong. Its refusal is ``mosaic_for``'s own warning, not
-    a second one here."""
-    decisions, warnings = mosaics.admit_within_budget(
+    would both be wrong."""
+    decisions, _ = mosaics.admit_within_budget(
         _priced(
             ("oversized", mosaics.MAX_MOSAIC_ITEMS + 1, mosaics.ADMIT_NEW),
             ("ordinary", 10, mosaics.ADMIT_NEW),
@@ -2408,8 +2407,33 @@ def test_admit_within_budget_does_not_admit_or_charge_a_mosaic_over_max_mosaic_i
     )
     by_key = {d.key: d.admitted for d in decisions}
     assert by_key == {"oversized": False, "ordinary": True}
-    # Not counted as a deferral: it is refused outright, not postponed.
-    assert not any("oversized" in warning for warning in warnings)
+
+
+def test_admit_within_budget_warns_about_a_mosaic_over_max_mosaic_items():
+    """Review of #50, finding 2: an earlier cut claimed ``mosaic_for``'s
+    own refusal warning covered this. It cannot -- ``mosaic_for`` only
+    runs for an ADMITTED candidate -- so an oversized mirror was dropped
+    in total silence, the one thing a cap must never do."""
+    _, warnings = mosaics.admit_within_budget(
+        _priced(("oversized", mosaics.MAX_MOSAIC_ITEMS + 1, mosaics.ADMIT_NEW)), budget=100
+    )
+    assert len(warnings) == 1
+    assert "'oversized' refused" in warnings[0]
+    assert str(mosaics.MAX_MOSAIC_ITEMS) in warnings[0]
+    # Refused outright, never described as waiting for a later run.
+    assert "deferred" not in warnings[0]
+
+
+def test_admit_within_budget_warns_once_for_an_oversized_exempt_mosaic():
+    """``MAX_MOSAIC_ITEMS`` bounds every tier, exemptions included -- and
+    still produces exactly one line, not one per tier rule."""
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(("oversized-opted", mosaics.MAX_MOSAIC_ITEMS + 1, mosaics.ADMIT_OPTED_IN)),
+        budget=100,
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [("oversized-opted", False)]
+    assert len(warnings) == 1
+    assert "'oversized-opted' refused" in warnings[0]
 
 
 def test_admit_within_budget_admits_an_unpriced_mosaic_free_of_charge():
@@ -2422,3 +2446,53 @@ def test_admit_within_budget_admits_an_unpriced_mosaic_free_of_charge():
     )
     assert [(d.key, d.admitted) for d in decisions] == [("unpriced", True), ("priced", True)]
     assert warnings == []
+
+
+def test_count_items_turns_a_non_duckdb_exception_into_a_warning(monkeypatch):
+    """Review of #50, finding 1: ``count_items`` runs inside
+    ``manifest._in_pool``, a bare ``ThreadPoolExecutor.map`` with no
+    ``guard.item_guard`` around the worker (the serial path it replaced
+    had one). ``map`` re-raises a worker's exception in the CALLER, so a
+    non-``duckdb`` failure used to propagate out of the pool and abort the
+    whole of ``prepare_manifests`` -- the exact "one publisher's bad
+    mirror ends the run" failure this change exists to remove."""
+
+    def _boom(url):
+        raise OSError("extension directory is read-only")
+
+    monkeypatch.setattr(mosaics, "_connect", _boom)
+    count, warnings = mosaics.count_items("https://example.com/items.parquet")
+
+    assert count is None
+    assert len(warnings) == 1
+    assert "could not read item count" in warnings[0]
+    # The TYPE, not the message: an arbitrary exception's text may quote
+    # publisher bytes (``guard.failure_warning``'s own convention).
+    assert "OSError" in warnings[0]
+    assert "read-only" not in warnings[0]
+
+
+def test_count_items_still_lets_keyboard_interrupt_stop_the_run(monkeypatch):
+    """``guard``'s rule: ``KeyboardInterrupt``/``SystemExit`` are
+    ``BaseException`` and must never be swallowed, however broad the
+    catch around publisher input is."""
+
+    def _interrupt(url):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mosaics, "_connect", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        mosaics.count_items("https://example.com/items.parquet")
+
+
+def test_count_items_catches_a_recursion_error(monkeypatch):
+    """Caught on purpose, exactly as ``guard.item_guard`` catches it: a
+    maliciously nested document is one publisher's problem."""
+
+    def _deep(url):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(mosaics, "_connect", _deep)
+    count, warnings = mosaics.count_items("https://example.com/items.parquet")
+    assert count is None
+    assert "RecursionError" in warnings[0]

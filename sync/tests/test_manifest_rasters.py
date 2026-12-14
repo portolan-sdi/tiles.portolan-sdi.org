@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -725,11 +726,14 @@ def test_count_mirrors_prices_each_distinct_mirror_and_collects_its_warnings(tmp
     missing_url = f"file://{(tmp_path / 'missing.parquet').as_posix()}"
     warnings: list[str] = []
 
-    counts = manifest._count_mirrors([good_url, missing_url], warnings=warnings)
+    counts, emitted = manifest._count_mirrors([good_url, missing_url], warnings=warnings)
 
     assert counts == {good_url: 1, missing_url: None}
     assert len(warnings) == 1
     assert "could not read item count" in warnings[0]
+    # Finding 5: the texts are handed back so the build phase can drop the
+    # identical repeat ``mosaic_for``'s own retry would produce.
+    assert emitted == frozenset(warnings)
 
 
 def _mosaic_collection_original(*, asset_keys: tuple[str, ...], bbox: tuple) -> dict:
@@ -930,3 +934,211 @@ def test_prepare_manifests_builds_several_mosaics_through_the_pool_deterministic
     assert json.dumps(runs[0], sort_keys=False) == json.dumps(runs[1], sort_keys=False)
     assert runs[0]["synthcat/big/mosaic/data"]["mosaic"]["item_count"] == 5
     assert runs[0]["synthcat/small/mosaic/data"]["mosaic"]["item_count"] == 2
+
+
+def _many_mosaic_collections(tmp_path, names: list[str]):
+    """One synthetic registry with a single-item mosaic collection per
+    name, each with its own mirror, all in catalog ``synthcat``."""
+    for name in names:
+        directory = tmp_path / name
+        directory.mkdir()
+        _write_items_parquet(
+            directory / "items.parquet",
+            [
+                {
+                    "id": f"{name}-0",
+                    "bbox": (0.0, 0.0, 1.0, 1.0),
+                    "assets": {"data": f"https://example.com/{name}/0.tif"},
+                }
+            ],
+        )
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "synthcat",
+                "id": name,
+                "href": f"file://{(tmp_path / name).as_posix()}/collection.json",
+                "original": _mosaic_collection_original(
+                    asset_keys=("data",), bbox=(0.0, 0.0, 1.0, 1.0)
+                ),
+            }
+            for name in names
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+    return str(parquet_path), str(catalogs_path)
+
+
+def test_per_catalog_cap_does_not_displace_an_opted_in_mosaic(tmp_path, monkeypatch):
+    """Review of #50, finding 3: ``MAX_RASTERS_PER_CATALOG`` used to be
+    charged while walking targets in raster-ID order, BEFORE any tier was
+    known -- so a catalog with more than the cap's worth of
+    alphabetically-early ``ADMIT_NEW`` candidates spent its whole quota on
+    them and dropped an ``overrides.yaml`` ``mosaic: true`` id that sorted
+    later, silently bypassing the exemption the budget guarantees.
+
+    Here ``aaa``/``bbb`` sort before ``zzz`` and the cap is 2, so the old
+    order gave the quota to the two newcomers. The opted-in ``zzz`` must
+    win it instead."""
+    monkeypatch.setattr(manifest.rasters_mod, "MAX_RASTERS_PER_CATALOG", 2)
+    registry_parquet, registry_catalogs = _many_mosaic_collections(
+        tmp_path, ["aaa", "bbb", "zzz"]
+    )
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n  synthcat/zzz/mosaic/data:\n    mosaic: true\n"
+    )
+
+    result = _run(
+        _prepare(
+            registry_parquet=registry_parquet,
+            registry_catalogs=registry_catalogs,
+            client=_no_network_client(),
+            sources_dir=sources_dir,
+        )
+    )
+
+    rasters = result.full["rasters"]
+    assert "synthcat/zzz/mosaic/data" in rasters, sorted(rasters)
+    # The cap still bounds the catalog to exactly its quota.
+    assert len([rid for rid in rasters if "/mosaic/" in rid]) == 2
+
+
+def test_per_catalog_cap_does_not_displace_an_already_served_mosaic(tmp_path, monkeypatch):
+    """The same finding for ``ADMIT_SERVING``: a quota spent on newcomers
+    must not retire a mosaic the previous manifest already carries."""
+    monkeypatch.setattr(manifest.rasters_mod, "MAX_RASTERS_PER_CATALOG", 2)
+    registry_parquet, registry_catalogs = _many_mosaic_collections(
+        tmp_path, ["aaa", "bbb", "zzz"]
+    )
+    previous_path = tmp_path / "previous.json"
+    previous_path.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "generated": "2026-12-14T13:37:36Z",
+                "rasters": {
+                    "synthcat/zzz/mosaic/data": {
+                        "catalog": "synthcat",
+                        "collection_id": "zzz",
+                        "kind": "cog-mosaic",
+                        "asset_key": "data",
+                        "href": None,
+                        "status": "ok",
+                        "first_seen": "2026-12-01T00:00:00Z",
+                    }
+                },
+            }
+        )
+    )
+
+    result = _run(
+        _prepare(
+            registry_parquet=registry_parquet,
+            registry_catalogs=registry_catalogs,
+            client=_no_network_client(),
+            previous_path=previous_path,
+        )
+    )
+
+    rasters = result.full["rasters"]
+    assert "synthcat/zzz/mosaic/data" in rasters, sorted(rasters)
+    assert len([rid for rid in rasters if "/mosaic/" in rid]) == 2
+
+
+def test_an_unpriceable_mirror_is_reported_once_not_twice(tmp_path):
+    """Review of #50, finding 5: a mirror that cannot be priced leaves its
+    candidate admitted free of charge, and ``mosaic_for`` then retries the
+    same ``count(*)``. An identical second failure must not print the
+    identical line again -- once per candidate sharing that mirror."""
+    original = _mosaic_collection_original(asset_keys=("data", "udm"), bbox=(0.0, 0.0, 1.0, 1.0))
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    # No items.parquet is ever written, so pricing AND the retry both fail.
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "synthcat",
+                "id": "broken",
+                "href": f"file://{tmp_path.as_posix()}/collection.json",
+                "original": original,
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=_no_network_client(),
+        )
+    )
+
+    count_warnings = [w for w in result.warnings if "could not read item count" in w]
+    # Two candidates share the one unreadable mirror; it is named once.
+    assert len(count_warnings) == 1, count_warnings
+
+
+def test_per_catalog_build_log_counts_each_mirror_once(tmp_path, caplog):
+    """Review of #50, finding 4: the per-catalog stage line summed
+    ``counts[items_url]`` once per TARGET, and several of one collection's
+    ``item_assets`` keys are each their own candidate against ONE
+    ``items.parquet`` -- so a 3-asset collection reported 3x its real item
+    count (9x for a real FTW collection)."""
+    directory = tmp_path / "grid"
+    directory.mkdir()
+    _write_items_parquet(
+        directory / "items.parquet",
+        [
+            {
+                "id": f"g{index}",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {
+                    "data": f"https://example.com/{index}-data.tif",
+                    "udm": f"https://example.com/{index}-udm.tif",
+                    "visual": f"https://example.com/{index}-visual.tif",
+                },
+            }
+            for index in range(4)
+        ],
+    )
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "synthcat",
+                "id": "grid",
+                "href": f"file://{directory.as_posix()}/collection.json",
+                "original": _mosaic_collection_original(
+                    asset_keys=("data", "udm", "visual"), bbox=(0.0, 0.0, 1.0, 1.0)
+                ),
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+
+    with caplog.at_level(logging.INFO, logger="portolan_tiles_sync.manifest"):
+        result = _run(
+            _prepare(
+                registry_parquet=str(parquet_path),
+                registry_catalogs=str(catalogs_path),
+                client=_no_network_client(),
+            )
+        )
+
+    # Three mosaics were built, all against one 4-row mirror.
+    assert len([rid for rid in result.full["rasters"] if "/mosaic/" in rid]) == 3
+    lines = [m for m in (r.getMessage() for r in caplog.records) if "mosaic build catalog=" in m]
+    assert len(lines) == 1, lines
+    # 4, the mirror's real row count -- not 12.
+    assert "mosaics=3" in lines[0]
+    assert "mirrors=1" in lines[0]
+    assert "items=4" in lines[0]

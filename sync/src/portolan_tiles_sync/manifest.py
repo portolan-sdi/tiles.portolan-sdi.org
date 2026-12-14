@@ -1814,9 +1814,11 @@ def _opted_in_mosaic(
     return entry is not None and entry.mosaic is True
 
 
-def _count_mirrors(mirror_urls: Sequence[str], *, warnings: list[str]) -> dict[str, int | None]:
-    """``{items URL: row count or None}`` for every distinct candidate
-    mirror, read in parallel (#50).
+def _count_mirrors(
+    mirror_urls: Sequence[str], *, warnings: list[str]
+) -> tuple[dict[str, int | None], frozenset[str]]:
+    """``({items URL: row count or None}, the warning texts emitted)`` for
+    every distinct candidate mirror, read in parallel (#50).
 
     Keyed by URL rather than by raster id on purpose: several of one
     collection's ``item_assets`` keys are each their own candidate while
@@ -1824,8 +1826,15 @@ def _count_mirrors(mirror_urls: Sequence[str], *, warnings: list[str]) -> dict[s
     mirrors, and one FTW collection contributes 9 candidates against a
     single ``items.parquet``), so pricing per URL asks ~7x fewer
     questions than pricing per candidate.
+
+    The second return value is what the caller needs to keep a failed
+    mirror from being reported twice (review of #50, finding 5): an
+    unpriced candidate is admitted anyway, ``mosaic_for`` retries the same
+    ``count(*)``, and an identical second failure would otherwise print
+    the identical line again -- once per candidate sharing that mirror.
     """
     results: dict[str, int | None] = {}
+    emitted: set[str] = set()
     counted = _in_pool(
         mirror_urls, mosaics_mod.count_items, workers=mosaics_mod.MOSAIC_SCAN_WORKERS
     )
@@ -1833,8 +1842,9 @@ def _count_mirrors(mirror_urls: Sequence[str], *, warnings: list[str]) -> dict[s
         count, count_warnings = counted[url]
         results[url] = count
         warnings.extend(count_warnings)
+        emitted.update(count_warnings)
         logger.info("mosaic mirror priced url=%s items=%s", url, count)
-    return results
+    return results, frozenset(emitted)
 
 
 def _build_mosaics(
@@ -1965,10 +1975,11 @@ def _attach_raster_mosaics(
     capped_catalogs: set[str] = set()
 
     # ---- Phase 1 (sequential, no network): resolve each target's mirror
-    # URL and apply the per-catalog cap, so the networked phases below
-    # only ever see work this run would actually keep.
+    # URL and its admission tier, so the networked phases below only ever
+    # see work this run would actually keep. The per-catalog cap is
+    # applied in phase 1b, once every tier is known.
     #
-    # **The cap now counts ATTEMPTS, not completed builds** (#50, the one
+    # **The cap counts ATTEMPTS, not completed builds** (#50, the one
     # deliberate behaviour narrowing here). Before, it was incremented
     # after a mosaic built successfully, which meant a catalog whose
     # candidates failed kept trying further ones -- affordable when the
@@ -1978,21 +1989,11 @@ def _attach_raster_mosaics(
     # catalog at the ceiling may now end a run with slightly fewer than
     # ``MAX_RASTERS_PER_CATALOG`` records if some of its mirrors failed,
     # which is conservative in the same direction the cap already points.
-    resolved: list[tuple[_MosaicTarget, str, list[float] | None]] = []
+    resolved: list[tuple[_MosaicTarget, str, list[float] | None, int]] = []
     for target in targets:
         raster_id = target.raster_id
         with guard.item_guard("raster mosaic", raster_id, warnings):
             collection = target.collection
-
-            if per_catalog[collection.catalog] >= rasters_mod.MAX_RASTERS_PER_CATALOG:
-                if collection.catalog not in capped_catalogs:
-                    capped_catalogs.add(collection.catalog)
-                    warnings.append(
-                        f"catalog {collection.catalog!r} is at the "
-                        f"{rasters_mod.MAX_RASTERS_PER_CATALOG}-raster limit; its remaining "
-                        "mosaic candidates were dropped"
-                    )
-                continue
 
             items_href = mosaics_mod.items_asset_href(collection.original)
             if items_href is None:
@@ -2002,55 +2003,91 @@ def _attach_raster_mosaics(
                     "(role collection-mirror, or key geoparquet-items/items/quads); skipped"
                 )
                 continue
-            per_catalog[collection.catalog] += 1
             resolved.append(
                 (
                     target,
                     _urljoin(collection.href, items_href),
                     mosaics_mod.collection_bbox(collection.original),
+                    # The tier the budget (and, just below, the per-catalog
+                    # cap) admits by: an admin-opted id
+                    # (``overrides.yaml``'s ``mosaic: true``) outranks
+                    # everything, then any id the previous manifest already
+                    # carries -- the same ``previous`` the rest of this
+                    # module reads for sticky ids and carry-forward, used
+                    # here for the same reason: what is already being
+                    # served wins.
+                    #
+                    # Read from ``raster_overrides``, NOT from
+                    # ``target.source`` (measured: the first cut used
+                    # ``source`` and the three opted-in collections were
+                    # still deferred). ``_mosaic_targets`` records
+                    # ``source="overrides.yaml"`` only for an id auto-
+                    # detection did NOT already propose -- and all seven
+                    # real ``mosaic: true`` ids ARE auto-detected since
+                    # #46, so every one of them carries
+                    # ``source="collection"``. What matters here is
+                    # whether an admin opted the id in, whichever proposer
+                    # won the id.
+                    mosaics_mod.ADMIT_OPTED_IN
+                    if _opted_in_mosaic(raster_overrides, target.raster_id)
+                    else mosaics_mod.ADMIT_SERVING
+                    if target.raster_id in previous_rasters
+                    else mosaics_mod.ADMIT_NEW,
                 )
             )
+
+    # ---- Phase 1b (sequential, no network): spend each catalog's
+    # ``MAX_RASTERS_PER_CATALOG`` quota in TIER order, not raster-ID order
+    # (review of #50, finding 3).
+    #
+    # The cap used to be charged in the loop above, which walks targets in
+    # raster-ID order -- so a catalog with more than ``MAX_RASTERS_PER_
+    # CATALOG`` alphabetically-early ``ADMIT_NEW`` candidates exhausted its
+    # own quota before an opted-in or already-served mosaic later in the
+    # alphabet was even looked at, silently bypassing the exemption
+    # ``mosaics._BUDGET_EXEMPT_TIERS`` exists to guarantee. An
+    # ``overrides.yaml`` ``mosaic: true`` id could be dropped by a quota
+    # spent entirely on candidates nobody asked for.
+    #
+    # Spending the quota in ``(tier, raster id)`` order fixes that at the
+    # source: every exempt-tier candidate of a catalog claims its quota
+    # before any new one does, and the cap still bounds the catalog to the
+    # same number of records. Deterministic for the same reason the budget
+    # is -- ``tier`` is a function of the overrides and the previous
+    # manifest, and the raster ID breaks every tie.
+    capped_ids: set[str] = set()
+    for target, _items_url, _bbox, _tier in sorted(
+        resolved, key=lambda entry: (entry[3], entry[0].raster_id)
+    ):
+        catalog = target.collection.catalog
+        if per_catalog[catalog] >= rasters_mod.MAX_RASTERS_PER_CATALOG:
+            if catalog not in capped_catalogs:
+                capped_catalogs.add(catalog)
+                warnings.append(
+                    f"catalog {catalog!r} is at the "
+                    f"{rasters_mod.MAX_RASTERS_PER_CATALOG}-raster limit; its remaining "
+                    "mosaic candidates were dropped"
+                )
+            continue
+        per_catalog[catalog] += 1
+        capped_ids.add(target.raster_id)
+    # Back to target order, which everything downstream relies on.
+    resolved = [entry for entry in resolved if entry[0].raster_id in capped_ids]
 
     # ---- Phase 2 (parallel): price every distinct mirror, then admit
     # what fits the run's own item budget. Both halves exist because
     # auto-detection made the candidate set the registry's rather than
     # ``overrides.yaml``'s -- see ``mosaics.MAX_MOSAIC_ITEMS_PER_RUN`` for
     # the measurement.
-    mirror_urls = sorted({items_url for _, items_url, _ in resolved})
+    mirror_urls = sorted({items_url for _, items_url, _, _ in resolved})
     with stages.stage("mosaic pricing", mirrors=len(mirror_urls), candidates=len(resolved)):
-        counts = _count_mirrors(mirror_urls, warnings=warnings)
+        counts, priced_warnings = _count_mirrors(mirror_urls, warnings=warnings)
     decisions, budget_warnings = mosaics_mod.admit_within_budget(
         [
             mosaics_mod.BudgetCandidate(
-                key=target.raster_id,
-                item_count=counts.get(items_url),
-                # The two tiers that keep the budget from retiring a live
-                # dataset to make room for a new one: an admin-opted id
-                # (``overrides.yaml``'s ``mosaic: true``) outranks
-                # everything, then any id the previous manifest already
-                # carries -- which is the ``previous`` the rest of this
-                # module reads for sticky ids and carry-forward, used here
-                # for the same reason: what is already being served wins.
-                #
-                # Read from ``raster_overrides``, NOT from
-                # ``target.source`` (measured: the first cut used
-                # ``source`` and the three opted-in collections were still
-                # deferred). ``_mosaic_targets`` records
-                # ``source="overrides.yaml"`` only for an id auto-
-                # detection did NOT already propose -- and all seven real
-                # ``mosaic: true`` ids ARE auto-detected since #46, so
-                # every one of them carries ``source="collection"``. What
-                # matters here is whether an admin opted the id in, which
-                # is this entry, whichever proposer won the id.
-                tier=(
-                    mosaics_mod.ADMIT_OPTED_IN
-                    if _opted_in_mosaic(raster_overrides, target.raster_id)
-                    else mosaics_mod.ADMIT_SERVING
-                    if target.raster_id in previous_rasters
-                    else mosaics_mod.ADMIT_NEW
-                ),
+                key=target.raster_id, item_count=counts.get(items_url), tier=tier
             )
-            for target, items_url, _ in resolved
+            for target, items_url, _, tier in resolved
         ],
         # Read here, not left to ``admit_within_budget``'s own default: a
         # default argument is bound once at def time, so the module
@@ -2061,7 +2098,7 @@ def _attach_raster_mosaics(
     warnings.extend(budget_warnings)
     admitted = [
         (target, items_url, bbox)
-        for (target, items_url, bbox), decision in zip(resolved, decisions, strict=True)
+        for (target, items_url, bbox, _tier), decision in zip(resolved, decisions, strict=True)
         if decision.admitted
     ]
 
@@ -2075,17 +2112,24 @@ def _attach_raster_mosaics(
         # Per-catalog counts at INFO before the work, so a cancelled run's
         # log still says which catalogs this stage was about to scan and
         # how much each was going to cost (#50).
+        #
+        # ``items`` is summed over each catalog's DISTINCT mirrors (review
+        # of #50, finding 4): several of one collection's ``item_assets``
+        # keys are each their own candidate against ONE ``items.parquet``
+        # -- 9 of them for an FTW collection -- so summing per target
+        # counted the same rows up to 9 times and reported an item total
+        # far larger than the catalog actually has.
         by_catalog: Counter[str] = Counter(target.collection.catalog for target, _, _ in admitted)
+        catalog_mirrors: dict[str, set[str]] = defaultdict(set)
+        for target, items_url, _bbox in admitted:
+            catalog_mirrors[target.collection.catalog].add(items_url)
         for catalog, count in sorted(by_catalog.items()):
             logger.info(
-                "mosaic build catalog=%s mosaics=%d items=%d",
+                "mosaic build catalog=%s mosaics=%d mirrors=%d items=%d",
                 catalog,
                 count,
-                sum(
-                    counts.get(items_url) or 0
-                    for target, items_url, _ in admitted
-                    if target.collection.catalog == catalog
-                ),
+                len(catalog_mirrors[catalog]),
+                sum(counts.get(url) or 0 for url in catalog_mirrors[catalog]),
             )
         outcomes = _build_mosaics(
             admitted, denied_hosts=denied_hosts, allowed_item_hosts=allowed_item_hosts
@@ -2102,7 +2146,19 @@ def _attach_raster_mosaics(
             collection = target.collection
             asset_key = target.asset_key
             mosaic_doc, mosaic_warnings, failure = outcomes[raster_id]
-            warnings.extend(f"mosaic {raster_id!r}: {warning}" for warning in mosaic_warnings)
+            # Finding 5: a candidate whose mirror could not be PRICED is
+            # admitted free of charge (``admit_within_budget``) and
+            # ``mosaic_for`` then re-runs the same ``count(*)`` -- a
+            # deliberate retry, since a transient failure should not cost
+            # a dataset. When it fails the same way again it produces the
+            # byte-identical "could not read item count" line the pricing
+            # stage already emitted, so that one repeat is dropped here
+            # rather than printed twice per candidate sharing the mirror.
+            warnings.extend(
+                f"mosaic {raster_id!r}: {warning}"
+                for warning in mosaic_warnings
+                if warning not in priced_warnings
+            )
             if failure is not None:
                 # Raised inside the guard, so a build that blew up in a
                 # worker produces exactly the warning and the logged

@@ -1,0 +1,6 @@
+kind: catalog
+title: 314 Maps
+catalog_url: https://data.source.coop/tge-labs/314maps/catalog.json
+added_by: cholmes
+added: "2026-12-14"
+reason: "Served directly as an admin-added source while unlisted from the public registry at the publisher's request."

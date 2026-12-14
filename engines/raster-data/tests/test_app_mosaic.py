@@ -123,7 +123,7 @@ def test_a_tile_outside_every_quadkey_is_204_not_404(tmp_path: Path):
     client = TestClient(app)
 
     # EMPTY_REQUEST_X's own quadkey is simply never a key in "tiles" --
-    # app.py's own hrefs_for_tile returns [], _render_mosaic_tile raises
+    # app.py's own resolve_hrefs returns [], _render_mosaic_tile raises
     # TileOutsideBounds exactly like a single-reader COG whose bounds
     # don't cover the tile, and the caller's existing (TileOutsideBounds,
     # _WhollyNodata) branch answers 204, never 404 (404 would wrongly
@@ -142,7 +142,8 @@ def test_a_tile_reads_at_most_MAX_MOSAIC_ASSETS_PER_TILE_cogs(tmp_path: Path):
     # (write_nodata_cog): rio_tiler's own FirstMethod never reports
     # "is_done" for a fully-masked read, so mosaic_reader tries every
     # asset it is GIVEN -- proving the cap is enforced by this project's
-    # own hrefs_for_tile truncation (never reached assets 9/10), not by
+    # own hrefs_for_tile truncation inside resolve_hrefs (never reached
+    # assets 9/10), not by
     # rio_tiler stopping early on its own.
     hrefs = []
     for i in range(10):

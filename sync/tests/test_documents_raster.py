@@ -419,7 +419,16 @@ def test_raster_keys_are_ordinary_deletion_candidates():
 # ---------------------------------------------------------------------------
 
 
-def _mosaic_record(*, mosaic: dict, asset_key: str = "data") -> dict:
+_ITEMS_URL = "https://publisher.example.com/glo-30-2024-1/items.parquet"
+
+
+def _mosaic_record(
+    *,
+    mosaic: dict,
+    asset_key: str = "data",
+    items_url: str | None = _ITEMS_URL,
+    presets: dict | None = None,
+) -> dict:
     record = _raster_record(
         kind="cog-mosaic",
         collection_id="glo-30-2024-1",
@@ -429,8 +438,12 @@ def _mosaic_record(*, mosaic: dict, asset_key: str = "data") -> dict:
         minzoom=mosaic["minzoom"],
         maxzoom=mosaic["maxzoom"],
         href=None,
-        presets={"default": {}},
+        presets={"default": {}} if presets is None else presets,
     )
+    # contracts.md §6/§8: a mosaic's read_url is the private site-bucket
+    # key, never a public URL -- so it is never a lookup key either.
+    record["read_url"] = documents.raster_mosaic_url(_MOSAIC_RASTER_ID)
+    record["items_url"] = items_url
     record["mosaic"] = mosaic
     return record
 
@@ -487,3 +500,285 @@ def test_an_oversized_mosaic_json_is_skipped_with_a_warning_naming_its_compact_s
     assert len(matching) == 1
     compact_size = len(documents.siteio.compact_json_body(mosaic).encode("utf-8"))
     assert str(compact_size) in matching[0]
+
+
+# ---------------------------------------------------------------------------
+# The raster TileJSON's own shape (contracts.md §8, issue #41 / #36 G4)
+# ---------------------------------------------------------------------------
+
+
+def test_raster_tilejson_carries_every_field_a_maplibre_raster_source_needs():
+    # #36 G4 names the set explicitly: tilejson, tiles, minzoom, maxzoom,
+    # bounds, attribution, tileSize: 256. tileSize is the one field a
+    # raster source needs and a vector TileJSON has no concept of -- and
+    # it is §17's own fixed tile size, so it is always the integer 256,
+    # never a string and never derived from anything.
+    record = _raster_record(presets={"fwi": {"bidx": [1]}}, minzoom=3, maxzoom=11)
+    doc = documents.build_raster_tilejson("unosat/fwi-rp10", "fwi", record)
+
+    assert doc["tilejson"] == "3.0.0"
+    assert doc["tiles"] == [f"{PUBLIC_BASE}/raster/unosat/fwi-rp10/fwi/{{z}}/{{x}}/{{y}}.png"]
+    assert doc["minzoom"] == 3
+    assert doc["maxzoom"] == 11
+    assert doc["bounds"] == [-180.0, -85.0, 180.0, 85.0]
+    assert doc["attribution"] == "Some Publisher"
+    assert doc["tileSize"] == 256
+    assert isinstance(doc["tileSize"], int)
+    assert doc["scheme"] == "xyz"
+    # A raster tileset carries no vector_layers (contracts.md §8) -- and a
+    # raster record has no version token, so no portolan:version either.
+    assert "vector_layers" not in doc
+    assert "portolan:version" not in doc
+
+
+def test_raster_tilejson_portolan_source_is_the_href_the_lookup_keys_it_under():
+    # issue #41: the href-lookup round trip, closed from the other end --
+    # exactly the string by_raster_href keys this record under.
+    record = _raster_record(presets={"fwi": {}})
+    doc = documents.build_raster_tilejson("unosat/fwi-rp10", "fwi", record)
+    assert doc["portolan:source"] == "https://publisher.example.com/fwi-rp10.tif"
+    assert doc["portolan:source"] == documents.raster_lookup_href(record)
+
+
+def test_raster_tilejson_portolan_source_of_a_mosaic_is_its_item_mirror():
+    # Not its read_url, which is the private site-bucket key the edge
+    # never serves (contracts.md §18), and not its own href, which is None.
+    record = _mosaic_record(mosaic={"minzoom": 8, "maxzoom": 22, "bounds": [0.0, 0.0, 1.0, 1.0]})
+    doc = documents.build_raster_tilejson(_MOSAIC_RASTER_ID, "default", record)
+    assert doc["portolan:source"] == _ITEMS_URL
+    assert record["read_url"] not in json.dumps(doc)
+
+
+def test_raster_tilejson_omits_portolan_source_when_there_is_no_such_href():
+    # Omitted entirely, never written null (contracts.md §8).
+    record = _mosaic_record(
+        mosaic={"minzoom": 8, "maxzoom": 22, "bounds": [0.0, 0.0, 1.0, 1.0]}, items_url=None
+    )
+    doc = documents.build_raster_tilejson(_MOSAIC_RASTER_ID, "default", record)
+    assert "portolan:source" not in doc
+
+
+# ---------------------------------------------------------------------------
+# lookup.json / lookup/{prefix}.json raster branch (issue #41, #36 G4)
+# ---------------------------------------------------------------------------
+
+_COG_HREF = "https://publisher.example.com/fwi-rp10.tif"
+
+
+def test_raster_lookup_href_of_a_cog_is_its_own_asset_href():
+    record = _raster_record(presets={"fwi": {}})
+    assert documents.raster_lookup_href(record) == _COG_HREF
+
+
+def test_raster_lookup_href_of_a_zarr_is_its_store_href():
+    record = _raster_record(
+        kind="zarr",
+        asset_key=None,
+        variable="temperature",
+        href="https://publisher.example.com/store.zarr",
+        presets={"default": {}},
+    )
+    assert documents.raster_lookup_href(record) == "https://publisher.example.com/store.zarr"
+
+
+def test_raster_lookup_href_of_a_mosaic_is_its_item_mirror_not_its_read_url():
+    record = _mosaic_record(mosaic={"minzoom": 8, "maxzoom": 22, "bounds": None})
+    assert documents.raster_lookup_href(record) == _ITEMS_URL
+    assert record["href"] is None
+    assert record["read_url"] == f"raster/{_MOSAIC_RASTER_ID}/mosaic.json"
+
+
+def test_raster_lookup_href_is_none_for_a_mosaic_with_no_item_mirror_recorded():
+    record = _mosaic_record(mosaic={"minzoom": 8, "maxzoom": 22, "bounds": None}, items_url=None)
+    assert documents.raster_lookup_href(record) is None
+
+
+def test_raster_lookup_href_ignores_a_non_string_href():
+    # The same hostile-input discipline build_lookup's own by_href has
+    # (fix round 2, F1: an unhashable href must never abort a document).
+    record = _raster_record(presets={"fwi": {}})
+    record["href"] = {"nested": "dict"}
+    assert documents.raster_lookup_href(record) is None
+
+
+def test_build_lookup_raster_branch_keys_a_cog_by_its_publisher_href():
+    full, gateway = _full_with_rasters({"unosat/fwi-rp10": _raster_record(presets={"fwi": {}})})
+    doc = documents.build_lookup(full, gateway, NOW_ISO)
+    assert doc["by_raster_href"][_COG_HREF] == [
+        {"id": "unosat/fwi-rp10", "kind": "cog", "asset_key": "fwi", "presets": ["fwi"]}
+    ]
+    # And the raster never leaks into the vector branch, whose values
+    # every existing client turns straight into /vector/{id}/tilejson.json.
+    assert _COG_HREF not in doc["by_href"]
+    assert "unosat/fwi-rp10" not in {tid for ids in doc["by_href"].values() for tid in ids}
+
+
+def test_by_raster_href_values_are_typed_entries_never_bare_ids():
+    # issue #41's own requirement: a value must be distinguishable from a
+    # vector tileset ID. Raster and tileset IDs share one namespace
+    # (contracts.md §18 makes an identical string a collision), so the
+    # distinction lives in the shape, not in the string.
+    full, gateway = _full_with_rasters({"unosat/fwi-rp10": _raster_record(presets={"fwi": {}})})
+    doc = documents.build_lookup(full, gateway, NOW_ISO)
+    for entries in doc["by_raster_href"].values():
+        assert all(isinstance(entry, dict) for entry in entries)
+        assert all(set(entry) <= {"id", "kind", "asset_key", "presets"} for entry in entries)
+    for ids in doc["by_href"].values():
+        assert all(isinstance(tileset_id, str) for tileset_id in ids)
+
+
+def test_by_raster_href_groups_two_mosaics_of_one_item_mirror_by_asset_key():
+    # The reason an entry carries asset_key at all: one collection-mirror
+    # URL is the key for one mosaic per COG item asset key.
+    mosaic = {"minzoom": 8, "maxzoom": 22, "bounds": [6.0, 0.0, 8.0, 1.0]}
+    full, gateway = _full_with_rasters(
+        {
+            "copernicus-dem/glo-30-2024-1/mosaic/hem": _mosaic_record(
+                mosaic=mosaic, asset_key="hem"
+            ),
+            _MOSAIC_RASTER_ID: _mosaic_record(mosaic=mosaic, asset_key="dem"),
+        }
+    )
+    doc = documents.build_lookup(full, gateway, NOW_ISO)
+    entries = doc["by_raster_href"][_ITEMS_URL]
+    # Sorted by id, deterministically, whatever order the records arrived in.
+    assert [entry["id"] for entry in entries] == [
+        "copernicus-dem/glo-30-2024-1/mosaic/dem",
+        "copernicus-dem/glo-30-2024-1/mosaic/hem",
+    ]
+    assert [entry["asset_key"] for entry in entries] == ["dem", "hem"]
+    assert all(entry["kind"] == "cog-mosaic" for entry in entries)
+
+
+def test_by_raster_href_omits_asset_key_rather_than_writing_null():
+    record = _raster_record(
+        kind="zarr",
+        asset_key=None,
+        variable="temperature",
+        href="https://publisher.example.com/store.zarr",
+        presets={"default": {}},
+    )
+    full, gateway = _full_with_rasters({"unosat/store/temperature": record})
+    doc = documents.build_lookup(full, gateway, NOW_ISO)
+    entry = doc["by_raster_href"]["https://publisher.example.com/store.zarr"][0]
+    assert "asset_key" not in entry
+    assert entry == {"id": "unosat/store/temperature", "kind": "zarr", "presets": ["default"]}
+
+
+def test_a_raster_with_no_preset_is_absent_from_the_raster_branch():
+    # contracts.md §18: no presets means no tiles and no TileJSON, so an
+    # href resolving to it would be a dead end. It stays visible as the
+    # catalog index's own rasters_unrenderable entry instead.
+    full, gateway = _full_with_rasters({"unosat/fwi-rp10": _raster_record(presets={})})
+    doc = documents.build_lookup(full, gateway, NOW_ISO)
+    assert doc["by_raster_href"] == {}
+
+
+def test_by_raster_href_preset_ids_are_bounded_by_count():
+    presets = {f"preset-{i:03d}": {} for i in range(80)}
+    full, gateway = _full_with_rasters({"unosat/fwi-rp10": _raster_record(presets=presets)})
+    doc = documents.build_lookup(full, gateway, NOW_ISO)
+    entry = doc["by_raster_href"][_COG_HREF][0]
+    assert len(entry["presets"]) == documents.MAX_PRESET_IDS_IN_LOOKUP_ENTRY
+    # Whole ids only -- a cut preset id would resolve to nothing.
+    assert entry["presets"] == sorted(presets)[: documents.MAX_PRESET_IDS_IN_LOOKUP_ENTRY]
+
+
+def test_lookup_shard_resolves_a_cog_href_the_same_way_lookup_json_does():
+    full, gateway = _full_with_rasters({"unosat/fwi-rp10": _raster_record(presets={"fwi": {}})})
+    lookup = documents.build_lookup(full, gateway, NOW_ISO)
+    shards = documents.build_lookup_shards(full, gateway, NOW_ISO)
+    prefix = documents.href_shard_prefix(_COG_HREF)
+    assert shards[prefix]["by_raster_href"][_COG_HREF] == lookup["by_raster_href"][_COG_HREF]
+
+
+def test_raster_branch_shard_union_equals_lookup_json_with_no_duplicates():
+    mosaic = {"minzoom": 8, "maxzoom": 22, "bounds": [6.0, 0.0, 8.0, 1.0]}
+    full, gateway = _full_with_rasters(
+        {
+            "unosat/fwi-rp10": _raster_record(presets={"fwi": {}}),
+            _MOSAIC_RASTER_ID: _mosaic_record(mosaic=mosaic),
+        }
+    )
+    lookup = documents.build_lookup(full, gateway, NOW_ISO)
+    shards = documents.build_lookup_shards(full, gateway, NOW_ISO)
+    seen: dict[str, list[dict]] = {}
+    for prefix, shard in shards.items():
+        for href, entries in shard["by_raster_href"].items():
+            assert href not in seen, f"{href!r} duplicated across shards"
+            assert documents.href_shard_prefix(href) == prefix
+            seen[href] = entries
+    assert seen == lookup["by_raster_href"]
+    assert len(seen) == 2
+
+
+def test_write_documents_resolves_a_bare_cog_href_to_a_tilejson_it_actually_wrote(tmp_path):
+    """#36 success criterion 4, end to end: a client holding only a COG
+    asset href reaches a working TileJSON without knowing the catalog ID
+    -- one shard fetch, then one TileJSON fetch, both really on disk."""
+    full, gateway = _full_with_rasters({"unosat/fwi-rp10": _raster_record(presets={"fwi": {}})})
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    # 1. the client hashes the href it holds and fetches that one shard.
+    prefix = documents.href_shard_prefix(_COG_HREF)
+    shard = json.loads((tmp_path / "lookup" / f"{prefix}.json").read_text())
+    entry = shard["by_raster_href"][_COG_HREF][0]
+    raster_id, preset_id = entry["id"], entry["presets"][0]
+
+    # 2. the raster ID and preset it found name a document that exists.
+    tilejson_key = f"raster/{raster_id}/{preset_id}/tilejson.json"
+    assert tilejson_key in result.keys
+    doc = json.loads((tmp_path / tilejson_key).read_text())
+    assert doc["tileSize"] == 256
+    assert doc["tiles"] == [f"{PUBLIC_BASE}/raster/{raster_id}/{preset_id}/{{z}}/{{x}}/{{y}}.png"]
+    # 3. and it is the record the client's own href names.
+    assert doc["portolan:source"] == _COG_HREF
+
+    # The whole-index document resolves it identically.
+    lookup = json.loads((tmp_path / "lookup.json").read_text())
+    assert lookup["by_raster_href"][_COG_HREF] == shard["by_raster_href"][_COG_HREF]
+
+
+def test_write_documents_resolves_an_item_mirror_href_to_a_mosaics_tilejson(tmp_path):
+    mosaic = {
+        "quadkey_zoom": 8,
+        "minzoom": 8,
+        "maxzoom": 22,
+        "bounds": [6.0, 0.0, 8.0, 1.0],
+        "items": ["https://example.com/a.tif"],
+        "tiles": {"03032000": [0]},
+        "item_count": 1,
+    }
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: _mosaic_record(mosaic=mosaic)})
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    prefix = documents.href_shard_prefix(_ITEMS_URL)
+    shard = json.loads((tmp_path / "lookup" / f"{prefix}.json").read_text())
+    entry = shard["by_raster_href"][_ITEMS_URL][0]
+    assert entry["id"] == _MOSAIC_RASTER_ID
+    assert entry["asset_key"] == "data"
+    assert f"raster/{_MOSAIC_RASTER_ID}/{entry['presets'][0]}/tilejson.json" in result.keys
+
+
+def test_the_raster_branch_counts_toward_lookup_jsons_own_hard_limit(tmp_path, monkeypatch):
+    # issue #41: same size caps, same exit-code-4 behaviour (contracts.md
+    # §6/§8). by_raster_href is part of lookup.json, so a raster branch
+    # alone can trip the all-or-nothing critical limit -- and when it does
+    # the whole step writes nothing, rather than a site without its index.
+    rasters = {
+        f"unosat/collection-{i:04d}": _raster_record(
+            collection_id=f"collection-{i:04d}",
+            href=f"https://publisher.example.com/{i:04d}.tif",
+            presets={"fwi": {}},
+        )
+        for i in range(50)
+    }
+    full, gateway = _full_with_rasters(rasters)
+    monkeypatch.setattr(documents, "MAX_CRITICAL_DOCUMENT_BYTES", 2048)
+    try:
+        documents.write_documents(tmp_path, full, gateway)
+    except documents.DocumentTooLargeError as exc:
+        assert "lookup.json" in str(exc)
+    else:
+        raise AssertionError("expected lookup.json to trip MAX_CRITICAL_DOCUMENT_BYTES")
+    assert list(tmp_path.rglob("*")) == []

@@ -135,6 +135,17 @@ def test_build_lookup_shape_and_both_maps():
     }
 
 
+def test_build_lookup_raster_branch_is_an_empty_map_when_there_are_no_rasters():
+    # issue #41: the key is always present, so a client never has to tell
+    # "no raster matched" apart from "this service has no raster branch".
+    # (The branch's own content is tested in test_documents_raster.py,
+    # next to the raster record fixtures it needs.)
+    full, gateway = build_full_and_gateway()
+    assert "rasters" not in full
+    doc = documents.build_lookup(full, gateway, NOW_ISO)
+    assert doc["by_raster_href"] == {}
+
+
 def test_build_lookup_includes_retired_and_unavailable_tilesets():
     full, gateway = build_full_and_gateway()
     doc = documents.build_lookup(full, gateway, NOW_ISO)
@@ -173,8 +184,15 @@ def test_build_lookup_shards_empty_shard_has_the_full_document_shape():
     shards = documents.build_lookup_shards(full, gateway, NOW_ISO)
     # No fixture href hashes to "00" (confirmed by the union/no-duplicates
     # test below covering every href); it is still a real document, never
-    # missing or null.
-    assert shards["00"] == {"schema": 1, "generated": NOW_ISO, "by_href": {}}
+    # missing or null. Both href maps are always present, even empty
+    # (issue #41) -- a client must never have to tell "no raster hashed
+    # here" apart from "this build has no raster branch at all".
+    assert shards["00"] == {
+        "schema": 1,
+        "generated": NOW_ISO,
+        "by_href": {},
+        "by_raster_href": {},
+    }
 
 
 def test_build_lookup_shards_union_equals_by_href_with_no_duplicates():

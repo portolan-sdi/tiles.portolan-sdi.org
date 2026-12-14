@@ -47,8 +47,12 @@ this service.
   catalog, title and tileset count.
 - [`/lookup.json`](https://tiles.portolan-sdi.org/lookup.json): maps a
   publisher's archive URL, or `(catalog, collection id)`, to the tileset
-  ID(s) served here.
-- `/lookup/{prefix}.json`: one 256th of `lookup.json`'s `by_href` map, keyed
+  ID(s) served here. Its `by_raster_href` map does the same for rasters:
+  a publisher's COG/Zarr asset URL (or, for an item-level mosaic, the
+  collection's item-mirror URL) to the raster ID(s) and preset ids served
+  under `/raster`.
+- `/lookup/{prefix}.json`: one 256th of `lookup.json`'s `by_href` and
+  `by_raster_href` maps, keyed
   by the first 2 hex characters of `sha256(href)` -- fetch one small shard
   instead of the whole index to resolve a single archive URL. The shard
   template is in `/index.json`'s `endpoints.href_lookup_shard`.

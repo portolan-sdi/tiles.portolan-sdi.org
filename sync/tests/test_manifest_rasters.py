@@ -481,3 +481,175 @@ def test_prepare_manifests_zarr_record_carries_its_real_variable_name(tmp_path):
     record = result.full["rasters"]["synthcat/imagery"]
     assert record["kind"] == "zarr"
     assert record["variable"] == "variables"
+
+
+# ---------------------------------------------------------------------------
+# issue #41: a mosaic record carries the item-mirror URL it was built from,
+# and lookup.json keys it under exactly that URL
+# ---------------------------------------------------------------------------
+
+
+def _write_items_parquet(path: Path, rows: list[dict]) -> None:
+    """A tiny items table shaped like a real registry one -- an ``id``
+    column, a ``bbox`` struct and an ``assets`` struct of ``href``s
+    (``mosaics.py``'s own measured shape; ``test_mosaics.py`` has the
+    fuller version of this helper, kept separate so neither module has
+    to import the other's privates)."""
+    asset_keys = sorted({key for row in rows for key in row["assets"]})
+    asset_fields = ", ".join(f"{key} STRUCT(href VARCHAR)" for key in asset_keys)
+    connection = duckdb.connect()
+    connection.execute(
+        f"CREATE TABLE items (id VARCHAR, "
+        f"bbox STRUCT(xmin DOUBLE, ymin DOUBLE, xmax DOUBLE, ymax DOUBLE), "
+        f"assets STRUCT({asset_fields}))"
+    )
+    for row in rows:
+        xmin, ymin, xmax, ymax = row["bbox"]
+        values = ", ".join(f"{key}: {{href: '{row['assets'][key]}'}}" for key in asset_keys)
+        connection.execute(
+            f"INSERT INTO items VALUES ('{row['id']}', "
+            f"{{xmin: {xmin}, ymin: {ymin}, xmax: {xmax}, ymax: {ymax}}}, {{{values}}})"
+        )
+    connection.execute(f"COPY items TO '{path.as_posix()}' (FORMAT PARQUET)")
+
+
+def test_prepare_manifests_mosaic_record_carries_its_item_mirror_url(tmp_path):
+    from portolan_tiles_sync import documents
+
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": "N00_E006",
+                "bbox": (6.0, 0.0, 7.0, 1.0),
+                "assets": {"dem": "https://example.com/N00_E006_DEM.tif"},
+            }
+        ],
+    )
+    original = _collection_original(
+        assets={"geoparquet-items": {"href": "./items.parquet"}},
+        renders={"dem": {"assets": ["dem"], "colormap_name": "terrain", "rescale": [[0, 4000]]}},
+    )
+    collection_href = f"file://{tmp_path.as_posix()}/collection.json"
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [{"catalog": "synthcat", "id": "grid", "href": collection_href, "original": original}],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n  synthcat/grid/mosaic/dem:\n    mosaic: true\n"
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404)))
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+            sources_dir=sources_dir,
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/dem"]
+    items_url = f"file://{items_path.as_posix()}"
+    # The URL the mosaic was actually scanned from -- the collection's own
+    # relative "./items.parquet" resolved against its collection href.
+    assert record["items_url"] == items_url
+    assert record["href"] is None
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+    # ... and that is the key the raster branch of lookup.json uses, so a
+    # client holding the mirror URL resolves it to this mosaic (issue #41).
+    lookup = documents.build_lookup(result.full, result.gateway, "2026-12-07T12:00:00Z")
+    assert lookup["by_raster_href"][items_url] == [
+        {
+            "id": "synthcat/grid/mosaic/dem",
+            "kind": "cog-mosaic",
+            "asset_key": "dem",
+            "presets": ["dem"],
+        }
+    ]
+
+
+def test_prepare_manifests_an_auto_detected_mosaic_is_keyed_into_the_lookup_too(tmp_path):
+    """#36 G2a (PR #46) finds a mosaic with no ``sources/`` entry at all;
+    issue #41 must key THAT record into ``by_raster_href`` exactly like an
+    override-opted one -- ``items_url`` is set inside the one ``targets``
+    loop, which covers both, rather than on the override path alone."""
+    from portolan_tiles_sync import documents
+
+    item_href = "https://example.com/naip/2024/mo_30cm_38090/visual.tif"
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": "mo_30cm_38090",
+                "bbox": (-90.5, 38.5, -90.4, 38.6),
+                "assets": {"visual": item_href},
+            }
+        ],
+    )
+    original = _collection_original(
+        assets={
+            "geoparquet-items": {
+                "href": "./items.parquet",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["collection-mirror"],
+            }
+        },
+    )
+    original["item_assets"] = {
+        "visual": {
+            "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+            "roles": ["visual"],
+        }
+    }
+    original["extent"] = {"spatial": {"bbox": [[-90.5, 38.5, -90.4, 38.6]]}}
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "synthcat",
+                "id": "naip-2024",
+                "href": f"file://{tmp_path.as_posix()}/collection.json",
+                "original": original,
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+    # A real 3-band 8-bit COG at the item href: #36 G2b's representative
+    # probe reads it and the rgb rung earns the mosaic its "natural"
+    # preset, without which there would be no TileJSON to resolve to.
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_make_handler({item_href: build_cog_bytes(band_count=3)}))
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+        )
+    )
+
+    # No sources_dir was passed at all -- this mosaic is auto-detected.
+    record = result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
+    items_url = f"file://{items_path.as_posix()}"
+    assert record["items_url"] == items_url
+    assert set(record["presets"]) == {"natural"}
+
+    lookup = documents.build_lookup(result.full, result.gateway, "2026-12-07T12:00:00Z")
+    assert lookup["by_raster_href"][items_url] == [
+        {
+            "id": "synthcat/naip-2024/mosaic/visual",
+            "kind": "cog-mosaic",
+            "asset_key": "visual",
+            "presets": ["natural"],
+        }
+    ]

@@ -548,6 +548,7 @@ Authority for generated documents; never read by a Lambda.
       "kind": "cog|zarr|cog-mosaic",
       "asset_key": "data", "variable": null,
       "href": "publisher's absolute URL", "read_url": "URL raster.json carries",
+      "items_url": "cog-mosaic only: the collection's item-mirror URL",
       "size": 0, "etag": "…", "last_modified": "…",
       "crs": "EPSG:3857", "bounds": [w, s, e, n],
       "minzoom": 7, "maxzoom": 18,
@@ -599,6 +600,19 @@ still appears on the catalog page under "rasters we could not render",
 naming the missing field (`docs/plan.md` component 5). `raster_warnings` is
 the raster-discovery run's own warning list, parallel to the top-level
 `warnings` tilesets and styles already share.
+
+`items_url` (issue #41) is present on a `kind: "cog-mosaic"` record only,
+and only once its `mosaic.json` was actually built: the collection's own
+item-mirror URL (`mosaics.items_asset_href`'s own role-first, key-fallback
+resolution, joined against the collection's href — the same URL
+`mosaic.json` was scanned from), whether that mosaic was auto-detected or
+opted in through `overrides.yaml` (§18). It is
+absent from every `cog`/`zarr` record, which carry their own `href`
+instead, and it is a **discovery** field, never a read path: it is the
+record's `lookup.json` `by_raster_href` key and its TileJSON's
+`portolan:source` (§8), and it never reaches `manifest/raster.json`, whose
+reader resolves a mosaic through `read_url` alone (§18). A `--catalog` run
+carries it forward with the rest of the record.
 
 `gateway_routing` (spec D4) is not required, so a manifest written before this
 field existed still validates. `regions` is the full configured `gatewayRegions`
@@ -789,7 +803,31 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   preset of every raster record that has at least one (§6, §18); a static
   TileJSON, unversioned (a raster preset has no version token to go stale),
   served from the site bucket exactly as §2's `/raster/…/tilejson.json`
-  route says.
+  route says. Exact shape (issue #41, #36 G4 -- this bullet previously
+  named the document without saying what is in it):
+  `{"tilejson":"3.0.0","name","tiles":["{PUBLIC_BASE}/raster/{raster ID}/{preset}/{z}/{x}/{y}.png"],"minzoom","maxzoom","bounds":[w,s,e,n],"center":[lon,lat,zoom],"tileSize":256,"attribution","scheme":"xyz"}`,
+  plus `portolan:source` when the record has one. Everything a MapLibre
+  `{type: "raster"}` source needs and nothing more: `tileSize` is **always
+  the integer 256**, stating §17's own fixed tile size in the one document
+  a raster source is built from (a vector TileJSON has no such field, and
+  a raster one has no `vector_layers` -- §18's "no presets, no tiles, no
+  TileJSON" means a document only ever exists for a servable preset).
+  `minzoom`/`maxzoom` are the record's own (§18: `minzoom` is a hard
+  floor, so a client that honours it never asks for the 204 below it);
+  `bounds` is the record's own `bounds` when it has one, else
+  web-mercator's full extent (`DEFAULT_RASTER_BOUNDS`), and `center` is
+  derived from `bounds` and the zoom pair, the only derived numbers in the
+  document. `name` falls back to the raster ID, `attribution` is plain
+  text under this section's last-bullet rule, and `tiles[]` holds exactly
+  one `PUBLIC_BASE` URL -- never a `lambda-url` hostname (§17), and never
+  a versioned template (there is no version token to version it with).
+  `portolan:source` is the publisher URL the service read, the SAME
+  string `lookup.json`'s `by_raster_href` keys this record under (below):
+  the COG/Zarr asset URL for a `kind: "cog"`/`"zarr"` record, the
+  item-mirror URL for a `cog-mosaic`. It is omitted entirely, never
+  written `null`, for a record that has neither, which is the same
+  "omit rather than write null" rule a style's empty `attribution`
+  already follows.
 - **(phase 3)** `manifest/raster.json` -- the private, compact runtime
   manifest raster-data loads (§17, §18); never routed by the edge, exactly
   like `manifest/gateway.json` and `manifest/full.json`.
@@ -802,7 +840,7 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   `MAX_DOCUMENT_BYTES` (8 MiB) apply to them unchanged: one unreadable COG,
   one oversized mosaic, or one raster record with a write error costs only
   its own document.
-- `lookup.json`: `{"schema":1,"generated":"…","by_href":{"<publisher archive URL>":["<tileset ID>", …]},"by_collection":{"<catalog>|<original collection id>":["<tileset ID>", …]}}`.
+- `lookup.json`: `{"schema":1,"generated":"…","by_href":{"<publisher archive URL>":["<tileset ID>", …]},"by_raster_href":{"<publisher COG/Zarr or item-mirror URL>":[{"id":"<raster ID>","kind":"cog|zarr|cog-mosaic","asset_key":"…","presets":["<preset id>", …]}, …]},"by_collection":{"<catalog>|<original collection id>":["<tileset ID>", …]}}`.
   `by_href` is keyed on the tileset record's `href` field: the absolute
   URL `crawl._resolve` produced (`urllib.parse.urljoin` of a relative
   STAC asset href against its collection's own href), then
@@ -850,17 +888,68 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   or any other CPython version, each of which may normalize
   differently -- and hash the result; skipping (a)-(d), or implementing
   them differently, lands on the wrong shard.
+  **`by_raster_href` -- the raster branch (issue #41, #36 G4).** The same
+  href-keyed resolution for `/raster`, as a **parallel map** rather than
+  extra entries in `by_href`: `by_href`'s values are bare tileset-ID
+  strings a client turns straight into `/vector/{tileset ID}/tilejson.json`
+  (portolan-browser's `tileServer.js` does exactly that), so a raster id
+  mixed into that map would send every existing client to a 404. A
+  separate key is purely additive -- an old client never reads it, a new
+  one does -- and it answers "which namespace is this id in?" from the
+  document's shape rather than from the value, which matters because the
+  two namespaces genuinely overlap: §18 makes a raster ID equal to a
+  tileset ID a collision, and the tileset wins.
+  Keyed on **the href a client actually holds**, one rule per kind:
+  for `kind: "cog"` and `kind: "zarr"`, the record's own `href` -- the
+  absolute COG/Zarr asset URL, derived exactly as `by_href`'s own keys
+  are, so (a)-(d) and the client rule above apply to it unchanged; for
+  `kind: "cog-mosaic"`, the collection's **item-mirror** URL (its
+  `collection-mirror` GeoParquet, resolved against the collection's own
+  href), carried on the record as `items_url` (§6). A mosaic's own `href`
+  is `null` by construction and its `read_url` is a private site-bucket
+  key the edge never serves (§18), so the mirror is the only URL a client
+  can hold for one.
+  Each value is a LIST of typed entries, sorted by `id`, never bare id
+  strings: `id` (the raster ID), `kind`, `asset_key` (present when the
+  record has one -- load-bearing for a mosaic, since one item mirror
+  carries one mosaic per COG item asset key, and informational for a
+  plain COG; omitted entirely, never `null`, when the record has none)
+  and `presets`, the preset ids that record publishes. `presets` is the
+  part a client cannot derive: a raster TileJSON URL names a preset
+  (`/raster/{raster ID}/{preset}/tilejson.json`) where a vector one does
+  not, so a resolver that stopped at the raster ID would leave the client
+  one unanswerable question and a second document to fetch. It is bounded
+  by count and total written bytes exactly like a catalog-index raster
+  entry's own `presets` (at most 50 ids, ≤ 4,096 B); a truncated list is
+  still a working handle, since every id in it resolves to a real
+  TileJSON and `catalogs/{catalog}/index.json` carries the full set.
+  Only **renderable** records appear -- a record with no preset has no
+  tiles, no TileJSON, no WMTS layer and no OGC collection (§18), so
+  listing it would resolve an href to a dead end; it stays visible as
+  that catalog index's own `rasters_unrenderable` entry, with the reason.
+  The branch is built from the manifest's raster records whatever
+  `--skip-raster` did this run, exactly as `by_href` is built from
+  tileset records whatever `--skip-styles` did: such a run carries every
+  raster record forward unchanged (§6) and leaves the previous build's
+  raster documents in place, so emptying the branch would break
+  resolution for documents that are still served.
 - `lookup/{prefix}.json` (issue #3): 256 shard files, one per 2-lowercase-hex-
   character `{prefix}` (`00`–`ff`), written every build, even a `{prefix}`
-  no href hashes to that build (`{"by_href":{}}`, never a missing file or a
-  404). Each is `{"schema":1,"generated":"…","by_href":{"<publisher archive
-  URL>":["<tileset ID>", …]}}` — the same shape as `lookup.json`'s own
-  `by_href`, restricted to the hrefs whose shard a client would compute for
-  them. `{prefix}` is the first 2 hex characters (lowercase) of the SHA-256
-  digest of the href's UTF-8 bytes, taken EXACTLY as it is stored in
-  `by_href` above — see the client rule above for exactly which string to
-  hash. The union of every shard's `by_href`, with no href duplicated
-  across two shards, is exactly `lookup.json`'s `by_href`. Written through
+  no href hashes to that build (`{"by_href":{},"by_raster_href":{}}`, never
+  a missing file or a 404). Each is `{"schema":1,"generated":"…","by_href":
+  {"<publisher archive URL>":["<tileset ID>", …]},"by_raster_href":{"<publisher
+  COG/Zarr or item-mirror URL>":[{…}, …]}}` — the same shape as
+  `lookup.json`'s own two href maps, each restricted to the hrefs whose
+  shard a client would compute for them, and **both keys always present**,
+  even when one or both are empty. `{prefix}` is the first 2 hex characters
+  (lowercase) of the SHA-256 digest of the href's UTF-8 bytes, taken
+  EXACTLY as it is stored in
+  `by_href`/`by_raster_href` above — see the client rule above for exactly
+  which string to hash. The union of every shard's `by_href`, with no href
+  duplicated across two shards, is exactly `lookup.json`'s `by_href`, and
+  the same holds for `by_raster_href`: one fetch of one shard resolves
+  either kind of href, since both are sharded by the same digest of the
+  same kind of key (issue #41). Written through
   the ordinary bounded per-item writer (contracts.md §8, like a tileset
   TileJSON or catalog index), not the critical all-or-nothing path
   `lookup.json`/`index.json` use — a client that already has `lookup.json`

@@ -124,7 +124,8 @@
 # will name the exact URL that 404s, which is where to start.
 #
 # WAF REQUEST BUDGET (binding carry-forward from Task 12's
-# RasterRateLimitPerIp, 300 requests/5 minutes per source IP -- Task 12
+# RasterRateLimitPerIp, 12,000 requests/5 minutes per source IP -- Task 12,
+# raised from 300 on 2026-12-14 when real browser sessions 429'd
 # review, Important: "can 429 CI's own e2e sweeps from one runner IP").
 # This script issues AT MOST 16 HTTP requests against the live service
 # per run:
@@ -138,7 +139,7 @@
 #   + 2 mosaic zoom-range tiles (assertion 10, #40 -- on by default since
 #     2026-12-14; 0 when PHASE3_CHECK_ZOOM_RANGE=0)
 #   = 18 requests (16 with assertion 10 disabled), under 6% of the
-# 300-request/5-minute budget -- comfortably
+# 12,000-request/5-minute budget -- comfortably
 # over the brief's own "stay under half" (150) bar. (Fewer are made whenever a
 # document fetch a later step depends on already failed -- e.g. a 404
 # tilejson.json skips the tiles[0] substitution fetch entirely rather
@@ -435,7 +436,7 @@ fetch() {
 	request_count="$(wc -c <"$REQUEST_COUNT_FILE" | tr -d ' ')"
 	status="$(http_get "$url" "$out" "$out.headers")"
 	if [ "$status" = "429" ]; then
-		printf 'FAIL: %s: status 429 -- rate-limited by the WAF'"'"'s RasterRateLimitPerIp (300 requests/5 min per source IP, contracts.md Task 12); this script makes only %s request(s) so far this run, well under budget -- check for other traffic against /raster/* from this runner'"'"'s IP\n' "$url" "$request_count" >&2
+		printf 'FAIL: %s: status 429 -- rate-limited by the WAF'"'"'s RasterRateLimitPerIp (12,000 requests/5 min per source IP, contracts.md Task 12); this script makes only %s request(s) so far this run, well under budget -- check for other traffic against /raster/* from this runner'"'"'s IP\n' "$url" "$request_count" >&2
 		printf '%s\n' "$url" >>"$RATE_LIMITED_FILE"
 	fi
 	printf '%s' "$status"
@@ -1355,7 +1356,7 @@ fi
 log ""
 log "base:        $BASE"
 log "self-test:   $SELF_TEST"
-log "requests:    $REQUEST_COUNT (WAF budget: 300/5min per IP, Task 12; this script stays well under half of it every run)"
+log "requests:    $REQUEST_COUNT (WAF budget: 12,000/5min per IP, Task 12; this script stays far under it every run)"
 log "checks:      $CHECKS passed"
 log "failures:    $FAILURES"
 

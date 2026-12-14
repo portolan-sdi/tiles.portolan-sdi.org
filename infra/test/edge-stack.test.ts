@@ -181,14 +181,44 @@ describe("EdgeStack", () => {
         }),
       );
     });
+
+    it("carves /raster/* out of the global rule, so tile browsing answers only to RasterRateLimitPerIp", () => {
+      template.hasResourceProperties(
+        "AWS::WAFv2::WebACL",
+        Match.objectLike({
+          Rules: Match.arrayWith([
+            Match.objectLike({
+              Name: "RateLimitPerIp",
+              Statement: {
+                RateBasedStatement: Match.objectLike({
+                  ScopeDownStatement: {
+                    NotStatement: {
+                      Statement: {
+                        ByteMatchStatement: Match.objectLike({
+                          FieldToMatch: { UriPath: {} },
+                          PositionalConstraint: "STARTS_WITH",
+                          SearchString: "/raster/",
+                        }),
+                      },
+                    },
+                  },
+                }),
+              },
+            }),
+          ]),
+        }),
+      );
+    });
   });
 
   describe("/raster-scoped rate rule (Task 12)", () => {
-    // The /raster rate limit is HALF the rasterizer's 600: a COG or Zarr
-    // tile costs more than a vector render, and docs/plan.md's WAF spike
-    // ("a 20-layer QGIS project stays under the per-IP limit") is satisfied
-    // with room to spare at 300 per 5 minutes per IP.
-    it("adds a /raster-scoped rate rule at priority 3, tighter than the global one", () => {
+    // 12,000 per 5 minutes per IP: sized for an aggressive interactive
+    // pan-and-zoom session (WAF counts cache hits too -- it evaluates
+    // before CloudFront's cache), while a full-pyramid bulk pull still
+    // trips it. The general RateLimitPerIp carves /raster/* out, so this
+    // rule alone governs tile browsing; the old 300 (sized for a QGIS
+    // pull pattern) 429'd real browser sessions on 2026-12-14.
+    it("adds a /raster-scoped rate rule at priority 3 with its own higher ceiling", () => {
       template.hasResourceProperties(
         "AWS::WAFv2::WebACL",
         Match.objectLike({
@@ -206,7 +236,7 @@ describe("EdgeStack", () => {
               },
               Statement: {
                 RateBasedStatement: Match.objectLike({
-                  Limit: 300,
+                  Limit: 12000,
                   EvaluationWindowSec: 300,
                   AggregateKeyType: "IP",
                   ScopeDownStatement: {

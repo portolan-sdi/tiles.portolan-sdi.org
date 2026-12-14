@@ -174,9 +174,13 @@ def test_load_overrides_file_rejects_case_insensitive_duplicate_mosaic_hosts(tmp
     result = load_overrides_file(path)
     assert result.schema_errors == ()
     assert result.overrides is None
-    assert len(result.id_errors) == 1
-    assert "imagery.example.com" in result.id_errors[0]
-    assert "more than once" in result.id_errors[0]
+    # The whole message, compared exactly: a `"<host>" in <error text>`
+    # assertion reads to CodeQL as URL substring sanitization, and this
+    # says more anyway -- which host, and why it is one host.
+    assert result.id_errors == (
+        "overrides.yaml: mosaic_hosts lists host 'imagery.example.com' more than once "
+        "(hostnames are matched case-insensitively)",
+    )
 
 
 def test_load_overrides_file_leaves_mosaic_hosts_empty_when_absent(tmp_path: Path):

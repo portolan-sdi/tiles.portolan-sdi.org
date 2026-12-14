@@ -369,11 +369,122 @@ def _by_href_map(full: Mapping[str, Any], gateway: Mapping[str, Any]) -> dict[st
     return {href: sorted(ids) for href, ids in by_href.items()}
 
 
+#: How many preset ids one ``by_raster_href`` entry carries -- the same
+#: bound a catalog-index raster entry's own ``presets`` list already uses
+#: (``MAX_PRESET_IDS_IN_RASTER_ENTRY``/``MAX_PRESET_IDS_BYTES_IN_RASTER_ENTRY``,
+#: mirroring ``presets.MAX_PRESETS_PER_RASTER``), named separately here so
+#: the lookup branch's own budget can move without touching the catalog
+#: index's. A truncated list is still a working handle: every id in it
+#: resolves to a real TileJSON, and the catalog index carries the full set.
+MAX_PRESET_IDS_IN_LOOKUP_ENTRY = 50
+MAX_PRESET_IDS_BYTES_IN_LOOKUP_ENTRY = 4_096
+
+
+def raster_lookup_href(record: Mapping[str, Any]) -> str | None:
+    """The one href a client actually HOLDS for this raster record -- the
+    ``by_raster_href`` key it hashes (issue #41, #36 G4), or ``None`` for a
+    record that has none.
+
+    - ``kind: "cog"`` / ``kind: "zarr"``: the record's own ``href``, the
+      absolute COG/Zarr asset URL ``crawl._resolve`` produced -- exactly
+      the string the publisher's own STAC collection hands a client, and
+      the same shape of key ``_by_href_map`` uses for a PMTiles archive.
+    - ``kind: "cog-mosaic"``: the collection's **item-mirror** URL
+      (``items_url``, the ``collection-mirror`` GeoParquet
+      ``mosaics.items_asset_href`` resolved). A mosaic's own ``href`` is
+      ``None`` by construction (it is never one probed dataset) and its
+      ``read_url`` is a private site-bucket key (``raster_mosaic_url``,
+      never public), so the mirror is the only URL a client can hold and
+      hash. One mirror maps to one mosaic per item asset key, which is why
+      an entry carries ``asset_key``.
+
+    Not a URL the client must re-derive: it is stored verbatim, hashed
+    verbatim (``href_shard_prefix``), with the same "hash it exactly as
+    received" client rule ``by_href`` already has (contracts.md §8)."""
+    if record.get("kind") == "cog-mosaic":
+        items_url = record.get("items_url")
+        return items_url if isinstance(items_url, str) and items_url else None
+    href = record.get("href")
+    return href if isinstance(href, str) and href else None
+
+
+def _raster_lookup_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    """One ``by_raster_href`` value: a typed entry, never a bare id string,
+    so it can never be mistaken for one of ``by_href``'s own tileset IDs
+    (contracts.md §18 makes a raster ID and a tileset ID that stringify
+    identically a real collision, which the tileset wins -- the two
+    namespaces genuinely overlap, so the shape has to carry the
+    distinction rather than the value).
+
+    ``presets`` is the part a client cannot derive: ``/raster/{raster ID}/
+    {preset}/tilejson.json`` names a preset, unlike ``/vector/{tileset ID}/
+    tilejson.json``, so an href-keyed resolver that stopped at the raster
+    ID would still leave the client one unanswerable question. ``asset_key``
+    is carried when the record has one -- load-bearing for a mosaic (one
+    item mirror, one mosaic per COG item asset key), informational for a
+    plain COG, omitted entirely for a record whose key is ``None`` (a Zarr
+    record addressed by variable), never written ``null``."""
+    entry: dict[str, Any] = {"id": raster_id, "kind": record.get("kind")}
+    asset_key = record.get("asset_key")
+    if isinstance(asset_key, str) and asset_key:
+        entry["asset_key"] = asset_key
+    entry["presets"] = sanitize.bounded_id_list(
+        sorted((record.get("presets") or {}).keys()),
+        count_limit=MAX_PRESET_IDS_IN_LOOKUP_ENTRY,
+        total_byte_limit=MAX_PRESET_IDS_BYTES_IN_LOOKUP_ENTRY,
+    )
+    return entry
+
+
+def _by_raster_href_map(full: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """``by_raster_href`` (issue #41, #36 G4): the raster branch of the
+    lookup documents, keyed on the hrefs a client actually holds
+    (``raster_lookup_href``) and valued with typed entries
+    (``_raster_lookup_entry``).
+
+    Only RENDERABLE records appear (``renderable_rasters``, defined below
+    with the other raster builders -- the same function
+    ``build_raster_manifest`` and ``write_documents``'s TileJSON loop
+    read): a record with no preset has no tiles, no TileJSON, no WMTS
+    layer and no OGC collection (contracts.md §18), so advertising it
+    here would resolve an href to a dead end. It stays visible as the
+    catalog index's own ``rasters_unrenderable`` entry, with the reason.
+
+    Built from the manifest's raster records whatever ``--skip-raster``
+    did this run, exactly as ``_by_href_map`` is built from tileset
+    records whatever ``--skip-styles`` did: such a run carries every
+    raster record forward unchanged and leaves the previous build's
+    raster documents in place, so the branch stays accurate rather than
+    emptying out under a partial build."""
+    by_raster_href: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for raster_id, record in renderable_rasters(full).items():
+        key = raster_lookup_href(record)
+        if key is None:
+            continue
+        by_raster_href[key].append(_raster_lookup_entry(raster_id, record))
+    return {
+        href: sorted(entries, key=lambda entry: entry["id"])
+        for href, entries in by_raster_href.items()
+    }
+
+
 def build_lookup(
     full: Mapping[str, Any], gateway: Mapping[str, Any], now_iso: str
 ) -> dict[str, Any]:
     """``lookup.json``: every tileset present in ``gateway.json`` (any
-    status), grouped by publisher archive URL and by original collection."""
+    status), grouped by publisher archive URL and by original collection,
+    plus ``by_raster_href`` -- every renderable raster record, grouped by
+    the href a client holds for it (issue #41).
+
+    ``by_raster_href`` is a PARALLEL map rather than extra entries in
+    ``by_href`` (issue #41 left the choice open): ``by_href``'s values are
+    documented as bare tileset-ID strings and existing clients
+    (``portolan-browser``'s ``tileServer.js``) take one and fetch
+    ``/vector/{id}/tilejson.json`` from it, so a raster id mixed into that
+    map would send every one of them to a 404. A separate key is additive
+    -- an old client ignores it, a new one reads it -- and it keeps the
+    "which namespace is this id in?" question answered by the document's
+    shape instead of by guessing at the value."""
     tilesets = full.get("tilesets", {})
     by_collection: dict[str, list[str]] = defaultdict(list)
     for tileset_id in gateway.get("vector", {}):
@@ -384,6 +495,7 @@ def build_lookup(
         "schema": 1,
         "generated": now_iso,
         "by_href": _by_href_map(full, gateway),
+        "by_raster_href": _by_raster_href_map(full),
         "by_collection": {key: sorted(ids) for key, ids in by_collection.items()},
     }
 
@@ -412,17 +524,32 @@ def build_lookup_shards(
     carries, partitioned by ``href_shard_prefix`` so a client transfers one
     small file to resolve one href instead of the whole index. Every prefix
     gets a document every build, even one with no hrefs at all -- the same
-    ``{"schema":1,"generated":…,"by_href":{}}`` shape, never a missing key
-    or a 404. The union of every shard's ``by_href``, with no href
-    duplicated across two shards, is exactly ``lookup.json``'s own
-    ``by_href`` -- both are built from the same ``_by_href_map`` call."""
+    ``{"schema":1,"generated":…,"by_href":{},"by_raster_href":{}}`` shape,
+    never a missing key or a 404. The union of every shard's ``by_href``,
+    with no href duplicated across two shards, is exactly ``lookup.json``'s
+    own ``by_href`` -- both are built from the same ``_by_href_map`` call
+    -- and the same holds for ``by_raster_href`` (issue #41) against
+    ``_by_raster_href_map``, sharded by the SAME ``href_shard_prefix`` of
+    the SAME kind of key, so one client fetch of one shard resolves either
+    kind of href."""
     by_href = _by_href_map(full, gateway)
+    by_raster_href = _by_raster_href_map(full)
     shards: dict[str, dict[str, list[str]]] = {prefix: {} for prefix in SHARD_PREFIXES}
+    raster_shards: dict[str, dict[str, list[dict[str, Any]]]] = {
+        prefix: {} for prefix in SHARD_PREFIXES
+    }
     for href, ids in by_href.items():
         shards[href_shard_prefix(href)][href] = ids
+    for href, entries in by_raster_href.items():
+        raster_shards[href_shard_prefix(href)][href] = entries
     return {
-        prefix: {"schema": 1, "generated": now_iso, "by_href": shard_by_href}
-        for prefix, shard_by_href in shards.items()
+        prefix: {
+            "schema": 1,
+            "generated": now_iso,
+            "by_href": shards[prefix],
+            "by_raster_href": raster_shards[prefix],
+        }
+        for prefix in SHARD_PREFIXES
     }
 
 
@@ -1168,11 +1295,25 @@ def build_raster_tilejson(
     unversioned (a raster preset has no version token to go stale, unlike
     a vector tileset's own TileJSON, §8 PR #19 ruling B). ``tiles[]`` is
     built from ``raster_tile_url`` -- ``PUBLIC_BASE`` only, never a
-    ``lambda-url`` hostname anywhere in this document."""
+    ``lambda-url`` hostname anywhere in this document.
+
+    ``tileSize: 256`` states §17's fixed tile size in the one document a
+    MapLibre ``{type: "raster"}`` source is built from -- a raster source
+    needs it, a vector one has no such field.
+
+    ``portolan:source`` (issue #41) is the href-lookup round trip closed
+    from the other end: the same string ``raster_lookup_href`` keys this
+    record under in ``by_raster_href`` (the COG/Zarr asset URL, or a
+    mosaic's item-mirror URL), so a client that resolved an href to this
+    document can confirm it landed on the record it meant, and one that
+    arrived by any other route can recover the publisher URL the service
+    read -- exactly what the key means on a vector tileset's own TileJSON
+    (§8). Omitted entirely, never written ``null``, for a record with no
+    such href."""
     minzoom = record["minzoom"]
     maxzoom = record["maxzoom"]
     bounds = list(record.get("bounds") or DEFAULT_RASTER_BOUNDS)
-    return {
+    doc = {
         "tilejson": "3.0.0",
         "name": record.get("title") or raster_id,
         "tiles": [raster_tile_url(raster_id, preset_id)],
@@ -1184,6 +1325,10 @@ def build_raster_tilejson(
         "attribution": sanitize.plain_attribution(record.get("attribution")),
         "scheme": "xyz",
     }
+    source = raster_lookup_href(record)
+    if source is not None:
+        doc["portolan:source"] = source
+    return doc
 
 
 #: task-15 brief: a catalog index's own "rasters"/"rasters_unrenderable"

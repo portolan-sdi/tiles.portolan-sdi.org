@@ -756,6 +756,28 @@ def test_classes_sidecar_column_map_none_when_a_column_is_missing():
     assert rasters.sidecar_column_map(["Value", "CLASSNAME", "Red", "Green"]) is None
 
 
+def test_mosaic_record_starts_with_no_items_url_and_no_href():
+    # issue #41 / contracts.md §6: the item-mirror URL is a mosaic's only
+    # client-holdable href, but this function does no I/O and has not
+    # resolved it -- ``manifest._attach_raster_mosaics`` fills it in. The
+    # key exists from the start so the record's shape never varies.
+    record = rasters.mosaic_record(
+        catalog="synthcat",
+        collection_id="grid",
+        collection_href="https://example.com/grid/collection.json",
+        asset_key="dem",
+        title="Grid",
+        description=None,
+        license="CC0-1.0",
+        attribution=None,
+        previous_record=None,
+        now="2026-12-07T12:00:00Z",
+    )
+    assert record["items_url"] is None
+    assert record["href"] is None
+    assert record["kind"] == "cog-mosaic"
+
+
 if __name__ == "__main__":
     import sys
 

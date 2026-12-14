@@ -583,11 +583,22 @@ def mosaic_record(
 
     ``mosaics.mosaic_for``'s own result fills in ``read_url``/
     ``bounds``/``minzoom``/``maxzoom``/``mosaic_minzoom``/``mosaic``
-    afterward (``manifest._attach_raster_mosaics``), and
-    ``manifest._attach_mosaic_overviews`` fills in ``overview_href``/
-    ``overview_preset`` once the overview COG has been probed -- this
-    function alone never touches ``items.parquet`` or any other I/O, the
-    same discipline as every other function in this module.
+    afterward (``manifest._attach_raster_mosaics``), along with
+    ``items_url``, and ``manifest._attach_mosaic_overviews`` fills in
+    ``overview_href``/``overview_preset`` once the overview COG has been
+    probed -- this function alone never touches ``items.parquet`` or any
+    other I/O, the same discipline as every other function in this
+    module.
+
+    ``items_url`` starts ``None`` here and is the collection's own
+    item-mirror URL once that caller has resolved it (contracts.md §6,
+    issue #41): a mosaic's ``href`` is ``None`` by construction and its
+    ``read_url`` is a private site-bucket key, so the mirror is the only
+    URL a client can hold for one -- which makes it the record's own
+    ``lookup.json`` ``by_raster_href`` key
+    (``documents.raster_lookup_href``). Display- and discovery-only; it
+    never reaches the compact ``manifest/raster.json``, which the engine
+    resolves through ``read_url`` alone.
 
     ``mosaic_minzoom`` and ``overview_href``/``overview_preset`` are #36
     G3's own three fields. ``minzoom`` keeps its kind-agnostic §18
@@ -606,6 +617,7 @@ def mosaic_record(
         "asset_key": asset_key,
         "variable": None,
         "href": None,
+        "items_url": None,
         "attribution": attribution,
         "license": license,
         "status": "ok",

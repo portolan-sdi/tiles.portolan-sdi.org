@@ -615,29 +615,40 @@ candidates_for` proposes one for every registry collection carrying a
 conformant item mirror crossed with each COG-typed `item_assets` key.
 Measured against the live registry (2026-12-14) that is **3,158
 candidates**, of which 1,283 survive `rasters.MAX_RASTERS_PER_CATALOG`,
-carrying **24.3 million item rows** between them -- several GB of
-`manifest/full.json`, which embeds every mosaic's payload. `mosaics.
+carrying **24.3 million item rows** between them. Every one of those rows
+is scanned and materialized, and whichever survive the asset-key and
+host-allowlist gates are embedded in `manifest/full.json` (which carries
+every mosaic's payload) at a measured 148-545 bytes each. (Far fewer
+survive than are scanned -- measured, 656,068 built items out of 1,994,550
+rows priced -- so the scan cost is the reliable one; the embedded size
+depends on how many publishers' item hrefs pass the allowlist.) `mosaics.
 MAX_MOSAIC_ITEMS_PER_RUN` (2,000,000) is the ceiling on what one run
-builds; anything past it waits, and is named individually so nothing is
-dropped silently.
+adds; anything past it waits, named individually so nothing is dropped
+silently.
 
-**Which mosaics are kept when the budget is tight** (`mosaics.
-admit_within_budget`), in order:
+**It is a growth throttle, not an eviction policy** (`mosaics.
+admit_within_budget` / `_BUDGET_EXEMPT_TIERS`). Two tiers are exempt from
+the budget entirely and are always built:
 
 1. `ADMIT_OPTED_IN` -- an id with `mosaic: true` in
-   `sources/overrides.yaml`. An admin typed it, so it always wins.
+   `sources/overrides.yaml`. An admin typed it.
 2. `ADMIT_SERVING` -- an id the previous `manifest/full.json` already
-   carries. It is being served right now, so a newly auto-detected
-   mosaic never displaces it; this is also what keeps the built set
-   stable between runs rather than churning as mirrors grow.
-3. `ADMIT_NEW` -- everything else, smallest first, filling whatever
-   budget is left.
+   carries. It is being served right now, and a sync run must never
+   retire a live dataset to make room for a newly auto-detected one.
+   (Raster records have **no** graceful retirement, unlike tilesets: the
+   circuit breaker counts tilesets only, and nothing carries an unbuilt
+   mosaic forward, so a dropped record simply vanishes from
+   `manifest/full.json` and `publish --delete` removes its documents.)
+
+Only `ADMIT_NEW` -- a candidate auto-detection proposed for the first
+time -- is charged against the budget, smallest first. So the budget caps
+what one run may **add**: a large step change in the registry is taken on
+over several runs instead of one.
 
 **To make sure a specific mosaic is always built,** add it under
-`rasters:` in `sources/overrides.yaml` with `mosaic: true` -- that moves
-it to tier 1, ahead of every auto-detected candidate. (`mosaic: false`
-is the opposite: it suppresses a candidate entirely and frees its items
-back into the budget.)
+`rasters:` in `sources/overrides.yaml` with `mosaic: true` -- that makes
+it exempt. (`mosaic: false` is the opposite: it suppresses a candidate
+entirely.)
 
 **Do not raise `MAX_MOSAIC_ITEMS_PER_RUN` to clear the warnings.** The
 deferred tail is overwhelmingly ML training-chip collections, whose

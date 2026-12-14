@@ -2311,52 +2311,56 @@ def test_admit_within_budget_keeps_the_callers_order_in_its_decisions():
     assert [d.key for d in decisions] == ["z", "a"]
 
 
-def test_admit_within_budget_admits_an_opted_in_mosaic_over_a_cheaper_new_one():
-    """The regression the live measurement caught in this function's own
-    first cut: ordering by size alone admitted 937 auto-detected
-    ML-training-chip mosaics and deferred all three of the collections
-    ``overrides.yaml`` opts in by name (``copernicus-dem``,
-    ``glc-fcs30d``, ``gwl-fcs30d``) -- a budget that retires a live
-    dataset to make room for a new one is worse than the timeout it
-    replaced."""
+def test_admit_within_budget_exempts_an_opted_in_mosaic_from_the_budget():
+    """``ADMIT_OPTED_IN`` is exempt, not merely preferred: an admin typed
+    the id, so it is built however far past the budget it is."""
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(("opted-in", 10_000, mosaics.ADMIT_OPTED_IN)), budget=10
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [("opted-in", True)]
+    assert warnings == []
+
+
+def test_admit_within_budget_exempts_an_already_served_mosaic_from_the_budget():
+    """The regression this exemption exists for: run 49298515164 published
+    1,283 mosaics, and a budget that merely *preferred* a served mosaic
+    would have retired ~350 of them on the very next run. Raster records
+    have no graceful retirement, so they would simply vanish."""
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(("already-serving", 10_000, mosaics.ADMIT_SERVING)), budget=10
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [("already-serving", True)]
+    assert warnings == []
+
+
+def test_admit_within_budget_does_not_charge_exempt_tiers_against_new_ones():
+    """The budget is what one run may ADD: an exempt mosaic's items are
+    not spent, so a served giant never starves a small newcomer."""
     decisions, warnings = mosaics.admit_within_budget(
         _priced(
-            ("cheap-newcomer", 10, mosaics.ADMIT_NEW),
-            ("opted-in", 100, mosaics.ADMIT_OPTED_IN),
-        ),
-        budget=100,
-    )
-    assert [(d.key, d.admitted) for d in decisions] == [
-        ("cheap-newcomer", False),
-        ("opted-in", True),
-    ]
-    assert any("'cheap-newcomer' deferred" in warning for warning in warnings)
-
-
-def test_admit_within_budget_admits_an_already_served_mosaic_over_a_new_one():
-    """``ADMIT_SERVING``: an id the previous manifest already carries is
-    being served right now, so it outranks anything auto-detection just
-    proposed -- which also makes the admitted set stable between runs
-    instead of churning as mirrors grow."""
-    decisions, _ = mosaics.admit_within_budget(
-        _priced(
+            ("served-giant", 10_000, mosaics.ADMIT_SERVING),
+            ("opted-giant", 10_000, mosaics.ADMIT_OPTED_IN),
             ("newcomer", 10, mosaics.ADMIT_NEW),
-            ("already-serving", 100, mosaics.ADMIT_SERVING),
         ),
-        budget=100,
+        budget=10,
+    )
+    assert all(decision.admitted for decision in decisions)
+    assert warnings == []
+
+
+def test_admit_within_budget_still_caps_a_new_mosaic_beside_exempt_ones():
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(
+            ("served-giant", 10_000, mosaics.ADMIT_SERVING),
+            ("newcomer", 11, mosaics.ADMIT_NEW),
+        ),
+        budget=10,
     )
     assert [(d.key, d.admitted) for d in decisions] == [
+        ("served-giant", True),
         ("newcomer", False),
-        ("already-serving", True),
     ]
-
-
-def test_admit_within_budget_prefers_an_opted_in_mosaic_over_a_serving_one():
-    decisions, _ = mosaics.admit_within_budget(
-        _priced(("serving", 100, mosaics.ADMIT_SERVING), ("opted", 100, mosaics.ADMIT_OPTED_IN)),
-        budget=100,
-    )
-    assert [(d.key, d.admitted) for d in decisions] == [("serving", False), ("opted", True)]
+    assert any("'newcomer' deferred" in warning for warning in warnings)
 
 
 def test_admit_within_budget_takes_the_smallest_first_within_one_tier():

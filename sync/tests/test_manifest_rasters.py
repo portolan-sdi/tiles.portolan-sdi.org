@@ -830,12 +830,12 @@ def test_prepare_manifests_defers_a_mosaic_past_the_per_run_item_budget(tmp_path
 def test_prepare_manifests_keeps_an_opted_in_mosaic_when_the_budget_is_tight(
     tmp_path, monkeypatch
 ):
-    """``ADMIT_OPTED_IN`` end to end: with room for only one of the two,
-    the id ``overrides.yaml`` names wins even though it is the larger --
-    the regression the live measurement caught, where the budget deferred
-    all three collections this feature was built for in favour of
-    auto-detected ML-training-chip mosaics."""
-    monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 5)
+    """``ADMIT_OPTED_IN`` end to end: the id ``overrides.yaml`` names is
+    exempt from the budget entirely and is built even when nothing else
+    fits -- the regression the live measurement caught, where ordering by
+    size alone deferred all three collections this feature was built
+    for in favour of auto-detected ML-training-chip mosaics."""
+    monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 1)
     registry_parquet, registry_catalogs = _prepare_two_mosaic_collections(
         tmp_path, small_rows=2, big_rows=5
     )
@@ -862,11 +862,11 @@ def test_prepare_manifests_keeps_an_opted_in_mosaic_when_the_budget_is_tight(
 def test_prepare_manifests_keeps_an_already_served_mosaic_when_the_budget_is_tight(
     tmp_path, monkeypatch
 ):
-    """``ADMIT_SERVING``: a mosaic the previous manifest already carries
-    is being served right now, so a newly auto-detected cheaper one never
-    displaces it -- which is also what keeps the admitted set stable
-    between runs instead of churning as mirrors grow."""
-    monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 5)
+    """``ADMIT_SERVING`` end to end: a mosaic the previous manifest
+    already carries is being served right now, so the budget never
+    retires it -- the exemption that keeps this change from dropping ~350
+    of the 1,283 mosaics run 49298515164 had just published."""
+    monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 1)
     registry_parquet, registry_catalogs = _prepare_two_mosaic_collections(
         tmp_path, small_rows=2, big_rows=5
     )

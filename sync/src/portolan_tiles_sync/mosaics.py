@@ -148,13 +148,19 @@ MAX_MOSAIC_ITEMS = 1_000_000
 #: 461 collections, of which **1,283** survive
 #: ``rasters.MAX_RASTERS_PER_CATALOG`` and reach ``mosaic_for``, carrying
 #: **24,303,563 item rows** between them. Every one of those rows is
-#: scanned, materialized by ``fetchall()``, turned into an ``items``/
-#: ``tiles`` entry, embedded in ``manifest/full.json``
-#: (``rasters.{id}.mosaic``, pretty-printed) and sharded into documents --
-#: measured at 148-545 bytes of ``full.json`` per item
-#: (``global-data/it_1_2020`` 148 B/item, ``gwl-fcs30d`` 545 B/item), so
-#: that set projects to **several GB of ``full.json`` alone**. No timeout
-#: raise fixes that; the volume has to be bounded.
+#: scanned and materialized by ``fetchall()``; whichever survive the
+#: asset-key and host-allowlist gates then become ``items``/``tiles``
+#: entries, are embedded in ``manifest/full.json``
+#: (``rasters.{id}.mosaic``, pretty-printed) and are sharded into
+#: documents, at a measured 148-545 bytes of ``full.json`` per surviving
+#: item (``global-data/it_1_2020`` 148 B/item, ``gwl-fcs30d`` 545 B/item).
+#:
+#: Far fewer survive than are scanned -- measured, 656,068 built items out
+#: of 1,994,550 rows priced, because many candidates name an asset key the
+#: mirror's struct does not have, or item hosts the allowlist refuses --
+#: so the SCAN is the cost that is always paid in full, and the embedded
+#: size varies with what each publisher exposes. Either way the row count
+#: is what both scale with, and it is what this bounds.
 #:
 #: What produces it is not the grid catalogs this feature is for: it is ML
 #: training-chip collections, whose metadata is indistinguishable from a
@@ -168,13 +174,18 @@ MAX_MOSAIC_ITEMS = 1_000_000
 #: ``MOSAIC_QUADKEY_ZOOM``, and the engine reads at most
 #: ``MAX_MOSAIC_ASSETS_PER_TILE`` (8) of a quadkey's items per tile.
 #:
-#: 2,000,000 is ~10x the real pre-#46 volume (the seven
-#: ``overrides.yaml`` mosaics total ~190,000 items), which admits every
-#: genuine grid catalog in the registry with an order of magnitude of
-#: headroom, and bounds ``full.json``'s mosaic payload to roughly a GB in
-#: the 545 B/item worst case rather than leaving it unbounded. Never a
-#: catalog or collection name: a collection is deferred by what it costs,
-#: and ``admit_within_budget`` says which, by name, in a warning.
+#: **This is a per-run GROWTH budget, not a total** (see
+#: ``_BUDGET_EXEMPT_TIERS``): an admin-opted or already-served mosaic is
+#: built whatever it costs, and this caps only what one run may ADD. So
+#: the number is sized as "how much new mosaic work is one run allowed to
+#: take on", not "how much may exist".
+#:
+#: 2,000,000 is ~10x the real pre-#46 volume (the seven ``overrides.yaml``
+#: mosaics total ~190,000 items), so a registry that grows normally never
+#: notices it, while the 3,158-candidate step change that caused the #50
+#: outage is taken on over several runs instead of one -- each of them
+#: logging exactly what it deferred, by name. Never a catalog or
+#: collection name: a collection is deferred by what it costs.
 MAX_MOSAIC_ITEMS_PER_RUN = 2_000_000
 
 #: How many mosaic item-mirror reads may be in flight at once (#50).
@@ -806,6 +817,28 @@ ADMIT_OPTED_IN = 0
 ADMIT_SERVING = 1
 ADMIT_NEW = 2
 
+#: The tiers the per-run budget does not charge or cap at all -- so the
+#: budget is a **growth throttle**, never an eviction policy (#50).
+#:
+#: **Measured, and the reason this exists.** While this change was being
+#: prepared, run 49298515164 finished in 36m12s -- just under the
+#: 45-minute cap it had killed four runs at -- and published 1,283 mosaics.
+#: Had the budget merely *preferred* a served mosaic, the very next run
+#: would have priced those 1,283 at ~24.3M item rows, fitted ~930 of them
+#: into a 2,000,000-item budget, and **retired roughly 350 mosaics
+#: production had just started serving**. Raster records have no graceful
+#: retirement (``manifest.evaluate_circuit_breaker`` counts TILESETS only,
+#: and nothing carries an unbuilt mosaic forward), so those records would
+#: simply vanish and ``publish --delete`` would remove their documents.
+#:
+#: A sync run must never drop a dataset it is already serving to make room
+#: for -- or because of -- a newly auto-detected one. So the budget
+#: governs only ``ADMIT_NEW``: what one run may ADD. An admin-opted or
+#: already-served mosaic is built regardless, and growth past the budget
+#: waits for the next run. ``MAX_MOSAIC_ITEMS`` still bounds any single
+#: mosaic in every tier.
+_BUDGET_EXEMPT_TIERS = frozenset({ADMIT_OPTED_IN, ADMIT_SERVING})
+
 
 @dataclass(frozen=True, slots=True)
 class BudgetCandidate:
@@ -844,16 +877,20 @@ def admit_within_budget(
     caller's deterministic key order survives) plus the deferral
     warnings.
 
-    **Admission order: tier first, then smallest, then key.** The tiers
-    are ``ADMIT_OPTED_IN``/``ADMIT_SERVING``/``ADMIT_NEW`` above -- an
-    admin-opted or already-served mosaic can never be crowded out by a
-    newly auto-detected one, which is the regression the first cut of this
-    function actually caused and the measurement caught. Within a tier,
-    smallest first: that maximizes how many distinct datasets one budget
-    serves and means a 5-item mosaic is never displaced by a 600,000-item
-    one. ``key`` breaks every remaining tie, so two runs over the same
-    registry admit the same set in the same order -- ``item_count`` is a
-    measured property of the mirror, not of this process.
+    **The budget throttles GROWTH; it never evicts.**
+    ``_BUDGET_EXEMPT_TIERS`` -- an ``overrides.yaml`` ``mosaic: true`` id,
+    and any id the previous manifest already carries -- is built whatever
+    the budget says, because a run must never retire a dataset it is
+    already serving to make room for a newly auto-detected one. Only
+    ``ADMIT_NEW`` is charged and capped: the budget is the most one run
+    may ADD.
+
+    **Admission order within that: smallest first, then key.** Smallest
+    first maximizes how many distinct new datasets one budget admits and
+    means a 5-item mosaic is never displaced by a 600,000-item one.
+    ``key`` breaks every remaining tie, so two runs over the same registry
+    admit the same set in the same order -- ``item_count`` is a measured
+    property of the mirror, not of this process.
 
     **A candidate over ``MAX_MOSAIC_ITEMS`` is not admitted and not
     charged**: ``mosaic_for`` would refuse it anyway, so paying a scan to
@@ -881,6 +918,10 @@ def admit_within_budget(
             admitted.add(index)
             continue
         if count > MAX_MOSAIC_ITEMS:
+            continue
+        if candidate.tier in _BUDGET_EXEMPT_TIERS:
+            # Exempt, not merely preferred: see _BUDGET_EXEMPT_TIERS.
+            admitted.add(index)
             continue
         if spent + count > budget:
             deferred.append((candidate.key, count))

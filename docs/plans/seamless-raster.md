@@ -253,7 +253,9 @@ serves the same range.
    model/validation/execution from portolan-browser into @cngeo,
    converged with `extract-core`'s predicate model; re-wrap in the
    browser (ParquetViewer, IcebergViewer, and the new scene-query uses
-   all consume the shared core).
+   all consume the shared core). Ships with a new cng-map-widgets
+   `examples/` demo for querying parquet files (the repo's examples are
+   Playwright-verified, so the refactor lands proven, not just moved).
 
 ### W4 — Catalog metadata (after W1.1 extension is complete)
 
@@ -319,7 +321,7 @@ national mosaics widely; extension graduation (portolan-spec
 | portolan-browser | umbrella "seamless raster collections" linking #24/#135/#139/#142/#146/#147; specifics: raster TileJSON acceptance, asset ranking, widget hosting, temporal UI |
 | portolan-spec | extension adoption path (`incubating/`); renders guidance; mirror-role conformance |
 | cholmes/stac-mosaic (new) | the extension itself; incubating banner; examples for all five catalogs |
-| cng-map-widgets | seamless-raster-layer module; Vue wrapper; selection-rule evaluation; receive the QueryBuilder refactor (one predicate model with `extract-core`) |
+| cng-map-widgets | seamless-raster-layer module; Vue wrapper; selection-rule evaluation; receive the QueryBuilder refactor (one predicate model with `extract-core`) incl. a parquet-query example in `examples/` |
 | portolan-cli / rashid | PTL-AST-009 raster exemption; mirror-role check — opened with the nthh PR, when there are finished pieces to point at |
 | nthh/data-publications | metadata PR (after extension complete) |
 | others (FTW, tge-labs, Planet, OAM, taylor-geospatial) | drafts held until ownership/welcome confirmed |

@@ -500,11 +500,18 @@ def zoom_for_gsd(gsd: float | None, crs: str | None, latitude: float) -> int | N
     already derives a COG's ``maxzoom`` and a Zarr level's zoom with --
     with ``latitude`` passed, which an item mirror can supply and a COG
     header cannot (every row carries its own footprint). Latitude matters
-    because a WebMercator tile's ground resolution is
-    ``circumference · cos(latitude) / (256 · 2**zoom)``: 30 cm NAIP at
+    for a gsd in METRES, because a WebMercator tile's ground resolution
+    is ``circumference · cos(latitude) / (256 · 2**zoom)``: 30 cm NAIP at
     38.6°N is fully resolved at z19, where a z19 pixel covers 23 cm, and
     #36's own table derives exactly that from
     ``156543.03 · cos(38.6°) / 2**z ≤ gsd``.
+
+    For a gsd in DEGREES it deliberately does not: a degree of longitude
+    and a WebMercator pixel shrink by the same cosine, so the answer is
+    ``round(log2(360 / (256 · gsd)))`` at every latitude (review of #40 --
+    ``zoom_from_gsd`` applies the factor to the degrees→metres conversion
+    as well, where it cancels; the first cut applied it only once and so
+    refused a real zoom of ``gwl-fcs30d``'s own pixels above ~60°).
     """
     if not isinstance(gsd, (int, float)) or isinstance(gsd, bool):
         return None

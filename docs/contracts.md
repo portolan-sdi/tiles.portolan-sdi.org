@@ -552,7 +552,9 @@ Authority for generated documents; never read by a Lambda.
       "size": 0, "etag": "…", "last_modified": "…",
       "crs": "EPSG:3857", "bounds": [w, s, e, n],
       "minzoom": 7, "maxzoom": 18,
-      "mosaic_minzoom": 8, "overview_href": null, "overview_preset": null,
+      "mosaic_minzoom": "cog-mosaic only: the item index's own minzoom",
+      "overview_href": "cog-mosaic only: the collection's overview COG, or null",
+      "overview_preset": "cog-mosaic only: that COG's own preset, or null",
       "band_count": 4, "dtype": "uint8", "nodata": null,
       "overview_count": 11,
       "levels": [{"path": "0", "factor": 1, "zoom": 18}],
@@ -616,14 +618,17 @@ reader resolves a mosaic through `read_url` alone (§18). A `--catalog` run
 carries it forward with the rest of the record.
 
 `mosaic_minzoom`, `overview_href` and `overview_preset` (issue #40, #36
-G3) are the zoom-range fields of a `kind: "cog-mosaic"` record, and only
-of one: the item index's own minzoom (which is where the engine switches
-from the overview COG to the item mosaic), the collection's
-`overview`-role COG, and the preset to render that COG with when the
-record's own presets cannot apply to it. `null`/equal-to-`minzoom` on
-every other record and on a mosaic whose collection has no usable
-overview; §18 ("A mosaic's zoom range") states the gates, the preset
-rule and what `minzoom` then means.
+G3) are the zoom-range fields of a `kind: "cog-mosaic"` record: the item
+index's own minzoom (which is where the engine switches from the overview
+COG to the item mosaic), the collection's `overview`-role COG, and the
+preset to render that COG with when the record's own presets cannot apply
+to it. Like `items_url` and `mosaic`, they are **absent** from every
+`cog`/`zarr` record rather than written `null` there — a reader asks
+`kind` first, exactly as it already must for those two. On a mosaic they
+are always present once its `mosaic.json` was built: `mosaic_minzoom`
+equals `minzoom` and the other two are `null` when the collection carries
+no usable overview. §18 ("A mosaic's zoom range") states the gates, the
+preset rule and what `minzoom` then means.
 
 `gateway_routing` (spec D4) is not required, so a manifest written before this
 field existed still validates. `regions` is the full configured `gatewayRegions`
@@ -1926,13 +1931,16 @@ palette. So, decided once per record at sync time from the two probes
 properties — §17's "a named preset, never a query string"):
 
 - **same shape → same preset.** When the overview's probe reports the
-  same `band_count` and `dtype` as the mosaic's own representative item
-  COG (the one G2b already probes), every preset parameter (`bidx`,
-  `rescale`, `colormap`, `nodata`) means the same thing on both
-  datasets, and raster-data renders the overview with whichever preset
-  the request named. `overview_preset` stays `null` and `"o"` carries no
-  `"p"`, so a colormapped DEM or land-cover mosaic looks the same above
-  and below the switch zoom.
+  same `band_count`, `dtype` and `nodata` as the mosaic's own
+  representative item COG (the one G2b already probes), every preset
+  parameter (`bidx`, `rescale`, `colormap`, `nodata`) means the same
+  thing on both datasets, and raster-data renders the overview with
+  whichever preset the request named. `nodata` is part of the test
+  because a preset's own `nodata` is a pixel VALUE: an override tuned to
+  the items would punch holes in an overview that uses a different
+  sentinel, or paint that sentinel as data. `overview_preset` stays
+  `null` and `"o"` carries no `"p"`, so a colormapped DEM or land-cover
+  mosaic looks the same above and below the switch zoom.
 - **different shape → one neutral treatment.** Otherwise the record
   carries a single preset derived from the overview's OWN probe through
   this ladder's existing `rgb` rung (point 5: `natural`, `bidx [1, 2,
@@ -1971,7 +1979,22 @@ would leave an empty range). Per row, `mosaics.zoom_for_gsd` reads
 with `proj:code`; `probe.zoom_from_gsd` then converts it, at that row's
 own centre **latitude**, since a WebMercator tile's ground resolution is
 `circumference · cos(latitude) / (256 · 2**zoom)` and a collection
-spanning -60°–80° has no single latitude. The *finest* surviving row
+spanning -60°–80° has no single latitude.
+
+That latitude enters in **both** places or neither (review of #40): the
+ground resolution above, *and* the degrees→metres conversion of a
+geographic `gsd`, because a degree of longitude shrinks with the same
+cosine. So a **metre** gsd resolves one zoom earlier the further from the
+equator it sits (30 cm at 38.6°N → z19, where a z19 pixel covers 23 cm —
+#36's own table), while a **degree** gsd resolves at one
+latitude-independent zoom, `round(log2(360 / (256 · gsd)))`, because a
+degree pixel and a WebMercator pixel are stretched by the same factor
+everywhere. Applying the cosine only to the resolution — the first cut of
+#40 — gave `gwl-fcs30d`'s 0.000269° items z11 above ~60°N instead of the
+z12 they resolve at, and the engine's own ceiling would then have refused
+real pixels across the northern half of that collection.
+
+The *finest* surviving row
 sets the ceiling (the mosaic can genuinely show it, so refusing above
 the coarsest would hide real pixels), and a row refused by the href gate
 never raises it. Whichever of the three columns the mirror actually

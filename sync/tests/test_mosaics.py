@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urljoin as _urljoin
@@ -25,6 +26,7 @@ import pytest
 from _raster_fixtures import build_cog_bytes
 
 from portolan_tiles_sync import manifest, models, mosaics
+from portolan_tiles_sync.probe import _WEB_MERCATOR_CIRCUMFERENCE_M
 
 NOW = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
 
@@ -433,20 +435,48 @@ def test_zoom_for_gsd_reproduces_issue_36s_own_naip_table():
 
 def test_zoom_for_gsd_reads_a_projected_and_a_geographic_crs_alike():
     # proj:transform[0] is in the item's OWN CRS units: 0.000269494...
-    # degrees IS 30 m (gwl-fcs30d's own real value, measured live), and
-    # must land on the same zoom as 30 metres does.
-    degrees = mosaics.zoom_for_gsd(0.0002694945852358564, "EPSG:4326", 0.0)
+    # degrees IS 30 m on the equator (gwl-fcs30d's own real value,
+    # measured live), and must land on the same zoom as 30 metres does
+    # there.
+    degrees = mosaics.zoom_for_gsd(_GWL_GSD_DEGREES, "EPSG:4326", 0.0)
     metres = mosaics.zoom_for_gsd(30.0, "EPSG:32633", 0.0)
     assert degrees == metres == 12
 
 
-def test_zoom_for_gsd_falls_with_latitude():
+def test_a_geographic_gsd_resolves_at_the_same_zoom_at_every_latitude():
+    # Review of #40, the bug this pins: a degree of longitude and a
+    # WebMercator pixel shrink by the SAME cos(latitude), so a degree
+    # pixel width resolves at one latitude-independent zoom --
+    # round(log2(360 / (256 * degrees))), derived here from the
+    # definition rather than from the function under test.
+    expected = round(math.log2(360.0 / (256.0 * _GWL_GSD_DEGREES)))
+    assert expected == 12
+    for latitude in (0.0, 38.5, 55.8, 66.5, 80.0, -60.0):
+        assert mosaics.zoom_for_gsd(_GWL_GSD_DEGREES, "EPSG:4326", latitude) == expected
+    # gwl-fcs30d's own northern edge specifically: the first cut of #40
+    # answered z11 here, and the engine then 204'd pixels the items
+    # genuinely carry.
+    assert mosaics.zoom_for_gsd(_GWL_GSD_DEGREES, "EPSG:4326", 66.5) == 12
+
+
+def test_a_metre_gsd_falls_with_latitude():
     # A WebMercator tile covers less ground at higher latitude, so the
-    # same 30 m item is fully resolved one zoom earlier there -- the
-    # whole reason this function takes a latitude at all.
-    assert mosaics.zoom_for_gsd(30.0, None, 0.0) > mosaics.zoom_for_gsd(30.0, None, 70.0)
-    # Clamped, never a division by cos(90) = 0.
-    assert isinstance(mosaics.zoom_for_gsd(30.0, None, 90.0), int)
+    # same 30 m PROJECTED item is fully resolved earlier there -- the
+    # reason this function takes a latitude at all. Expected values
+    # derived from the definition: ground resolution at zoom z and
+    # latitude phi is circumference * cos(phi) / (256 * 2**z).
+    for latitude, expected in ((0.0, 12), (60.0, 11), (80.0, 10)):
+        definition = round(
+            math.log2(
+                _WEB_MERCATOR_CIRCUMFERENCE_M * math.cos(math.radians(latitude)) / (256 * 30.0)
+            )
+        )
+        assert definition == expected, (latitude, definition)
+        assert mosaics.zoom_for_gsd(30.0, "EPSG:32633", latitude) == expected
+    # Clamped at the slippy-tile limit, never a cos(90) = 0.
+    assert mosaics.zoom_for_gsd(30.0, None, 90.0) == mosaics.zoom_for_gsd(
+        30.0, None, mosaics._MAX_WEB_MERCATOR_LAT
+    )
 
 
 def test_zoom_for_gsd_is_none_for_a_missing_or_degenerate_value():
@@ -519,7 +549,48 @@ def test_mosaic_for_falls_back_to_proj_transform_and_proj_code(tmp_path: Path):
     document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
     assert warnings == []
     assert document is not None
-    assert document["maxzoom"] == mosaics.zoom_for_gsd(_GWL_GSD_DEGREES, "EPSG:4326", 38.53335)
+    # Independently derived, not a call back into the function under
+    # test (review of #40): round(log2(360 / (256 * 0.000269494...))).
+    assert document["maxzoom"] == 12
+
+
+def test_a_high_latitude_geographic_mosaic_keeps_its_full_ceiling(tmp_path: Path):
+    # Review of #40, end to end: gwl-fcs30d spans to 80°N, and its
+    # northern tiles' own 0.000269494° pixels resolve at z12 there just
+    # as they do on the equator. The first cut of #40 applied
+    # cos(latitude) to the resolution only and answered z11 for rows
+    # like these -- the engine would then have refused (204) a zoom of
+    # real, present pixels across the whole northern half of the
+    # collection.
+    items_url = tmp_path / "items.parquet"
+    transform = [_GWL_GSD_DEGREES, 0.0, 0.0, 0.0, -_GWL_GSD_DEGREES, 0.0]
+    _write_items_parquet(
+        items_url,
+        [
+            # The West Siberian Lowland rows phase3-check's assertion 10
+            # draws from (lat 55.8-66.5), plus the collection's own
+            # northern edge.
+            {
+                "id": "siberia",
+                "bbox": (67.5, 55.8, 90.0, 66.5),
+                "assets": {"visual": "https://example.com/siberia/a.tif"},
+                "proj:transform": transform,
+                "proj:code": "EPSG:4326",
+            },
+            {
+                "id": "edge",
+                "bbox": (67.5, 70.0, 90.0, 80.0),
+                "assets": {"visual": "https://example.com/edge/b.tif"},
+                "proj:transform": transform,
+                "proj:code": "EPSG:4326",
+            },
+        ],
+        resolution_columns=("proj:transform", "proj:code"),
+    )
+    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    assert warnings == []
+    assert document is not None
+    assert document["maxzoom"] == round(math.log2(360.0 / (256.0 * _GWL_GSD_DEGREES))) == 12
 
 
 def test_mosaic_for_prefers_gsd_over_proj_transform(tmp_path: Path):
@@ -1509,6 +1580,7 @@ def _naip_fixture(
     item_gsd: float | None = None,
     overview: str | None = None,
     overview_band_count: int = 3,
+    overview_nodata: str | None = "0",
     overview_overview_count: int = 1,
     serve_overview: bool = True,
 ):
@@ -1605,7 +1677,9 @@ def _naip_fixture(
         # classification items (measured live 2026-12-14).
         served[_urljoin(f"file://{tmp_path.as_posix()}/collection.json", overview)] = (
             build_cog_bytes(
-                band_count=overview_band_count, overview_count=overview_overview_count
+                band_count=overview_band_count,
+                nodata=overview_nodata,
+                overview_count=overview_overview_count,
             )
         )
 
@@ -2000,6 +2074,24 @@ def test_an_overview_cog_becomes_the_records_below_minzoom_fallback(tmp_path: Pa
     # values.
     schema_path = Path(__file__).resolve().parents[2] / "schema" / "manifest-full.schema.json"
     jsonschema.validate(result.full, json.loads(schema_path.read_text()))
+
+
+def test_an_overview_whose_nodata_differs_does_not_inherit_the_items_preset(tmp_path: Path):
+    # Review of #40: a preset's own ``nodata`` is a PIXEL VALUE. The
+    # items here declare 0 and this overview declares none, so reusing
+    # the record's presets on it would treat real zeros as holes. Same
+    # band count and dtype, so only the nodata test separates them --
+    # the record falls to the neutral treatment instead.
+    record = _visual_record(
+        _naip_result(tmp_path, overview=OVERVIEW_HREF, overview_nodata=None)
+    )
+    assert record["overview_href"] == OVERVIEW_HREF
+    assert record["overview_preset"] is not None
+    assert record["overview_preset"]["bidx"] == [1, 2, 3]
+    # The neutral preset is derived from the OVERVIEW's own probe, so it
+    # carries the overview's nodata (none), never the items'.
+    assert record["overview_preset"]["nodata"] is None
+    assert record["minzoom"] == 0
 
 
 def test_an_overview_with_a_different_band_count_gets_a_neutral_rgb_preset(tmp_path: Path):

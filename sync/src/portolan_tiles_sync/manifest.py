@@ -1994,13 +1994,13 @@ def _attach_mosaic_overviews(
     land-cover palette. So:
 
     - **same shape, same preset.** When the overview's probe reports the
-      same ``band_count`` AND ``dtype`` as the mosaic's representative
-      item COG, every preset parameter (``bidx``, ``rescale``,
-      ``colormap``, ``nodata``) means the same thing on both datasets,
-      and the engine renders the overview with whichever preset the
-      request named. No per-record preset is stored (``overview_preset``
-      stays ``None``), so a colormapped DEM or land-cover mosaic looks
-      the same above and below the switch zoom.
+      same ``band_count``, ``dtype`` AND ``nodata`` as the mosaic's
+      representative item COG, every preset parameter (``bidx``,
+      ``rescale``, ``colormap``, ``nodata``) means the same thing on
+      both datasets, and the engine renders the overview with whichever
+      preset the request named. No per-record preset is stored
+      (``overview_preset`` stays ``None``), so a colormapped DEM or
+      land-cover mosaic looks the same above and below the switch zoom.
     - **different shape, neutral treatment.** Otherwise the record
       carries ONE neutral preset derived from the overview's OWN probe
       through the ladder's existing ``rgb`` rung
@@ -2053,10 +2053,18 @@ def _attach_mosaic_overviews(
             representative_probe = raster_probes.get(
                 probe_hrefs.representatives.get(raster_id) or ""
             )
+            # Band count, dtype AND nodata (review of #40 for the last
+            # one): a preset's own ``nodata`` override -- whether it came
+            # from a ``renders`` entry or from the classes rung -- is a
+            # PIXEL VALUE, so reusing it on an overview whose own nodata
+            # differs would either punch holes in real data or paint
+            # nodata as data. All three probes are already in hand here,
+            # so this costs nothing.
             same_shape = (
                 isinstance(representative_probe, probe_mod.CogProbe)
                 and representative_probe.band_count == overview_probe.band_count
                 and representative_probe.dtype == overview_probe.dtype
+                and representative_probe.nodata == overview_probe.nodata
             )
             overview_preset: dict[str, Any] | None = None
             if not same_shape:

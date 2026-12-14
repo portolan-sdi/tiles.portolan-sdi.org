@@ -1138,10 +1138,21 @@ def _is_geographic_crs(crs: str | None) -> bool:
     return crs is not None and crs.upper() in _GEOGRAPHIC_CRS_CODES
 
 
-def _gsd_in_meters(gsd: float, crs: str | None) -> float:
-    if _is_geographic_crs(crs):
-        return gsd * _METERS_PER_DEGREE
-    return gsd
+def _gsd_in_meters(gsd: float, crs: str | None, latitude: float | None = None) -> float:
+    """``gsd`` in metres on the ground.
+
+    A degree of LONGITUDE is ``_METERS_PER_DEGREE`` only on the equator;
+    at ``latitude`` it is that times ``cos(latitude)`` (review of #40:
+    the correction that stops a geographic-CRS zoom double-counting the
+    same cosine -- see ``zoom_from_gsd``). ``latitude=None`` keeps the
+    equatorial conversion every pre-#40 caller already gets."""
+    if not _is_geographic_crs(crs):
+        return gsd
+    meters = gsd * _METERS_PER_DEGREE
+    if latitude is None:
+        return meters
+    clamped = max(-MAX_WEB_MERCATOR_LAT, min(MAX_WEB_MERCATOR_LAT, latitude))
+    return meters * math.cos(math.radians(clamped))
 
 
 def zoom_from_gsd(gsd: float, crs: str | None, *, latitude: float | None = None) -> int:
@@ -1163,8 +1174,22 @@ def zoom_from_gsd(gsd: float, crs: str | None, *, latitude: float | None = None)
     the previous value byte-for-byte for every existing caller: a COG
     probe reads a pixel scale without ever knowing where on the globe
     the file sits, and a Zarr store's levels are compared to each other
-    rather than to a ground truth."""
-    meters = _gsd_in_meters(gsd, crs)
+    rather than to a ground truth.
+
+    ``latitude`` enters in BOTH places or neither (review of #40): the
+    ground resolution above, and the degrees→metres conversion of a
+    geographic ``gsd`` (``_gsd_in_meters``), because a degree of
+    longitude shrinks with the same cosine. For a geographic CRS the two
+    cancel exactly and the answer is latitude-INDEPENDENT:
+    ``round(log2(360 / (256 · gsd_degrees)))`` -- which is correct,
+    since a degree pixel and a WebMercator pixel are stretched by the
+    same factor at every latitude. Applying the cosine only to the
+    resolution (the first cut of #40 did) made every high-latitude
+    geographic mosaic refuse real pixels: ``gwl-fcs30d``'s 0.0002695°
+    items came out z11 at 66.5°N instead of the z12 they resolve at
+    everywhere. For a PROJECTED (metre) ``gsd`` only the resolution
+    factor applies, and the zoom does fall with latitude."""
+    meters = _gsd_in_meters(gsd, crs, latitude)
     if meters <= 0:
         return MAX_COMPUTED_ZOOM
     circumference = _WEB_MERCATOR_CIRCUMFERENCE_M

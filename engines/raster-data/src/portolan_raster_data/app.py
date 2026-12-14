@@ -57,7 +57,7 @@ from .cache import ReaderCache
 from .config import Config
 from .gdalenv import GDAL_ENV
 from .manifest import ManifestStore, fetch_s3, fetch_url
-from .mosaic import MosaicCache, hrefs_for_tile
+from .mosaic import MosaicCache, resolve_hrefs
 from .resolve import resolve, resolve_preset
 from .respond import (
     CACHE_CONTROL_MUTABLE,
@@ -306,20 +306,21 @@ def _poison_timed_out_entries(
     that same href would deterministically reuse, and block on, the very
     same lock, for the same ``TILE_TIMEOUT_S`` budget, with no recovery
     short of container recycle. So for a mosaic record, this re-derives
-    the SAME ``hrefs_for_tile`` lookup ``_render_mosaic_tile`` itself
-    used (``mosaic_cache.get_or_fetch`` is a cheap, already-warm cache
-    hit in every realistic case -- the very request that just timed out
-    already populated it, well inside its own TTL) and poisons every
+    the SAME ``resolve_hrefs`` lookup ``_render_mosaic_tile`` itself
+    used (whose fetches are cheap, already-warm cache hits in every
+    realistic case -- the very request that just timed out already
+    populated them, well inside their own TTL) and poisons every
     constituent href's own key -- exactly the ones that could be the
     stuck one, since which one actually blocked is not observable from
     here."""
     if record.get("k") != "cog-mosaic":
         cache.poison(_cache_key_for(record, preset, z))
         return
-    mosaic_doc = mosaic_cache.get_or_fetch(record["u"])
-    if mosaic_doc is None:
-        return
-    for href in hrefs_for_tile(mosaic_doc, x, y, z):
+    # #42: the same ``resolve_hrefs`` call ``_render_mosaic_tile`` made
+    # (root document plus the one shard this tile's quadkey prefix falls
+    # in, both already warm in ``mosaic_cache`` from the very request
+    # that just timed out).
+    for href in resolve_hrefs(mosaic_cache, record["u"], x, y, z) or ():
         cache.poison((href, None, None))
 
 
@@ -430,19 +431,23 @@ _MOSAIC_ALLOWED_EXCEPTIONS = (Exception,)
 
 
 def _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings):
-    """The ``cog-mosaic`` branch (task-17 brief): fetch (and cache) the
-    record's own ``mosaic.json``, look the tile's own ancestor quadkey up
-    in it, and merge at most ``MAX_MOSAIC_ASSETS_PER_TILE`` item COGs,
+    """The ``cog-mosaic`` branch (task-17 brief): resolve the tile's own
+    ancestor quadkey through the record's own mosaic documents
+    (``resolve_hrefs``: the cached root, then the one quadkey-prefix
+    shard -- #42), and merge at most ``MAX_MOSAIC_ASSETS_PER_TILE`` item COGs,
     first-wins (``rio_tiler.mosaic.mosaic_reader``'s own default
     ``FirstMethod``) -- never a second, inner thread pool (``threads=1``):
     this project's own executor already parallelizes across requests."""
     t0 = time.perf_counter()
-    mosaic_doc = mosaic_cache.get_or_fetch(record["u"])
+    # #42 (#36 G5): one call, at most two cached fetches (the small root
+    # document, then the one quadkey-prefix shard this tile falls in);
+    # ``None`` means a document that has never loaded at all, ``[]``
+    # means it loaded and this tile has no coverage.
+    hrefs = resolve_hrefs(mosaic_cache, record["u"], x, y, z)
     timings["open"] = time.perf_counter() - t0
-    if mosaic_doc is None:
+    if hrefs is None:
         raise _MosaicUnavailable(record["u"])
 
-    hrefs = hrefs_for_tile(mosaic_doc, x, y, z)
     if not hrefs:
         raise TileOutsideBounds
 

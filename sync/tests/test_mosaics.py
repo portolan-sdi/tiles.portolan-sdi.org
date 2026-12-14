@@ -19,6 +19,7 @@ from pathlib import Path
 
 import duckdb
 import httpx
+import pytest
 from _raster_fixtures import build_cog_bytes
 
 from portolan_tiles_sync import manifest, models, mosaics
@@ -726,6 +727,246 @@ def test_documents_for_empty_when_no_mosaic_records():
 
 
 # ---------------------------------------------------------------------------
+# #42 (#36 G5, Option A): the document is sharded by quadkey prefix -- a small
+# root plus one shard per prefix, chosen so the national (245,554-item) case
+# fits documents.MAX_DOCUMENT_BYTES, which one document never could.
+# ---------------------------------------------------------------------------
+
+#: A NAIP quarter-quad's own side, in degrees (3.75 arcmin) -- the real
+#: footprint ``nthh-data-publications/naip``'s 245,554 items carry, and
+#: what makes the national case a sharding problem at all: a z8 quadkey
+#: is 360/256 ≈ 1.406 degrees wide, so one holds a few hundred of these.
+_NAIP_QUAD_DEGREES = 0.0625
+
+
+def _naip_shaped_mosaic(item_count: int) -> dict:
+    """A built-``mosaic_for``-shaped payload with ``item_count``
+    NAIP-shaped items (``_NAIP_QUAD_DEGREES`` square, laid out across a
+    CONUS-shaped box, href lengths matching the real
+    ``data.source.coop/nthh/naip`` ones) -- synthesized in memory, never
+    read from a parquet file: the thing under test here is how
+    ``shard_mosaic`` splits a payload, and a real 245,554-row scan is a
+    45 MB download this suite must never make (the marked, opt-in
+    ``network`` test below does exactly that, against the real mirror)."""
+    west, south, north = -125.0, 24.5, 49.0
+    columns = int(59 / _NAIP_QUAD_DEGREES)
+    items: list[str] = []
+    tiles: dict[str, list[int]] = {}
+    index = 0
+    while len(items) < item_count:
+        x0 = west + (index % columns) * _NAIP_QUAD_DEGREES
+        y0 = south + (index // columns) * _NAIP_QUAD_DEGREES
+        if y0 > north:
+            break
+        items.append(
+            "https://data.source.coop/nthh/naip/mo/2024/30cm/rgb/"
+            f"{int((x0 + 180) * 100):05d}/m_{int((y0 + 90) * 1000):07d}_ne_15_030_20240621.tif"
+        )
+        for key in mosaics.quadkeys_for_bbox(
+            [x0, y0, x0 + _NAIP_QUAD_DEGREES, y0 + _NAIP_QUAD_DEGREES],
+            mosaics.MOSAIC_QUADKEY_ZOOM,
+        ):
+            tiles.setdefault(key, []).append(len(items) - 1)
+        index += 1
+    return {
+        "quadkey_zoom": mosaics.MOSAIC_QUADKEY_ZOOM,
+        "minzoom": 12,
+        "maxzoom": 22,
+        "bounds": [west, south, -66.0, north],
+        "items": items,
+        "tiles": {key: tiles[key] for key in sorted(tiles)},
+        "item_count": len(items),
+    }
+
+
+def _hrefs_from_shard(shard: dict, quadkey: str) -> list[str]:
+    """What the engine's own ``hrefs_for_tile`` resolves for ``quadkey``
+    out of one shard: shard-LOCAL indices against the shard's own
+    ``items`` (the engine's side of this is asserted directly in
+    ``test_raster_engine_seam.py``; this is the sync-side mirror)."""
+    return [shard["items"][index] for index in shard["tiles"][quadkey]]
+
+
+def test_documents_for_emits_a_root_plus_one_shard_per_prefix():
+    mosaic = _naip_shaped_mosaic(40)
+    docs = mosaics.documents_for({"rasters": {"cat/col/mosaic/image": {
+        "kind": "cog-mosaic",
+        "mosaic": mosaic,
+    }}})
+    root_key = "raster/cat/col/mosaic/image/mosaic.json"
+    assert root_key in docs
+    root = docs[root_key]
+    shard_keys = sorted(key for key in docs if key != root_key)
+    assert shard_keys == sorted(
+        f"raster/cat/col/mosaic/image/mosaic/{prefix}.json" for prefix in root["shards"]
+    )
+    assert len(shard_keys) == root["shard_count"] == len(root["shards"])
+
+
+def test_the_root_document_carries_exactly_what_the_engine_needs():
+    mosaic = _naip_shaped_mosaic(40)
+    root, shards = mosaics.shard_mosaic(mosaic)
+    assert set(root) == {
+        "quadkey_zoom",
+        "prefix_len",
+        "minzoom",
+        "maxzoom",
+        "bounds",
+        "item_count",
+        "shard_count",
+        "shards",
+    }
+    assert root["quadkey_zoom"] == mosaics.MOSAIC_QUADKEY_ZOOM
+    assert root["minzoom"] == mosaic["minzoom"]
+    assert root["maxzoom"] == mosaic["maxzoom"]
+    assert root["bounds"] == mosaic["bounds"]
+    assert root["item_count"] == mosaic["item_count"]
+    # No items and no tiles in the root: the whole point of the split is
+    # that the small document a client/engine always fetches stays small.
+    assert "items" not in root and "tiles" not in root
+    assert all(prefix in root["shards"] for prefix in shards)
+
+
+def test_a_sharded_mosaic_resolves_byte_for_byte_the_same_hrefs():
+    """The invariant the whole change rests on: for EVERY quadkey the
+    unsharded payload indexes, the shard that now owns it resolves the
+    identical href list, in the identical first-wins order -- so the
+    engine's own ``MAX_MOSAIC_ASSETS_PER_TILE`` truncation sees exactly
+    what it saw before sharding."""
+    mosaic = _naip_shaped_mosaic(3_000)
+    root, shards = mosaics.shard_mosaic(mosaic)
+    prefix_len = root["prefix_len"]
+    assert mosaic["tiles"], "fixture must index at least one quadkey"
+    for quadkey, indices in mosaic["tiles"].items():
+        shard = shards[quadkey[:prefix_len]]
+        assert _hrefs_from_shard(shard, quadkey) == [mosaic["items"][i] for i in indices]
+    # Every quadkey lives in exactly one shard, and no shard holds a
+    # quadkey from another prefix.
+    assert sum(len(shard["tiles"]) for shard in shards.values()) == len(mosaic["tiles"])
+    for prefix, shard in shards.items():
+        assert all(key.startswith(prefix) for key in shard["tiles"])
+
+
+def test_every_shard_carries_the_quadkey_zoom_it_is_indexed_at():
+    root, shards = mosaics.shard_mosaic(_naip_shaped_mosaic(40))
+    assert shards
+    for shard in shards.values():
+        assert shard["quadkey_zoom"] == root["quadkey_zoom"]
+        assert set(shard) == {"quadkey_zoom", "items", "tiles"}
+
+
+def test_a_small_mosaic_needs_only_the_shortest_prefix():
+    root, shards = mosaics.shard_mosaic(_naip_shaped_mosaic(40))
+    assert root["prefix_len"] == 1
+    # Four prefixes exist at length 1; a CONUS-shaped fixture lands in one.
+    assert len(shards) == 1
+
+
+def test_the_national_item_count_fits_the_document_budget_when_sharded():
+    """#36 G5's own success criterion, measured rather than asserted by
+    name: 245,554 NAIP-shaped items -- the exact count of
+    ``nthh-data-publications/naip`` -- make one document far over
+    ``documents.MAX_DOCUMENT_BYTES`` (8 MiB) and a set of shards
+    comfortably under it."""
+    from portolan_tiles_sync.documents import MAX_DOCUMENT_BYTES
+    from portolan_tiles_sync.siteio import compact_json_body
+
+    mosaic = _naip_shaped_mosaic(245_554)
+    assert mosaic["item_count"] == 245_554
+
+    unsharded = len(compact_json_body(mosaic).encode("utf-8"))
+    # Measured: 24,612,952 bytes compact -- 2.9x the cap (#36 G5's own
+    # "≈30 MB" estimate, with this fixture's real href lengths).
+    assert unsharded > 2 * MAX_DOCUMENT_BYTES, unsharded
+
+    root, shards = mosaics.shard_mosaic(mosaic)
+    assert len(compact_json_body(root).encode("utf-8")) < 4096
+    shard_sizes = [len(compact_json_body(shard).encode("utf-8")) for shard in shards.values()]
+    assert max(shard_sizes) <= mosaics.MOSAIC_SHARD_TARGET_BYTES, max(shard_sizes)
+    assert max(shard_sizes) < MAX_DOCUMENT_BYTES
+    # Recorded so the choice is auditable from the published document
+    # itself, never re-derived by a reader: the PR's own measurement is
+    # prefix_len 5 (14 shards, largest 2.42 MiB) -- prefix_len 4 measures
+    # 8.91 MiB, over the cap, which is why 5 and not 4.
+    assert root["prefix_len"] == 5
+    assert root["shard_count"] == len(shards)
+
+
+def test_a_prefix_length_that_still_does_not_fit_stops_at_the_quadkey_zoom():
+    """The floor case: an absurd target (1 byte) can never be met, so the
+    search stops at one shard per indexed quadkey rather than looping or
+    refusing -- the §8 writer then measures the result against the real
+    cap, as it does for every other document."""
+    mosaic = _naip_shaped_mosaic(200)
+    root, shards = mosaics.shard_mosaic(mosaic, target_bytes=1)
+    assert root["prefix_len"] == mosaics.MOSAIC_QUADKEY_ZOOM
+    assert len(shards) == len(mosaic["tiles"])
+
+
+def test_sharded_documents_are_byte_identical_across_runs():
+    """contracts.md §8: an unchanged mosaic must not re-upload nightly.
+    Both the root and every shard are built from sorted quadkey order, so
+    the compact bodies are identical run to run."""
+    from portolan_tiles_sync.siteio import compact_json_body
+
+    full = {"rasters": {"cat/col/mosaic/image": {
+        "kind": "cog-mosaic",
+        "mosaic": _naip_shaped_mosaic(1_500),
+    }}}
+    first = {key: compact_json_body(doc) for key, doc in mosaics.documents_for(full).items()}
+    second = {key: compact_json_body(doc) for key, doc in mosaics.documents_for(full).items()}
+    assert first == second
+    assert len(first) > 1
+
+
+def test_a_malformed_mosaic_payload_is_published_unsharded():
+    """A record whose payload has no usable ``items``/``tiles`` pair (a
+    hand-written or carried-forward oddity) still publishes exactly the
+    pre-#42 single document, never a crash in the documents step."""
+    payload = {"quadkey_zoom": 8, "minzoom": 8, "maxzoom": 22, "bounds": [0, 0, 1, 1]}
+    root, shards = mosaics.shard_mosaic(payload)
+    assert root == payload
+    assert shards == {}
+    docs = mosaics.documents_for({"rasters": {"c/x/mosaic/d": {
+        "kind": "cog-mosaic",
+        "mosaic": payload,
+    }}})
+    assert set(docs) == {"raster/c/x/mosaic/d/mosaic.json"}
+
+
+def test_shard_keys_are_the_root_key_with_the_prefix_appended():
+    """The one string contract between the two sides: the engine derives
+    a shard's location from the root URL it already holds
+    (``portolan_raster_data.mosaic.shard_url``), so these must agree
+    character for character -- asserted across the seam itself in
+    ``test_raster_engine_seam.py``."""
+    root_key = mosaics.root_document_key("cat/col/mosaic/image")
+    assert root_key == "raster/cat/col/mosaic/image/mosaic.json"
+    assert (
+        mosaics.shard_document_key("cat/col/mosaic/image", "0123")
+        == root_key.removesuffix(".json") + "/0123.json"
+    )
+
+
+def test_an_out_of_range_index_in_tiles_is_dropped_rather_than_raising():
+    """Defensive, matching the engine's own index bounds check: a payload
+    whose ``tiles`` names an index past ``items`` (never written by
+    ``mosaic_for``) loses that entry instead of raising mid-step."""
+    payload = {
+        "quadkey_zoom": 2,
+        "minzoom": 2,
+        "maxzoom": 22,
+        "bounds": [0, 0, 1, 1],
+        "items": ["https://example.com/a.tif"],
+        "tiles": {"00": [0, 7, -1]},
+        "item_count": 1,
+    }
+    _root, shards = mosaics.shard_mosaic(payload)
+    assert shards["0"]["tiles"]["00"] == [0]
+    assert shards["0"]["items"] == ["https://example.com/a.tif"]
+
+
+# ---------------------------------------------------------------------------
 # End-to-end through manifest.prepare_manifests: opt-in, absent by default
 # ---------------------------------------------------------------------------
 
@@ -1281,7 +1522,11 @@ def test_an_auto_detected_mosaic_re_syncs_byte_identically(tmp_path: Path):
         return mosaics.documents_for(result.full)
 
     first_docs, second_docs = _documents(first), _documents(second)
-    assert set(first_docs) == {"raster/synthcat/naip-2024/mosaic/visual/mosaic.json"}
+    # #42: a root plus its quadkey-prefix shards, not one document.
+    assert set(first_docs) == {
+        "raster/synthcat/naip-2024/mosaic/visual/mosaic.json",
+        "raster/synthcat/naip-2024/mosaic/visual/mosaic/0.json",
+    }
     # The item hrefs differ only by the tmp_path the mirror was read from,
     # which is not part of the document at all -- compare the documents
     # themselves, byte for byte.
@@ -1377,3 +1622,46 @@ def test_a_hostless_https_item_href_is_refused_without_naming_an_empty_host(tmp_
     allowlist_warning = next(w for w in warnings if "mosaic host allowlist" in w)
     assert "1 item href(s) skipped" in allowlist_warning
     assert "no hostname at all" in allowlist_warning
+
+
+# ---------------------------------------------------------------------------
+# #42: the real national case, against the real mirror. Marked ``network``
+# (``pyproject.toml``: "tests that need network access; excluded from the
+# default run") because it downloads nthh's own 45 MB stac-geoparquet item
+# mirror -- run it with ``uv run pytest -m network -k naip_parquet``. Every
+# other test in this module stays offline.
+# ---------------------------------------------------------------------------
+
+#: ``nthh-data-publications/naip``'s own item mirror (#36's own measurement:
+#: 45 MB, 245,554 items, 2021 -> 2025-11), keyed ``quads`` on the collection
+#: and found by ``items_asset_href``'s fallback.
+_NAIP_PARQUET = "https://data.source.coop/nthh/naip/stac/naip.parquet"
+
+
+@pytest.mark.network
+def test_the_real_naip_parquet_shards_under_the_document_cap():
+    """The end-to-end national proof: scan the real 245,554-item mirror,
+    build the real document, shard it, and measure every shard against
+    the real cap. Asserts the MECHANISM only -- nothing here registers
+    ``nthh-data-publications/naip`` as a mosaic (that needs its own
+    ``item_assets`` COG entry, which the collection does not carry yet,
+    plus #43's per-year slices)."""
+    from portolan_tiles_sync.documents import MAX_DOCUMENT_BYTES
+    from portolan_tiles_sync.siteio import compact_json_body
+
+    document, warnings = mosaics.mosaic_for(
+        _NAIP_PARQUET,
+        "image",
+        None,
+        allowed_hosts=frozenset({"data.source.coop"}),
+    )
+    assert document is not None, warnings
+    assert document["item_count"] > 200_000, document["item_count"]
+
+    root, shards = mosaics.shard_mosaic(document)
+    sizes = [len(compact_json_body(shard).encode("utf-8")) for shard in shards.values()]
+    assert max(sizes) <= mosaics.MOSAIC_SHARD_TARGET_BYTES, max(sizes)
+    assert max(sizes) < MAX_DOCUMENT_BYTES
+    assert len(compact_json_body(root).encode("utf-8")) < MAX_DOCUMENT_BYTES
+    # The unsharded document is what #36 G5 measured as impossible.
+    assert len(compact_json_body(document).encode("utf-8")) > MAX_DOCUMENT_BYTES

@@ -1,9 +1,9 @@
 """Serving a ``kind: "cog-mosaic"`` record (task-17 brief; ``docs/
 contracts.md`` §17/§18): fetching and caching the record's own
-``mosaic.json`` document (the same public document ``sync`` wrote,
-fetched the same way ``manifest.py`` fetches ``manifest/raster.json``
-itself -- "fetched and cached like the manifest"), then looking a
-requested tile's own ancestor quadkey up in it.
+``mosaic.json`` document (the same document ``sync`` wrote, fetched the
+same way ``manifest.py`` fetches ``manifest/raster.json`` itself --
+"fetched and cached like the manifest"), then looking a requested tile's
+own ancestor quadkey up in it.
 
 Every mosaic record's own ``minzoom`` is at least the document's
 ``quadkey_zoom`` (``sync``'s own ``mosaics.mosaic_minzoom`` guarantees
@@ -13,6 +13,30 @@ lookup this module ever needs is the ANCESTOR one: shift the requested
 tile's ``x``/``y`` right by ``z - quadkey_zoom`` bits. A descendant-
 quadkey union (for a request coarser than the index itself) is never
 implemented -- it cannot be reached.
+
+**Sharded documents (#42, #36 G5).** ``sync`` now publishes a mosaic as
+a small ROOT document at the record's own ``read_url`` plus one SHARD per
+quadkey prefix at ``{root without .json}/{prefix}.json``, so the
+national case fits the 8 MiB per-document cap and one tile request pulls
+one shard rather than a whole multi-megabyte index. ``resolve_hrefs``
+is the single entry point for that: root first (cached, tiny), then the
+one shard the tile's own ancestor quadkey falls in (cached per shard,
+"last good copy wins" per URL exactly as before). The root's own
+``shards`` list means a tile outside the mosaic's coverage costs NO
+fetch at all -- the common case for any continental mosaic, where most
+of the world's tiles name a prefix that was never written.
+
+**Backward compatibility, deliberately kept (#42).** A root document
+carrying no ``prefix_len`` is read as a pre-#42 MONOLITHIC document: its
+own ``items``/``tiles`` are used directly, exactly as before. Rollout
+order here is image-then-sync (an engine image ships ahead of the sync
+run that rewrites documents), and the published documents of three live
+mosaics would otherwise 404 their way to a blank map for a day. The
+field is the discriminator rather than a schema version because it is
+the one field the sharded reader actually needs: no ``prefix_len``, no
+shard to find. The compatibility path is expected to go cold after the
+first full sync and can be dropped once no monolithic document remains
+in the bucket.
 """
 
 from __future__ import annotations
@@ -30,12 +54,19 @@ from .manifest import fetch_url
 #: are ever read for one tile, first-wins by the document's own order.
 MAX_MOSAIC_ASSETS_PER_TILE = 8
 
-#: How many distinct mosaic documents this process keeps cached at once.
-#: There are at most a handful of ``cog-mosaic`` records in this phase
-#: (three catalogs), so this is generous headroom, not a tight budget --
-#: unlike ``cache.ReaderCache``, which bounds a much larger, per-dataset
-#: population.
-DEFAULT_MOSAIC_CACHE_SIZE = 32
+#: How many mosaic documents this process keeps cached at once -- root
+#: documents AND shards share one cache, keyed by URL.
+#:
+#: Raised from 32 to this with #42's sharding: a mosaic is no longer one
+#: document but a root plus one shard per quadkey prefix a container
+#: actually serves, so a single continental mosaic can legitimately hold
+#: a few dozen entries. Still a generous bound rather than a tight budget
+#: (a shard is at most ``mosaics.MOSAIC_SHARD_TARGET_BYTES``, 4 MiB, and
+#: a container only ever touches the prefixes its own requests land in),
+#: and still far smaller than ``cache.ReaderCache``'s per-dataset
+#: population. Eviction stays "oldest fetch first", which for shards
+#: approximates "coldest prefix first".
+DEFAULT_MOSAIC_CACHE_SIZE = 256
 
 #: How long a cached mosaic document is trusted before the next request
 #: against it re-fetches. A mosaic document is written at most once a
@@ -60,10 +91,24 @@ def quadkey_for_tile(x: int, y: int, z: int, quadkey_zoom: int) -> str | None:
     return "".join(digits)
 
 
-def hrefs_for_tile(mosaic_doc: Mapping[str, Any], x: int, y: int, z: int) -> list[str]:
+def hrefs_for_tile(
+    mosaic_doc: Mapping[str, Any],
+    x: int,
+    y: int,
+    z: int,
+    *,
+    quadkey_zoom: int | None = None,
+) -> list[str]:
     """The (possibly empty) ordered list of item hrefs covering tile
     ``(x, y, z)``, truncated to ``MAX_MOSAIC_ASSETS_PER_TILE`` -- first-
     wins order preserved exactly as the document wrote it.
+
+    ``mosaic_doc`` is either a whole pre-#42 monolithic document or one
+    #42 SHARD (both carry the same ``quadkey_zoom``/``items``/``tiles``
+    triple; a shard's ``tiles`` just holds the quadkeys of one prefix and
+    its ``items`` only their hrefs, indexed shard-locally).
+    ``quadkey_zoom`` overrides the document's own field, for a shard that
+    carries none -- the root's value is authoritative there.
 
     ``tiles``'s own lists hold small integer indices into the document's
     own ``items`` array, not hrefs directly (``sync``'s own
@@ -71,7 +116,8 @@ def hrefs_for_tile(mosaic_doc: Mapping[str, Any], x: int, y: int, z: int) -> lis
     item's href out once per quadkey it overlaps, rather than once total,
     measured 4-10x over ``documents.MAX_DOCUMENT_BYTES`` for every one of
     this phase's three real target collections)."""
-    quadkey_zoom = mosaic_doc.get("quadkey_zoom")
+    if quadkey_zoom is None:
+        quadkey_zoom = mosaic_doc.get("quadkey_zoom")
     if not isinstance(quadkey_zoom, int):
         return []
     key = quadkey_for_tile(x, y, z, quadkey_zoom)
@@ -98,7 +144,11 @@ class MosaicCache:
     applies to ``manifest/raster.json``): a refresh failure for a URL
     that has already loaded successfully once leaves that stale copy in
     place rather than failing the request; only a URL that has NEVER
-    loaded successfully returns ``None`` (the caller's 502 case)."""
+    loaded successfully returns ``None`` (the caller's 502 case). Since
+    #42 the population is root documents AND shards, each keyed by its
+    own URL and each with its own copy of that rule -- a shard whose
+    refresh fails keeps serving while its root refreshes fine, and vice
+    versa."""
 
     def __init__(
         self,
@@ -143,3 +193,80 @@ class MosaicCache:
                 self._docs.pop(oldest_url, None)
                 self._fetched_at.pop(oldest_url, None)
         return parsed
+
+
+def shard_url(root_url: str, prefix: str) -> str | None:
+    """The URL (or S3 key -- the fetch callable takes either, whichever
+    access mode ``app.py`` configured) of the ``prefix`` shard of the
+    mosaic whose ROOT document is at ``root_url``: the root's own string
+    with ``.json`` replaced by ``/{prefix}.json``.
+
+    ``sync`` writes the identical pair
+    (``mosaics.root_document_key``/``shard_document_key``), so a shard's
+    location is always DERIVED from the one URL the manifest carries --
+    the manifest never lists shards and nothing here is ever built from a
+    request parameter. ``None`` when ``root_url`` does not end in
+    ``.json`` (a record shape this build never wrote: treated as a read
+    failure by the caller, never as "no coverage")."""
+    if not root_url.endswith(".json"):
+        return None
+    return f"{root_url[: -len('.json')]}/{prefix}.json"
+
+
+def resolve_hrefs(
+    cache: MosaicCache, root_url: str, x: int, y: int, z: int
+) -> list[str] | None:
+    """Every item href covering tile ``(x, y, z)`` for the mosaic rooted
+    at ``root_url``, through at most two cached fetches (#42, #36 G5) --
+    the one lookup ``app.py``'s mosaic branch makes.
+
+    Three outcomes, mapped by the caller onto contracts.md §17's table:
+
+    * ``None`` -- a document that has NEVER fetched successfully (no
+      "last good copy" exists): the root, or the one shard this tile
+      needs. The caller's 502, exactly as a whole-document fetch failure
+      was before sharding: nothing renderable is reachable, and a 404
+      would wrongly blame the raster ID or preset.
+    * ``[]`` -- fetches fine, no coverage here: the tile's prefix is not
+      among the root's own ``shards`` (no fetch made at all -- the
+      common case for a tile outside a continental mosaic), the shard
+      has no entry for this quadkey, or the request is coarser than the
+      index (unreachable past ``app.py``'s minzoom gate). The caller's
+      204, same as a plain COG miss.
+    * a non-empty list -- the ancestor quadkey's own first-wins hrefs,
+      truncated to ``MAX_MOSAIC_ASSETS_PER_TILE`` by ``hrefs_for_tile``.
+
+    A root with no ``prefix_len`` is a pre-#42 monolithic document and is
+    read directly (module docstring: the rollout-compatibility path)."""
+    root = cache.get_or_fetch(root_url)
+    if root is None:
+        return None
+
+    prefix_len = root.get("prefix_len")
+    if not isinstance(prefix_len, int) or prefix_len < 1:
+        return hrefs_for_tile(root, x, y, z)
+
+    quadkey_zoom = root.get("quadkey_zoom")
+    if not isinstance(quadkey_zoom, int):
+        return []
+    key = quadkey_for_tile(x, y, z, quadkey_zoom)
+    if key is None:
+        return []
+    prefix = key[:prefix_len]
+
+    # The root's own shard list, when it carries one, answers "outside
+    # this mosaic entirely" without a request: most of the world's tiles
+    # name a prefix no shard was ever written for, and fetching a 404
+    # per such tile (never cached -- only successful fetches are) would
+    # be a real per-request cost at the edge's cache-miss rate.
+    shards = root.get("shards")
+    if isinstance(shards, list) and prefix not in shards:
+        return []
+
+    url = shard_url(root_url, prefix)
+    if url is None:
+        return None
+    shard = cache.get_or_fetch(url)
+    if shard is None:
+        return None
+    return hrefs_for_tile(shard, x, y, z, quadkey_zoom=quadkey_zoom)

@@ -342,3 +342,152 @@ def test_mosaic_document_fetch_failure_is_a_502_never_a_404(tmp_path: Path):
 
     resp = client.get(_request_path())
     assert resp.status_code == 502
+
+
+# ---------------------------------------------------------------------------
+# #42 (#36 G5): a SHARDED mosaic -- a small root document at the record's own
+# "u" plus one shard per quadkey prefix beside it. Every test above serves a
+# pre-#42 MONOLITHIC document (no ``prefix_len``), so they are themselves the
+# rollout-compatibility coverage; these are the sharded twin.
+# ---------------------------------------------------------------------------
+
+
+def _write_sharded(tmp_path: Path, quadkey: str, hrefs: list[str], *, prefix_len: int = 2) -> dict:
+    """Write the document set ``sync`` writes -- ``mosaic.json`` (root)
+    plus ``mosaic/{prefix}.json`` (shards) -- for one quadkey, and return
+    the root. The layout is exactly what ``mosaic.shard_url`` derives
+    from the root's own URL: ``.json`` replaced by ``/{prefix}.json``."""
+    prefix = quadkey[:prefix_len]
+    shard = {"quadkey_zoom": 8, "items": hrefs, "tiles": {quadkey: list(range(len(hrefs)))}}
+    (tmp_path / "mosaic").mkdir(exist_ok=True)
+    (tmp_path / "mosaic" / f"{prefix}.json").write_text(json.dumps(shard))
+    return {
+        "quadkey_zoom": 8,
+        "prefix_len": prefix_len,
+        "minzoom": REQUEST_Z,
+        "maxzoom": 22,
+        "bounds": [-180, -85, 180, 85],
+        "item_count": len(hrefs),
+        "shard_count": 1,
+        "shards": [prefix],
+    }
+
+
+def test_a_sharded_mosaic_renders_a_tile_from_its_shard(tmp_path: Path):
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    root = _write_sharded(tmp_path, quadkey, [str(rgb_path)])
+    app = _make_app(tmp_path, root, presets={"natural": {"i": [1, 2, 3]}})
+    client = TestClient(app)
+
+    resp = client.get(_request_path(preset="natural"))
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert len(resp.content) > 0
+    app.state.cache.close_all()
+
+
+def test_a_sharded_mosaic_caps_one_tile_at_MAX_MOSAIC_ASSETS_PER_TILE(tmp_path: Path):
+    """The 8-assets-per-tile cap is unchanged by sharding: it is applied
+    to the SHARD's own quadkey list, which is the same list (and the same
+    first-wins order) the monolithic document carried."""
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    hrefs = []
+    for i in range(10):
+        path = tmp_path / f"nodata-{i}.tif"
+        write_nodata_cog(path)
+        hrefs.append(str(path))
+    root = _write_sharded(tmp_path, quadkey, hrefs)
+    app = _make_app(tmp_path, root, dataset_cache_size=16)
+    client = TestClient(app)
+
+    resp = client.get(_request_path())
+    assert resp.status_code == 204
+    assert app.state.cache.opens == MAX_MOSAIC_ASSETS_PER_TILE
+    app.state.cache.close_all()
+
+
+def test_a_tile_whose_prefix_has_no_shard_is_204_with_no_shard_fetch(tmp_path: Path):
+    """The root's own ``shards`` list answers "outside this mosaic" with
+    no second fetch at all -- the common case for any continental mosaic,
+    where most of the world's tiles name a prefix no shard was written
+    for."""
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    root = _write_sharded(tmp_path, quadkey, [str(rgb_path)])
+    # A prefix that is NOT the one shard written above.
+    root["shards"] = ["33"]
+    app = _make_app(tmp_path, root)
+    client = TestClient(app)
+
+    resp = client.get(_request_path())
+    assert resp.status_code == 204
+    assert app.state.cache.opens == 0
+    app.state.cache.close_all()
+
+
+def test_a_missing_shard_is_a_502_never_a_404(tmp_path: Path):
+    """A root that fetches fine but a shard that has NEVER fetched
+    successfully is the same "dataset read error" a whole-document
+    failure was before sharding -- never a 404 (which would blame the
+    raster ID or preset) and never a 204 (which would claim, falsely,
+    that the mosaic does not cover this tile)."""
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    root = _write_sharded(tmp_path, quadkey, [str(rgb_path)])
+    (tmp_path / "mosaic" / f"{quadkey[:2]}.json").unlink()
+    app = _make_app(tmp_path, root)
+    client = TestClient(app)
+
+    resp = client.get(_request_path())
+    assert resp.status_code == 502
+    app.state.cache.close_all()
+
+
+def test_a_monolithic_document_makes_no_shard_fetch_at_all(tmp_path: Path):
+    """Rollout compatibility, asserted rather than implied: with no
+    ``prefix_len`` the root IS the index, and no shard URL is ever
+    constructed (there is no ``mosaic/`` directory here to find one in)."""
+    from portolan_raster_data.mosaic import MosaicCache, resolve_hrefs
+
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    doc = _mosaic_doc(quadkey, ["a.tif", "b.tif"])
+    fetched: list[str] = []
+
+    def fetch(url: str) -> bytes:
+        fetched.append(url)
+        return json.dumps(doc).encode()
+
+    cache = MosaicCache(fetch=fetch)
+    assert resolve_hrefs(cache, "s3key/mosaic.json", REQUEST_X, REQUEST_Y, REQUEST_Z) == [
+        "a.tif",
+        "b.tif",
+    ]
+    assert fetched == ["s3key/mosaic.json"]
+
+
+def test_shard_url_is_the_root_url_with_the_prefix_appended():
+    from portolan_raster_data.mosaic import shard_url
+
+    assert shard_url("raster/cat/col/mosaic/image/mosaic.json", "013") == (
+        "raster/cat/col/mosaic/image/mosaic/013.json"
+    )
+    assert shard_url("https://example.com/raster/a/b/mosaic.json", "0") == (
+        "https://example.com/raster/a/b/mosaic/0.json"
+    )
+    # A record shape this build never writes: treated as unreadable, so
+    # the caller's 502, never a silently wrong URL.
+    assert shard_url("raster/cat/col/mosaic", "0") is None
+
+
+def test_resolve_hrefs_is_none_when_the_root_itself_never_loads():
+    from portolan_raster_data.mosaic import MosaicCache, resolve_hrefs
+
+    def fetch(_url: str) -> bytes:
+        raise OSError("no such document")
+
+    cache = MosaicCache(fetch=fetch)
+    assert resolve_hrefs(cache, "raster/a/b/mosaic.json", 1, 1, 8) is None

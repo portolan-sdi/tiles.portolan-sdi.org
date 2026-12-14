@@ -437,14 +437,18 @@ def _mosaic_record(*, mosaic: dict, asset_key: str = "data") -> dict:
 
 _MOSAIC_RASTER_ID = "copernicus-dem/glo-30-2024-1/mosaic/dem"
 _MOSAIC_KEY = f"raster/{_MOSAIC_RASTER_ID}/mosaic.json"
+#: #42: the one shard a single-quadkey fixture produces -- quadkey
+#: "03032000" at prefix_len 1.
+_MOSAIC_SHARD_KEY = f"raster/{_MOSAIC_RASTER_ID}/mosaic/0.json"
 
 
-def test_mosaic_json_is_written_compact_not_pretty_printed(tmp_path):
-    # task-17 brief, live-verification finding: a mosaic.json's size is
-    # dominated by a large array of small integers -- the usual 2-space
-    # indent every other generated document gets would itself push every
-    # one of this phase's three real target collections over
+def test_mosaic_documents_are_written_compact_not_pretty_printed(tmp_path):
+    # task-17 brief, live-verification finding: a mosaic document's size
+    # is dominated by a large array of small integers -- the usual
+    # 2-space indent every other generated document gets would itself
+    # push every one of this phase's three real target collections over
     # MAX_DOCUMENT_BYTES (measured up to ~1.7x over, pretty-printed).
+    # #42: the root and every shard alike go through that same encoder.
     mosaic = {
         "quadkey_zoom": 8,
         "minzoom": 8,
@@ -457,33 +461,57 @@ def test_mosaic_json_is_written_compact_not_pretty_printed(tmp_path):
     full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: _mosaic_record(mosaic=mosaic)})
     documents.write_documents(tmp_path, full, gateway)
 
-    path = tmp_path / _MOSAIC_KEY
-    assert path.is_file()
-    text = path.read_text()
-    assert "\n" not in text, "a compact mosaic.json must be exactly one line"
-    assert json.loads(text) == mosaic
+    root_path = tmp_path / _MOSAIC_KEY
+    shard_path = tmp_path / _MOSAIC_SHARD_KEY
+    assert root_path.is_file() and shard_path.is_file()
+    for path in (root_path, shard_path):
+        assert "\n" not in path.read_text(), "a compact mosaic document must be one line"
+
+    root = json.loads(root_path.read_text())
+    assert root["prefix_len"] == 1
+    assert root["shards"] == ["0"]
+    assert root["item_count"] == 2
+    assert "items" not in root and "tiles" not in root
+
+    shard = json.loads(shard_path.read_text())
+    assert shard["tiles"] == {"03032000": [0, 1]}
+    assert shard["items"] == mosaic["items"]
 
 
-def test_an_oversized_mosaic_json_is_skipped_with_a_warning_naming_its_compact_size(tmp_path):
+def test_an_oversized_mosaic_shard_is_skipped_with_a_warning_naming_its_compact_size(tmp_path):
     # A document this large under json_body's pretty-printing would be
     # even bigger -- the warning's own byte count must be the COMPACT
     # size actually checked against the cap, not json_body's.
-    big_tiles = {f"{i:08d}": [0, 1, 2, 3] for i in range(400_000)}
+    #
+    # #42: sharding is what normally keeps a mosaic under the cap, so the
+    # payload here is one the SPLIT cannot help: 200,000 distinct item
+    # hrefs all indexed under a SINGLE quadkey, which every prefix length
+    # down to the quadkey zoom leaves in one shard. The root document
+    # (small, and the one the engine fetches first) is still written --
+    # §8's "one item costs only itself", now per shard.
+    items = [f"https://example.com/{i:06d}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tif"
+             for i in range(200_000)]
     mosaic = {
         "quadkey_zoom": 8,
         "minzoom": 8,
         "maxzoom": 22,
         "bounds": [-180.0, -85.0, 180.0, 85.0],
-        "items": ["https://example.com/a.tif"],
-        "tiles": big_tiles,
-        "item_count": 1,
+        "items": items,
+        "tiles": {"03032000": list(range(len(items)))},
+        "item_count": len(items),
     }
     full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: _mosaic_record(mosaic=mosaic)})
     result = documents.write_documents(tmp_path, full, gateway)
 
-    assert not (tmp_path / _MOSAIC_KEY).exists()
-    assert _MOSAIC_KEY not in result.keys
-    matching = [w for w in result.warnings if "mosaic.json not written" in w]
+    # prefix_len 8 (one shard per indexed quadkey) is where the search
+    # gives up here, so the one shard is keyed by the whole quadkey.
+    oversized_key = f"raster/{_MOSAIC_RASTER_ID}/mosaic/03032000.json"
+    assert not (tmp_path / oversized_key).exists()
+    assert oversized_key not in result.keys
+    assert (tmp_path / _MOSAIC_KEY).is_file()
+    assert _MOSAIC_KEY in result.keys
+    matching = [w for w in result.warnings if "mosaic/03032000.json not written" in w]
     assert len(matching) == 1
-    compact_size = len(documents.siteio.compact_json_body(mosaic).encode("utf-8"))
+    shard = {"quadkey_zoom": 8, "items": items, "tiles": {"03032000": list(range(len(items)))}}
+    compact_size = len(documents.siteio.compact_json_body(shard).encode("utf-8"))
     assert str(compact_size) in matching[0]

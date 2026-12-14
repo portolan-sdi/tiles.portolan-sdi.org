@@ -78,9 +78,14 @@
 # false suppresses an auto-detected one, and leaving it out says
 # nothing either way.
 #
-# NAIP is deliberately absent -- it is overview-only this phase (its own
-# per-item COG count is far beyond mosaics.MAX_MOSAIC_ITEMS; see
-# contracts.md §18).
+# NAIP is deliberately absent -- it is overview-only. Not for document
+# size any more (#42 shards mosaic.json by quadkey prefix, and its
+# 245,554 items fit comfortably), and not for mosaics.MAX_MOSAIC_ITEMS
+# (now a 1,000,000 tunable): its collection declares no COG-typed
+# item_assets entry for auto-detection to find, its per-year slices are
+# #43, and its scene density needs a finer index zoom than
+# MOSAIC_QUADKEY_ZOOM 8 before a national mosaic is worth advertising.
+# See contracts.md §18.
 #
 # mosaic_hosts (issue #36's "Host safety"): the hosts a mosaic's own
 # item hrefs may be read from are restricted to an ALLOWlist derived

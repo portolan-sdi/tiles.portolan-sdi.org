@@ -180,3 +180,39 @@ rasters:
     mosaic: true
   gwl-fcs30d/gwl-fcs30d/mosaic/data:
     mosaic: true
+  # st-louis-naip (plan docs/plans/seamless-raster.md D5, issue #36 use
+  # case 1): each of its two reference collections declares TWO COG-typed
+  # item_assets, so mosaics.candidates_for proposes two mosaics per
+  # collection, not one -- measured against the real collection.json and
+  # the real items.parquet:
+  #
+  #   item_assets.visual -> 3-band uint8 RGB JPEG COGs on
+  #     data.source.coop (nthh's small RGB rendition). This is the one we
+  #     want. It needs NOTHING here: the representative-item probe (#36
+  #     G2b) reads one COG header (band_count=3, dtype=uint8) and the
+  #     ladder's "rgb" rung earns it `natural` (bidx [1, 2, 3]) on its
+  #     own -- no preset override, so D5's escape hatch stays unused for
+  #     presets and this catalog stays a thin wrapper.
+  #   item_assets.data -> the 4-band RGB+NIR DEFLATE originals on
+  #     naipeuwest.blob.core.windows.net (Planetary Computer). Every one
+  #     of the 184 item hrefs is refused by the mosaic host allowlist
+  #     (#36 "Host safety": no registry catalog entry serves from that
+  #     host), so mosaic_for reads nothing, drops the record, and leaves
+  #     one warning per collection per sync run naming the refused host.
+  #
+  # Suppressed rather than admitted via mosaic_hosts, deliberately: the
+  # `data` mosaic would be a SECOND full-resolution mosaic of the same
+  # 184 scenes, rendered from 4-band originals whose first three bands
+  # are the same RGB the `visual` mosaic already serves at a fraction of
+  # the bytes. Widening the allowlist would buy a duplicate map and add
+  # a host whose archive this service has no other reason to read.
+  #
+  # NOT MERGEABLE until the catalog is published with these two
+  # collections present: manifest.py warns "mosaic raster id ... is
+  # suppressed (mosaic: false) but nothing proposed it this run" for a
+  # suppression nothing proposed, so merging early just trades one
+  # spurious warning for another.
+  st-louis-naip/naip-2024/mosaic/data:
+    mosaic: false
+  st-louis-naip/naip-2025/mosaic/data:
+    mosaic: false

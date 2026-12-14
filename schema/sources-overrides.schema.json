@@ -11,10 +11,23 @@
     "rasters": {
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/raster_override" }
+    },
+    "mosaic_hosts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/mosaic_host" }
     }
   },
   "additionalProperties": false,
   "$defs": {
+    "mosaic_host": {
+      "type": "object",
+      "required": ["host", "reason"],
+      "properties": {
+        "host": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
     "override": {
       "type": "object",
       "properties": {

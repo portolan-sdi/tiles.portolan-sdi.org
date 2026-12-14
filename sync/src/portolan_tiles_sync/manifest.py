@@ -1620,6 +1620,112 @@ _NEUTRAL_MOSAIC_PROBE = probe_mod.CogProbe(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _MosaicTarget:
+    """One mosaic this run intends to build, whatever proposed it."""
+
+    raster_id: str
+    collection: Collection
+    #: The RAW STAC asset key the items table is scanned for -- the
+    #: raster ID's own last segment is its sanitized form
+    #: (``rasters.sanitize_asset_key``), which is not always the same
+    #: string.
+    asset_key: str
+    #: ``"collection"`` (auto-detected from the collection's own
+    #: metadata, #36 G2a) or ``"overrides.yaml"`` (the escape hatch) --
+    #: warning text only.
+    source: str
+
+
+def _mosaic_targets(
+    run_collections: Sequence[Collection],
+    raster_overrides: Mapping[str, sources_mod.RasterOverrideEntry],
+    *,
+    warnings: list[str],
+) -> list[_MosaicTarget]:
+    """Every mosaic this run should build, in raster-ID order (#36 G2a).
+
+    Two proposers, one suppressor:
+
+    - **the collection itself** -- ``mosaics.candidates_for`` crossed
+      with ``{catalog}/{collection path}/mosaic/{asset key}``, for every
+      collection this run crawled. This is the auto-detection #39 adds:
+      no entry in ``sources/`` of any kind is needed for a collection
+      that already carries the item mirror and COG ``item_assets`` the
+      spec mandates;
+    - **``overrides.yaml``'s ``mosaic: true``** -- the escape hatch,
+      unchanged from task 17: an id naming a collection whose own
+      metadata auto-detection cannot read (a mirror with neither the
+      role nor a known key, ``item_assets`` with no media types) is
+      still built, exactly as it was before #39;
+    - **``overrides.yaml``'s ``mosaic: false``** -- suppresses one id,
+      whichever proposer found it. A suppressor that matches nothing
+      this run is reported, the same way ``sources.apply_deny`` reports
+      a deny entry that matches no tileset.
+    """
+    targets: dict[str, _MosaicTarget] = {}
+
+    for collection in sorted(run_collections, key=lambda c: (c.catalog, c.id)):
+        # contracts.md §8: detection reads a publisher-supplied STAC
+        # document, so one hostile or malformed ``original`` costs its own
+        # collection's candidates, never the run's.
+        item_hint = f"{collection.catalog}/{collection.id}"
+        with guard.item_guard("mosaic detection", item_hint, warnings):
+            prefix = f"{collection.catalog}/{ids.collection_path(collection.id)}"
+            for candidate in mosaics_mod.candidates_for(collection.original):
+                asset_segment = rasters_mod.sanitize_asset_key(candidate.asset_key)
+                raster_id = f"{prefix}/mosaic/{asset_segment}"
+                targets.setdefault(
+                    raster_id,
+                    _MosaicTarget(
+                        raster_id=raster_id,
+                        collection=collection,
+                        asset_key=candidate.asset_key,
+                        source="collection",
+                    ),
+                )
+
+    by_prefix: dict[str, Collection] = {
+        f"{collection.catalog}/{ids.collection_path(collection.id)}": collection
+        for collection in run_collections
+    }
+    for override_id in sorted(
+        override_id for override_id, entry in raster_overrides.items() if entry.mosaic is True
+    ):
+        if override_id in targets:
+            continue
+        collection = None
+        asset_key = None
+        for prefix, candidate_collection in by_prefix.items():
+            marker = f"{prefix}/mosaic/"
+            if override_id.startswith(marker) and "/" not in override_id[len(marker) :]:
+                collection, asset_key = candidate_collection, override_id[len(marker) :]
+                break
+        if collection is None or not asset_key:
+            warnings.append(
+                f"overrides.yaml: mosaic raster id {override_id!r} names no known "
+                "collection's items asset; skipped"
+            )
+            continue
+        targets[override_id] = _MosaicTarget(
+            raster_id=override_id,
+            collection=collection,
+            asset_key=asset_key,
+            source="overrides.yaml",
+        )
+
+    for override_id in sorted(
+        override_id for override_id, entry in raster_overrides.items() if entry.mosaic is False
+    ):
+        if targets.pop(override_id, None) is None:
+            warnings.append(
+                f"overrides.yaml: mosaic raster id {override_id!r} is suppressed "
+                "(mosaic: false) but nothing proposed it this run"
+            )
+
+    return [targets[raster_id] for raster_id in sorted(targets)]
+
+
 def _attach_raster_mosaics(
     raster_records: dict[str, dict[str, Any]],
     *,
@@ -1629,17 +1735,33 @@ def _attach_raster_mosaics(
     now: str,
     warnings: list[str],
     denied_hosts: frozenset[str] = frozenset(),
-) -> None:
-    """task-17 brief: opt-in item-level COG mosaics. Every ``sources/
-    overrides.yaml`` ``rasters.{id}.mosaic`` entry whose id matches
-    ``{catalog}/{collection path}/mosaic/{asset key}`` for a collection
-    this run actually crawled gets its own ``kind: "cog-mosaic"`` record,
-    built from that collection's own items-table asset
-    (``mosaics.items_asset_href``) -- mutates ``raster_records`` in
-    place, adding one entry per opted-in mosaic. Absent by default:
-    nothing here ever runs for a collection with no matching override
-    (task-17 brief's own "opt-in" framing), and a collection's items
-    table is never even looked at unless something opted in.
+    allowed_item_hosts: frozenset[str] | None = None,
+) -> dict[str, str]:
+    """Item-level COG mosaics (task-17 brief, as amended by #39/#36 G2a).
+    Every target ``_mosaic_targets`` proposes -- auto-detected from a
+    collection's own item mirror and COG ``item_assets``, or named by an
+    ``overrides.yaml`` ``mosaic: true`` escape hatch -- gets its own
+    ``kind: "cog-mosaic"`` record at
+    ``{catalog}/{collection path}/mosaic/{asset key}``, built from that
+    collection's own items-table asset (``mosaics.items_asset_href``) --
+    mutates ``raster_records`` in place, adding one entry per mosaic.
+
+    Returns ``{raster ID: the first href in its built mosaic}``: the
+    representative item COG ``_attach_raster_presets`` probes for the
+    preset ladder (#36 G2b). Only ids actually built appear there.
+
+    **Gates** (every one of them already load-bearing elsewhere, none
+    mosaic-specific): ``mosaics.MAX_MOSAIC_ITEMS`` refuses an oversized
+    items table inside ``mosaic_for``; ``deny.yaml``'s catalogs/
+    collections are gone from ``run_collections`` before this runs and
+    its ``hosts`` are the ``denied_hosts`` gate on each resolved item
+    href; ``allowed_item_hosts`` is #36's allowlist half of that gate;
+    ``rasters.MAX_RASTERS_PER_CATALOG`` caps how many raster records one
+    catalog may own, counting the ordinary probed records already in
+    ``raster_records`` -- auto-detection means a single catalog can now
+    propose far more mosaics than an admin ever typed by hand, so the
+    same per-catalog ceiling ``rasters.cap_per_catalog`` applies to
+    collection-level assets applies here too.
 
     The literal ``"mosaic"`` segment between the collection path and the
     asset key is deliberate, not decorative (live verification against
@@ -1662,11 +1784,10 @@ def _attach_raster_mosaics(
     the caller right after this) already treats every raster ID the same
     way regardless of ``kind``.
     """
-    mosaic_overrides = sorted(
-        override_id for override_id, entry in raster_overrides.items() if entry.mosaic
-    )
-    if not mosaic_overrides:
-        return
+    targets = _mosaic_targets(run_collections, raster_overrides, warnings=warnings)
+    representative_hrefs: dict[str, str] = {}
+    if not targets:
+        return representative_hrefs
 
     # Deferred import (styles.py imports manifest.py at module level, and
     # documents.py imports styles.py for PUBLIC_BASE at module level too
@@ -1675,46 +1796,55 @@ def _attach_raster_mosaics(
     # loaded).
     from . import documents as documents_mod
 
-    by_prefix: dict[str, Collection] = {
-        f"{collection.catalog}/{ids.collection_path(collection.id)}": collection
-        for collection in run_collections
-    }
+    # rasters.MAX_RASTERS_PER_CATALOG, counting what this catalog already
+    # owns: the cap is per catalog across every kind of raster record,
+    # exactly as ``rasters.cap_per_catalog`` applies it to candidates.
+    per_catalog: Counter[str] = Counter(
+        record["catalog"]
+        for record in raster_records.values()
+        if isinstance(record.get("catalog"), str)
+    )
+    capped_catalogs: set[str] = set()
 
-    for override_id in mosaic_overrides:
-        with guard.item_guard("raster mosaic", override_id, warnings):
-            collection: Collection | None = None
-            asset_key: str | None = None
-            for prefix, candidate in by_prefix.items():
-                marker = f"{prefix}/mosaic/"
-                if override_id.startswith(marker) and "/" not in override_id[len(marker) :]:
-                    collection, asset_key = candidate, override_id[len(marker) :]
-                    break
-            if collection is None or not asset_key:
-                warnings.append(
-                    f"overrides.yaml: mosaic raster id {override_id!r} names no known "
-                    "collection's items asset; skipped"
-                )
+    for target in targets:
+        raster_id = target.raster_id
+        with guard.item_guard("raster mosaic", raster_id, warnings):
+            collection = target.collection
+            asset_key = target.asset_key
+
+            if per_catalog[collection.catalog] >= rasters_mod.MAX_RASTERS_PER_CATALOG:
+                if collection.catalog not in capped_catalogs:
+                    capped_catalogs.add(collection.catalog)
+                    warnings.append(
+                        f"catalog {collection.catalog!r} is at the "
+                        f"{rasters_mod.MAX_RASTERS_PER_CATALOG}-raster limit; its remaining "
+                        "mosaic candidates were dropped"
+                    )
                 continue
 
             items_href = mosaics_mod.items_asset_href(collection.original)
             if items_href is None:
                 warnings.append(
-                    f"overrides.yaml: mosaic raster id {override_id!r}: collection "
+                    f"{target.source}: mosaic raster id {raster_id!r}: collection "
                     f"{collection.catalog!r}/{collection.id!r} has no items-table asset "
-                    "(geoparquet-items/items/quads); skipped"
+                    "(role collection-mirror, or key geoparquet-items/items/quads); skipped"
                 )
                 continue
             items_url = _urljoin(collection.href, items_href)
             bbox = mosaics_mod.collection_bbox(collection.original)
 
             mosaic_doc, mosaic_warnings = mosaics_mod.mosaic_for(
-                items_url, asset_key, bbox, denied_hosts=denied_hosts
+                items_url,
+                asset_key,
+                bbox,
+                denied_hosts=denied_hosts,
+                allowed_hosts=allowed_item_hosts,
             )
-            warnings.extend(f"mosaic {override_id!r}: {warning}" for warning in mosaic_warnings)
+            warnings.extend(f"mosaic {raster_id!r}: {warning}" for warning in mosaic_warnings)
             if mosaic_doc is None:
                 continue
 
-            previous_record = previous_rasters.get(override_id)
+            previous_record = previous_rasters.get(raster_id)
             record = rasters_mod.mosaic_record(
                 catalog=collection.catalog,
                 collection_id=collection.id,
@@ -1729,12 +1859,22 @@ def _attach_raster_mosaics(
                 ),
                 now=now,
             )
-            record["read_url"] = documents_mod.raster_mosaic_url(override_id)
+            record["read_url"] = documents_mod.raster_mosaic_url(raster_id)
             record["bounds"] = mosaic_doc.get("bounds")
             record["minzoom"] = mosaic_doc["minzoom"]
             record["maxzoom"] = mosaic_doc["maxzoom"]
             record["mosaic"] = mosaic_doc
-            raster_records[override_id] = record
+            raster_records[raster_id] = record
+            per_catalog[collection.catalog] += 1
+            # #36 G2b: the representative item COG the preset ladder
+            # probes -- "the first href in the built mosaic.json's
+            # items", which is the id-sorted scan's own first surviving
+            # row, so it is as deterministic as the document itself.
+            items = mosaic_doc.get("items")
+            if isinstance(items, list) and items and isinstance(items[0], str):
+                representative_hrefs[raster_id] = items[0]
+
+    return representative_hrefs
 
 
 def _attach_raster_presets(
@@ -1744,6 +1884,7 @@ def _attach_raster_presets(
     raster_probes: Mapping[str, probe_mod.CogProbe | probe_mod.ZarrProbe | probe_mod.ProbeFailure],
     raster_overrides: Mapping[str, sources_mod.RasterOverrideEntry],
     warnings: list[str],
+    mosaic_representatives: Mapping[str, str] | None = None,
 ) -> None:
     """Apply ``overrides.yaml``'s ``title``/``attribution`` (fix round 1,
     I2) and run the preset ladder
@@ -1765,7 +1906,16 @@ def _attach_raster_presets(
     which is exactly where ``documents._raster_unrenderable_reason`` reads
     them from (contracts.md §8: one bad record's ladder never aborts the
     run -- ``guard.item_guard`` wraps each record).
+
+    ``mosaic_representatives`` (``{raster ID: item href}``, from
+    ``_attach_raster_mosaics``) is #36 G2b: the ONE representative item
+    COG whose probe stands in for a ``cog-mosaic`` record's own
+    (non-existent) probe, so the ladder's probe-shaped rungs can fire for
+    a mosaic too. Its probe is looked up in ``raster_probes`` by that
+    href like any other; a missing or failed one falls back to
+    ``_NEUTRAL_MOSAIC_PROBE``, exactly the pre-#39 behaviour.
     """
+    mosaic_representatives = mosaic_representatives or {}
     sidecar_rows_by_collection: dict[tuple[str, str], list[presets_mod.SidecarRow]] = {}
 
     def _sidecar_rows_for(collection: Collection | None) -> list[presets_mod.SidecarRow] | None:
@@ -1792,11 +1942,16 @@ def _attach_raster_presets(
         if record.get("kind") == "cog-mosaic":
             # task-17 brief: a mosaic record is never one probed dataset,
             # so there is no ``raster_probes`` entry keyed by its (``None``)
-            # ``href`` to gate on -- the ladder still runs, against the
-            # collection's own STAC document exactly as a COG record's
-            # does, just with a neutral probe that can never match the
-            # probe-shaped rungs (rgb/statistics, §18 points 5/6), which
-            # mean nothing for a mosaic blending many items' own COGs.
+            # ``href`` to gate on. #36 G2b: it is keyed by the mosaic's own
+            # representative item href instead -- "the first href in the
+            # built mosaic.json's items" -- so the probe-shaped rungs
+            # (rgb/statistics, §18 points 5/6) can fire for a mosaic of
+            # plain RGB imagery, which carries no ``renders``,
+            # ``classification:classes`` or sidecar for the earlier rungs
+            # to read and would otherwise serve nothing at all. One item
+            # is assumed representative of a uniform scene grid; an
+            # ``overrides.yaml`` preset still outranks whatever it finds
+            # (the ladder's rung 1).
             with guard.item_guard("raster presets", raster_id, warnings):
                 collection = collection_by_key.get(
                     (record.get("catalog"), record.get("collection_id"))
@@ -1804,9 +1959,20 @@ def _attach_raster_presets(
                 original = collection.original if collection is not None else {}
                 override = override_entry.presets if override_entry is not None else None
                 sidecar_rows = _sidecar_rows_for(collection)
+                representative_href = mosaic_representatives.get(raster_id)
+                representative_probe = (
+                    raster_probes.get(representative_href)
+                    if representative_href is not None
+                    else None
+                )
+                mosaic_probe = (
+                    representative_probe
+                    if isinstance(representative_probe, probe_mod.CogProbe)
+                    else _NEUTRAL_MOSAIC_PROBE
+                )
                 found_presets, reasons = presets_mod.presets_for(
                     original,
-                    _NEUTRAL_MOSAIC_PROBE,
+                    mosaic_probe,
                     override,
                     asset_key=record.get("asset_key"),
                     sidecar_rows=sidecar_rows,
@@ -1968,6 +2134,13 @@ async def prepare_manifests(
             sources_warnings = merged.warnings
             denied_hosts = merged.denied_hosts
 
+        # #36 "Host safety", #39: the mosaic item-href allowlist is derived
+        # from the WHOLE crawl, never from the ``--catalog`` subset below --
+        # a partial build must publish the same mosaic documents a full one
+        # would, and a narrower allowlist would silently drop item hrefs a
+        # full run keeps (task-13 brief B1's own "a partial build never
+        # degrades what it does publish" rule).
+        all_crawled_collections = list(run_collections)
         if catalog_filter is not None:
             run_collections = [c for c in run_collections if c.catalog in catalog_filter]
         candidates = [tileset for collection in run_collections for tileset in collection.tilesets]
@@ -2083,7 +2256,17 @@ async def prepare_manifests(
                     raster_records.setdefault(rid, dict(previous_record))
         collection_by_key = {(c.catalog, c.id): c for c in run_collections}
         raster_mosaic_warnings: list[str] = []
-        _attach_raster_mosaics(
+        # #36 "Host safety": a mosaic's item hrefs come from third-party
+        # parquet no admin reads, so they are restricted to the hosts the
+        # registry's own catalog entries already use, plus whatever
+        # ``overrides.yaml``'s ``mosaic_hosts`` adds -- an ALLOWlist,
+        # alongside (never instead of) ``deny.yaml``'s denylist.
+        allowed_item_hosts = mosaics_mod.item_host_allowlist(
+            run_catalogs,
+            all_crawled_collections,
+            extra_hosts=sources_overrides.mosaic_hosts,
+        )
+        mosaic_representatives = _attach_raster_mosaics(
             raster_records,
             run_collections=run_collections,
             raster_overrides=sources_overrides.rasters,
@@ -2091,14 +2274,33 @@ async def prepare_manifests(
             now=now_iso,
             warnings=raster_mosaic_warnings,
             denied_hosts=denied_hosts,
+            allowed_item_hosts=allowed_item_hosts,
         )
+        # #36 G2b: one ranged header read per mosaic, for the one item COG
+        # that stands in for the whole mosaic in the preset ladder. It
+        # cannot join the raster probe batch above -- the mosaic document
+        # naming the href does not exist until ``_attach_raster_mosaics``
+        # has run -- so it is its own batch, sharing the same ``limiter``
+        # and wall-clock budget as every other probe this run (fix round
+        # 1, item 7's "exactly one Limiter" rule).
+        mosaic_probes: dict[
+            str, probe_mod.CogProbe | probe_mod.ZarrProbe | probe_mod.ProbeFailure
+        ] = {}
+        if mosaic_representatives:
+            mosaic_probes = await probe_mod.probe_many_rasters(
+                active_client,
+                {href: "cog" for href in sorted(set(mosaic_representatives.values()))},
+                limiter=limiter,
+                deadline_seconds=probe_deadline_seconds,
+            )
         raster_preset_warnings: list[str] = []
         _attach_raster_presets(
             raster_records,
             collection_by_key=collection_by_key,
-            raster_probes=raster_probes,
+            raster_probes={**raster_probes, **mosaic_probes},
             raster_overrides=sources_overrides.rasters,
             warnings=raster_preset_warnings,
+            mosaic_representatives=mosaic_representatives,
         )
         tileset_ids = set(result.full.get("tilesets") or {})
         excluded_raster_ids, collision_warnings = rasters_mod.collisions(

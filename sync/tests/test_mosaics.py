@@ -19,8 +19,9 @@ from pathlib import Path
 
 import duckdb
 import httpx
+from _raster_fixtures import build_cog_bytes
 
-from portolan_tiles_sync import manifest, mosaics
+from portolan_tiles_sync import manifest, models, mosaics
 
 NOW = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
 
@@ -89,6 +90,204 @@ def test_items_asset_href_prefers_geoparquet_items_then_items_then_quads():
 def test_items_asset_href_returns_none_when_no_known_key():
     assert mosaics.items_asset_href({"assets": {"overview": {"href": "x"}}}) is None
     assert mosaics.items_asset_href({}) is None
+
+
+# ---------------------------------------------------------------------------
+# items_asset_href: role first, key only as the fallback (#36 G2a)
+# ---------------------------------------------------------------------------
+
+
+def _mirror_asset(href: str) -> dict:
+    """``portolan-spec`` formats.md's own "Item mirror" shape -- the one
+    st-louis-naip's collections already carry, unchanged."""
+    return {
+        "href": href,
+        "type": "application/vnd.apache.parquet",
+        "roles": ["collection-mirror"],
+    }
+
+
+def test_items_asset_href_resolves_the_collection_mirror_role_first():
+    # The whole point of G2a's first bullet: a conformant mirror is found
+    # by its ROLE and TYPE, whatever its key -- "mirror" is in none of
+    # ITEMS_ASSET_KEYS, so the pre-#39 key-only lookup found nothing here.
+    original = {"assets": {"mirror": _mirror_asset("https://example.com/mirror.parquet")}}
+    assert mosaics.items_asset_href(original) == "https://example.com/mirror.parquet"
+
+
+def test_items_asset_href_role_beats_a_known_key_without_the_role():
+    original = {
+        "assets": {
+            "items": {"href": "https://example.com/stale-items.parquet"},
+            "mirror": _mirror_asset("https://example.com/mirror.parquet"),
+        }
+    }
+    assert mosaics.items_asset_href(original) == "https://example.com/mirror.parquet"
+
+
+def test_items_asset_href_role_match_needs_the_parquet_type():
+    # Role alone is not enough: a "collection-mirror"-roled JSON or
+    # ndjson mirror is not something duckdb's read_parquet can scan.
+    original = {
+        "assets": {
+            "mirror": {
+                "href": "https://example.com/mirror.ndjson",
+                "type": "application/x-ndjson",
+                "roles": ["collection-mirror"],
+            }
+        }
+    }
+    assert mosaics.items_asset_href(original) is None
+
+
+def test_items_asset_href_role_match_ignores_media_type_parameters():
+    original = {
+        "assets": {
+            "mirror": {
+                "href": "https://example.com/mirror.parquet",
+                "type": "application/vnd.apache.parquet; version=2.6",
+                "roles": ["collection-mirror"],
+            }
+        }
+    }
+    assert mosaics.items_asset_href(original) == "https://example.com/mirror.parquet"
+
+
+def test_items_asset_href_falls_back_to_the_key_lookup():
+    # nthh-data-publications/naip's own real shape (measured for #36): the
+    # mirror is keyed "quads" and carries no collection-mirror role at
+    # all, so dropping the key fallback would un-mosaic it.
+    original = {"assets": {"quads": {"href": "https://example.com/naip.parquet"}}}
+    assert mosaics.items_asset_href(original) == "https://example.com/naip.parquet"
+
+
+def test_items_asset_href_orders_several_conformant_mirrors_deterministically():
+    original = {
+        "assets": {
+            "zzz-mirror": _mirror_asset("https://example.com/zzz.parquet"),
+            "items": _mirror_asset("https://example.com/items.parquet"),
+            "aaa-mirror": _mirror_asset("https://example.com/aaa.parquet"),
+        }
+    }
+    # ITEMS_ASSET_KEYS' own priority first ("items" is in it), then the
+    # key itself -- never the dict's own insertion order.
+    assert mosaics.items_asset_href(original) == "https://example.com/items.parquet"
+    del original["assets"]["items"]
+    assert mosaics.items_asset_href(original) == "https://example.com/aaa.parquet"
+
+
+# ---------------------------------------------------------------------------
+# candidates_for: auto-detection from the collection's own metadata (G2a)
+# ---------------------------------------------------------------------------
+
+COG_TYPE = "image/tiff; application=geotiff; profile=cloud-optimized"
+
+
+def _naip_like_original(items_href: str = "https://example.com/items.parquet") -> dict:
+    """``st-louis-naip``'s own measured shape: a conformant item mirror,
+    two COG ``item_assets`` (4-band ``data``, 3-band ``visual``), one
+    non-COG thumbnail, and NO ``renders`` block anywhere."""
+    return {
+        "assets": {"geoparquet-items": _mirror_asset(items_href)},
+        "item_assets": {
+            "data": {"type": COG_TYPE, "roles": ["data"]},
+            "visual": {"type": COG_TYPE, "roles": ["visual"]},
+            "thumbnail": {"type": "image/png", "roles": ["thumbnail"]},
+        },
+    }
+
+
+def test_candidates_for_crosses_the_mirror_with_every_cog_item_asset():
+    candidates = mosaics.candidates_for(_naip_like_original())
+    assert [c.asset_key for c in candidates] == ["data", "visual"]
+    assert {c.items_href for c in candidates} == {"https://example.com/items.parquet"}
+
+
+def test_candidates_for_is_empty_without_a_mirror():
+    original = _naip_like_original()
+    del original["assets"]
+    assert mosaics.candidates_for(original) == []
+
+
+def test_candidates_for_is_empty_without_cog_item_assets():
+    original = _naip_like_original()
+    original["item_assets"] = {"thumbnail": {"type": "image/png"}}
+    assert mosaics.candidates_for(original) == []
+    # An item_assets entry with no type at all is not guessed at either --
+    # glc-fcs30d/gwl-fcs30d's own "data" entry (classification classes,
+    # no media type) stays override-driven.
+    original["item_assets"] = {"data": {"classification:classes": []}}
+    assert mosaics.candidates_for(original) == []
+
+
+def test_candidates_for_is_empty_for_an_ordinary_vector_collection():
+    vector = {"assets": {"data": {"href": "https://example.com/x.parquet"}}}
+    assert mosaics.candidates_for(vector) == []
+    assert mosaics.candidates_for({}) == []
+
+
+# ---------------------------------------------------------------------------
+# item_host_allowlist: #36's "Host safety" paragraph
+# ---------------------------------------------------------------------------
+
+
+def _collection(**kwargs) -> models.Collection:
+    base = {
+        "catalog": "cat",
+        "id": "col",
+        "href": "https://collections.example.com/cat/col/collection.json",
+        "title": None,
+        "description": None,
+        "license": None,
+        "tilesets": (),
+        "styles": (),
+        "raster_assets": (),
+        "zarr_assets": (),
+    }
+    return models.Collection(**{**base, **kwargs})
+
+
+def _catalog(href: str | None) -> models.Catalog:
+    return models.Catalog(
+        id="cat", title=None, href=href, status="valid", deprecated=False, stac_valid=True
+    )
+
+
+def test_item_host_allowlist_collects_catalog_and_collection_hosts():
+    hosts = mosaics.item_host_allowlist(
+        [_catalog("https://catalog.example.com/cat/catalog.json")], [_collection()]
+    )
+    assert hosts == frozenset({"catalog.example.com", "collections.example.com"})
+
+
+def test_item_host_allowlist_includes_the_collections_own_asset_hosts():
+    # The item mirror itself lives in the collection's own "assets", and a
+    # publisher whose item COGs sit next to their own mirror therefore
+    # needs no override at all.
+    mirror = _mirror_asset("https://data.example.org/i.parquet")
+    overview = models.AssetRef(key="overview", href="https://cogs.example.org/o.tif", type=None)
+    collection = _collection(
+        original={"assets": {"geoparquet-items": mirror}},
+        raster_assets=(overview,),
+    )
+    hosts = mosaics.item_host_allowlist([_catalog(None)], [collection])
+    assert "data.example.org" in hosts
+    assert "cogs.example.org" in hosts
+
+
+def test_item_host_allowlist_ignores_non_https_hrefs():
+    collection = _collection(
+        href="http://insecure.example.com/collection.json",
+        original={"assets": {"items": {"href": "file:///tmp/items.parquet"}}},
+    )
+    assert mosaics.item_host_allowlist([_catalog(None)], [collection]) == frozenset()
+
+
+def test_item_host_allowlist_adds_the_overrides_hosts_lowercased():
+    hosts = mosaics.item_host_allowlist(
+        [], [], extra_hosts=["NAIPeuwest.Blob.Core.Windows.NET", "  ", "other.example"]
+    )
+    assert hosts == frozenset({"naipeuwest.blob.core.windows.net", "other.example"})
 
 
 def test_collection_bbox_reads_extent_spatial_bbox():
@@ -339,6 +538,76 @@ def test_mosaic_for_keeps_an_https_href_not_on_the_deny_list(tmp_path: Path):
     assert warnings == []
     assert document is not None
     assert _all_hrefs(document) == {"https://example.com/a.tif"}
+
+
+def test_mosaic_for_skips_an_item_href_outside_the_host_allowlist(tmp_path: Path):
+    # #36 "Host safety": the allowlist half of the gate. An https host no
+    # registry catalog entry has ever served from is refused even though
+    # deny.yaml says nothing about it -- the denylist cannot enumerate
+    # every host 50,000 publisher-supplied rows might name.
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {
+                "id": "a",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"data": "https://unknown.example/a.tif"},
+            },
+            {
+                "id": "b",
+                "bbox": (1.0, 0.0, 2.0, 1.0),
+                "assets": {"data": "https://known.example/b.tif"},
+            },
+        ],
+    )
+    document, warnings = mosaics.mosaic_for(
+        str(items_url), "data", None, allowed_hosts=frozenset({"known.example"})
+    )
+    assert document is not None
+    assert _all_hrefs(document) == {"https://known.example/b.tif"}
+    assert any("unknown.example" in warning for warning in warnings)
+    assert any("mosaic host allowlist" in warning for warning in warnings)
+
+
+def test_mosaic_for_allowlist_warning_names_at_most_a_few_hosts(tmp_path: Path):
+    # A hostile items.parquet can name a different host on every row;
+    # the one summary warning must not echo all of them (§8's warning
+    # budget).
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {
+                "id": f"item-{i}",
+                "bbox": (float(i), 0.0, float(i) + 1, 1.0),
+                "assets": {"data": f"https://host-{i}.example/a.tif"},
+            }
+            for i in range(10)
+        ],
+    )
+    document, warnings = mosaics.mosaic_for(
+        str(items_url), "data", None, allowed_hosts=frozenset({"known.example"})
+    )
+    assert document is None
+    allowlist_warning = next(w for w in warnings if "mosaic host allowlist" in w)
+    assert "10 item href(s) skipped" in allowlist_warning
+    assert allowlist_warning.count(".example") == mosaics._MAX_REPORTED_HOSTS
+    assert allowlist_warning.endswith("to allow it")
+
+
+def test_mosaic_for_without_an_allowlist_keeps_every_https_host(tmp_path: Path):
+    # ``allowed_hosts=None`` (the default) is the pre-#39 behaviour: the
+    # denylist alone. A caller with no registry-derived host set is never
+    # silently emptied.
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https://anywhere.example/a.tif"}}],
+    )
+    document, warnings = mosaics.mosaic_for(str(items_url), "data", None)
+    assert warnings == []
+    assert _all_hrefs(document) == {"https://anywhere.example/a.tif"}
 
 
 def test_mosaic_for_skips_items_with_no_href_for_that_asset(tmp_path: Path):
@@ -670,3 +939,328 @@ def test_mosaic_record_classification_presets_via_item_assets_fallback(tmp_path:
     record = result.full["rasters"]["synthcat/landcover/mosaic/data"]
     assert record["kind"] == "cog-mosaic"
     assert "classes" in record["presets"]
+
+
+# ---------------------------------------------------------------------------
+# #39 (#36 G2a/G2b): a collection declares its own mosaic, with no entry in
+# sources/ at all, and one representative item COG earns it an rgb preset
+# ---------------------------------------------------------------------------
+
+
+def _naip_fixture(
+    tmp_path: Path,
+    *,
+    item_assets: tuple[str, ...] = ("visual",),
+    item_host: str = "example.com",
+    serve_items: bool = True,
+    renders: dict | None = None,
+):
+    """One ``synthcat/naip-2024`` collection shaped like the real
+    ``taylor-geospatial/st-louis-naip`` one (#36's first use case): a
+    conformant ``collection-mirror`` item mirror, COG ``item_assets``,
+    **no** ``renders`` block, and per-item COGs served (as real bytes,
+    through ``MockTransport``) from ``item_host``.
+
+    The only deliberate difference from the live catalog is scale -- two
+    DOQQs rather than 110 -- and the mirror being a local parquet file,
+    since this module stays offline (module docstring).
+    """
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    item_ids = ("mo_30cm_38090", "mo_30cm_38091")
+    hrefs = {
+        (item_id, key): f"https://{item_host}/naip/2024/{item_id}/{key}.tif"
+        for item_id in item_ids
+        for key in item_assets
+    }
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": item_id,
+                "bbox": (-90.5 + index * 0.0667, 38.5, -90.4333 + index * 0.0667, 38.5667),
+                "assets": {key: hrefs[(item_id, key)] for key in item_assets},
+            }
+            for index, item_id in enumerate(item_ids)
+        ],
+    )
+    original: dict = {
+        "title": "NAIP 2024",
+        "description": "Scene collection, reference-only",
+        "license": "proprietary",
+        "assets": {"geoparquet-items": _mirror_asset(f"file://{items_path.as_posix()}")},
+        "item_assets": {key: {"type": COG_TYPE, "roles": [key]} for key in item_assets},
+        "extent": {"spatial": {"bbox": [[-90.5, 38.5, -90.3, 38.6]]}},
+    }
+    if renders is not None:
+        original["renders"] = renders
+    rows = [
+        {
+            "catalog": "synthcat",
+            "id": "naip-2024",
+            "href": f"file://{tmp_path.as_posix()}/collection.json",
+            "original": original,
+        }
+    ]
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(parquet_path, rows)
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+
+    # Every item COG is the same 3-band 8-bit blob: what matters to the
+    # ladder is the band count and dtype one representative read finds.
+    cog_blob = build_cog_bytes(band_count=3, overview_count=1)
+    served = {href: cog_blob for href in hrefs.values()} if serve_items else {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url not in served:
+            return httpx.Response(404)
+        range_header = request.headers.get("Range", "bytes=0-16383")
+        start_s, end_s = range_header[len("bytes=") :].split("-")
+        start = int(start_s)
+        end = min(int(end_s), len(served[url]) - 1)
+        return httpx.Response(
+            206,
+            content=served[url][start : end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(served[url])}"},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return parquet_path, catalogs_path, client
+
+
+def test_a_collection_declared_mosaic_needs_no_entry_in_sources(tmp_path: Path):
+    # #39's acceptance criterion, in miniature: a spec-conformant imagery
+    # catalog gets a served mosaic with NO sources/ entry of any kind --
+    # no sources_dir is passed at all here.
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path)
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+    rasters_section = result.full["rasters"]
+    assert set(rasters_section) == {"synthcat/naip-2024/mosaic/visual"}
+    record = rasters_section["synthcat/naip-2024/mosaic/visual"]
+    assert record["kind"] == "cog-mosaic"
+    assert record["asset_key"] == "visual"
+    assert record["mosaic"]["item_count"] == 2
+    assert record["bounds"] == [-90.5, 38.5, -90.3, 38.6]
+
+
+def test_a_representative_item_probe_earns_plain_rgb_imagery_a_natural_preset(tmp_path: Path):
+    # #36 G2b, the decisive half: st-louis-naip carries no "renders",
+    # no "classification:classes" and no sidecar, so before #39 its
+    # mosaic reached `presets: {}` -- which contracts.md §18 reads as "no
+    # tiles, no TileJSON, no WMTS layer and no OGC collection". One
+    # ranged read of ONE item COG is what turns that into a served map.
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path)
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+    record = result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
+    assert set(record["presets"]) == {"natural"}
+    assert record["presets"]["natural"]["bidx"] == [1, 2, 3]
+
+
+def test_a_mosaic_whose_representative_item_cannot_be_probed_falls_back(tmp_path: Path):
+    # The neutral probe is still the floor: an unreachable (404) item COG
+    # costs this mosaic its probe-shaped rungs, never the record, and
+    # never the run.
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path, serve_items=False)
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+    record = result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
+    assert record["kind"] == "cog-mosaic"
+    assert record["presets"] == {}
+
+
+def test_an_overrides_preset_still_outranks_the_representative_probe(tmp_path: Path):
+    # Ladder rung 1 is unchanged by #39: whatever the representative item
+    # looks like, overrides.yaml wins.
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path)
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n"
+        "  synthcat/naip-2024/mosaic/visual:\n"
+        "    presets:\n"
+        "      cir:\n"
+        "        bidx: [4, 1, 2]\n"
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+            sources_dir=sources_dir,
+        )
+    )
+    record = result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
+    assert set(record["presets"]) == {"cir"}
+
+
+def test_collection_renders_still_outrank_the_representative_probe(tmp_path: Path):
+    # Rung 2 as well: #36 G2b fix 2 (a collection-level "renders" entry
+    # naming the ITEM asset key) remains the publisher's own handle, and
+    # the probe only fills in when they have not used it.
+    parquet_path, catalogs_path, client = _naip_fixture(
+        tmp_path,
+        renders={"natural-color": {"assets": ["visual"], "bidx": [1, 2, 3]}},
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+    record = result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
+    assert set(record["presets"]) == {"natural-color"}
+
+
+def test_overrides_mosaic_false_suppresses_an_auto_detected_mosaic(tmp_path: Path):
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path)
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n  synthcat/naip-2024/mosaic/visual:\n    mosaic: false\n"
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+            sources_dir=sources_dir,
+        )
+    )
+    assert result.full["rasters"] == {}
+
+
+def test_a_suppressor_matching_nothing_is_reported(tmp_path: Path):
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path)
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n  synthcat/naip-2024/mosaic/nope:\n    mosaic: false\n"
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+            sources_dir=sources_dir,
+        )
+    )
+    assert set(result.full["rasters"]) == {"synthcat/naip-2024/mosaic/visual"}
+    assert any(
+        "nope" in warning and "nothing proposed it" in warning for warning in result.warnings
+    )
+
+
+def test_item_hrefs_on_a_host_no_registry_entry_uses_are_refused(tmp_path: Path):
+    # #36 "Host safety" end to end: st-louis-naip's own `data` asset lives
+    # on a Planetary Computer host no registry catalog entry serves from,
+    # so a mosaic of it reads nothing until an admin says otherwise.
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path, item_host="naipeuwest.example")
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+    assert result.full["rasters"] == {}
+    assert any("mosaic host allowlist" in warning for warning in result.warnings)
+
+
+def test_overrides_mosaic_hosts_admits_a_foreign_item_host(tmp_path: Path):
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path, item_host="naipeuwest.example")
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "mosaic_hosts:\n"
+        "  - host: naipeuwest.example\n"
+        "    reason: the publisher's own upstream imagery host\n"
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+            sources_dir=sources_dir,
+        )
+    )
+    record = result.full["rasters"]["synthcat/naip-2024/mosaic/visual"]
+    assert record["mosaic"]["item_count"] == 2
+    assert all(href.startswith("https://naipeuwest.example/") for href in record["mosaic"]["items"])
+
+
+def test_one_mosaic_per_cog_item_asset_key(tmp_path: Path):
+    parquet_path, catalogs_path, client = _naip_fixture(
+        tmp_path, item_assets=("data", "visual")
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+    assert set(result.full["rasters"]) == {
+        "synthcat/naip-2024/mosaic/data",
+        "synthcat/naip-2024/mosaic/visual",
+    }
+
+
+def test_auto_detected_mosaics_respect_MAX_RASTERS_PER_CATALOG(monkeypatch, tmp_path: Path):
+    # Auto-detection can propose far more mosaics than an admin ever
+    # typed, so the same per-catalog ceiling rasters.cap_per_catalog
+    # applies to collection-level assets applies here -- in raster-ID
+    # order, so which ones survive never depends on dict order.
+    from portolan_tiles_sync import rasters as rasters_mod
+
+    monkeypatch.setattr(rasters_mod, "MAX_RASTERS_PER_CATALOG", 1)
+    parquet_path, catalogs_path, client = _naip_fixture(
+        tmp_path, item_assets=("data", "visual")
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path), registry_catalogs=str(catalogs_path), client=client
+        )
+    )
+    assert set(result.full["rasters"]) == {"synthcat/naip-2024/mosaic/data"}
+    assert any("raster limit" in warning for warning in result.warnings)
+
+
+def test_an_auto_detected_mosaic_re_syncs_byte_identically(tmp_path: Path):
+    # contracts.md §8's determinism rule, through the auto-detection path:
+    # two runs over the same inputs produce the same bytes, sort_keys and
+    # all. (``_naip_fixture`` builds a fresh client per run, since an
+    # httpx client is single-use here.)
+    first_parquet, first_catalogs, first_client = _naip_fixture(tmp_path / "a")
+    second_parquet, second_catalogs, second_client = _naip_fixture(tmp_path / "b")
+    first = _run(
+        _prepare(
+            registry_parquet=str(first_parquet),
+            registry_catalogs=str(first_catalogs),
+            client=first_client,
+        )
+    )
+    second = _run(
+        _prepare(
+            registry_parquet=str(second_parquet),
+            registry_catalogs=str(second_catalogs),
+            client=second_client,
+        )
+    )
+
+    def _documents(result):
+        return mosaics.documents_for(result.full)
+
+    first_docs, second_docs = _documents(first), _documents(second)
+    assert set(first_docs) == {"raster/synthcat/naip-2024/mosaic/visual/mosaic.json"}
+    # The item hrefs differ only by the tmp_path the mirror was read from,
+    # which is not part of the document at all -- compare the documents
+    # themselves, byte for byte.
+    assert json.dumps(first_docs, sort_keys=True) == json.dumps(second_docs, sort_keys=True)

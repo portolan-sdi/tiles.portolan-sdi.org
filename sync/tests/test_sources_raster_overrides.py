@@ -118,6 +118,48 @@ def test_overrides_schema_rejects_a_non_boolean_mosaic_flag():
     assert errors != []
 
 
+def test_overrides_schema_accepts_mosaic_hosts():
+    # #36's "Host safety" / #39: the operator's own additions to the
+    # registry-derived mosaic item-href allowlist, in deny.yaml's own
+    # ``{host, reason}`` entry shape.
+    data = {
+        "mosaic_hosts": [
+            {"host": "naipeuwest.blob.core.windows.net", "reason": "NAIP's own COGs"}
+        ]
+    }
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors == []
+
+
+def test_overrides_schema_rejects_a_mosaic_host_without_a_reason():
+    data = {"mosaic_hosts": [{"host": "example.com"}]}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_load_overrides_file_parses_mosaic_hosts_lowercased(tmp_path: Path):
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        mosaic_hosts:
+          - host: NAIPeuwest.Blob.Core.Windows.NET
+            reason: NAIP's own COGs live here
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    assert result.overrides.mosaic_hosts == {
+        "naipeuwest.blob.core.windows.net": "NAIP's own COGs live here"
+    }
+
+
+def test_load_overrides_file_leaves_mosaic_hosts_empty_when_absent(tmp_path: Path):
+    path = _write(tmp_path, "overrides.yaml", "rasters:\n  cat/col/data:\n    title: X\n")
+    result = load_overrides_file(path)
+    assert result.overrides.mosaic_hosts == {}
+
+
 def test_overrides_schema_still_accepts_tilesets_beside_rasters():
     data = {
         "tilesets": {"some-catalog/some/tileset": {"title": "Nicer"}},
@@ -191,10 +233,24 @@ def test_load_overrides_file_parses_the_mosaic_flag(tmp_path: Path):
     assert entry.mosaic is True
 
 
-def test_load_overrides_file_defaults_mosaic_to_false(tmp_path: Path):
+def test_load_overrides_file_leaves_an_absent_mosaic_flag_unset(tmp_path: Path):
+    # #39 (#36 G2a): ``mosaic`` is three-state now that candidates are
+    # auto-detected -- an entry with no ``mosaic:`` key at all says
+    # NOTHING about mosaicing (the collection's own metadata decides),
+    # which is a different answer from an explicit ``mosaic: false``.
     path = _write(tmp_path, "overrides.yaml", "rasters:\n  cat/col/data:\n    title: X\n")
     result = load_overrides_file(path)
-    assert result.overrides.rasters["cat/col/data"].mosaic is False
+    assert result.overrides.rasters["cat/col/data"].mosaic is None
+
+
+def test_load_overrides_file_parses_an_explicit_mosaic_false(tmp_path: Path):
+    # #39: the suppressor -- ``manifest._mosaic_targets`` drops exactly
+    # this id even when auto-detection proposed it.
+    path = _write(
+        tmp_path, "overrides.yaml", "rasters:\n  cat/col/mosaic/data:\n    mosaic: false\n"
+    )
+    result = load_overrides_file(path)
+    assert result.overrides.rasters["cat/col/mosaic/data"].mosaic is False
 
 
 def test_load_overrides_file_parses_tilesets_and_rasters_together(tmp_path: Path):

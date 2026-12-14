@@ -183,6 +183,55 @@ As with a tileset override, a preset id must be a legal path segment
 `tilejson` or `info` (reserved route segments) -- `validate-sources`
 checks this the same way it checks every other field here.
 
+## Mosaics and their item hosts: `sources/overrides.yaml`
+
+A collection whose real raster data is many per-item COGs gets an
+item-level mosaic at `{catalog}/{collection path}/mosaic/{asset key}`
+(`docs/contracts.md` §18). Since #39 that needs **no entry here at all**:
+a collection carrying a `collection-mirror`-role
+`application/vnd.apache.parquet` item mirror and at least one
+`item_assets` entry with a COG media type is detected automatically, one
+candidate per such key. Two knobs remain:
+
+```yaml
+rasters:
+  some-catalog/some/collection/mosaic/data:
+    mosaic: true    # build this id even though auto-detection missed it
+  some-catalog/other/collection/mosaic/data:
+    mosaic: false   # suppress this id even though auto-detection found it
+```
+
+`mosaic: true` is the escape hatch for a collection whose metadata the
+detector cannot read -- a mirror with neither the role nor one of the
+known keys (`geoparquet-items`, `items`, `quads`), or `item_assets`
+entries with no media type at all, which is why the five
+`copernicus-dem`/`glc-fcs30d`/`gwl-fcs30d` entries in `overrides.yaml`
+are still written out. `mosaic: false` suppresses one candidate;
+leaving the key out entirely says nothing either way, and a `false` that
+matches nothing this run is reported as a build warning.
+
+A mosaic's item hrefs come from the publisher's own `items.parquet` --
+up to 50,000 rows no admin ever reads -- so they are restricted to an
+**allowlist** of hosts, not merely checked against `deny.yaml`'s
+denylist. The allowed set is derived from the registry itself: every
+`https` host the crawled catalogs, collections and their assets already
+use, which already covers the common case of items served from the same
+place as the mirror that indexes them. When a publisher's items live
+somewhere their own catalog never points at (a cloud-provider imagery
+bucket, say), add that host:
+
+```yaml
+mosaic_hosts:
+  - host: naipeuwest.blob.core.windows.net
+    reason: "the publisher's own upstream imagery host"
+```
+
+Same `{host, reason}` shape as `deny.yaml`'s `hosts`, matched as an exact
+hostname (never a suffix), opposite polarity. A refused row is skipped
+rather than failing the mosaic, and the build warning names the hosts it
+refused, so an unmosaiced imagery collection is diagnosable from the run
+warnings alone.
+
 ## Other files in here
 
 `sources/basemaps.yaml` is a different admin file: it allowlists the

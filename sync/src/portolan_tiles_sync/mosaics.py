@@ -16,13 +16,33 @@ keeps both of its other jobs: ``mosaic: true`` is still the escape hatch
 for a collection whose metadata auto-detection cannot read, and
 ``mosaic: false`` is how one auto-detected candidate is suppressed.
 
-**NAIP is overview-only, by measurement, not by name (carried ruling,
-contracts.md §18).** ``nthh-data-publications``' own ``naip`` collection
-has 245,554 items in its ``quads`` table -- ``MAX_MOSAIC_ITEMS`` below is
-the gate that keeps it out: a document built from that many items would
-be roughly 30 MB, well over ``documents.MAX_DOCUMENT_BYTES`` (8 MiB).
+**Sharded by quadkey prefix since #42 (#36 G5, Option A).** The
+document a mosaic publishes is no longer one file: ``documents_for``
+writes a small ROOT document (``raster/{id}/mosaic.json``, carrying
+``quadkey_zoom``/``prefix_len``/``minzoom``/``maxzoom``/``bounds``/
+``item_count`` and the list of shard prefixes that exist) plus one SHARD
+per quadkey prefix (``raster/{id}/mosaic/{prefix}.json``, carrying the
+``items``/``tiles`` pair for the quadkeys under that prefix) --
+mirroring the ``lookup.json`` -> ``lookup/{prefix}.json`` split this
+repo already operates (#3). ``prefix_len`` is chosen per mosaic
+(``shard_mosaic``), recorded in the root, and read back by the engine,
+so the national case fits under ``documents.MAX_DOCUMENT_BYTES`` without
+any catalog ever being special-cased -- and a single tile request stops
+pulling a 7.4 MB document to read one quadkey's worth of it.
+
+**NAIP is no longer gated by document size (#42 amends the carried
+ruling; contracts.md §18).** ``nthh-data-publications``' own ``naip``
+collection has 245,554 items in its ``quads`` table, which an UNSHARDED
+document could not hold (~30 MB against an 8 MiB cap). Sharded, the same
+item set fits comfortably (measured in ``tests/test_mosaics.py``'s own
+synthesized NAIP-shaped case), so ``MAX_MOSAIC_ITEMS`` below is a
+tunable policy ceiling rather than the wall it was: what still bounds a
+mosaic is DuckDB scan time over a remote mirror, this process's own
+memory for one scan's rows, and the bytes the built documents add to
+``manifest/full.json`` (which embeds each record's ``mosaic`` payload).
 Nothing in this module ever checks a catalog or collection id; a
-collection qualifies or not purely by how many rows its items table has.
+collection qualifies or not purely by how many rows its items table has
+and by what its own metadata declares.
 
 One ``duckdb`` query per mosaic (the package's own existing dependency --
 no new one): read every item's ``id``, ``bbox`` and the one asset's
@@ -73,13 +93,49 @@ import duckdb
 
 from .models import Catalog, Collection
 from .rasters import COG_TYPE_PREFIX, MAX_RASTER_ZOOM, _denied_host_reason, _is_https
+from .siteio import compact_json_body
 from .textio import is_http_url
 
-#: task-17 brief: the hard cap on a collection's item count for mosaicing
-#: at all. NAIP's 245,554 items would make a ~30 MB document, over
-#: ``documents.MAX_DOCUMENT_BYTES`` (8 MiB) by nearly 4x -- this is the
-#: gate (see module docstring), never a hardcoded catalog/collection name.
-MAX_MOSAIC_ITEMS = 50_000
+#: The cap on a collection's item count for mosaicing at all -- a
+#: TUNABLE policy ceiling since #42 (#36 G5), not the document-size wall
+#: it was. The 50,000 it held through task 17 was derived from one
+#: unsharded document's 8 MiB budget (NAIP's 245,554 items would have
+#: made ~30 MB of it); quadkey-prefix sharding removed that derivation,
+#: so this is now set from what one sync RUN can afford rather than what
+#: one document can hold:
+#:
+#: * the DuckDB scan is one ``SELECT ... ORDER BY id`` over a remote
+#:   stac-geoparquet mirror (``naip.parquet`` is 45 MB for 245,554 rows,
+#:   so ~180 MB of transfer at this ceiling) and its rows are
+#:   materialized with ``fetchall()`` -- roughly 400 MB of Python tuples
+#:   at 1,000,000 rows, plus the ``items``/``tiles`` structures built
+#:   from them and the transient compact-JSON bodies ``shard_mosaic``
+#:   measures, so ~1.5 GB peak for one mosaic at this ceiling;
+#: * every built document's payload is also embedded in
+#:   ``manifest/full.json`` (``rasters.{id}.mosaic``), pretty-printed --
+#:   ~35 MB per NAIP-sized mosaic, four times that here.
+#:
+#: 4x NAIP's own national item count, which is the largest real
+#: candidate in the registry survey (#36/``docs/plans/seamless-raster.md``);
+#: the next one up, ``tge-labs/s2-stac-geoparquet`` at 31,531,697 items,
+#: is 30x past this on purpose -- a dense scene archive needs #36's
+#: Option B (GDAL ``GTI``) or client-side search, not a bigger ceiling
+#: here. Never a hardcoded catalog/collection name (see module docstring).
+MAX_MOSAIC_ITEMS = 1_000_000
+
+#: The per-SHARD byte target ``shard_mosaic`` sizes ``prefix_len``
+#: against: half of ``documents.MAX_DOCUMENT_BYTES`` (8 MiB), kept as a
+#: literal because ``documents`` imports THIS module (the reverse import
+#: would be a cycle) -- keep the two in step.
+#:
+#: Deliberately half the cap rather than the cap itself: a shard is
+#: fetched on the SERVING path, once per cold quadkey prefix per
+#: container, so its size is a latency budget before it is a write-time
+#: one (#36 G5: "today a single tile request can force a fetch of a
+#: 7.4 MB document"). The 8 MiB cap still applies at write time, through
+#: the same bounded writer every other generated document goes through,
+#: so this target can never silently publish an oversized shard.
+MOSAIC_SHARD_TARGET_BYTES = 4 * 1024 * 1024
 
 #: The fixed zoom level a mosaic's own quadkey tile index is built at
 #: (task-17 brief). Every mosaic's own ``minzoom`` (``mosaic_minzoom``) is
@@ -87,6 +143,18 @@ MAX_MOSAIC_ITEMS = 50_000
 #: ancestor-quadkey lookup -- shift the requested tile's own x/y right by
 #: ``z - MOSAIC_QUADKEY_ZOOM`` bits -- never a descendant-enumeration one
 #: that would need to union many child quadkeys' asset lists.
+#:
+#: **The next real limit for a dense collection, and deliberately NOT
+#: touched by #42** (whose scope is the document's SIZE): one z8 quadkey
+#: is ``360/256 ≈ 1.406°`` wide, so a NAIP-shaped 0.0625° scene grid puts
+#: roughly 390 items under a single quadkey, while the engine reads at
+#: most ``MAX_MOSAIC_ASSETS_PER_TILE`` (8) of them per tile, first-wins
+#: by item id. Sharding makes the national document fit; it does not make
+#: per-tile asset SELECTION right at that density -- the index zoom
+#: itself has to move (it is already carried per document in
+#: ``quadkey_zoom``, which the engine reads rather than assumes, so that
+#: is a one-constant change here, interacting with ``mosaic_minzoom``'s
+#: floor and #36 G3's zoom work rather than with this module's sharding).
 MOSAIC_QUADKEY_ZOOM = 8
 
 #: contracts.md §17's own candidate keys for a collection's items-table
@@ -111,7 +179,7 @@ MIRROR_TYPE = "application/vnd.apache.parquet"
 #: How many distinct refused hostnames one allowlist summary warning
 #: names before it elides the rest -- a hostile items.parquet can name a
 #: different host on every one of its ``MAX_MOSAIC_ITEMS`` rows, and §8's
-#: warning budget is not the place to echo 50,000 of them.
+#: warning budget is not the place to echo a million of them.
 _MAX_REPORTED_HOSTS = 5
 
 #: contracts.md §4's slippy-tile Web Mercator latitude limit -- clamped
@@ -255,7 +323,7 @@ def item_host_allowlist(
     ``deny.yaml``'s ``hosts`` is a DENYlist, and for a collection-level
     asset that is the right shape: an admin saw the asset. A mosaic's
     item hrefs are different in kind -- up to ``MAX_MOSAIC_ITEMS``
-    (50,000) rows of third-party parquet no admin ever reads -- so they
+    (1,000,000) rows of third-party parquet no admin ever reads -- so they
     get an ALLOWlist instead, and a compromised or sloppy
     ``items.parquet`` cannot point this service's Lambda at a host the
     registry does not already serve from.
@@ -430,10 +498,11 @@ def mosaic_for(
     item in ``items_url``'s table (task-17 brief).
 
     Returns ``(None, warnings)`` when the collection has more than
-    ``max_items`` items (named in the one warning -- the controller's own
-    ruling, carried into contracts.md §18, is "leave NAIP's item level to
-    Phase 4," never implemented sharded here) or when nothing in the
-    table carries a non-null ``asset_key`` href at all (including
+    ``max_items`` items (named in the one warning -- since #42 that
+    ceiling is ``MAX_MOSAIC_ITEMS``' own tunable one, about what a sync
+    run can afford, not about what one document can hold: the document
+    the payload becomes is sharded by ``shard_mosaic``) or when nothing
+    in the table carries a non-null ``asset_key`` href at all (including
     ``asset_key`` not existing in the table's ``assets`` struct -- a
     ``duckdb.Error`` there is caught and turned into the same kind of
     warning, never raised).
@@ -449,8 +518,9 @@ def mosaic_for(
     inside the Lambda. Sync-time, not request-time: one rule in one
     module, and it costs nothing on the serving path. Skipped rows are
     folded into ONE summary warning rather than one per row -- an
-    attacker-controlled parquet can have up to ``max_items`` (50,000)
-    rows, and this phase's §8 "one item costs only itself" convention
+    attacker-controlled parquet can have up to ``max_items``
+    (``MAX_MOSAIC_ITEMS``, 1,000,000) rows, and §8's "one item costs only
+    itself" convention
     assumes a handful of collection-level assets, not that many.
 
     **Host allowlist (#36's "Host safety").** ``allowed_hosts``, when it
@@ -547,7 +617,7 @@ def mosaic_for(
             denied += 1
             continue
         # #36 "Host safety": the allowlist half of the same gate -- a
-        # denylist cannot keep 50,000 publisher-supplied rows from
+        # denylist cannot keep a million publisher-supplied rows from
         # naming a host nothing in the registry has ever served.
         if allowed_hosts is not None:
             host = _hostname(resolved)
@@ -612,15 +682,176 @@ def mosaic_for(
     return document, warnings
 
 
+def root_document_key(raster_id: str) -> str:
+    """``raster/{raster ID}/mosaic.json`` -- the ROOT document's own
+    site-bucket key, which is also the record's own ``read_url``
+    (``documents.raster_mosaic_url`` returns the identical string; the
+    engine derives every shard key from it)."""
+    return f"raster/{raster_id}/mosaic.json"
+
+
+def shard_document_key(raster_id: str, prefix: str) -> str:
+    """``raster/{raster ID}/mosaic/{prefix}.json`` -- one shard's own
+    site-bucket key (#42, #36 G5).
+
+    Exactly ``root_document_key``'s own string with ``.json`` replaced by
+    ``/{prefix}.json``, which is the derivation the ENGINE applies to the
+    record's ``read_url`` at request time
+    (``portolan_raster_data.mosaic.shard_url``) -- the two must agree
+    character for character, so neither side ever learns a shard's
+    location from anything but the root URL it already holds. A prefix is
+    a quadkey prefix: base-4 digits only, so it needs no escaping in a
+    key and no case convention (unlike ``lookup/{prefix}.json``'s hex)."""
+    return f"raster/{raster_id}/mosaic/{prefix}.json"
+
+
+def _shards_at(
+    items: Sequence[str],
+    tiles: Mapping[str, Sequence[int]],
+    prefix_len: int,
+    quadkey_zoom: int = MOSAIC_QUADKEY_ZOOM,
+) -> dict[str, dict[str, Any]]:
+    """Every shard of one mosaic payload at ``prefix_len``, keyed by
+    quadkey prefix (#42).
+
+    Each shard is self-contained: its own ``items`` holds only the hrefs
+    its own quadkeys reference, and its ``tiles`` lists index into THAT
+    list, not into the whole mosaic's. An href referenced from two
+    shards' quadkeys is therefore written once per shard -- the price of
+    the split, and small: a grid item's bbox overlaps few quadkeys, and
+    shards are whole quadkey subtrees, so only an item straddling a
+    subtree boundary pays it at all.
+
+    Deterministic: quadkeys are walked in sorted order, so a shard's own
+    ``items`` order (and therefore every index in it) is a pure function
+    of the payload, and within one quadkey the payload's own first-wins
+    index order is preserved exactly -- the engine's
+    ``MAX_MOSAIC_ASSETS_PER_TILE`` truncation sees the same first 8 items
+    it saw before sharding."""
+    shards: dict[str, dict[str, Any]] = {}
+    local_indices: dict[str, dict[str, int]] = {}
+    # Non-string keys and non-string hrefs are dropped rather than
+    # carried: ``mosaic_for`` never writes either, the engine's own
+    # ``hrefs_for_tile`` already refuses both, and this function runs
+    # OUTSIDE ``write_documents``' per-document guard (``documents_for``
+    # is called once, before the loop), so a carried-forward or
+    # hand-written oddity must not be able to raise out of the whole
+    # documents step.
+    for key in sorted(k for k in tiles if isinstance(k, str)):
+        prefix = key[:prefix_len]
+        shard = shards.get(prefix)
+        if shard is None:
+            shard = {"quadkey_zoom": quadkey_zoom, "items": [], "tiles": {}}
+            shards[prefix] = shard
+            local_indices[prefix] = {}
+        index_map = local_indices[prefix]
+        shard_items: list[str] = shard["items"]
+        local: list[int] = []
+        for index in tiles[key]:
+            if not (isinstance(index, int) and 0 <= index < len(items)):
+                continue
+            href = items[index]
+            if not isinstance(href, str):
+                continue
+            local_index = index_map.get(href)
+            if local_index is None:
+                local_index = len(shard_items)
+                index_map[href] = local_index
+                shard_items.append(href)
+            local.append(local_index)
+        shard["tiles"][key] = local
+    return shards
+
+
+def _shard_bytes(shard: Mapping[str, Any]) -> int:
+    """One shard's size exactly as ``documents.write_documents`` will
+    measure it -- the same ``compact_json_body`` encoder, the same UTF-8
+    byte count -- never an estimate, so ``shard_mosaic``'s choice is
+    measured against the real cap rather than a model of it."""
+    return len(compact_json_body(shard).encode("utf-8"))
+
+
+def shard_mosaic(
+    mosaic: Mapping[str, Any], *, target_bytes: int = MOSAIC_SHARD_TARGET_BYTES
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Split one built ``mosaic_for`` payload into its ROOT document and
+    its quadkey-prefix shards (#42, #36 G5 Option A).
+
+    ``prefix_len`` is chosen ADAPTIVELY and recorded in the root: the
+    smallest length from 1 up to the payload's own ``quadkey_zoom`` whose
+    largest shard fits ``target_bytes``, so a small mosaic publishes four
+    shards and a national one publishes as many as it actually needs,
+    with no catalog-specific tuning anywhere. The search measures each
+    candidate with the real encoder (``_shard_bytes``) rather than
+    estimating -- at most ``quadkey_zoom`` (8) passes over a payload the
+    DuckDB scan that produced it already cost far more than, and the
+    cheap case (one pass, a payload well under the target) is the common
+    one.
+
+    The last candidate (``prefix_len == quadkey_zoom``, one shard per
+    indexed quadkey) is returned even if a shard is STILL over target:
+    there is no finer split available, and refusing to publish is worse
+    than publishing a shard the §8 writer will then measure against the
+    real 8 MiB cap and warn about on its own (one quadkey whose item list
+    alone exceeds the cap is a per-tile-selection problem --
+    ``MOSAIC_QUADKEY_ZOOM``'s own note -- not one more shard can fix).
+
+    A payload without a usable ``items``/``tiles`` pair (a malformed or
+    hand-written record) is returned unsharded: ``(dict(mosaic), {})``,
+    exactly the pre-#42 single document, so nothing in the documents step
+    can be made to raise by a shape this function did not expect.
+    """
+    items = mosaic.get("items")
+    tiles = mosaic.get("tiles")
+    if not isinstance(items, list) or not isinstance(tiles, Mapping):
+        return dict(mosaic), {}
+
+    quadkey_zoom = mosaic.get("quadkey_zoom")
+    if not isinstance(quadkey_zoom, int) or quadkey_zoom < 1:
+        quadkey_zoom = MOSAIC_QUADKEY_ZOOM
+
+    shards: dict[str, dict[str, Any]] = {}
+    prefix_len = quadkey_zoom
+    for candidate in range(1, quadkey_zoom + 1):
+        shards = _shards_at(items, tiles, candidate, quadkey_zoom)
+        prefix_len = candidate
+        if candidate == quadkey_zoom:
+            break
+        if max((_shard_bytes(shard) for shard in shards.values()), default=0) <= target_bytes:
+            break
+
+    root = {
+        "quadkey_zoom": quadkey_zoom,
+        "prefix_len": prefix_len,
+        "minzoom": mosaic.get("minzoom"),
+        "maxzoom": mosaic.get("maxzoom"),
+        "bounds": mosaic.get("bounds"),
+        "item_count": mosaic.get("item_count"),
+        "shard_count": len(shards),
+        "shards": sorted(shards),
+    }
+    return root, shards
+
+
 def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """``raster/{raster ID}/mosaic.json`` for every ``full["rasters"]``
-    record of kind ``cog-mosaic`` that carries a built ``mosaic`` payload
+    """Every mosaic document this run publishes, keyed by site-bucket key
+    (contracts.md §8/§18), for every ``full["rasters"]`` record of kind
+    ``cog-mosaic`` that carries a built ``mosaic`` payload
     (``manifest._attach_raster_mosaics`` attaches it before this ever
-    runs). Pure: reads ``full`` only, writes nothing -- ``documents.
-    write_documents`` is what turns this into site-bucket keys, through
-    the same bounded per-item writer every other generated document goes
-    through (contracts.md §8), so an oversized mosaic document is skipped
-    with a warning there, never here."""
+    runs).
+
+    Two kinds of key per record since #42 (#36 G5): the small root
+    document at ``root_document_key`` -- which is the record's own
+    ``read_url``, so the engine's first fetch is unchanged -- plus one
+    shard per quadkey prefix at ``shard_document_key``. A record whose
+    payload cannot be sharded (``shard_mosaic``'s malformed-input case)
+    still publishes its single pre-#42 document at the root key alone.
+
+    Pure: reads ``full`` only, writes nothing -- ``documents.
+    write_documents`` is what turns this into bytes, through the same
+    bounded per-item writer every other generated document goes through
+    (contracts.md §8), so an oversized shard is skipped with a warning
+    there, never here, and one refused shard costs only itself."""
     rasters = full.get("rasters")
     if not isinstance(rasters, Mapping):
         return {}
@@ -629,6 +860,10 @@ def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         if not isinstance(record, Mapping) or record.get("kind") != "cog-mosaic":
             continue
         mosaic = record.get("mosaic")
-        if isinstance(mosaic, Mapping):
-            out[f"raster/{raster_id}/mosaic.json"] = dict(mosaic)
+        if not isinstance(mosaic, Mapping):
+            continue
+        root, shards = shard_mosaic(mosaic)
+        out[root_document_key(raster_id)] = root
+        for prefix, shard in shards.items():
+            out[shard_document_key(raster_id, prefix)] = shard
     return out

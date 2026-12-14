@@ -158,6 +158,10 @@ const CASES = [
   // opens either one up at the edge. Final review Pass 5 verified both
   // 404ing through this harness; that must still hold after the fix.
   ['raster mosaic.json stays non-public at the edge (final review C3)', '/raster/a/b/mosaic.json', 404],
+  // #42 (#36 G5): the quadkey-prefix shards of a sharded mosaic are the
+  // same kind of engine-internal document as the root above, read by
+  // raster-data via S3 only -- 404 at the edge for the same reason.
+  ['raster mosaic shard stays non-public at the edge (#42)', '/raster/a/b/mosaic/0123.json', 404],
   ['manifest/raster.json stays non-public at the edge (final review C1)', '/manifest/raster.json', 404],
 
   // /styles/{catalog}/{collection path}/{style ID}.json

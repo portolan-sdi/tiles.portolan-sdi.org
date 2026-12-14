@@ -303,7 +303,15 @@ def raster_mosaic_url(raster_id: str) -> str:
     edge, which stays closed for it (§2). The RELATIVE key returned here
     is exactly ``mosaics.documents_for``'s own dict key for the same
     document -- NOT a ``PUBLIC_BASE``-prefixed URL, unlike every other
-    ``read_url`` this module builds."""
+    ``read_url`` this module builds.
+
+    Since #42 (#36 G5) this names the small ROOT document only: the
+    quadkey-prefix shards beside it
+    (``raster/{raster_id}/mosaic/{prefix}.json``,
+    ``mosaics.shard_document_key``) are never listed on the record -- the
+    engine derives a shard's key from this one
+    (``portolan_raster_data.mosaic.shard_url``), so the manifest carries
+    exactly one URL per mosaic however many documents it publishes."""
     return f"raster/{raster_id}/mosaic.json"
 
 
@@ -1575,13 +1583,15 @@ def write_documents(
                     )
         guard.finish_counts(raster_tilejson_counts, warnings)
 
-        # task-17 brief: one ``raster/{raster ID}/mosaic.json`` per
-        # opted-in item-level COG mosaic (contracts.md §8), through the
-        # SAME bounded per-item writer every other generated document
-        # already goes through -- an oversized mosaic (§8's "the
-        # document would be ~30 MB" NAIP case) is skipped with a warning
+        # task-17 brief, as sharded by #42 (#36 G5): per item-level COG
+        # mosaic, one small ``raster/{raster ID}/mosaic.json`` root plus
+        # its ``raster/{raster ID}/mosaic/{prefix}.json`` shards
+        # (contracts.md §8/§18), every one of them through the SAME
+        # bounded per-item writer every other generated document already
+        # goes through -- an oversized document is skipped with a warning
         # here, never written or raised over, exactly like an oversized
-        # tileset TileJSON above.
+        # tileset TileJSON above, and now per shard: one refused shard
+        # costs only itself, the root and its siblings still land.
         raster_mosaic_counts: dict[str, int] = {}
         for mosaic_key, mosaic_doc in sorted(mosaics_mod.documents_for(full).items()):
             with guard.item_guard(

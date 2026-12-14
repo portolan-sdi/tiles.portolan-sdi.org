@@ -107,12 +107,17 @@ describe("RasterDataStack", () => {
       ).toBeGreaterThan(1);
     });
 
-    // REVIEW FOCUS 1: the execution role may read exactly these two S3
-    // key shapes and nothing else -- no s3:*, no "*" resource, no
-    // ListBucket. The mosaic glob is C3's own addition (final review):
-    // the manifest and every cog-mosaic record's mosaic.json are the
-    // only engine-internal documents read directly via S3.
-    it("grants s3:GetObject on exactly manifest/raster.json and raster/*/mosaic.json, nothing else", () => {
+    // REVIEW FOCUS 1: the execution role may read these three S3 key
+    // patterns and nothing else -- no s3:*, no "*" resource, no
+    // ListBucket. The mosaic globs are C3's own addition (final review)
+    // plus #42's shard twin: the manifest, every cog-mosaic record's
+    // root mosaic.json and its quadkey-prefix shards are the only
+    // engine-internal documents read directly via S3. The globs match
+    // across `/` (so they cover more than the keys sync writes, as
+    // MOSAIC_SHARD_OBJECT_KEY_PATTERN's comment records); this test
+    // pins the patterns and the absence of a wildcard resource, which
+    // is what a reader of the policy needs to trust.
+    it("grants s3:GetObject on exactly manifest/raster.json, raster/*/mosaic.json and raster/*/mosaic/*.json, nothing else", () => {
       const policies = Object.values(
         template.findResources("AWS::IAM::Policy"),
       ) as Array<{
@@ -135,11 +140,14 @@ describe("RasterDataStack", () => {
       const resources = Array.isArray(statement.Resource)
         ? statement.Resource
         : [statement.Resource];
-      expect(resources).toHaveLength(2);
-      const [manifestResource, mosaicResource] = resources as Array<
-        string | { "Fn::Join": [string, unknown[]] }
-      >;
-      for (const resource of [manifestResource, mosaicResource]) {
+      expect(resources).toHaveLength(3);
+      const [manifestResource, mosaicResource, shardResource] =
+        resources as Array<string | { "Fn::Join": [string, unknown[]] }>;
+      for (const resource of [
+        manifestResource,
+        mosaicResource,
+        shardResource,
+      ]) {
         expect(resource).not.toBe("*");
         // `siteBucket.arnForObjects(...)` renders as an `Fn::Join` of the
         // bucket ARN import plus this literal suffix -- never a bare
@@ -151,10 +159,14 @@ describe("RasterDataStack", () => {
         manifestResource as { "Fn::Join": [string, unknown[]] }
       )["Fn::Join"];
       expect(manifestJoin[1].at(-1)).toBe("/manifest/raster.json");
-      const mosaicJoin = (mosaicResource as { "Fn::Join": [string, unknown[]] })[
+      const mosaicJoin = (
+        mosaicResource as { "Fn::Join": [string, unknown[]] }
+      )["Fn::Join"];
+      expect(mosaicJoin[1].at(-1)).toBe("/raster/*/mosaic.json");
+      const shardJoin = (shardResource as { "Fn::Join": [string, unknown[]] })[
         "Fn::Join"
       ];
-      expect(mosaicJoin[1].at(-1)).toBe("/raster/*/mosaic.json");
+      expect(shardJoin[1].at(-1)).toBe("/raster/*/mosaic/*.json");
 
       for (const s of statements) {
         const actions = Array.isArray(s.Action) ? s.Action : [s.Action];

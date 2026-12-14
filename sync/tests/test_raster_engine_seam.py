@@ -165,3 +165,157 @@ def test_a_sync_built_zarr_record_resolves_to_correct_reader_kwargs_in_the_engin
         "group": None,
         "sel": ["time=2024-07-01", "band=field"],
     }
+
+
+# ---------------------------------------------------------------------------
+# #42 (#36 G5): the sharded mosaic seam. sync splits one mosaic payload into a
+# root document plus quadkey-prefix shards; the engine finds the shard by
+# deriving its URL from the record's own read_url. Neither side's own tests
+# can catch a disagreement about that derivation, or about shard-LOCAL index
+# resolution -- this runs sync's real documents through the engine's real
+# MosaicCache/resolve_hrefs.
+# ---------------------------------------------------------------------------
+
+rd_mosaic = importlib.import_module("portolan_raster_data.mosaic")
+
+
+def _mosaic_payload(item_count: int) -> dict:
+    """``mosaic_for``-shaped, NAIP-shaped footprints -- the sync-side
+    fixture, kept local so this module stays importable on its own."""
+    from portolan_tiles_sync import mosaics
+
+    quad = 0.0625
+    items: list[str] = []
+    tiles: dict[str, list[int]] = {}
+    for index in range(item_count):
+        x0 = -125.0 + (index % 64) * quad
+        y0 = 30.0 + (index // 64) * quad
+        items.append(f"https://data.source.coop/nthh/naip/x/{index:06d}.tif")
+        for key in mosaics.quadkeys_for_bbox(
+            [x0, y0, x0 + quad, y0 + quad], mosaics.MOSAIC_QUADKEY_ZOOM
+        ):
+            tiles.setdefault(key, []).append(index)
+    return {
+        "quadkey_zoom": mosaics.MOSAIC_QUADKEY_ZOOM,
+        "minzoom": 12,
+        "maxzoom": 22,
+        "bounds": [-125.0, 30.0, -121.0, 34.0],
+        "items": items,
+        "tiles": {key: tiles[key] for key in sorted(tiles)},
+        "item_count": item_count,
+    }
+
+
+def _tile_in(quadkey: str, z: int) -> tuple[int, int]:
+    """A tile at ``z`` inside ``quadkey`` -- the quadkey's own (x, y)
+    shifted left, i.e. its top-left descendant."""
+    x = y = 0
+    for digit in quadkey:
+        x, y = x * 2, y * 2
+        if digit in ("1", "3"):
+            x += 1
+        if digit in ("2", "3"):
+            y += 1
+    shift = z - len(quadkey)
+    return x << shift, y << shift
+
+
+def test_a_sync_built_sharded_mosaic_resolves_through_the_engines_own_reader():
+    from portolan_tiles_sync import mosaics, siteio
+
+    raster_id = "synthcat/naip-2024/mosaic/visual"
+    payload = _mosaic_payload(600)
+    documents_by_key = mosaics.documents_for(
+        {"rasters": {raster_id: {"kind": "cog-mosaic", "mosaic": payload}}}
+    )
+    # The bytes sync actually writes -- compact_json_body, through the
+    # same encoder ``documents.write_documents`` uses for a mosaic.
+    bodies = {
+        key: siteio.compact_json_body(doc).encode("utf-8")
+        for key, doc in documents_by_key.items()
+    }
+    root_key = documents.raster_mosaic_url(raster_id)
+    assert root_key in bodies, sorted(bodies)
+    assert len(bodies) > 1, "fixture must shard into at least one shard plus the root"
+
+    fetched: list[str] = []
+
+    def fetch(key: str) -> bytes:
+        fetched.append(key)
+        # Exactly the production S3 access mode's own contract: the
+        # engine hands this a site-bucket KEY, nothing else.
+        return bodies[key]
+
+    cache = rd_mosaic.MosaicCache(fetch=fetch)
+
+    quadkey_zoom = payload["quadkey_zoom"]
+    for quadkey, indices in payload["tiles"].items():
+        x, y = _tile_in(quadkey, quadkey_zoom)
+        resolved = rd_mosaic.resolve_hrefs(cache, root_key, x, y, quadkey_zoom)
+        expected = [payload["items"][i] for i in indices][
+            : rd_mosaic.MAX_MOSAIC_ASSETS_PER_TILE
+        ]
+        assert resolved == expected, quadkey
+
+    # Two documents per cold quadkey prefix at most -- the root once, then
+    # one shard per prefix -- never the whole index.
+    assert fetched[0] == root_key
+    assert set(fetched[1:]) == {
+        mosaics.shard_document_key(raster_id, prefix)
+        for prefix in documents_by_key[root_key]["shards"]
+    }
+    assert len(fetched) == 1 + len(documents_by_key[root_key]["shards"])
+
+
+def test_a_tile_outside_every_shard_costs_no_shard_fetch():
+    from portolan_tiles_sync import mosaics, siteio
+
+    raster_id = "synthcat/naip-2024/mosaic/visual"
+    payload = _mosaic_payload(64)
+    bodies = {
+        key: siteio.compact_json_body(doc).encode("utf-8")
+        for key, doc in mosaics.documents_for(
+            {"rasters": {raster_id: {"kind": "cog-mosaic", "mosaic": payload}}}
+        ).items()
+    }
+    root_key = documents.raster_mosaic_url(raster_id)
+    fetched: list[str] = []
+
+    def fetch(key: str) -> bytes:
+        fetched.append(key)
+        return bodies[key]
+
+    cache = rd_mosaic.MosaicCache(fetch=fetch)
+    # A tile on the far side of the world: its quadkey prefix is not one
+    # this mosaic ever wrote, so the root alone answers "no coverage".
+    resolved = rd_mosaic.resolve_hrefs(cache, root_key, 200, 200, 8)
+    assert resolved == []
+    assert fetched == [root_key]
+
+
+def test_the_engine_still_reads_a_pre_sharding_monolithic_document():
+    """Rollout compatibility (#42): a root document with no ``prefix_len``
+    is the pre-#42 single document, read directly -- the three live
+    mosaics keep serving from already-published bytes until the next sync
+    rewrites them."""
+    from portolan_tiles_sync import siteio
+
+    raster_id = "synthcat/naip-2024/mosaic/visual"
+    payload = _mosaic_payload(64)
+    root_key = documents.raster_mosaic_url(raster_id)
+    body = siteio.compact_json_body(payload).encode("utf-8")
+    fetched: list[str] = []
+
+    def fetch(key: str) -> bytes:
+        fetched.append(key)
+        assert key == root_key, "a monolithic document must never make a shard fetch"
+        return body
+
+    cache = rd_mosaic.MosaicCache(fetch=fetch)
+    quadkey, indices = next(iter(payload["tiles"].items()))
+    x, y = _tile_in(quadkey, payload["quadkey_zoom"])
+    resolved = rd_mosaic.resolve_hrefs(cache, root_key, x, y, payload["quadkey_zoom"])
+    assert resolved == [payload["items"][i] for i in indices][
+        : rd_mosaic.MAX_MOSAIC_ASSETS_PER_TILE
+    ]
+    assert fetched == [root_key]

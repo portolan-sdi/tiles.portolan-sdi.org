@@ -212,7 +212,10 @@ serves the same range.
    checker rule; raise the `renders`-assets-vs-`item_assets` question
    upstream with the render extension.
 3. `portolan check` (rashid): exempt raster PMTiles from
-   PTL-AST-009/PORTO-FMT-062; add the mirror-role rule.
+   PTL-AST-009/PORTO-FMT-062; add the mirror-role rule. **Timing:**
+   done alongside the nthh metadata PR (late Phase 1), once the
+   extension and serving mosaics exist as concrete pieces to point at —
+   not filed early as a bare ticket linking to a plan.
 
 ### W2 — Server (this repo)
 
@@ -281,7 +284,8 @@ stac-geoparquet-from-Python pattern is chosen.
 Rollout (W2.1) → st-louis-naip milestone: St. Louis as a single XYZ URL,
 z0 overview → z19 native, PMTiles basemap retired (W2.2 + D5) →
 extension drafted fully (W1.1) → sharding + slicing (W2.3) → nthh PR
-(W4) → national NAIP by year, latest prominent.
+(W4) together with the `portolan check` changes (W1.3) → national NAIP
+by year, latest prominent.
 *Done when:* issue #36's success criteria 1–4 and 6 hold; plus
 `/raster/nthh-data-publications/naip/mosaic/image/2024/natural/{z}/{x}/{y}.png`
 (id shape illustrative) serves St. Louis from z0 to native zoom, and a
@@ -316,7 +320,7 @@ national mosaics widely; extension graduation (portolan-spec
 | portolan-spec | extension adoption path (`incubating/`); renders guidance; mirror-role conformance |
 | cholmes/stac-mosaic (new) | the extension itself; incubating banner; examples for all five catalogs |
 | cng-map-widgets | seamless-raster-layer module; Vue wrapper; selection-rule evaluation; receive the QueryBuilder refactor (one predicate model with `extract-core`) |
-| portolan-cli / rashid | PTL-AST-009 raster exemption; mirror-role check |
+| portolan-cli / rashid | PTL-AST-009 raster exemption; mirror-role check — opened with the nthh PR, when there are finished pieces to point at |
 | nthh/data-publications | metadata PR (after extension complete) |
 | others (FTW, tge-labs, Planet, OAM, taylor-geospatial) | drafts held until ownership/welcome confirmed |
 

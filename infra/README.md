@@ -305,18 +305,22 @@ separate operator decision, not a default this stack chooses for you.
 Until then, the WAF rules and alarms above are the only practical,
 day-to-day cost control for either Lambda.
 
-### The raster-data rollout (Task 14 -- PARKED for the project owner; not yet executed)
+### The raster-data rollout (Task 14 -- executed 2026-12-08)
 
-**Status as of 2026-12-07: this has not happened.** Task 14 (the
-controller-run rollout task) was skipped for this phase, by the same
-"stop at push + PR unless the user says otherwise" authorization boundary
-that applies to the whole branch -- `rasterDataImageTag` is unset,
-`rasterRouting` is `off`, and every `/raster/*` request against the live
-site 404s. What follows is the sequence a human operator runs when ready
-to roll it out, written in advance so the breaker and rollback procedures
-above have something concrete to act on -- it mirrors "The rasterizer
-rollout" above exactly, substituting raster-data's own names, and no
-step in it has been executed by this task.
+**Status: done, and live.** Task 14 was parked when this section was first
+written (2026-12-07, "stop at push + PR unless the user says otherwise"),
+and was executed the next day: the image was deployed dark, smoke-tested by
+direct `aws lambda invoke` (Italy z18 Zarr tile 200 in 11.3 s, 477 MB used,
+886 MB peak across the Italy/FTW-predictions/COG-mosaic smoke set, 7.4 s
+cold init -- the measurement that raised `rasterDataMemoryMb` to `3008`,
+commit `36ded84`), and `RASTER_ROUTING` was then set to `on` with
+`CdnStack` redeployed. `/raster/*` serves real tiles today, and
+`scripts/phase3-check.sh` passes against production (57 checks, 0 failures,
+verified 2026-12-14), the COG, mosaic and all three Zarr stores included.
+The numbered sequence below is kept as the procedure -- it is what a rerun,
+a second engine, or a re-flip after "Pull the raster-data breaker" follows;
+it mirrors "The rasterizer rollout" above exactly, substituting
+raster-data's own names.
 
 1. **Deploy with the image tag set and routing still `off`.** An ordinary
    `deploy.yml` run on `main` already does the first half of this on
@@ -357,15 +361,16 @@ step in it has been executed by this task.
    for why the full context must accompany this).
 4. **Verify with `scripts/phase3-check.sh`** (`docs/runbook/operations.md`,
    "Phase 3 end-to-end check") against the live site, after a sync has
-   published `manifest/raster.json`. **The three Zarr checks additionally
-   depend on the not-yet-merged `ftw-overrides` branch** (sel-pinned
-   presets for the two FTW stores -- `sources/overrides.yaml` has no FTW
-   entries on this branch, or on `main`, as of this writing); until that
-   branch merges on top of wherever this one lands, and a
-   sync runs, those three checks will keep 404ing even after this rollout
-   completes, which is expected, not a rollout regression -- the COG
-   check (`wb-fwi/fwi-rp10`) does not have this dependency and is the one
-   to watch first.
+   published `manifest/raster.json` (the daily scheduled `sync.yml` run is
+   enough; `manifest/*` is private, so a 404 on
+   `https://tiles.portolan-sdi.org/manifest/raster.json` is the edge
+   allowlist working as designed, not a missing manifest). The three Zarr
+   checks additionally depend on the sel-pinned presets for the two FTW
+   stores in `sources/overrides.yaml` -- the `ftw-overrides` branch, which
+   **merged on 2026-12-08** (#26, `f33bfe4`/`cbff69e`), so those entries are
+   on `main` and the three Zarr checks pass. The COG check
+   (`global-data/ftw-raster-2024`) never had that dependency and is still
+   the one to watch first.
 5. **Reversing this order -- wiring the route before the image has been
    smoke-tested -- is exactly what the independence of the two switches
    exists to prevent.** If anything looks wrong at any step, use "Pull

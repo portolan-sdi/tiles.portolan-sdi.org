@@ -62,9 +62,9 @@
 #      -> 200 and a well-formed PNG, rendered from the collection's own
 #      overview COG (contracts.md §17's "Overview fallback"), and one
 #      tile ABOVE its GSD-derived maxzoom -> 204 with no read at all
-#      (§17's "Zoom ceiling"). Always run under --self-test; against a
-#      live --base only when PHASE3_CHECK_ZOOM_RANGE=1 -- see the long
-#      note at that assertion for why, and when to flip the default.
+#      (§17's "Zoom ceiling"). Run everywhere since 2026-12-14, when the
+#      first sync after #40 published; PHASE3_CHECK_ZOOM_RANGE=0 turns it
+#      off -- see the note at that assertion.
 #
 # RASTER IDS (not named by the brief; chosen below from the project's own
 # records, cited so a human can re-verify them -- all five did serve a
@@ -135,9 +135,9 @@
 #   + 1 hostile query-string tile + 1 statistics 404 + 1 evil-raster-id 404
 #     (assertion 7)
 #   + 1 mosaic tilejson.json + 1 mosaic tile (assertion 9, final review C3)
-#   + 2 mosaic zoom-range tiles (assertion 10, #40 -- only when
-#     PHASE3_CHECK_ZOOM_RANGE=1 or --self-test; 0 on a default live run)
-#   = 16 requests (18 with assertion 10 enabled), under 6% of the
+#   + 2 mosaic zoom-range tiles (assertion 10, #40 -- on by default since
+#     2026-12-14; 0 when PHASE3_CHECK_ZOOM_RANGE=0)
+#   = 18 requests (16 with assertion 10 disabled), under 6% of the
 # 300-request/5-minute budget -- comfortably
 # over the brief's own "stay under half" (150) bar. (Fewer are made whenever a
 # document fetch a later step depends on already failed -- e.g. a 404
@@ -1267,22 +1267,20 @@ fi
 # is content-independent (no dataset is opened at all), so the tile's own
 # geography does not matter for that half.
 #
-# NOT YET LIVE. Both behaviours need this repo's #40 code DEPLOYED and one
-# sync run after it (the overview href and the derived ceiling are
-# manifest/raster.json fields, written by sync, not computed at request
-# time). Production today serves this record as minzoom 8 / maxzoom 22, so
-# a live run of these two checks would fail for a reason that is not a
-# regression. They therefore run:
-#   - always under --self-test, against the committed fixture tree, which
-#     is what proves this block's own comparison logic;
-#   - against a live --base only when PHASE3_CHECK_ZOOM_RANGE=1, which the
-#     operator sets on the first run after the deploy + sync. Once that run
-#     is green, flip the default below to 1 and delete this paragraph: this
-#     script has no standing "grace period" for anything (see the header),
-#     and this is a rollout gate, not one.
+# LIVE since 2026-12-14. The rollout gate this block carried (run only
+# under --self-test, or with PHASE3_CHECK_ZOOM_RANGE=1, until #40 was
+# deployed and one sync had published the overview href and the derived
+# ceiling) has done its job and is gone: this script has no standing
+# "grace period" for anything (see the header). Sync run 49298515164
+# published at 2026-12-14T13:37:36Z, and verified against production the
+# same day: the record's tilejson moved from minzoom 8 / maxzoom 22 to
+# minzoom 0 / maxzoom 12, (4, 11, 4) answers 200 with a valid 256x256 PNG,
+# and (14, 11264, 4096) answers 204 with a zero-byte body. The environment
+# variable still forces the block ON for anyone who wants it explicitly,
+# but it no longer gates it.
 # =============================================================================
 
-ZOOM_RANGE_ENABLED="${PHASE3_CHECK_ZOOM_RANGE:-0}"
+ZOOM_RANGE_ENABLED="${PHASE3_CHECK_ZOOM_RANGE:-1}"
 if [ "$SELF_TEST" -eq 1 ]; then
 	ZOOM_RANGE_ENABLED=1
 fi
@@ -1337,8 +1335,8 @@ if [ "$ZOOM_RANGE_ENABLED" -eq 1 ]; then
 		fail "$OVER_ZOOM_TILE_URL: status $over_zoom_tile_status, expected $expected_over_zoom_status (the zoom ceiling, #36 G3)"
 	fi
 else
-	log "==> SKIP assertion 10 (mosaic zoom range, #36 G3/#40): not live until the"
-	log "    first sync run after #40 deploys -- set PHASE3_CHECK_ZOOM_RANGE=1 to run it"
+	log "==> SKIP assertion 10 (mosaic zoom range, #36 G3/#40): disabled by"
+	log "    PHASE3_CHECK_ZOOM_RANGE=0 (it is on by default since 2026-12-14)"
 fi
 
 # --- summary ------------------------------------------------------------------

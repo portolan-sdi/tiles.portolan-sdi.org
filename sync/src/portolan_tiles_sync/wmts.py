@@ -42,8 +42,47 @@ from .styles import PUBLIC_BASE
 
 #: A catalog (or its sharded documents) over this many eligible layers gets
 #: one document per first collection-path segment, plus a catalog-level
-#: document truncated to the first 500 layers by tileset ID.
+#: document truncated to this many layers -- highest admission tier first,
+#: ties by tileset ID (``LAYER_TIER_*``, contracts.md §15).
 MAX_WMTS_LAYERS_PER_DOCUMENT = 500
+
+#: ``kind`` of a raster record that item-level mosaic auto-detection
+#: (#36 G2a) proposed, as opposed to one an admin published.
+_MOSAIC_KIND = "cog-mosaic"
+
+# Which layers a truncated catalog-level document keeps, lowest number
+# first (#50, the WMTS half).
+#
+# Truncation used to be purely alphabetical, which was harmless while
+# every layer was something an admin had published: whatever fell past
+# layer 500 was one more of the same kind of thing. Auto-detection (#36
+# G2a, PR #46) broke that. It proposed a mosaic for every collection
+# mirror crossed with every COG-typed ``item_assets`` key, and the 369
+# ``.../mosaic/...`` layers it added to ``global-data`` sort early enough
+# by tileset ID to take 369 of the catalog document's 500 slots -- pushing
+# layers an admin HAD published out of it. Measured live on 2026-12-14:
+# ``wmts/global-data/1.0.0/WMTSCapabilities.xml`` said "truncated to the
+# first 500 of 1160 layers" and ``global-data/ftw-raster-2024`` (preset
+# ``natural``, an explicitly-published COG) was no longer in it at all,
+# which is what phase3-check assertion 3 reads.
+#
+# So the catalog-level document admits by tier: a layer an admin
+# published is never displaced by one nobody asked for. Within a tier the
+# tileset ID still decides, so the choice stays deterministic.
+#
+#: A vector/raster PMTiles tileset -- always something an admin published.
+LAYER_TIER_TILESET = 0
+#: A raster record that is not an auto-detected mosaic: a collection-level
+#: COG or Zarr asset, published because the collection itself advertises it.
+LAYER_TIER_EXPLICIT_RASTER = 1
+#: A ``kind: "cog-mosaic"`` raster record. Last, because auto-detection
+#: proposes these in bulk from third-party registry metadata.
+LAYER_TIER_AUTO_MOSAIC = 2
+
+#: How many omitted layers a truncation warning names before it stops
+#: listing them and reports a remainder instead (``global-data`` omits
+#: 660, and one warning must not become a wall of text).
+MAX_NAMED_TRUNCATED_LAYERS = 20
 
 #: The two tile matrix sets every WMTS document declares, with identical
 #: geometry (contracts.md §15).
@@ -820,6 +859,70 @@ def _add_document(
     out[key] = xml_text
 
 
+def layer_tier(full: Mapping[str, Any], identifier: str) -> int:
+    """Which ``LAYER_TIER_*`` ``identifier`` belongs to (#50).
+
+    Derived from ``full`` rather than carried on the layer record on
+    purpose: ``layer_records`` still returns exactly the records, sorted
+    exactly the way contracts.md §15 has always described, so no published
+    document gains a field and no document's layer ORDER changes -- only
+    which layers a truncated catalog-level document selects.
+    """
+    rasters = full.get("rasters", {})
+    if not isinstance(rasters, Mapping):
+        return LAYER_TIER_TILESET
+    record = rasters.get(identifier)
+    if not isinstance(record, Mapping):
+        # Not a raster record at all, so it came from ``full["tilesets"]``.
+        return LAYER_TIER_TILESET
+    if record.get("kind") == _MOSAIC_KIND:
+        return LAYER_TIER_AUTO_MOSAIC
+    return LAYER_TIER_EXPLICIT_RASTER
+
+
+def admitted_catalog_layers(
+    full: Mapping[str, Any], records: Sequence[Mapping[str, Any]]
+) -> tuple[list[Mapping[str, Any]], list[str]]:
+    """``(the layers a catalog-level document keeps, the identifiers it
+    leaves out)`` -- see ``LAYER_TIER_*`` for why this is not simply
+    ``records[:MAX_WMTS_LAYERS_PER_DOCUMENT]`` (#50).
+
+    The kept list is returned in identifier order, the same order every
+    WMTS document has always used: the tier decides MEMBERSHIP, never the
+    order layers appear in. A caller holding ``MAX_WMTS_LAYERS_PER_DOCUMENT``
+    or fewer records should not call this at all -- there is nothing to
+    choose between.
+    """
+    by_priority = sorted(
+        records, key=lambda record: (layer_tier(full, record["identifier"]), record["identifier"])
+    )
+    kept = by_priority[:MAX_WMTS_LAYERS_PER_DOCUMENT]
+    omitted = sorted(record["identifier"] for record in by_priority[MAX_WMTS_LAYERS_PER_DOCUMENT:])
+    kept.sort(key=lambda record: record["identifier"])
+    return kept, omitted
+
+
+def _truncation_warning(catalog: str, total: int, omitted: Sequence[str]) -> str:
+    """One warning naming what the catalog-level document left out (#50).
+
+    Every omitted layer is still advertised in its own per-segment
+    document (contracts.md §15 shards a catalog over the limit "in
+    addition to, never instead of" the catalog-level document), so this is
+    a warning about an incomplete overview, not about an unreachable
+    layer -- and it says so, since otherwise an operator reading it would
+    go looking for a tile endpoint that is working perfectly well.
+    """
+    named = list(omitted[:MAX_NAMED_TRUNCATED_LAYERS])
+    rest = len(omitted) - len(named)
+    tail = f", and {rest} more" if rest > 0 else ""
+    return (
+        f"wmts/{catalog}/1.0.0/WMTSCapabilities.xml is truncated to "
+        f"{MAX_WMTS_LAYERS_PER_DOCUMENT} of {total} layers (auto-detected mosaics last, "
+        f"then by tileset ID); these are advertised only in their per-segment documents: "
+        f"{', '.join(named)}{tail}"
+    )
+
+
 def _first_collection_segment(tileset_id: str, catalog: str) -> str:
     """The first ``/``-separated segment of ``tileset_id`` after its
     catalog -- what a sharded catalog's per-segment WMTS document
@@ -833,7 +936,9 @@ def _add_catalog_documents(
     catalog: str,
     records: list[dict[str, Any]],
     *,
+    full: Mapping[str, Any],
     dropped: list[str] | None = None,
+    notes: list[str] | None = None,
 ) -> None:
     key = f"wmts/{catalog}/1.0.0/WMTSCapabilities.xml"
     if len(records) <= MAX_WMTS_LAYERS_PER_DOCUMENT:
@@ -842,7 +947,11 @@ def _add_catalog_documents(
 
     # contracts.md §15: a catalog over the limit gets one document per
     # first collection-path segment, in addition to (never instead of) a
-    # catalog-level document truncated to the first 500 layers.
+    # catalog-level document truncated to the limit. The per-segment
+    # documents are NOT truncated and are not tiered either -- every
+    # eligible layer of a segment is in its own segment's document, which
+    # is why a truncated catalog document costs an overview rather than an
+    # advertisement.
     shards: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         segment = _first_collection_segment(record["identifier"], catalog)
@@ -853,10 +962,14 @@ def _add_catalog_documents(
             out, shard_key, shards[segment], title=f"{catalog}/{segment}", dropped=dropped
         )
 
+    # By tier, not by raw alphabet (#50): see ``LAYER_TIER_*``.
+    kept, omitted = admitted_catalog_layers(full, records)
+    if omitted and notes is not None:
+        notes.append(_truncation_warning(catalog, len(records), omitted))
     _add_document(
         out,
         key,
-        records[:MAX_WMTS_LAYERS_PER_DOCUMENT],
+        kept,
         title=catalog,
         truncated_total=len(records),
         dropped=dropped,
@@ -865,21 +978,27 @@ def _add_catalog_documents(
 
 def documents_for_catalog(
     full: Mapping[str, Any], catalog: str
-) -> tuple[dict[str, str], list[str]]:
+) -> tuple[dict[str, str], list[str], list[str]]:
     """One (non-basemaps) catalog's WMTS capabilities document(s)
     (contracts.md §15) -- the per-catalog unit of work ``write_documents``
     guards individually (task-15 review round 1, I1) -- plus the keys
     ``_add_document`` attempted but dropped for exceeding
-    ``documents.MAX_DOCUMENT_BYTES``. That second value is the sole source
-    of truth for which keys were dropped (task-15 review round 1, M1):
-    replaces an earlier, independently re-derived diff against a separate
-    "expected keys" helper in ``documents.py``, which had to track this
-    function's own sharding decision by hand."""
+    ``documents.MAX_DOCUMENT_BYTES``, plus any run-level notes the caller
+    should warn about. The dropped list is the sole source of truth for
+    which keys were dropped (task-15 review round 1, M1): replaces an
+    earlier, independently re-derived diff against a separate "expected
+    keys" helper in ``documents.py``, which had to track this function's
+    own sharding decision by hand.
+
+    The notes list (#50) carries the truncation warning, for the same
+    reason: this function makes the truncation decision, so it is the only
+    place that knows which layers the catalog-level document left out."""
     out: dict[str, str] = {}
     dropped: list[str] = []
+    notes: list[str] = []
     records = layer_records(full, catalog)
-    _add_catalog_documents(out, catalog, records, dropped=dropped)
-    return out, dropped
+    _add_catalog_documents(out, catalog, records, full=full, dropped=dropped, notes=notes)
+    return out, dropped, notes
 
 
 def basemaps_documents(full: Mapping[str, Any]) -> tuple[dict[str, str], list[str]]:
@@ -924,7 +1043,7 @@ def documents_for(full: Mapping[str, Any]) -> dict[str, str]:
         for catalog in sorted(c for c in catalogs if isinstance(c, str)):
             if catalog == _RESERVED_BASEMAPS_CATALOG:
                 continue
-            docs, _dropped = documents_for_catalog(full, catalog)
+            docs, _dropped, _notes = documents_for_catalog(full, catalog)
             out.update(docs)
 
     basemap_docs, _dropped = basemaps_documents(full)

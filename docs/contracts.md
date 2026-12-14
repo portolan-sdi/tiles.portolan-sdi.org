@@ -1417,8 +1417,25 @@ ours). Two `<TileMatrixSet>`s with identical geometry, `GoogleMapsCompatible`
 (`urn:ogc:def:crs:EPSG::3857`) and `WebMercatorQuad`, levels 0–22, with a
 per-layer `<TileMatrixSetLimits>` from the archive header's bounds and zooms.
 `MAX_WMTS_LAYERS_PER_DOCUMENT = 500`: a catalog over that gets one document per
-first collection-path segment **and** a catalog-level document truncated to the
-first 500 layers by tileset ID with an XML comment saying so. A document over
+first collection-path segment **and** a catalog-level document truncated to 500
+layers with an XML comment saying so, plus a run warning naming what it left out
+(bounded by `MAX_NAMED_TRUNCATED_LAYERS`). The per-segment documents are never
+truncated, so a layer missing from the catalog-level document is still
+advertised in its own segment's -- that document is an overview, and truncating
+it costs no advertisement. **Which 500 it keeps is decided by tier, not by raw
+alphabet** (`wmts.LAYER_TIER_*`, issue #50): a PMTiles tileset first
+(`LAYER_TIER_TILESET`), then a raster record that is not an auto-detected mosaic
+(`LAYER_TIER_EXPLICIT_RASTER`), then a `kind: "cog-mosaic"` record
+(`LAYER_TIER_AUTO_MOSAIC`), with the tileset ID breaking every tie. Before #50
+truncation was purely alphabetical, which was harmless while every layer was
+something an admin had published; item-level mosaic auto-detection (#36 G2a,
+PR #46) then proposed mosaics in bulk from third-party registry metadata and
+they displaced layers an admin HAD published -- measured live on 2026-12-14,
+`global-data`'s catalog-level document held 369 `.../mosaic/...` layers of its
+500 and `global-data/ftw-raster-2024` (rank 869 of 1169 overall, but 322 of 622
+once mosaics are tiered last) had dropped out of it entirely. The tier decides
+MEMBERSHIP only: every document still lists its layers in tileset-ID order. A
+document over
 `documents.MAX_DOCUMENT_BYTES` (8 MiB) is not written and the run warns. A KVP
 `GetCapabilities`/`GetTile` rewrite is **explicitly deferred** (Task 19 decides).
 

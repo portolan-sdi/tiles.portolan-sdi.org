@@ -53,7 +53,26 @@ jobs:
   sync:
     name: build, fetch basemap assets, publish
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Raised 45 -> 90 for issue #50, as defence in depth ALONGSIDE the real
+    # fix (bounded-pool mosaic scans + a per-run item budget), never
+    # instead of it. The outage this number presided over was not a build
+    # that needed a few more minutes: auto-detection (#36 G2a, PR #46)
+    # turned ~7 mosaic candidates into 3,158, whose serial item-mirror
+    # scans measured ~53 minutes on their own -- so 45 was the wall the run
+    # hit, but 90 would have been the next one as the registry grew. With
+    # the scans parallelized and the run's item volume bounded, the build
+    # is back to roughly its pre-#46 shape (18m40s); 90 is simply headroom
+    # for a registry that keeps growing, chosen to stay well under the
+    # 6-hour GitHub job ceiling so a genuinely stuck run still fails
+    # rather than burning a whole runner-day.
+    timeout-minutes: 90
+    # #50: Python block-buffers stdout when it is a pipe, which is why the
+    # cancelled runs showed nothing at all between uv's "Installed 43
+    # packages" and the cancel -- every `print` in cli.py was still sitting
+    # in an 8 KiB buffer that the SIGKILL discarded. Job-level so the
+    # publish and stats steps are live too, not just the build.
+    env:
+      PYTHONUNBUFFERED: "1"
     permissions:
       id-token: write
       contents: read

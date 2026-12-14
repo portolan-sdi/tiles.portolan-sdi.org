@@ -597,6 +597,118 @@ all, renderable or not. If an expected raster ID is missing from the
 catalog page entirely, check that run's warnings for a collision, not
 `rasters_unrenderable`.
 
+## A catalog's WMTS capabilities document is truncated (issue #50)
+
+A run's warnings include a line like:
+
+```
+wmts/global-data/1.0.0/WMTSCapabilities.xml is truncated to 500 of 1160
+layers (auto-detected mosaics last, then by tileset ID); these are
+advertised only in their per-segment documents: global-data/..., and 640 more
+```
+
+**Nothing is unreachable.** `contracts.md` §15 gives a catalog over
+`MAX_WMTS_LAYERS_PER_DOCUMENT` (500) one document per first
+collection-path segment **in addition to** the catalog-level one, and the
+per-segment documents are never truncated. Every layer this warning names
+is advertised in `wmts/{catalog}/{segment}/1.0.0/WMTSCapabilities.xml`,
+and its XYZ and OGC endpoints are unaffected. The warning is about an
+incomplete *overview*, so do not go hunting a broken tile endpoint.
+
+**What to check when a specific layer is missing from the catalog-level
+document.** Confirm it is in its own segment's document first:
+
+```
+curl -s "$BASE/wmts/{catalog}/{first path segment}/1.0.0/WMTSCapabilities.xml" \
+  | grep -c '{the tileset or raster id}'
+```
+
+If it is there, the truncation is working as designed. If it is in
+*neither*, the layer was excluded rather than truncated — look in that
+run's warnings for its exclusion reason (no published style, reserved path
+segment, a collision, `status: unavailable`/`retired`, or a `basemaps`
+catalog), which `wmts.excluded_reasons` emits per layer.
+
+**Why the order is what it is.** Before #50 truncation was purely
+alphabetical. Item-level mosaic auto-detection (#36 G2a) then began
+proposing mosaics in bulk from third-party registry metadata, and on
+2026-12-14 `global-data`'s catalog-level document held 369
+`.../mosaic/...` layers of its 500 while `global-data/ftw-raster-2024`, an
+explicitly-published COG, had dropped out of it entirely. The document now
+admits by tier (`wmts.LAYER_TIER_*`): PMTiles tilesets, then raster
+records that are not auto-detected mosaics, then `kind: "cog-mosaic"`
+records, with the tileset ID breaking ties. A layer an admin published is
+never displaced by one nobody asked for.
+
+**Do not raise `MAX_WMTS_LAYERS_PER_DOCUMENT`** to make the warning go
+away. The limit exists because a capabilities document is parsed whole by
+every client, and `documents.MAX_DOCUMENT_BYTES` (8 MiB) will refuse the
+document outright well before a client gives up on it — at which point the
+catalog loses its overview document completely rather than most of it.
+
+## A mosaic was deferred to a later run (issue #50)
+
+A run's warnings include lines like:
+
+```
+mosaic 'some-catalog/some/collection/mosaic/data' deferred to a later run:
+its 412903 items do not fit this run's remaining mosaic item budget
+(1994550 of 2000000 spent, MAX_MOSAIC_ITEMS_PER_RUN)
+mosaic item budget: 933 mosaic(s) built with 1994550 of 2000000 items;
+350 deferred
+```
+
+**This is expected, not a failure.** Since #46 a collection no longer
+needs an `overrides.yaml` entry to be mosaiced -- `mosaics.
+candidates_for` proposes one for every registry collection carrying a
+conformant item mirror crossed with each COG-typed `item_assets` key.
+Measured against the live registry (2026-12-14) that is **3,158
+candidates**, of which 1,283 survive `rasters.MAX_RASTERS_PER_CATALOG`,
+carrying **24.3 million item rows** between them. Every one of those rows
+is scanned and materialized, and whichever survive the asset-key and
+host-allowlist gates are embedded in `manifest/full.json` (which carries
+every mosaic's payload) at a measured 148-545 bytes each. (Far fewer
+survive than are scanned -- measured, 656,068 built items out of 1,994,550
+rows priced -- so the scan cost is the reliable one; the embedded size
+depends on how many publishers' item hrefs pass the allowlist.) `mosaics.
+MAX_MOSAIC_ITEMS_PER_RUN` (2,000,000) is the ceiling on what one run
+adds; anything past it waits, named individually so nothing is dropped
+silently.
+
+**It is a growth throttle, not an eviction policy** (`mosaics.
+admit_within_budget` / `_BUDGET_EXEMPT_TIERS`). Two tiers are exempt from
+the budget entirely and are always built:
+
+1. `ADMIT_OPTED_IN` -- an id with `mosaic: true` in
+   `sources/overrides.yaml`. An admin typed it.
+2. `ADMIT_SERVING` -- an id the previous `manifest/full.json` already
+   carries. It is being served right now, and a sync run must never
+   retire a live dataset to make room for a newly auto-detected one.
+   (Raster records have **no** graceful retirement, unlike tilesets: the
+   circuit breaker counts tilesets only, and nothing carries an unbuilt
+   mosaic forward, so a dropped record simply vanishes from
+   `manifest/full.json` and `publish --delete` removes its documents.)
+
+Only `ADMIT_NEW` -- a candidate auto-detection proposed for the first
+time -- is charged against the budget, smallest first. So the budget caps
+what one run may **add**: a large step change in the registry is taken on
+over several runs instead of one.
+
+**To make sure a specific mosaic is always built,** add it under
+`rasters:` in `sources/overrides.yaml` with `mosaic: true` -- that makes
+it exempt. (`mosaic: false` is the opposite: it suppresses a candidate
+entirely.)
+
+**Do not raise `MAX_MOSAIC_ITEMS_PER_RUN` to clear the warnings.** The
+deferred tail is overwhelmingly ML training-chip collections, whose
+metadata is indistinguishable from a grid catalog's but whose items are
+hundreds of thousands of tiny chips -- and such a mosaic is not usefully
+servable even when built (measured: one such collection's 4,963 items
+land in **7** quadkeys at `MOSAIC_QUADKEY_ZOOM`, and the engine reads at
+most 8 of a quadkey's items per tile, `contracts.md` §17). Narrowing
+which collections qualify is tracked on issue #36, not solved by a bigger
+number here.
+
 ## A Zarr tile is slow or OOMs
 
 **The level ladder and the min-zoom rule (`docs/contracts.md` §18,

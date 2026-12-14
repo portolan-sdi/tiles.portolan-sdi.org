@@ -39,9 +39,13 @@ class Config:
       ``AWS_REGION`` (Lambda Web Adapter always sets it; no region
       override needed, unlike the gateway's own multi-region
       ``MANIFEST_REGION``). The SAME bucket is also where a mosaic
-      record's own ``mosaic.json`` lives (``raster/{id}/mosaic.json``,
-      ``sync``'s own site-bucket key) -- ``app.py`` wires ``MosaicCache``
-      to fetch from it directly by key when this mode is active.
+      record's own mosaic documents live (``raster/{id}/mosaic.json``
+      and, since #42's quadkey-prefix sharding,
+      ``raster/{id}/mosaic/{prefix}.json`` -- ``sync``'s own site-bucket
+      keys) -- ``app.py`` wires ``MosaicCache`` to fetch from it directly
+      by key when this mode is active, deriving a shard's key from the
+      record's own root key (``mosaic.shard_url``), never from anything
+      in the request.
     """
 
     public_base: str

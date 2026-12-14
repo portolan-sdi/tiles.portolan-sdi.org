@@ -1501,31 +1501,54 @@ describes the dataset itself, not any one preset's rendering of it. A miss
 at any step is a 404 with no I/O.
 
 **Mosaic resolution (final review, I4 -- this section was previously
-silent on `kind: "cog-mosaic"`).** The two lookups above and the preset
-lookup are identical for a mosaic record; only what happens at "open the
-dataset" differs. A mosaic record's own `read_url` ("u") names its
-`mosaic.json` document (§18), not a single COG -- `MosaicCache.get_or_fetch`
-fetches and caches it (§18's "last good copy wins" rule, same as the
-manifest), then the requested tile's `(x, y)` is shifted right by
-`z - quadkey_zoom` bits to find its ANCESTOR quadkey in the document's own
-`tiles` index (a request below the item index's own floor, which is always
-`≥ quadkey_zoom`, never reaches this lookup at all -- either the
-kind-agnostic minzoom gate above already answered 204, or the overview
-fallback below already took the request). The ancestor quadkey's own item
-list, truncated to `MAX_MOSAIC_ASSETS_PER_TILE` (8) hrefs in the document's
-own first-wins order, is what `rio_tiler.mosaic.mosaic_reader` opens and
-composites -- never the whole item list, never re-sorted. Three outcomes,
-layered onto the table below: `mosaic.json` was never fetched successfully
-(no "last good copy" exists yet) → 502, the same "dataset read error" row
-a plain COG open-failure gets, for the same reason (nothing renderable is
-reachable); every constituent asset in the ancestor quadkey's own list
-raises `TileOutsideBounds` (none of them actually covers this descendant
-tile, even though the coarser quadkey they are indexed under does) OR
-`rio_tiler.errors.EmptyMosaicError` (the list itself is empty, or every
-open attempt failed) → 204, the same "tile outside the dataset's bounds"
-row a plain COG miss gets (fix round 1, C4); at least one constituent
-renders → 200, composited first-wins exactly like any other
-`mosaic_reader` call.
+silent on `kind: "cog-mosaic"`; amended by #42 for sharded documents).**
+The two lookups above and the preset lookup are identical for a mosaic
+record; only what happens at "open the dataset" differs. A mosaic
+record's own `read_url` ("u") names its ROOT `mosaic.json` document
+(§18), not a single COG -- `mosaic.resolve_hrefs` is the whole lookup:
+
+1. the root document, fetched and cached by `MosaicCache` (§18's "last
+   good copy wins" rule, same as the manifest);
+2. the requested tile's `(x, y)` shifted right by `z - quadkey_zoom`
+   bits to find its ANCESTOR quadkey (a request below the item index's
+   own floor, which is always `≥ quadkey_zoom`, never reaches this
+   lookup at all -- either the kind-agnostic minzoom gate above already
+   answered 204, or the overview fallback below already took the request
+   onto a different dataset entirely; nor does one above the record's
+   own `maxzoom`, which the zoom ceiling below refuses before any fetch,
+   root or shard — #40);
+3. that quadkey's first `prefix_len` characters, which name the one
+   SHARD holding it (#42, issue #36 G5) -- fetched from the root URL's
+   own `.json` replaced by `/{prefix}.json`
+   (`mosaic.shard_url`; `raster/{id}/mosaic/{prefix}.json`, §18), cached
+   per shard with the same last-good-copy rule, and skipped entirely
+   when the root's own `shards` list does not name that prefix. That
+   list is **required** on the sharded path: it is the only thing that
+   tells "no shard was ever written for this prefix" (204) apart from
+   "the shard that should exist did not load" (502), so a root with a
+   usable `prefix_len` and no usable `shards` list — a document this
+   build never writes — answers 502 without attempting a shard fetch,
+   rather than inventing emptiness. A root whose `prefix_len` is absent
+   or is not a positive integer is a pre-#42 monolithic document and is
+   read directly, which is what keeps already-published documents
+   serving until the next sync rewrites them.
+
+The resolved quadkey's own item list, truncated to
+`MAX_MOSAIC_ASSETS_PER_TILE` (8) hrefs in the document's own first-wins
+order, is what `rio_tiler.mosaic.mosaic_reader` opens and composites --
+never the whole item list, never re-sorted. Three outcomes, layered onto
+the table below: the root document, or the one shard this tile needs, was
+never fetched successfully (no "last good copy" exists yet) → 502, the
+same "dataset read error" row a plain COG open-failure gets, for the same
+reason (nothing renderable is reachable); the tile's prefix names no
+shard at all (no fetch made), or its quadkey has no entry in the shard,
+or every constituent asset in that list raises `TileOutsideBounds` (none
+of them actually covers this descendant tile, even though the coarser
+quadkey they are indexed under does) OR `rio_tiler.errors.EmptyMosaicError`
+(the list itself is empty, or every open attempt failed) → 204, the same
+"tile outside the dataset's bounds" row a plain COG miss gets (fix round
+1, C4); at least one constituent renders → 200, composited first-wins
+exactly like any other `mosaic_reader` call.
 
 **Overview fallback below `minzoom` (#40, issue #36 G3).** A `cog-mosaic`
 record whose collection carries an `overview`-role COG (`formats.md`'s
@@ -1632,11 +1655,13 @@ raster-data-stack.ts`: exactly this one key, never `grantRead`, never
 `RASTER_MANIFEST_KEY` configure this in production; `RASTER_MANIFEST_URL`
 (a `file://` or `https://` URL) is the dev/test-only alternative (`bin/
 local.py`, this engine's own test suite), the two access modes mutually
-exclusive. Per C3 below, a `cog-mosaic` record's own `mosaic.json` is read
+exclusive. Per C3 below, a `cog-mosaic` record's own mosaic documents are read
 the SAME way, from the SAME bucket, through the SAME execution role's
-grant, extended to cover it (`raster/{id}/mosaic.json`, as an S3 `Resource`
-glob) -- it is engine-internal exactly like the manifest, never a document
-the public edge forwards either. Shape:
+grant, extended to cover them (`raster/{id}/mosaic.json` and, since #42's
+quadkey-prefix sharding, `raster/{id}/mosaic/{prefix}.json` -- two S3
+`Resource` globs, since a shard key never ends in the literal
+`mosaic.json`) -- engine-internal exactly like the manifest, never
+documents the public edge forwards either. Shape:
 `{"schema": 1, "generated": "…", "rasters": {"<raster ID>": {"u": read_url,
 "k": kind, "a": asset_key, "v": variable, "c": crs, "b": bounds,
 "z": [minzoom, maxzoom], "l": levels, "o": overview,
@@ -1755,6 +1780,25 @@ document is even built — NAIP serves its collection's own national
 overview COG only (`kind: "cog"`), with item-level NAIP depth an explicit
 opt-in follow-up for a later phase.
 
+**That last sentence no longer holds (#42, issue #36 G5).** Document size
+stopped being NAIP's gate when `mosaic.json` was sharded by quadkey
+prefix: the same 245,554 items measure 24,788,168 bytes as one document
+(2.95x the 8 MiB cap) and at most 3,136,777 bytes per shard at
+`prefix_len` 5 — 20 shards, a 354-byte root (measured against the real
+`naip.parquet`, `tests/test_mosaics.py`'s marked `network` test).
+`MAX_MOSAIC_ITEMS` is accordingly now a tunable policy ceiling
+(1,000,000) about what one sync RUN can afford — scan time and transfer
+over a remote mirror, this process's own memory for one scan's rows, and
+the bytes each payload adds to `manifest/full.json` — not about what one
+document can hold. What still keeps a national NAIP mosaic from being
+advertised is everything else: its collection declares no `item_assets`
+entry with a COG media type, so auto-detection (G2a) proposes no
+candidate at all; its time dimension needs per-slice mosaics (#43); and
+at `MOSAIC_QUADKEY_ZOOM` 8 a 0.0625° scene grid indexes roughly 380 items
+per quadkey against a `MAX_MOSAIC_ASSETS_PER_TILE` of 8, so per-tile
+asset SELECTION — not document size — is the next real limit for a
+collection that dense.
+
 **Collection-declared mosaics (#39, issue #36 G2a — amends the paragraph
 above's "opt-in through overrides" to "opt-in through the collection's own
 metadata, with overrides as the escape hatch").** A mosaic candidate is now
@@ -1802,7 +1846,8 @@ same way `deny.yaml`'s own unmatched entries are.
 
 **Host allowlist for mosaic item hrefs (#39, issue #36 "Host safety").**
 `deny.yaml`'s `hosts` is a denylist, which is the right shape for a
-collection-level asset an admin has seen; up to `MAX_MOSAIC_ITEMS` rows of
+collection-level asset an admin has seen; up to `MAX_MOSAIC_ITEMS`
+(1,000,000 since #42) rows of
 third-party parquet no admin reads are different in kind, so they also get
 an **allowlist** (`mosaics.item_host_allowlist`, applied in `mosaic_for`
 alongside — never instead of — the existing https/denied-host gate). The
@@ -1941,7 +1986,10 @@ i.e. 30 m → z12); `glc-fcs30d`'s carries neither and so keeps 22;
 
 **`mosaic.json`'s exact shape** (review round 1, I1 — byte-exact, in
 `lookup.json`'s own §8 house style, from `sync/src/portolan_tiles_sync/
-mosaics.py::mosaic_for`):
+mosaics.py::mosaic_for`, SPLIT into a root and its shards by
+`mosaics.shard_mosaic` since #42 — the field list below describes the
+payload `mosaic_for` builds, and the split that publishes it follows
+it):
 ```
 {"quadkey_zoom": int, "minzoom": int, "maxzoom": int,
  "bounds": [west, south, east, north],
@@ -2032,6 +2080,65 @@ mosaics.py::mosaic_for`):
   the whole table, which may be larger if some rows are null for this
   asset key.
 
+**Sharded by quadkey prefix (#42, issue #36 G5 Option A).** That payload
+is never published as one document. `mosaics.documents_for` writes, per
+mosaic record:
+
+- `raster/{id}/mosaic.json` — the **root**, exactly these eight keys and
+  nothing else: `quadkey_zoom`, `prefix_len`, `minzoom`, `maxzoom`,
+  `bounds`, `item_count` (all carried straight from the payload above)
+  plus `shard_count` and `shards` (the sorted list of prefixes that were
+  actually written). No `items`, no `tiles`: this is the document every
+  request fetches first, and it stays small — 354 bytes for national
+  NAIP, under 4 KiB for anything measured.
+- `raster/{id}/mosaic/{prefix}.json` — one **shard** per quadkey prefix
+  present, exactly three keys: `quadkey_zoom` (the root's own value,
+  repeated so a shard reads standalone), `items` and `tiles`. A shard's
+  `tiles` holds only the quadkeys under its prefix, and its `items` only
+  the hrefs those quadkeys reference, indexed **shard-locally** — an
+  href referenced from two shards is written once in each. Within one
+  quadkey the payload's own first-wins index order is preserved exactly,
+  so §17's `MAX_MOSAIC_ASSETS_PER_TILE` truncation sees the same first 8
+  hrefs it saw before sharding. A prefix is base-4 digits only, so it
+  needs no escaping and has no case convention (unlike
+  `lookup/{prefix}.json`'s two hex characters, whose pattern this
+  otherwise mirrors).
+
+`prefix_len` is chosen **per mosaic**, not fixed: the smallest length
+from 1 up to `quadkey_zoom` whose largest shard fits
+`mosaics.MOSAIC_SHARD_TARGET_BYTES` (4 MiB — deliberately half
+`documents.MAX_DOCUMENT_BYTES`, because a shard is a per-request latency
+budget before it is a write-time one), measured with the real
+`compact_json_body` encoder rather than estimated, and recorded in the
+root so no reader ever re-derives it. At `prefix_len == quadkey_zoom`
+(one shard per indexed quadkey) the search stops whether or not the
+target was met: there is no finer split, and the §8 writer then measures
+the result against the real 8 MiB cap like any other document (one
+quadkey whose own item list exceeds the cap is a per-tile-selection
+problem, not one more shard can fix it). Measured: national NAIP
+(245,554 items, 648 quadkeys) → `prefix_len` 5, 20 shards, largest
+3,136,777 bytes, against 24,788,168 bytes for the unsharded payload;
+`prefix_len` 4 would be 7,347,780 bytes, inside the hard cap but 88% of
+it, which is the position `glc-fcs30d` was already in.
+
+Only prefixes that have content are written — a mosaic does not emit
+`4^prefix_len` empty shards the way `lookup/{prefix}.json` emits all 256.
+The root's own `shards` list is what makes that safe and is the reason it
+exists: a tile whose prefix is absent is answered 204 with **no** second
+fetch, which for a continental mosaic is most of the world's tiles. A
+sharded root therefore always carries it, and §17 reads a sharded root
+without it as unreadable (502) rather than as empty (204) — the two
+cannot be told apart once the list is gone.
+
+**Reading a pre-#42 document (rollout compatibility, #42).** A root
+document whose `prefix_len` is absent, or is anything other than a
+positive integer, IS the index: the engine reads its own `items`/`tiles`
+directly and never constructs a shard URL. An engine
+image ships ahead of the sync run that rewrites documents, so without
+this the three live mosaics would serve 502s for a day. The path is
+expected to go cold after the first full sync and can be deleted once no
+monolithic document remains in the bucket.
+
 **Encoder.** Written through `siteio.compact_json_body`, NOT the usual
 two-space-indented `json_body` every other generated document uses —
 `json.dumps(data, sort_keys=True, separators=(",", ":"),
@@ -2041,14 +2148,21 @@ own). Same determinism guarantees as `json_body` (sorted keys,
 `allow_nan=False`, no lone surrogates) — a document whose size is
 dominated by one giant array of small integers is up to ~1.7x smaller
 compact than pretty-printed, and no human is meant to read it directly.
-A re-sync against unchanged source data is byte-identical: the
-`ORDER BY id` scan is deterministic and `sort_keys=True` makes the
-pre-sorted `tiles` dict's own key ordering redundant, not a second
-source of nondeterminism. Measured, real, compact sizes:
+The root and every shard go through that same encoder, through the same
+bounded per-item writer, so one oversized shard is skipped with a warning
+naming its own key and costs only itself (§8) — the root, and every other
+shard, are still written. A re-sync against unchanged source data is
+byte-identical: the `ORDER BY id` scan is deterministic, the shard split
+walks quadkeys in sorted order, and `sort_keys=True` makes the pre-sorted
+`tiles` dict's own key ordering redundant, not a second source of
+nondeterminism. Measured, real, compact sizes:
 `copernicus-dem/glo-30-2024-1` ≈3.75 MB per asset key (`dem`/`hem`/
 `edm`/`flm`/`wbm`, ×5 documents); `gwl-fcs30d` ≈6.73 MB; `glc-fcs30d`
 ≈7.42 MB (the closest of the three to the 8 MiB cap — worth
-re-measuring if either collection's item count grows materially).
+re-measuring if either collection's item count grows materially). Those
+are **payload** sizes; sharded, each of the three publishes a sub-KiB
+root plus shards no larger than the 4 MiB target, so none of them sits
+near the cap any more.
 
 **`minzoom` is a hard floor, kind-agnostic (fix round 1, I4).** Every raster
 record's `minzoom` means the same thing for a COG and a Zarr record alike:

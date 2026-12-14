@@ -247,13 +247,28 @@ no extra CloudFront Function spend — one function still runs per request
 either way — and the new function gets no paired viewer-response function,
 since raster-data sets its own CORS headers.
 
-**D8** NAIP's item-level COG mosaic is deferred past this phase:
+**D8** ~~NAIP's item-level COG mosaic is deferred past this phase:
 245,554 items would produce a ≈30 MB MosaicJSON document, over
 `docs/contracts.md` §8's 8 MiB cap, and sharding it was not built this
-phase. NAIP (`nthh-data-publications`) serves its collection's own national
-overview COG only (`kind: "cog"`) this phase; the other three large grid
-catalogs — `copernicus-dem/glo-30-2024-1`, `glc-fcs30d` and `gwl-fcs30d` —
-get item-level mosaics (`kind: "cog-mosaic"`, ≈3 MB each).
+phase.~~ **Reversed by #42 (issue #36 G5 Option A, 2026-12-14):** the
+mosaic document is now sharded by quadkey prefix — a small
+`raster/{id}/mosaic.json` root plus `raster/{id}/mosaic/{prefix}.json`
+shards, `prefix_len` chosen per mosaic and recorded in the root. Measured
+against the real `naip.parquet`: those same 245,554 items are 24,788,168
+bytes as one document and at most 3,136,777 bytes per shard (20 shards at
+`prefix_len` 5, a 354-byte root), so document size no longer defers
+anything, and `mosaics.MAX_MOSAIC_ITEMS` became a tunable ceiling
+(1,000,000) about what one sync run can afford rather than what one
+document can hold. NAIP (`nthh-data-publications`) still serves its
+collection's own national overview COG only (`kind: "cog"`) — not for
+size now, but because its collection declares no COG `item_assets` entry
+for auto-detection to find, because its per-year slices are #43, and
+because at `MOSAIC_QUADKEY_ZOOM` 8 a 0.0625° scene grid indexes ~380
+items per quadkey against an 8-asset-per-tile read cap (contracts.md
+§18). The other three large grid catalogs —
+`copernicus-dem/glo-30-2024-1`, `glc-fcs30d` and `gwl-fcs30d` — get
+item-level mosaics (`kind: "cog-mosaic"`, ≈3 MB each), now published as
+a root plus shards like every other mosaic.
 
 **D9** the spikes table's `Zarr ≤ 4 s p95` target is **aspirational, not
 binding**, and is missed by every FTW-store measurement (6.6 s best case,

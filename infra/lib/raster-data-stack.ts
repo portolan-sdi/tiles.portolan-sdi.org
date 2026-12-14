@@ -14,8 +14,9 @@ export interface RasterDataStackProps extends StackProps {
   /**
    * DataStack's site bucket (same region). The execution role's
    * `s3:GetObject` grant (below) is scoped to exactly `manifest/
-   * raster.json` plus every `raster/{id}/mosaic.json` key -- the two
-   * document shapes `app.py` reads directly via S3 (final review, C1/C3;
+   * raster.json` plus every `raster/{id}/mosaic.json` and
+   * `raster/{id}/mosaic/{prefix}.json` key -- the document shapes
+   * `app.py` reads directly via S3 (final review, C1/C3; #42's shards;
    * `docs/contracts.md` §18: "engine-internal documents are read via S3,
    * never through the public edge"). Both stay unreachable from the
    * public edge (`edge/viewer-request.js`'s own route allowlist, and
@@ -42,6 +43,32 @@ const MANIFEST_OBJECT_KEY = "manifest/raster.json";
  * many path segments its own id has.
  */
 const MOSAIC_OBJECT_KEY_PATTERN = "raster/*/mosaic.json";
+
+/**
+ * Every quadkey-prefix SHARD of a mosaic, at
+ * `raster/{raster_id}/mosaic/{prefix}.json` (#42, issue #36 G5 --
+ * `sync`'s own `mosaics.shard_document_key`, derived at request time by
+ * `portolan_raster_data.mosaic.shard_url` from the root key above).
+ * Needed as its own pattern: the root glob ends in the literal
+ * `mosaic.json`, which a shard key never does, so without this line the
+ * engine reads the root document and then gets `AccessDenied` on every
+ * shard it tries -- i.e. every mosaic tile.
+ *
+ * Breadth, stated rather than implied: an IAM `*` matches across `/`, so
+ * this grants `s3:GetObject` on ANY key under `raster/` that has a
+ * `/mosaic/` segment somewhere and ends in `.json` -- strictly more than
+ * the keys `sync` writes (whose prefix segment is 1-8 base-4 digits and
+ * whose raster id has a bounded shape). The same is true of the root
+ * pattern above, whose `*` likewise spans `/`. Narrowing it further
+ * would mean enumerating one statement per prefix length, which buys
+ * nothing real here: the grant is read-only, confined to the `raster/`
+ * prefix of a bucket whose entire contents are documents this service
+ * publishes, and every other document family the bucket holds lives
+ * under a different top-level prefix. What matters -- and what the test
+ * asserts -- is that it is never `grantRead`, never `s3:*` and never a
+ * `"*"` resource.
+ */
+const MOSAIC_SHARD_OBJECT_KEY_PATTERN = "raster/*/mosaic/*.json";
 
 /**
  * Environment for the raster-data Lambda (docs/contracts.md §17/§18;
@@ -160,7 +187,7 @@ export class RasterDataStack extends Stack {
       roleName: "portolan-raster-data-execution",
       assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
       description:
-        "portolan-raster-data: CloudWatch Logs plus s3:GetObject on exactly manifest/raster.json and raster/*/mosaic.json -- nothing else.",
+        "portolan-raster-data: CloudWatch Logs plus s3:GetObject on manifest/raster.json, raster/*/mosaic.json and raster/*/mosaic/*.json (IAM globs span /, so broader than the keys sync writes) -- nothing else.",
       managedPolicies: [
         iam.ManagedPolicy.fromAwsManagedPolicyName(
           "service-role/AWSLambdaBasicExecutionRole",
@@ -168,13 +195,15 @@ export class RasterDataStack extends Stack {
       ],
     });
 
-    // REVIEW FOCUS 1: scoped to exactly these two object-key shapes --
-    // never `grantRead` (which would also add `s3:List*` on the bucket
-    // ARN itself), never `s3:*`, never a `"*"` resource. The mosaic glob
-    // (final review, C3) is still a long way from "every object in the
-    // bucket": every other document the site bucket holds lives under a
-    // different top-level prefix than `raster/`, or is not named
-    // `mosaic.json`.
+    // REVIEW FOCUS 1: scoped to these three object-key PATTERNS -- never
+    // `grantRead` (which would also add `s3:List*` on the bucket ARN
+    // itself), never `s3:*`, never a `"*"` resource. The two mosaic
+    // globs (final review, C3; #42's shard twin) match across `/`, so
+    // they are broader than the keys `sync` actually writes -- see
+    // MOSAIC_SHARD_OBJECT_KEY_PATTERN's own comment -- but still a long
+    // way from "every object in the bucket": read-only, under the
+    // `raster/` prefix alone, and every other document family the site
+    // bucket holds lives under a different top-level prefix.
     role.addToPolicy(
       new iam.PolicyStatement({
         sid: "ReadRasterManifestAndMosaicObjects",
@@ -182,6 +211,7 @@ export class RasterDataStack extends Stack {
         resources: [
           siteBucket.arnForObjects(MANIFEST_OBJECT_KEY),
           siteBucket.arnForObjects(MOSAIC_OBJECT_KEY_PATTERN),
+          siteBucket.arnForObjects(MOSAIC_SHARD_OBJECT_KEY_PATTERN),
         ],
       }),
     );

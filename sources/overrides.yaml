@@ -166,6 +166,119 @@ rasters:
         rescale: [[0, 3000]]
         colormap_name: ylgn
         sel: { time: "2025-01-01", band: "s2med_planting:B08" }
+  # FTW field/boundary probability mosaics (2.5 m, two uint8 bands).
+  # Two bands match no automatic rung (contracts.md §18: rgb needs 3-4,
+  # statistics needs exactly 1), so without this the nine year mosaics
+  # earn no preset and serve nothing. Band 1 is field-interior
+  # probability, band 2 field-boundary probability, both 0-255 = 0-1.
+  ftw-global-data-2e/ftw-raster-2017/mosaic/data:
+    presets:
+      fields:
+        title: "Field-interior probability (2017)"
+        bidx: [1]
+        rescale: [[0, 255]]
+        colormap_name: ylgn
+      outlines:
+        title: "Field-boundary probability (2017)"
+        bidx: [2]
+        rescale: [[0, 255]]
+        colormap_name: magma
+  ftw-global-data-2e/ftw-raster-2018/mosaic/data:
+    presets:
+      fields:
+        title: "Field-interior probability (2018)"
+        bidx: [1]
+        rescale: [[0, 255]]
+        colormap_name: ylgn
+      outlines:
+        title: "Field-boundary probability (2018)"
+        bidx: [2]
+        rescale: [[0, 255]]
+        colormap_name: magma
+  ftw-global-data-2e/ftw-raster-2019/mosaic/data:
+    presets:
+      fields:
+        title: "Field-interior probability (2019)"
+        bidx: [1]
+        rescale: [[0, 255]]
+        colormap_name: ylgn
+      outlines:
+        title: "Field-boundary probability (2019)"
+        bidx: [2]
+        rescale: [[0, 255]]
+        colormap_name: magma
+  ftw-global-data-2e/ftw-raster-2020/mosaic/data:
+    presets:
+      fields:
+        title: "Field-interior probability (2020)"
+        bidx: [1]
+        rescale: [[0, 255]]
+        colormap_name: ylgn
+      outlines:
+        title: "Field-boundary probability (2020)"
+        bidx: [2]
+        rescale: [[0, 255]]
+        colormap_name: magma
+  ftw-global-data-2e/ftw-raster-2021/mosaic/data:
+    presets:
+      fields:
+        title: "Field-interior probability (2021)"
+        bidx: [1]
+        rescale: [[0, 255]]
+        colormap_name: ylgn
+      outlines:
+        title: "Field-boundary probability (2021)"
+        bidx: [2]
+        rescale: [[0, 255]]
+        colormap_name: magma
+  ftw-global-data-2e/ftw-raster-2022/mosaic/data:
+    presets:
+      fields:
+        title: "Field-interior probability (2022)"
+        bidx: [1]
+        rescale: [[0, 255]]
+        colormap_name: ylgn
+      outlines:
+        title: "Field-boundary probability (2022)"
+        bidx: [2]
+        rescale: [[0, 255]]
+        colormap_name: magma
+  ftw-global-data-2e/ftw-raster-2023/mosaic/data:
+    presets:
+      fields:
+        title: "Field-interior probability (2023)"
+        bidx: [1]
+        rescale: [[0, 255]]
+        colormap_name: ylgn
+      outlines:
+        title: "Field-boundary probability (2023)"
+        bidx: [2]
+        rescale: [[0, 255]]
+        colormap_name: magma
+  ftw-global-data-2e/ftw-raster-2024/mosaic/data:
+    presets:
+      fields:
+        title: "Field-interior probability (2024)"
+        bidx: [1]
+        rescale: [[0, 255]]
+        colormap_name: ylgn
+      outlines:
+        title: "Field-boundary probability (2024)"
+        bidx: [2]
+        rescale: [[0, 255]]
+        colormap_name: magma
+  ftw-global-data-2e/ftw-raster-2025/mosaic/data:
+    presets:
+      fields:
+        title: "Field-interior probability (2025)"
+        bidx: [1]
+        rescale: [[0, 255]]
+        colormap_name: ylgn
+      outlines:
+        title: "Field-boundary probability (2025)"
+        bidx: [2]
+        rescale: [[0, 255]]
+        colormap_name: magma
   copernicus-dem/glo-30-2024-1/mosaic/dem:
     mosaic: true
   copernicus-dem/glo-30-2024-1/mosaic/hem:

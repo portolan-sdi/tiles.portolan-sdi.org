@@ -35,24 +35,39 @@ or approximate.</p>
 
 <section class="preview">
 <h2>Preview</h2>
-{% if sections %}
+{% if sections or raster_previews %}
+{% set grouped = raster_previews and (sections or paginate) %}
 <p>
-<label for="tileset-picker">Tileset</label><br>
+<label for="tileset-picker">{% if raster_previews %}Tileset or raster{% else %}Tileset{% endif %}</label><br>
 <select id="tileset-picker">
+{% if grouped %}
+<optgroup label="Tilesets" id="tileset-options">
+{% endif %}
 {% for s in sections %}
 {% include "_tileset_option.html" %}
 {% endfor %}
+{% if grouped %}
+</optgroup>
+<optgroup label="Rasters">
+{% endif %}
+{% for p in raster_previews %}
+{% include "_raster_option.html" %}
+{% endfor %}
+{% if grouped %}
+</optgroup>
+{% endif %}
 </select>
 </p>
 <div id="preview-map" class="preview-map"{% if basemap_style_url %} data-basemap-url="{{ basemap_style_url }}"{% endif %}></div>
 <p id="preview-message" class="notice" hidden></p>
 <noscript><p>Enable JavaScript to see a live map preview.</p></noscript>
-{% elif total %}
+{% elif not total %}
+<p>No published tilesets or rasters to preview in this catalog yet.</p>
+{% endif %}
+{% if total and not sections %}
 <p>This catalog has {{ total }} tilesets. None of them is small enough to
 show here directly, so they are loaded in the browser from
 <a href="/catalogs/{{ catalog.catalog }}/index.json">catalog index (JSON)</a>.</p>
-{% else %}
-<p>No published tilesets to preview in this catalog yet.</p>
 {% endif %}
 </section>
 
@@ -79,7 +94,8 @@ Showing {{ shown }} of {{ total }} tilesets.
 <h2>Rasters</h2>
 <p>COG and Zarr datasets this catalog publishes under <code>/raster</code>
 (contracts.md §18) -- each with its ready-to-paste tile URL, TileJSON URL
-and the preset(s) it can render.</p>
+and the preset(s) it can render. Every one of them is selectable in the
+Preview map above, drawn with the first of its presets.</p>
 <ul class="rasters">
 {% for raster in catalog.rasters %}
 {% include "_raster_section.html" %}

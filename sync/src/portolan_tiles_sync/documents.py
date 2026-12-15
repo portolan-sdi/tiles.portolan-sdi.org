@@ -1364,7 +1364,17 @@ def _catalog_raster_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str
     and ``tiles_url`` -- the latter two are templates with ``{preset}``
     (and, for ``tiles_url``, ``{z}``/``{x}``/``{y}``) left as literal
     placeholders, the same "ready-to-paste" shape a tileset entry's own
-    URLs already have."""
+    URLs already have.
+
+    ``bounds`` is the same ``[w, s, e, n]`` every one of this record's own
+    per-preset TileJSONs carries (``build_raster_tilejson``: the record's
+    own bounds, else ``DEFAULT_RASTER_BOUNDS``) -- a tileset entry has
+    carried its ``bounds`` since task 6, and the catalog page's preview
+    map needs a raster's the same way, to frame the record without
+    fetching its TileJSON first (raster-preview brief part 2). Stated
+    here rather than derived in the page, so the page, the index
+    document and the TileJSON can never disagree about where a record
+    is."""
     preset_ids = sorted((record.get("presets") or {}).keys())
     return {
         "id": raster_id,
@@ -1381,6 +1391,7 @@ def _catalog_raster_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str
         ),
         "tilejson_url": raster_tilejson_url_template(raster_id),
         "tiles_url": raster_tile_url_template(raster_id),
+        "bounds": list(record.get("bounds") or DEFAULT_RASTER_BOUNDS),
     }
 
 

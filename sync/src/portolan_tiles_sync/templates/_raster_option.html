@@ -1,0 +1,8 @@
+<option value="{{ p.id }}"
+data-kind="raster"
+data-raster-kind="{{ p.kind }}"
+data-preset="{{ p.preset }}"
+data-tilejson-url="{{ p.tilejson_url }}"
+{% if p.bounds %}data-bounds="{{ p.bounds|join(',') }}"{% endif %}
+>{{ p.title }} ({{ p.kind }}, preset {{ p.preset }})</option>
+

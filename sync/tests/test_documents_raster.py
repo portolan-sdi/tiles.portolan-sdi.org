@@ -340,6 +340,14 @@ def test_catalog_index_carries_rasters_and_rasters_unrenderable():
         f"{PUBLIC_BASE}/raster/unosat/fwi-rp10/{{preset}}/{{z}}/{{x}}/{{y}}.png"
     )
 
+    # raster-preview brief part 2: the entry carries the same bounds that
+    # record's own per-preset TileJSON does, so the catalog page's preview
+    # map can frame the record from the index document alone.
+    assert entry["bounds"] == documents.build_raster_tilejson(
+        "unosat/fwi-rp10", "fwi", renderable
+    )["bounds"]
+    assert entry["bounds"] == [-180.0, -85.0, 180.0, 85.0]
+
     unrenderable_entries = {entry["id"]: entry for entry in doc["rasters_unrenderable"]}
     assert set(unrenderable_entries) == {"unosat/no-renders"}
     assert "no rung matched" in unrenderable_entries["unosat/no-renders"]["reason"]
@@ -887,3 +895,14 @@ def test_the_overview_tilejson_advertises_the_whole_range(tmp_path):
     tilejson = documents.build_raster_tilejson(_MOSAIC_RASTER_ID, "default", record)
     assert tilejson["minzoom"] == 0
     assert tilejson["maxzoom"] == 12
+
+
+def test_catalog_index_raster_entry_falls_back_to_the_default_bounds():
+    # §8: a record with no bounds of its own advertises web-mercator's full
+    # extent in its TileJSON; the catalog-index entry says the same thing,
+    # so the page's preview map never frames a record somewhere its tiles
+    # are not (raster-preview brief part 2).
+    record = _raster_record(bounds=None, presets={"fwi": {"bidx": [1]}})
+    full, _gateway = _full_with_rasters({"unosat/fwi-rp10": record})
+    entry = documents.build_catalog_index("unosat", full)["rasters"][0]
+    assert entry["bounds"] == list(documents.DEFAULT_RASTER_BOUNDS)

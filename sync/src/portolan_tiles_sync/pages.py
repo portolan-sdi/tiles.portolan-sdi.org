@@ -439,6 +439,56 @@ def _tileset_section(
     }
 
 
+def _raster_previews(catalog_doc: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """One preview-picker entry per renderable raster record of this
+    catalog (raster-preview brief): the catalog page's Preview map used to
+    cover vector/raster *tilesets* only, so a catalog that publishes
+    nothing but COG/Zarr records under ``/raster`` (contracts.md §18) read
+    "No published tilesets to preview" while listing every one of those
+    records as plain text below.
+
+    Each entry carries a CONCRETE TileJSON URL -- the entry's own
+    ``{preset}`` template with its first preset substituted -- because a
+    raster TileJSON URL names a preset where a vector one does not
+    (§18), and a URL with a literal ``{preset}`` in it fetches nothing.
+    The first preset of the entry's own already-sorted, already-bounded
+    ``presets`` list is used, so the page and
+    ``catalogs/{catalog}/index.json`` name the same one; the other
+    presets stay visible (and paste-able) in the Rasters section below.
+
+    A record with no preset is not here at all: it has no tiles and no
+    TileJSON (§18) and is listed under "Rasters we could not render"
+    instead. ``bounds`` comes from the index entry (``documents.
+    _catalog_raster_entry``), the same ``[w, s, e, n]`` that record's
+    TileJSON carries, and is what the picker's ``data-bounds`` frames the
+    map to -- exactly as a tileset option's own does."""
+    previews: list[dict[str, Any]] = []
+    for entry in catalog_doc.get("rasters") or []:
+        presets = entry.get("presets") or []
+        template = entry.get("tilejson_url")
+        if not presets or not template:
+            continue
+        preset = presets[0]
+        bounds = entry.get("bounds")
+        previews.append(
+            {
+                "id": entry.get("id"),
+                "title": entry.get("title") or entry.get("id"),
+                "kind": entry.get("kind"),
+                "preset": preset,
+                # A preset id is ``presets.PRESET_ID_RE`` (``[A-Za-z0-9.
+                # _~:@-]``) and a raster ID is sanitized to the §1 segment
+                # grammar, so substituting one into the other's own
+                # template cannot smuggle a path segment, a query or a
+                # scheme into the result; the template escapes the value
+                # on the way into the attribute regardless.
+                "tilejson_url": template.replace("{preset}", preset),
+                "bounds": bounds if isinstance(bounds, list | tuple) and len(bounds) == 4 else None,
+            }
+        )
+    return previews
+
+
 def _inline_sections(
     sections: Sequence[Mapping[str, Any]], templates: Sequence[Template]
 ) -> tuple[list[Mapping[str, Any]], int]:
@@ -555,6 +605,10 @@ def _catalog_detail_context(
         "truncation_notice": truncation_notice(catalog_doc),
         "styles_notice": styles_notice(catalog_doc),
         "sections": sections,
+        # raster-preview brief part 3: the Preview section's empty state
+        # ("No published tilesets or rasters to preview") is only reached
+        # when BOTH of these are empty.
+        "raster_previews": _raster_previews(catalog_doc),
         "paginate": paginate,
         "shown": len(sections),
         "total": total,

@@ -1925,3 +1925,77 @@ def test_rasters_are_still_previewable_when_no_tileset_section_fits(tmp_path, mo
     assert "load-more-tilesets" in text
     checker = _parse(text)
     assert checker.errors == []
+
+
+def test_a_raster_only_catalog_labels_the_picker_raster_not_tileset(tmp_path):
+    # Review nit 1: a catalog with nothing but raster records (gwl-fcs30d
+    # itself) used to label its picker "Tileset or raster" -- there is no
+    # tileset in it to pick.
+    full = _full_with_raster_catalog({"gwl-fcs30d/a": _preview_raster_record(collection_id="a")})
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+    assert ">Raster</label>" in text
+    assert "Tileset or raster" not in text
+
+    # ...and a catalog that has both still says so.
+    both_full = _full_with_raster_catalog(
+        {"unosat/fwi": _preview_raster_record(catalog="unosat", collection_id="fwi")}
+    )
+    pages.write_pages(tmp_path, both_full)
+    both = (tmp_path / "catalogs" / "unosat" / "index.html").read_text()
+    assert ">Tileset or raster</label>" in both
+
+
+def test_the_preview_picker_bounds_how_many_rasters_it_inlines(tmp_path):
+    # Review nit 2: catalogs/{catalog}/index.json holds up to
+    # documents.MAX_RASTERS_IN_INDEX (500) raster entries, so the picker
+    # needs the same kind of budget the tileset sections have.
+    rasters = {
+        f"gwl-fcs30d/r{index:03d}": _preview_raster_record(collection_id=f"r{index:03d}")
+        for index in range(pages.MAX_INLINE_RASTER_PREVIEWS + 7)
+    }
+    full = _full_with_raster_catalog(rasters)
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+
+    assert text.count('data-kind="raster"') == pages.MAX_INLINE_RASTER_PREVIEWS
+    # The ones past the budget are counted, and still listed with their
+    # URLs in the Rasters section below.
+    assert "7 more rasters" in text
+    assert f"{PUBLIC_BASE}/raster/gwl-fcs30d/r056/{{preset}}/tilejson.json" in text
+    checker = _parse(text)
+    assert checker.errors == []
+
+
+def test_the_raster_picker_budget_is_measured_in_rendered_bytes(tmp_path, monkeypatch):
+    # The byte half of the budget, measured on the very template the page
+    # includes for each entry (the same rule _inline_sections follows).
+    monkeypatch.setattr(pages, "MAX_INLINE_RASTER_PREVIEW_BYTES", 600)
+    rasters = {
+        f"gwl-fcs30d/r{index}": _preview_raster_record(collection_id=f"r{index}")
+        for index in range(6)
+    }
+    full = _full_with_raster_catalog(rasters)
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+    inlined = text.count('data-kind="raster"')
+    assert 0 < inlined < 6
+    assert f"{6 - inlined} more raster" in text
+
+
+def test_one_oversized_raster_entry_is_still_previewable(tmp_path, monkeypatch):
+    # Unlike a tileset section, the first raster entry is kept even when it
+    # alone exceeds the budget: it has no "rendered in the browser from the
+    # catalog index" second path, and an empty preview map would be worse.
+    monkeypatch.setattr(pages, "MAX_INLINE_RASTER_PREVIEW_BYTES", 1)
+    full = _full_with_raster_catalog(
+        {
+            "gwl-fcs30d/a": _preview_raster_record(collection_id="a"),
+            "gwl-fcs30d/b": _preview_raster_record(collection_id="b"),
+        }
+    )
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+    assert text.count('data-kind="raster"') == 1
+    assert "1 more raster" in text
+    assert "No published tilesets" not in text

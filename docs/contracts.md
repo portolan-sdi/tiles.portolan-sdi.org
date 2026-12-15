@@ -1149,9 +1149,24 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   picker groups its tileset entries ("Tilesets") ahead of its raster
   ones ("Rasters"), and a tileset `assets/site.js` later fetches from the
   catalog index joins that first group rather than landing after the
-  rasters. The Preview section's empty state ("No published tilesets or
-  rasters to preview in this catalog yet") is shown only when the
-  catalog has NEITHER a tileset NOR a previewable raster record.
+  rasters; the picker's label names what is in it ("Tileset", "Raster",
+  or "Tileset or raster"). The Preview section's empty state ("No
+  published tilesets or rasters to preview in this catalog yet") is
+  shown only when the catalog has NEITHER a tileset NOR a previewable
+  raster record.
+- The picker's raster entries are bounded like everything else a page
+  renders: at most **50 entries and 25,000 B** of rendered `<option>`
+  HTML, whichever comes first — a budget of its own, NOT carved out of
+  the 250,000 B tileset-section one, so a catalog with 50 fat tilesets
+  still previews its rasters and a catalog with the full 500 raster
+  entries still renders its tileset sections. Unlike a tileset
+  section, the first raster entry is always kept even if it alone
+  exceeds the budget: a dropped tileset is still rendered in the browser
+  from the catalog index, where a raster entry has no such second path,
+  and one entry is itself bounded by the index entry's own title/URL/
+  preset caps. Any record past the budget is counted in a notice under
+  the map and stays listed, with its tile and TileJSON URLs, in the
+  page's Rasters section.
 - Wherever a visible link's text is the bare string `index.json` for a
   catalog index — never the root `/index.json` API index, and never a
   mention of the filename inside a sentence — the text reads `catalog

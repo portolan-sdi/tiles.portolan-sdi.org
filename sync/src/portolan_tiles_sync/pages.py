@@ -439,13 +439,32 @@ def _tileset_section(
     }
 
 
-def _raster_previews(catalog_doc: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """One preview-picker entry per renderable raster record of this
-    catalog (raster-preview brief): the catalog page's Preview map used to
-    cover vector/raster *tilesets* only, so a catalog that publishes
-    nothing but COG/Zarr records under ``/raster`` (contracts.md §18) read
-    "No published tilesets to preview" while listing every one of those
-    records as plain text below.
+#: review fix (raster-preview, nit 2): the preview picker's raster
+#: entries go through a real budget of their own, the same way tileset
+#: sections do -- ``catalogs/{catalog}/index.json``'s own ``rasters``
+#: array holds up to ``documents.MAX_RASTERS_IN_INDEX`` (500) entries, and
+#: inlining 500 ``<option>`` elements unconditionally is exactly the
+#: unbounded page growth ``MAX_INLINE_SECTION_BYTES`` exists to prevent.
+#: This budget is SEPARATE from the tileset-section one rather than carved
+#: out of it (the way the rejected-styles list is), so a catalog with 50
+#: fat tilesets still previews its rasters and a catalog with 500 rasters
+#: still renders its tileset sections -- neither can crowd the other out.
+#: 50 matches ``MAX_INLINE_TILESETS`` (a picker longer than that is not a
+#: usable picker anyway); 25,000 B is 10% of the section budget and fits
+#: 50 ordinary options (~250 B each) several times over.
+MAX_INLINE_RASTER_PREVIEWS = 50
+MAX_INLINE_RASTER_PREVIEW_BYTES = 25_000
+
+
+def _raster_previews(
+    catalog_doc: Mapping[str, Any], *, template: Template
+) -> tuple[list[dict[str, Any]], int]:
+    """The preview-picker entries for this catalog's renderable raster
+    records, and how many did not fit (raster-preview brief): the catalog
+    page's Preview map used to cover vector/raster *tilesets* only, so a
+    catalog that publishes nothing but COG/Zarr records under ``/raster``
+    (contracts.md §18) read "No published tilesets to preview" while
+    listing every one of those records as plain text below.
 
     Each entry carries a CONCRETE TileJSON URL -- the entry's own
     ``{preset}`` template with its first preset substituted -- because a
@@ -461,16 +480,30 @@ def _raster_previews(catalog_doc: Mapping[str, Any]) -> list[dict[str, Any]]:
     instead. ``bounds`` comes from the index entry (``documents.
     _catalog_raster_entry``), the same ``[w, s, e, n]`` that record's
     TileJSON carries, and is what the picker's ``data-bounds`` frames the
-    map to -- exactly as a tileset option's own does."""
-    previews: list[dict[str, Any]] = []
+    map to -- exactly as a tileset option's own does.
+
+    ``MAX_INLINE_RASTER_PREVIEWS`` / ``MAX_INLINE_RASTER_PREVIEW_BYTES``
+    bound what goes into the page, measured on the very template the page
+    includes for each entry -- the same "render it once to measure it"
+    rule ``_inline_sections`` uses, so the budget is real bytes and no
+    pre-rendered HTML is ever marked safe. Unlike a tileset section,
+    though, the FIRST entry is always kept: a tileset the budget drops is
+    still rendered in the browser from the catalog index, where a raster
+    entry has no such second path, and a preview map with nothing in it
+    is worse than one option over budget -- one option being itself
+    bounded by the index entry's own title/URL/preset caps (§8). The
+    records that did not fit stay listed, with their tile and TileJSON
+    URLs, in the page's own Rasters section, and the count returned here
+    is what the page says about them."""
+    candidates: list[dict[str, Any]] = []
     for entry in catalog_doc.get("rasters") or []:
         presets = entry.get("presets") or []
-        template = entry.get("tilejson_url")
-        if not presets or not template:
+        url_template = entry.get("tilejson_url")
+        if not presets or not url_template:
             continue
         preset = presets[0]
         bounds = entry.get("bounds")
-        previews.append(
+        candidates.append(
             {
                 "id": entry.get("id"),
                 "title": entry.get("title") or entry.get("id"),
@@ -482,11 +515,20 @@ def _raster_previews(catalog_doc: Mapping[str, Any]) -> list[dict[str, Any]]:
                 # template cannot smuggle a path segment, a query or a
                 # scheme into the result; the template escapes the value
                 # on the way into the attribute regardless.
-                "tilejson_url": template.replace("{preset}", preset),
+                "tilejson_url": url_template.replace("{preset}", preset),
                 "bounds": bounds if isinstance(bounds, list | tuple) and len(bounds) == 4 else None,
             }
         )
-    return previews
+
+    previews: list[dict[str, Any]] = []
+    total_bytes = 0
+    for preview in candidates[:MAX_INLINE_RASTER_PREVIEWS]:
+        cost = len(template.render(p=preview).encode("utf-8"))
+        if previews and total_bytes + cost > MAX_INLINE_RASTER_PREVIEW_BYTES:
+            break
+        total_bytes += cost
+        previews.append(preview)
+    return previews, len(candidates) - len(previews)
 
 
 def _inline_sections(
@@ -559,6 +601,13 @@ def _catalog_detail_context(
     )
     paginate = len(sections) < total
 
+    # ...and the picker's raster entries, through their own budget
+    # (``MAX_INLINE_RASTER_PREVIEWS``), measured on the very template the
+    # page includes for each of them.
+    raster_previews, raster_previews_remaining = _raster_previews(
+        catalog_doc, template=env.get_template("_raster_option.html")
+    )
+
     # Review fix round 1, item 3: an ok/ok_with_notes style already shows
     # inside the section of the tileset(s) that use it; only "the styles
     # we could not use" (rejected -- they have no tileset of their own to
@@ -608,7 +657,8 @@ def _catalog_detail_context(
         # raster-preview brief part 3: the Preview section's empty state
         # ("No published tilesets or rasters to preview") is only reached
         # when BOTH of these are empty.
-        "raster_previews": _raster_previews(catalog_doc),
+        "raster_previews": raster_previews,
+        "raster_previews_remaining": raster_previews_remaining,
         "paginate": paginate,
         "shown": len(sections),
         "total": total,
@@ -791,6 +841,8 @@ __all__ = [
     "MAPLIBRE_JS_INTEGRITY",
     "MAPLIBRE_JS_URL",
     "MAPLIBRE_VERSION",
+    "MAX_INLINE_RASTER_PREVIEWS",
+    "MAX_INLINE_RASTER_PREVIEW_BYTES",
     "MAX_INLINE_SECTION_BYTES",
     "MAX_INLINE_TILESETS",
     "MAX_PAGE_BYTES",

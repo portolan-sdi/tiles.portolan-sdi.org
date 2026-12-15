@@ -38,7 +38,7 @@ or approximate.</p>
 {% if sections or raster_previews %}
 {% set grouped = raster_previews and (sections or paginate) %}
 <p>
-<label for="tileset-picker">{% if raster_previews %}Tileset or raster{% else %}Tileset{% endif %}</label><br>
+<label for="tileset-picker">{% if grouped %}Tileset or raster{% elif raster_previews %}Raster{% else %}Tileset{% endif %}</label><br>
 <select id="tileset-picker">
 {% if grouped %}
 <optgroup label="Tilesets" id="tileset-options">
@@ -60,6 +60,12 @@ or approximate.</p>
 </p>
 <div id="preview-map" class="preview-map"{% if basemap_style_url %} data-basemap-url="{{ basemap_style_url }}"{% endif %}></div>
 <p id="preview-message" class="notice" hidden></p>
+{% if raster_previews_remaining %}
+<p class="notice" id="raster-preview-note">This catalog has
+{{ raster_previews_remaining }} more raster{{ 's' if raster_previews_remaining != 1 }}
+than this picker can hold; {{ 'it is' if raster_previews_remaining == 1 else 'they are' }}
+listed below, with tile and TileJSON URLs to open in a map client.</p>
+{% endif %}
 <noscript><p>Enable JavaScript to see a live map preview.</p></noscript>
 {% elif not total %}
 <p>No published tilesets or rasters to preview in this catalog yet.</p>
@@ -94,8 +100,15 @@ Showing {{ shown }} of {{ total }} tilesets.
 <h2>Rasters</h2>
 <p>COG and Zarr datasets this catalog publishes under <code>/raster</code>
 (contracts.md §18) -- each with its ready-to-paste tile URL, TileJSON URL
-and the preset(s) it can render. Every one of them is selectable in the
-Preview map above, drawn with the first of its presets.</p>
+and the preset(s) it can render.
+{% if raster_previews_remaining %}
+The first {{ raster_previews|length }} of them are selectable in the Preview
+map above, each drawn with the first of its presets.
+{% else %}
+Every one of them is selectable in the Preview map above, drawn with the
+first of its presets.
+{% endif %}
+</p>
 <ul class="rasters">
 {% for raster in catalog.rasters %}
 {% include "_raster_section.html" %}

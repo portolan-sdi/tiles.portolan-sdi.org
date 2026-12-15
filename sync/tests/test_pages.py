@@ -1705,3 +1705,297 @@ def test_preview_map_has_no_basemap_attribute_when_protomaps_light_is_not_among_
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
     assert "data-basemap-url" not in text
+
+
+# --- raster records in the Preview picker (raster-preview brief) --------------
+#
+# A catalog that publishes COG/Zarr records under /raster (contracts.md
+# §18) used to read "No published tilesets to preview in this catalog yet"
+# even though the page listed every one of those records, as text, further
+# down: the Preview map covered tilesets only. Each renderable record is
+# now one more entry in the same one picker, over the same one map, with a
+# CONCRETE preset substituted into its TileJSON URL.
+
+
+def _preview_raster_record(
+    *,
+    catalog: str = "gwl-fcs30d",
+    collection_id: str = "gwl-fcs30d/mosaic",
+    kind: str = "cog-mosaic",
+    presets: dict | None = None,
+    bounds: list[float] | None = None,
+    title: str | None = "GWL-FCS30D item mosaic",
+) -> dict:
+    return {
+        "catalog": catalog,
+        "collection_id": collection_id,
+        "collection_href": "https://registry.example.com/collection.json",
+        "title": title,
+        "description": None,
+        "kind": kind,
+        "asset_key": "data",
+        "variable": None,
+        "href": None if kind == "cog-mosaic" else "https://publisher.example.org/data.tif",
+        "items_url": "https://publisher.example.org/items.parquet",
+        "read_url": "raster/gwl-fcs30d/gwl-fcs30d/mosaic/data/mosaic.json",
+        "size": 1,
+        "etag": None,
+        "last_modified": None,
+        "crs": "EPSG:4326",
+        "bounds": bounds,
+        "minzoom": 0,
+        "maxzoom": 12,
+        "band_count": 1,
+        "dtype": "uint8",
+        "nodata": 0,
+        "overview_count": 4,
+        "levels": None,
+        "presets": {"classes": {"bidx": [1]}} if presets is None else presets,
+        "attribution": None,
+        "license": None,
+        "status": "ok",
+        "first_seen": NOW_ISO,
+        "last_ok": NOW_ISO,
+        "last_probed": NOW_ISO,
+        "fail_count": 0,
+        "fail_reason": None,
+        "warnings": [],
+    }
+
+
+def _full_with_raster_catalog(rasters: dict, *, catalog: str = "gwl-fcs30d") -> dict:
+    """``build_full_and_gateway``'s manifest plus one extra catalog that has
+    raster records and no tilesets at all -- exactly the live
+    ``gwl-fcs30d`` shape this brief is about."""
+    full, _gateway = build_full_and_gateway()
+    full = dict(full)
+    full["catalogs"] = {
+        **full["catalogs"],
+        catalog: {
+            "title": "Global 30 m Wetlands",
+            "source": "registry",
+            "catalog_url": f"https://registry.example.com/catalogs/{catalog}.json",
+            "stac_valid": True,
+            "tileset_count": 0,
+            "warnings": [],
+        },
+    }
+    full["rasters"] = rasters
+    return full
+
+
+def test_a_raster_only_catalog_gets_a_preview_picker_instead_of_the_empty_state(tmp_path):
+    full = _full_with_raster_catalog(
+        {
+            "gwl-fcs30d/gwl-fcs30d/mosaic/data": _preview_raster_record(
+                presets={"classes": {"bidx": [1]}, "years": {"bidx": [1]}},
+                bounds=[-180.0, -60.0, 180.0, 85.0],
+            )
+        }
+    )
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+
+    assert "No published tilesets" not in text
+    assert 'id="tileset-picker"' in text
+    assert 'id="preview-map"' in text
+    # The TileJSON URL the option loads is the real, preset-substituted
+    # one -- the same key the documents step writes for that preset
+    # (documents.raster_tilejson_url), never the "{preset}" template the
+    # Rasters section shows for pasting.
+    expected = documents.raster_tilejson_url("gwl-fcs30d/gwl-fcs30d/mosaic/data", "classes")
+    assert f'data-tilejson-url="{expected}"' in text
+    assert 'data-tilejson-url="{}"'.format(
+        documents.raster_tilejson_url_template("gwl-fcs30d/gwl-fcs30d/mosaic/data")
+    ) not in text
+    # ...drawn as a MapLibre raster source, framed on the record's own
+    # bounds (the same ones its TileJSON carries).
+    assert 'data-kind="raster"' in text
+    assert 'data-bounds="-180.0,-60.0,180.0,85.0"' in text
+
+
+def test_raster_preview_uses_the_first_preset_of_the_index_entrys_own_list(tmp_path):
+    # The entry's presets list is sorted (documents._catalog_raster_entry),
+    # so "the first preset" is a deterministic choice both the page and
+    # catalogs/{catalog}/index.json agree on.
+    full = _full_with_raster_catalog(
+        {
+            "gwl-fcs30d/a": _preview_raster_record(
+                collection_id="a", presets={"years": {"bidx": [1]}, "classes": {"bidx": [1]}}
+            )
+        }
+    )
+    doc = documents.build_catalog_index("gwl-fcs30d", full)
+    entry = doc["rasters"][0]
+    assert entry["presets"][0] == "classes"
+
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+    assert f'data-preset="{entry["presets"][0]}"' in text
+    assert f'data-tilejson-url="{PUBLIC_BASE}/raster/gwl-fcs30d/a/classes/tilejson.json"' in text
+
+
+def test_a_raster_with_no_preset_is_not_previewable_and_the_page_says_so(tmp_path):
+    # contracts.md §18: no rung matched means no tiles, no TileJSON -- such
+    # a record has nothing to draw, so it stays out of the picker and the
+    # empty state is correct for a catalog that has only those.
+    full = _full_with_raster_catalog(
+        {"gwl-fcs30d/no-presets": _preview_raster_record(collection_id="no-presets", presets={})}
+    )
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+    assert "No published tilesets or rasters to preview" in text
+    assert 'id="tileset-picker"' not in text
+    assert "Rasters we could not render" in text
+
+
+def test_a_catalog_with_no_tilesets_and_no_rasters_still_says_it_is_empty(tmp_path):
+    full = _full_with_raster_catalog({})
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+    assert "No published tilesets or rasters to preview" in text
+    assert 'id="preview-map"' not in text
+
+
+def test_a_catalog_with_both_tilesets_and_rasters_groups_the_picker(tmp_path):
+    full = _full_with_raster_catalog(
+        {"unosat/fwi": _preview_raster_record(catalog="unosat", collection_id="fwi")}
+    )
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "unosat" / "index.html").read_text()
+
+    # Both kinds of entry in the one picker, each under its own group --
+    # the tileset group carries the id assets/site.js appends a
+    # fetched-from-index tileset into, so a paginated tileset can never
+    # land after the rasters.
+    assert '<optgroup label="Tilesets" id="tileset-options">' in text
+    assert '<optgroup label="Rasters">' in text
+    assert 'value="unosat/imagery"' in text
+    assert 'value="unosat/fwi"' in text
+    assert (
+        f'data-tilejson-url="{PUBLIC_BASE}/raster/unosat/fwi/classes/tilejson.json"' in text
+    )
+
+
+def test_a_tileset_only_catalog_keeps_the_ungrouped_picker_it_always_had(tmp_path):
+    full, _gateway = build_full_and_gateway()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert "optgroup" not in text
+    assert ">Tileset</label>" in text
+
+
+def test_raster_preview_options_are_well_formed_html_with_no_script_or_handler(tmp_path):
+    full = _full_with_raster_catalog(
+        {
+            "gwl-fcs30d/a": _preview_raster_record(collection_id="a"),
+            "gwl-fcs30d/b": _preview_raster_record(collection_id="b", kind="zarr"),
+        }
+    )
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+    checker = _parse(text)
+    assert checker.errors == []
+    assert checker.on_attrs == []
+    assert checker.javascript_urls == []
+    for script in checker.scripts:
+        assert script.get("src")
+    _assert_only_known_hosts(checker.srcs, extra_hosts=_publisher_hosts(full))
+
+
+def test_rasters_are_still_previewable_when_no_tileset_section_fits(tmp_path, monkeypatch):
+    # task-13 brief C4: a catalog whose sections do not fit the byte budget
+    # renders none of them server-side and says so. Its raster records are
+    # not affected by that budget at all, so they still fill the picker --
+    # and the "none of them is small enough" sentence is still said.
+    monkeypatch.setattr(pages, "MAX_INLINE_SECTION_BYTES", 0)
+    full = _full_with_raster_catalog(
+        {"unosat/fwi": _preview_raster_record(catalog="unosat", collection_id="fwi")}
+    )
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "unosat" / "index.html").read_text()
+
+    assert "None of them is small enough" in text
+    assert "No published tilesets" not in text
+    assert f'data-tilejson-url="{PUBLIC_BASE}/raster/unosat/fwi/classes/tilejson.json"' in text
+    # The tileset group is still there (empty), so the tilesets site.js
+    # fetches from the catalog index land in it rather than after the
+    # rasters.
+    assert '<optgroup label="Tilesets" id="tileset-options">' in text
+    assert "load-more-tilesets" in text
+    checker = _parse(text)
+    assert checker.errors == []
+
+
+def test_a_raster_only_catalog_labels_the_picker_raster_not_tileset(tmp_path):
+    # Review nit 1: a catalog with nothing but raster records (gwl-fcs30d
+    # itself) used to label its picker "Tileset or raster" -- there is no
+    # tileset in it to pick.
+    full = _full_with_raster_catalog({"gwl-fcs30d/a": _preview_raster_record(collection_id="a")})
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+    assert ">Raster</label>" in text
+    assert "Tileset or raster" not in text
+
+    # ...and a catalog that has both still says so.
+    both_full = _full_with_raster_catalog(
+        {"unosat/fwi": _preview_raster_record(catalog="unosat", collection_id="fwi")}
+    )
+    pages.write_pages(tmp_path, both_full)
+    both = (tmp_path / "catalogs" / "unosat" / "index.html").read_text()
+    assert ">Tileset or raster</label>" in both
+
+
+def test_the_preview_picker_bounds_how_many_rasters_it_inlines(tmp_path):
+    # Review nit 2: catalogs/{catalog}/index.json holds up to
+    # documents.MAX_RASTERS_IN_INDEX (500) raster entries, so the picker
+    # needs the same kind of budget the tileset sections have.
+    rasters = {
+        f"gwl-fcs30d/r{index:03d}": _preview_raster_record(collection_id=f"r{index:03d}")
+        for index in range(pages.MAX_INLINE_RASTER_PREVIEWS + 7)
+    }
+    full = _full_with_raster_catalog(rasters)
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+
+    assert text.count('data-kind="raster"') == pages.MAX_INLINE_RASTER_PREVIEWS
+    # The ones past the budget are counted, and still listed with their
+    # URLs in the Rasters section below.
+    assert "7 more rasters" in text
+    assert f"{PUBLIC_BASE}/raster/gwl-fcs30d/r056/{{preset}}/tilejson.json" in text
+    checker = _parse(text)
+    assert checker.errors == []
+
+
+def test_the_raster_picker_budget_is_measured_in_rendered_bytes(tmp_path, monkeypatch):
+    # The byte half of the budget, measured on the very template the page
+    # includes for each entry (the same rule _inline_sections follows).
+    monkeypatch.setattr(pages, "MAX_INLINE_RASTER_PREVIEW_BYTES", 600)
+    rasters = {
+        f"gwl-fcs30d/r{index}": _preview_raster_record(collection_id=f"r{index}")
+        for index in range(6)
+    }
+    full = _full_with_raster_catalog(rasters)
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+    inlined = text.count('data-kind="raster"')
+    assert 0 < inlined < 6
+    assert f"{6 - inlined} more raster" in text
+
+
+def test_one_oversized_raster_entry_is_still_previewable(tmp_path, monkeypatch):
+    # Unlike a tileset section, the first raster entry is kept even when it
+    # alone exceeds the budget: it has no "rendered in the browser from the
+    # catalog index" second path, and an empty preview map would be worse.
+    monkeypatch.setattr(pages, "MAX_INLINE_RASTER_PREVIEW_BYTES", 1)
+    full = _full_with_raster_catalog(
+        {
+            "gwl-fcs30d/a": _preview_raster_record(collection_id="a"),
+            "gwl-fcs30d/b": _preview_raster_record(collection_id="b"),
+        }
+    )
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "gwl-fcs30d" / "index.html").read_text()
+    assert text.count('data-kind="raster"') == 1
+    assert "1 more raster" in text
+    assert "No published tilesets" not in text

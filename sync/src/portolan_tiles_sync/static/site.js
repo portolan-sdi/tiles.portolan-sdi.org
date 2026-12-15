@@ -110,6 +110,12 @@
   // a generated outline rather than a published style) --------------------
 
   function buildOutlineStyle(tileset) {
+    // kind "raster" is both a raster PMTiles tileset and -- since the
+    // raster-preview brief -- one of the catalog's own raster records
+    // (contracts.md §18), whose picker option carries a TileJSON URL with
+    // a concrete preset already substituted: either way the whole overlay
+    // is one MapLibre raster source built from that one URL, which is why
+    // a raster option needs no layer ids and no published style.
     if (tileset.kind === "raster") {
       return {
         version: 8,
@@ -515,7 +521,15 @@
     if (tileset._styleLinks && tileset._styleLinks.length) {
       option.setAttribute("data-style-url", tileset._styleLinks[0].url);
     }
-    picker.appendChild(option);
+    // raster-preview brief: when the catalog also publishes raster records
+    // (contracts.md §18), the picker's tileset options live in a
+    // "Tilesets" <optgroup> with this id and the raster ones in a
+    // "Rasters" group after it, so a tileset fetched from the catalog
+    // index belongs in that first group -- appending it to the <select>
+    // itself would list it after every raster. With no raster records
+    // there is no group at all and this is the plain append it always was.
+    var group = document.getElementById("tileset-options");
+    (group || picker).appendChild(option);
   }
 
   // --- the same two ready-to-paste snippets pages.py builds server-side --

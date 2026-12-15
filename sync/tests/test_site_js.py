@@ -849,3 +849,43 @@ def test_run_preview_load_ignores_a_stale_response_from_a_superseded_selection()
     assert len(result) == 1
     assert result[0]["token"] == 2
     assert result[0]["style"]["layers"] == [{"id": "b"}]
+
+
+# --- a catalog's own raster records in the preview picker (raster-preview
+# brief) -----------------------------------------------------------------
+#
+# The page emits one <option data-kind="raster"> per renderable raster
+# record (contracts.md §18), carrying a TileJSON URL with a concrete preset
+# already substituted and no layer ids at all. These pin that site.js's
+# existing raster branch is exactly what such an option needs: one raster
+# source built from that one URL, and one raster layer over it.
+
+
+def test_build_outline_style_for_a_raster_record_option_needs_no_layer_ids():
+    option = {
+        "kind": "raster",
+        "tilejsonUrl": (
+            "https://tiles.portolan-sdi.org/raster/gwl-fcs30d/gwl-fcs30d/mosaic/data/"
+            "classes/tilejson.json"
+        ),
+        "layers": [],
+    }
+    result = _run_node(
+        f"console.log(JSON.stringify(m.buildOutlineStyle({json.dumps(option)})));"
+    )
+    assert result == {
+        "version": 8,
+        "sources": {"preview": {"type": "raster", "url": option["tilejsonUrl"], "tileSize": 256}},
+        "layers": [{"id": "preview-raster", "type": "raster", "source": "preview"}],
+    }
+
+
+def test_a_vector_tileset_option_with_no_layers_still_has_no_preview():
+    # The companion rule the raster branch must not have disturbed: a
+    # vector option with no known layer ids yields no style at all, so the
+    # page shows "No preview available" rather than an invalid style.
+    option = {"kind": "vector", "tilejsonUrl": "https://x/tj.json", "layers": []}
+    result = _run_node(
+        f"console.log(JSON.stringify(m.buildOutlineStyle({json.dumps(option)})));"
+    )
+    assert result is None

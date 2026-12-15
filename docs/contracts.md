@@ -998,7 +998,17 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   itself also carries `wmts_url` (that catalog's WMTS capabilities
   document, `endpoints.wmts_capabilities` with `{catalog}` filled in) and
   `ogc_url` (its OGC API - Tiles landing page, `endpoints.ogc_landing`
-  filled in the same way) — task-15 brief, §15/§16.
+  filled in the same way) — task-15 brief, §15/§16. Its `rasters` array
+  carries one entry per **renderable** raster record of that catalog
+  (§18) — `id`, `title`, `kind`, `presets` (that record's preset ids),
+  the two ready-to-paste `{preset}` templates `tilejson_url` and
+  `tiles_url`, and `bounds`: the same `[w, s, e, n]` every one of that
+  record's own per-preset TileJSONs carries (the record's own bounds,
+  else `DEFAULT_RASTER_BOUNDS`), so a client — the catalog page's own
+  preview map first of all — can frame a record from this document
+  alone, exactly as a tileset entry's own `bounds` already let it.
+  `rasters_unrenderable` carries the records with no preset at all, each
+  with the reason.
 - `browser_url` (phase-1 pages brief part 2): an OPTIONAL string on the
   catalog index document itself and on each tileset entry — a deep link to
   that catalog/collection in Portolan Browser
@@ -1124,6 +1134,39 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   basemap leaves the preview exactly as it was before this feature; no
   new external origin is added to the page's CSP (the basemap's tiles,
   fonts, sprites and style are all served from this same origin already).
+- The same preview map also draws this catalog's own **raster records**
+  (§18), not tilesets alone: one entry in the one picker per renderable
+  record, over the one map, with the record's `kind` and preset in the
+  entry's own text. A raster entry loads a MapLibre `{type: "raster"}`
+  source straight from that record's TileJSON — the catalog index
+  entry's `{preset}` template with a CONCRETE preset substituted, the
+  first of that entry's own (sorted) `presets` list, since a raster
+  TileJSON URL names a preset where a vector one does not (§18) and a
+  URL with a literal `{preset}` left in it fetches nothing — and frames
+  the map on the entry's `bounds`. A record with no preset has no tiles
+  and no TileJSON (§18), so it is never in the picker; it stays listed
+  under "Rasters we could not render". When a catalog has both, the
+  picker groups its tileset entries ("Tilesets") ahead of its raster
+  ones ("Rasters"), and a tileset `assets/site.js` later fetches from the
+  catalog index joins that first group rather than landing after the
+  rasters; the picker's label names what is in it ("Tileset", "Raster",
+  or "Tileset or raster"). The Preview section's empty state ("No
+  published tilesets or rasters to preview in this catalog yet") is
+  shown only when the catalog has NEITHER a tileset NOR a previewable
+  raster record.
+- The picker's raster entries are bounded like everything else a page
+  renders: at most **50 entries and 25,000 B** of rendered `<option>`
+  HTML, whichever comes first — a budget of its own, NOT carved out of
+  the 250,000 B tileset-section one, so a catalog with 50 fat tilesets
+  still previews its rasters and a catalog with the full 500 raster
+  entries still renders its tileset sections. Unlike a tileset
+  section, the first raster entry is always kept even if it alone
+  exceeds the budget: a dropped tileset is still rendered in the browser
+  from the catalog index, where a raster entry has no such second path,
+  and one entry is itself bounded by the index entry's own title/URL/
+  preset caps. Any record past the budget is counted in a notice under
+  the map and stays listed, with its tile and TileJSON URLs, in the
+  page's Rasters section.
 - Wherever a visible link's text is the bare string `index.json` for a
   catalog index — never the root `/index.json` API index, and never a
   mention of the filename inside a sentence — the text reads `catalog

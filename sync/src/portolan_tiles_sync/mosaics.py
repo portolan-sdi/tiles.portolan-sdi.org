@@ -1256,8 +1256,6 @@ def mosaic_for(
         ):
             continue
         row_bbox = [float(xmin), float(ymin), float(xmax), float(ymax)]
-        if item_bbox is None:
-            item_bbox = row_bbox
         resolved = _resolve_item_href(items_url, item_id, href, item_bases_by_id)
         if resolved is None:
             # Relative, and nothing says where this item is. Counted, not
@@ -1293,6 +1291,24 @@ def mosaic_for(
                 if host is not None:
                     refused_hosts.add(host)
                 continue
+        # Only now, past EVERY gate (review of this PR, finding 1): this is
+        # the first row the mosaic actually serves. It used to be latched
+        # before the gates below, so a row that was then skipped -- for an
+        # unresolvable relative href, a non-https or denied host, or a host
+        # outside the allowlist -- still seeded the document's ``minzoom``
+        # resolution proxy and its ``bounds`` fallback, and no surviving
+        # row ever overwrote it. A mosaic could therefore take its zoom
+        # floor from an item it does not contain.
+        #
+        # Still the FIRST surviving row's bbox rather than a union of all
+        # of them: ``mosaic_minzoom`` reads it as ONE item's span, its only
+        # proxy for item resolution, so a union would collapse every
+        # mosaic to ``MOSAIC_QUADKEY_ZOOM``. (``bounds`` would arguably
+        # prefer the union, but it is only reached when the collection
+        # declares no extent of its own, and widening it is a document-
+        # value change beyond this fix.)
+        if item_bbox is None:
+            item_bbox = row_bbox
         index = href_index.get(resolved)
         if index is None:
             index = len(items)

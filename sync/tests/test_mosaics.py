@@ -3022,3 +3022,144 @@ def test_the_record_invariant_warns_only_when_built_differs_from_written(caplog)
     assert "catalog=ok built=1 written=1" in records["INFO"]
     assert "catalog=gap built=1 written=0" in records["WARNING"]
     assert "serve nothing" in records["WARNING"]
+
+
+# ---------------------------------------------------------------------------
+# review of this PR
+# ---------------------------------------------------------------------------
+
+
+def test_item_bbox_comes_from_a_row_the_mosaic_actually_serves(tmp_path: Path):
+    """Finding 1: ``item_bbox`` was latched before every gate, so a row
+    that was then skipped still seeded the document's ``minzoom``
+    resolution proxy and its ``bounds`` fallback, and no surviving row
+    overwrote it. Here the FIRST row is unresolvable (relative, no item
+    link) and spans 90 degrees; the row actually served spans 0.01."""
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {"id": "a-skipped", "bbox": (0.0, 0.0, 90.0, 90.0), "assets": {"data": "./a.tif"}},
+            {
+                "id": "b-served",
+                "bbox": (10.0, 10.0, 10.01, 10.01),
+                "assets": {"data": "https://example.com/real/b.tif"},
+            },
+        ],
+    )
+    document, _warnings = mosaics.mosaic_for(
+        str(items_url), "data", None, item_bases_by_id={}
+    )
+
+    assert document is not None
+    assert document["item_count"] == 1
+    assert document["bounds"] == [10.0, 10.0, 10.01, 10.01]
+    assert document["minzoom"] == mosaics.mosaic_minzoom([10.0, 10.0, 10.01, 10.01])
+    # The 90-degree skipped row would have floored it at the quadkey zoom.
+    assert document["minzoom"] > mosaics.MOSAIC_QUADKEY_ZOOM
+
+
+def test_item_bbox_ignores_a_row_refused_by_the_host_gate(tmp_path: Path):
+    """The same latch sat before the https/deny-host gate too, so this
+    half of finding 1 was reachable without any relative href at all."""
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {
+                "id": "a-denied",
+                "bbox": (0.0, 0.0, 90.0, 90.0),
+                "assets": {"data": "http://insecure.example/a.tif"},
+            },
+            {
+                "id": "b-served",
+                "bbox": (10.0, 10.0, 10.01, 10.01),
+                "assets": {"data": "https://example.com/real/b.tif"},
+            },
+        ],
+    )
+    document, _warnings = mosaics.mosaic_for(str(items_url), "data", None)
+
+    assert document is not None
+    assert document["bounds"] == [10.0, 10.0, 10.01, 10.01]
+
+
+def test_mosaic_true_alone_does_not_bypass_the_pre_scan_refusal(tmp_path: Path):
+    """Finding 3: ``mosaic: true`` opts an id into being BUILT and says
+    nothing about how to render it, so it must not buy a full scan that
+    still serves nothing. The warning names the override key that would."""
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path)
+    _set_item_asset_bands(parquet_path, "visual", _two_band_bands())
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n  synthcat/naip-2024/mosaic/visual:\n    mosaic: true\n"
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+            sources_dir=sources_dir,
+        )
+    )
+
+    assert "synthcat/naip-2024/mosaic/visual" not in result.full["rasters"]
+    named = [w for w in result.warnings if "could earn no preset" in w]
+    assert len(named) == 1, result.warnings
+    assert "overrides.yaml rasters.synthcat/naip-2024/mosaic/visual.presets" in named[0]
+
+
+def test_an_empty_presets_override_does_not_bypass_the_pre_scan_refusal(tmp_path: Path):
+    """The other half of finding 3: ``presets.from_override({})`` returns
+    ``{}``, so an empty mapping supplies no preset either."""
+    parquet_path, catalogs_path, client = _naip_fixture(tmp_path)
+    _set_item_asset_bands(parquet_path, "visual", _two_band_bands())
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n  synthcat/naip-2024/mosaic/visual:\n    presets: {}\n"
+    )
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=client,
+            sources_dir=sources_dir,
+        )
+    )
+
+    assert "synthcat/naip-2024/mosaic/visual" not in result.full["rasters"]
+    assert len([w for w in result.warnings if "could earn no preset" in w]) == 1
+
+
+def test_the_record_invariant_runs_after_collision_exclusion(tmp_path: Path):
+    """Finding 2: a record the collision detector pops is not written
+    either, so counting it as written while it is on its way out hides the
+    gap this log exists to show. ``log_raster_record_invariant`` is called
+    with the records that survive, so a popped id is in neither count."""
+    rows = manifest.log_raster_record_invariant(
+        {"kept/one": {"catalog": "kept", "presets": {"natural": {}}}}
+    )
+    assert rows == [("kept", 1, 1)]
+
+
+def test_the_record_invariant_splits_the_gap_by_kind(caplog):
+    """Finding 1 (nit): only the mosaic half of a gap is findable in a
+    run's warnings -- a plain record's reason reaches the catalog page and
+    nothing else -- so the message must not send the reader to warnings
+    that were never written for it."""
+    with caplog.at_level(logging.WARNING, logger="portolan_tiles_sync.manifest"):
+        manifest.log_raster_record_invariant(
+            {
+                "c/mosaic-a": {"catalog": "c", "kind": "cog-mosaic", "presets": {}},
+                "c/mosaic-b": {"catalog": "c", "kind": "cog-mosaic", "presets": {}},
+                "c/plain": {"catalog": "c", "kind": "cog", "presets": {}},
+                "c/served": {"catalog": "c", "kind": "cog", "presets": {"natural": {}}},
+            }
+        )
+    message = next(r.getMessage() for r in caplog.records if "raster records" in r.getMessage())
+    assert "built=4 written=1" in message
+    assert "3 record(s) earned no preset" in message
+    assert "2 mosaic(s), named in this run's own warnings" in message
+    assert "1 other record(s), listed with their reason on the catalog page" in message

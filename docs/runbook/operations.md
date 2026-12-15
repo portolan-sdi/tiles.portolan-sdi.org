@@ -651,6 +651,14 @@ conservative: an asset declaring 1, 3 or 4 bands, or declaring none, is
 always built, and the post-build warning above reports it if it still
 earns nothing — so wrong metadata costs a build, never a servable mosaic.
 
+Only a **non-empty** `presets` override lifts the refusal. `mosaic: true`
+does not: it opts an id into being *built* and says nothing about how to
+render it, so on its own it would buy the whole scan and still serve
+nothing. Neither does `presets: {}`, which earns nothing. If you want one
+of these built, give it a real preset — the warning names the exact key.
+Per-band `statistics` does not lift it either when the band count is 2 or
+5+, because the `statistics` rung only ever applies to a single band.
+
 ## A collection's mosaic serves nothing, or its items could not be placed
 
 Two warnings cover the way a mosaic used to fail in silence.

@@ -1794,10 +1794,17 @@ follow, neither of them a new rung:
 - an item-level mosaic candidate whose collection METADATA proves no rung
   can match (`presets.no_rung_can_match`) is refused **before its scan**,
   with one warning naming the collection, the asset and the band count.
-  Deliberately conservative — an override, a sidecar, `renders`,
-  `classification:classes`, per-band `statistics`, or a declared band
+  Deliberately conservative — a **non-empty** `presets` override, a
+  classes sidecar, `renders`, `classification:classes`, or a declared band
   count of 1, 3, 4 or none at all all keep it buildable — so wrong
-  metadata costs a build, never a servable mosaic;
+  metadata costs a build, never a servable mosaic. Two things that look
+  like they should and do **not**: `mosaic: true` opts an id into being
+  BUILT and says nothing about how to render it, and `presets: {}` earns
+  nothing from `from_override`, so neither buys a scan that still serves
+  nothing (the warning names the `rasters.{raster ID}.presets` key that
+  would). Per-band `statistics` does not either, on an unservable count:
+  `from_statistics` requires `band_count == 1`, so it cannot earn that
+  rung on a 2-band or 5+-band asset however complete it is;
 - a mosaic that was built and still earns nothing produces one warning
   carrying its item count and the ladder's own missing-field reason, and
   every run logs `raster records catalog=... built=N written=M` per

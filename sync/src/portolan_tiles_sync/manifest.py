@@ -2019,14 +2019,24 @@ def _attach_raster_mosaics(
             # no tiles, no TileJSON, no WMTS layer and no OGC collection".
             # Metadata alone and deliberately conservative, so wrong
             # metadata costs a build rather than a servable mosaic; see
-            # ``presets.no_rung_can_match``. An admin override is honoured
-            # (it is ladder rung 1), as is a classes sidecar.
+            # ``presets.no_rung_can_match``. A classes sidecar is honoured,
+            # and so is a real preset override -- ladder rung 1.
+            #
+            # ``has_override`` is a NON-EMPTY ``presets`` override and
+            # nothing else (review of this PR, finding 3). It used to also
+            # accept ``mosaic: true`` and an empty ``presets: {}``, neither
+            # of which supplies a single preset: ``mosaic: true`` opts an id
+            # into being BUILT and says nothing about rendering it, and
+            # ``presets.from_override({})`` returns ``{}``. Both therefore
+            # bought a full scan and still served nothing -- the silence
+            # this change exists to remove. An admin who wants this mosaic
+            # built must say how to draw it, and the warning below names
+            # that remedy with the exact override key.
+            override_entry = raster_overrides.get(raster_id)
             unservable = presets_mod.no_rung_can_match(
                 collection.original,
                 target.asset_key,
-                has_override=_opted_in_mosaic(raster_overrides, raster_id)
-                or (raster_overrides.get(raster_id) is not None
-                    and raster_overrides[raster_id].presets is not None),
+                has_override=override_entry is not None and bool(override_entry.presets),
                 has_sidecar=probe_mod.classes_sidecar_url(collection) is not None,
             )
             if unservable is not None:
@@ -2034,7 +2044,8 @@ def _attach_raster_mosaics(
                     f"mosaic raster id {raster_id!r}: collection "
                     f"{collection.catalog!r}/{collection.id!r} asset "
                     f"{target.asset_key!r} {unservable}; not built (it could earn no "
-                    "preset, so it would serve nothing)"
+                    f"preset, so it would serve nothing) -- to build it anyway, give it "
+                    f"a preset under overrides.yaml rasters.{raster_id}.presets"
                 )
                 continue
             resolved.append(
@@ -2428,9 +2439,24 @@ def log_raster_record_invariant(
     So the gap itself is the log line. Catalogs where built == written are
     reported at INFO; a catalog where they differ is reported at WARNING,
     which is the level a run's own log is read at.
+
+    The WARNING splits the gap by kind, because only one half is findable
+    in a run's warnings (review of this PR, finding 1). A ``cog-mosaic``
+    record that earns nothing gets its own run-level warning in
+    ``_attach_raster_presets``; a plain COG or Zarr record's reason lands
+    only in ``record["warnings"]``, which reaches the catalog page and
+    nothing else. An earlier cut of this message sent the reader to "this
+    run's mosaic/preset warnings" for both, which for the plain half was a
+    pointer to something that was never written. Deliberately NOT fixed by
+    warning per plain record: a run carries hundreds of preset-less
+    collection-level records as a matter of course (they are what
+    ``documents.py``'s ``rasters_unrenderable`` list is FOR), so that would
+    spend the whole of ``guard.MAX_WARNINGS_PER_KIND`` on a steady state
+    and bury the mosaic half it was meant to surface.
     """
     built: Counter[str] = Counter()
     written: Counter[str] = Counter()
+    unwritten_mosaics: Counter[str] = Counter()
     for record in raster_records.values():
         catalog = record.get("catalog")
         if not isinstance(catalog, str):
@@ -2438,6 +2464,10 @@ def log_raster_record_invariant(
         built[catalog] += 1
         if record.get("presets"):
             written[catalog] += 1
+        elif record.get("kind") == "cog-mosaic":
+            # The literal, as ``documents.py``'s own raster serialization
+            # and ``rasters.mosaic_record`` both spell it.
+            unwritten_mosaics[catalog] += 1
     rows = [(catalog, built[catalog], written[catalog]) for catalog in sorted(built)]
     for catalog, built_count, written_count in rows:
         if built_count == written_count:
@@ -2445,14 +2475,19 @@ def log_raster_record_invariant(
                 "raster records catalog=%s built=%d written=%d", catalog, built_count, written_count
             )
         else:
+            gap = built_count - written_count
+            mosaic_gap = unwritten_mosaics[catalog]
             logger.warning(
                 "raster records catalog=%s built=%d written=%d -- %d record(s) earned no "
-                "preset and will serve nothing (contracts.md 18); see this run's mosaic/"
-                "preset warnings for which and why",
+                "preset and will serve nothing (contracts.md 18): %d mosaic(s), named in "
+                "this run's own warnings, and %d other record(s), listed with their reason "
+                "on the catalog page",
                 catalog,
                 built_count,
                 written_count,
-                built_count - written_count,
+                gap,
+                mosaic_gap,
+                gap - mosaic_gap,
             )
     return rows
 
@@ -2983,13 +3018,17 @@ async def prepare_manifests(
             warnings=raster_preset_warnings,
             mosaic_representatives=mosaic_probe_hrefs_by_id.representatives,
         )
-        log_raster_record_invariant(raster_records)
         tileset_ids = set(result.full.get("tilesets") or {})
         excluded_raster_ids, collision_warnings = rasters_mod.collisions(
             raster_records, tileset_ids
         )
         for excluded_id in excluded_raster_ids:
             raster_records.pop(excluded_id, None)
+        # After the collision pop, not before (review of this PR, finding
+        # 2): a record Task 3's collision detector removes is not written
+        # either, so counting it as written while it is on its way out
+        # would hide the one gap this log exists to show.
+        log_raster_record_invariant(raster_records)
         result = replace(
             result,
             full={**result.full, "rasters": raster_records},

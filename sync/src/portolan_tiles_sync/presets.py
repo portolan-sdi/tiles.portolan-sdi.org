@@ -598,6 +598,13 @@ def no_rung_can_match(
     built, and ``_attach_raster_presets``' own post-build warning reports
     it if it still earns nothing. Wrong metadata can therefore cost a
     build, never a servable mosaic.
+
+    ``has_override`` must be a NON-EMPTY ``presets`` override and nothing
+    else: ``mosaic: true`` opts an id into being built, which says nothing
+    about how to render it, and an empty ``presets`` mapping earns nothing
+    from ``from_override`` either (review of this PR, finding 3). Both used
+    to suppress the refusal while supplying no preset at all, which is the
+    silence this whole change exists to remove.
     """
     if has_override or has_sidecar:
         return None
@@ -610,11 +617,19 @@ def no_rung_can_match(
     bands = _asset_bands(asset)
     if not bands:
         return None
-    if isinstance(bands[0], Mapping) and isinstance(bands[0].get("statistics"), Mapping):
-        return None
     count = len(bands)
     if count not in _UNSERVABLE_BAND_COUNTS and count < 5:
         return None
+    # Per-band ``statistics`` deliberately does NOT rescue an unservable
+    # declared count (review of this PR, finding 2). ``from_statistics``
+    # refuses anything but ``band_count == 1``, so ``statistics`` on a
+    # 2-band (or 5+-band) asset cannot earn that rung however complete it
+    # is -- and scientific metadata carries it routinely, so suppressing
+    # the refusal on its presence made exactly those collections pay the
+    # full scan this check exists to avoid. An earlier cut returned early
+    # on it unconditionally, which was also redundant: for a count of 1
+    # the check above has already declined to pre-judge, with or without
+    # statistics, so that branch could only ever be wrong.
     return (
         f"declares {count} band(s), which no preset rung accepts "
         f"(the 'rgb' rung takes {' or '.join(str(n) for n in _RGB_BAND_COUNTS)} uint8 bands "

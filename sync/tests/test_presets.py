@@ -869,6 +869,14 @@ def test_no_rung_can_match_yields_to_every_metadata_rung():
         }
     }
     assert presets.no_rung_can_match(classes, "data") is None
+
+
+def test_per_band_statistics_does_not_rescue_an_unservable_band_count():
+    """Review of this PR, finding 2. ``from_statistics`` refuses anything
+    but ``band_count == 1``, so ``statistics`` on a 2-band asset cannot
+    earn that rung however complete it is -- and scientific metadata
+    carries it routinely, so suppressing the refusal on its presence made
+    exactly those collections pay the full scan this check avoids."""
     stats = {
         "item_assets": {
             "data": {
@@ -877,7 +885,34 @@ def test_no_rung_can_match_yields_to_every_metadata_rung():
             }
         }
     }
-    assert presets.no_rung_can_match(stats, "data") is None
+    assert presets.no_rung_can_match(stats, "data") is not None
+    # And the ladder agrees: a 2-band probe earns nothing from the
+    # statistics rung even with the statistics right there.
+    probe = CogProbe(
+        band_count=2,
+        dtype="uint8",
+        nodata=None,
+        crs="EPSG:3857",
+        overview_count=4,
+        tile_width=512,
+        tile_height=512,
+        has_internal_tiling=True,
+        maxzoom=16,
+    )
+    found, _reasons = presets.presets_for(stats, probe, None, asset_key="data", sidecar_rows=[])
+    assert found == {}
+
+
+def test_per_band_statistics_still_keeps_a_single_band_asset_buildable():
+    """One band WITH statistics is the rung's own case, and one band
+    without it is simply not pre-judged -- either way, never refused."""
+    for statistics in ({"minimum": 0, "maximum": 255}, None):
+        original = {
+            "item_assets": {
+                "data": {"type": _COG_TYPE, "bands": _bands(1, statistics=statistics)}
+            }
+        }
+        assert presets.no_rung_can_match(original, "data") is None, statistics
 
 
 def test_no_rung_can_match_yields_to_an_override_or_a_sidecar():

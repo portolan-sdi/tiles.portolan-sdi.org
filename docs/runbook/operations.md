@@ -597,6 +597,111 @@ all, renderable or not. If an expected raster ID is missing from the
 catalog page entirely, check that run's warnings for a collision, not
 `rasters_unrenderable`.
 
+## A mosaic was built but serves nothing (`built=N written=M`)
+
+Every run now logs, per catalog, how many raster records it BUILT against
+how many a document is actually written for:
+
+```
+raster records catalog=ftw-global-data-2e built=13 written=4 -- 9 record(s)
+earned no preset and will serve nothing (contracts.md 18); see this run's
+mosaic/preset warnings for which and why
+```
+
+`built == written` is logged at INFO; a gap is logged at **WARNING**. This
+is the invariant that was missing when nine `ftw-global-data-2e` year
+collections each logged `mosaic built ... items=14593`, the run published,
+and every `/raster/ftw-global-data-2e/ftw-raster-2024/mosaic/data/{preset}/
+tilejson.json` returned 404.
+
+**This is not a drop.** `contracts.md` §18 reads an empty `presets` as "no
+presets, no tiles, no TileJSON, no WMTS layer and no OGC collection", and
+the record is still listed on the catalog page as unrenderable with its
+reason. What is missing is a map, not a record.
+
+**Why a record earns nothing.** The preset ladder's two probe-shaped rungs
+are `rgb` (3 or 4 uint8 bands) and `statistics` (a *single* band carrying
+`statistics`). An asset with **2 bands** — or 5 or more — matches neither,
+and if the collection also has no `renders`, no `classification:classes`
+and no classes sidecar, no rung can match at all. FTW's `data` asset is
+2-band uint8 (field-interior and field-boundary probability), which is
+exactly that case.
+
+**What to do.** Give the collection a renderable description, in
+preference order: ask the publisher for `renders`; or add a `presets`
+override under `sources/overrides.yaml`
+(`rasters.{catalog}/{collection path}/mosaic/{asset key}.presets`), which
+is ladder rung 1 and overrides everything. A 2-band probability asset
+usually wants one band with a colormap, e.g.
+
+```yaml
+rasters:
+  ftw-global-data-2e/ftw-raster-2024/mosaic/data:
+    presets:
+      probability:
+        bidx: [1]
+        colormap_name: viridis
+        rescale: [[0, 255]]
+```
+
+Such a candidate is now **refused before its scan is paid for** when the
+collection's metadata proves no rung can match (one warning naming the
+collection, the asset and the band count). The refusal is deliberately
+conservative: an asset declaring 1, 3 or 4 bands, or declaring none, is
+always built, and the post-build warning above reports it if it still
+earns nothing — so wrong metadata costs a build, never a servable mosaic.
+
+Only a **non-empty** `presets` override lifts the refusal. `mosaic: true`
+does not: it opts an id into being *built* and says nothing about how to
+render it, so on its own it would buy the whole scan and still serve
+nothing. Neither does `presets: {}`, which earns nothing. If you want one
+of these built, give it a real preset — the warning names the exact key.
+Per-band `statistics` does not lift it either when the band count is 2 or
+5+, because the `statistics` rung only ever applies to a single band.
+
+## A collection's mosaic serves nothing, or its items could not be placed
+
+Two warnings cover the way a mosaic used to fail in silence.
+
+**"N item href(s) skipped -- relative (e.g. './x.tif') with no resolvable
+base".** The mirror stores relative asset hrefs and the collection has no
+`rel="item"` link naming where its items live, so nothing can say where
+the asset is. The rows are refused rather than pointed at a guessed URL.
+Relative hrefs are legal (stac-geoparquet: "Relative and absolute URI are
+both allowed"), so this is not a spec violation to report upstream as one
+— the fix is for the publisher to list the collection's item links, or to
+store absolute asset hrefs. Live examples:
+`ftw-global-data-2e/ftw-raster-2017` and
+`madrid-datos-abiertos/urbanismo/modelo-digital-superficies-2023`.
+
+**"representative item '...' could not be probed (...)".** The one item
+COG the preset ladder reads (#36 G2b) did not answer. The ladder falls
+back to a neutral probe, which usually yields no preset, and
+`contracts.md` §18 reads an empty `presets` as "no tiles, no TileJSON, no
+WMTS layer and no OGC collection" — so the collection's mosaics are built
+but serve nothing. The warning carries the url and the probe's own reason,
+which includes the status (`unexpected status 404`). One warning per
+collection, not per `item_assets` key.
+
+**How to diagnose.** Take the url from the warning and fetch it:
+
+```
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Range: bytes=0-1023' '<url>'
+```
+
+A `404` on a url that looks almost right — the item id present but a path
+segment missing or extra — is the resolution problem above. Compare it
+with the collection's own item links:
+
+```
+curl -s '<collection.json>' | jq -r '.links[] | select(.rel=="item") | .href' | head -3
+```
+
+If those links exist and the probed url does not match their directory,
+the sync did not use them: check that the collection's `original` in the
+registry export still carries its `links` array. If they do not exist, the
+mirror's asset hrefs must be absolute for the collection to be mosaicable.
+
 ## A catalog's WMTS capabilities document is truncated (issue #50)
 
 A run's warnings include a line like:

@@ -1826,6 +1826,34 @@ agree):
 
 No rung matching means **no presets, no tiles, no TileJSON, no WMTS layer
 and no OGC collection**, and the catalog page says which field is missing.
+Note the gap this leaves between points 5 and 6: `rgb` takes 3 or 4 bands
+and `statistics` takes exactly one, so an asset with **2 bands** — or 5 or
+more — matches neither at any dtype. `ftw-global-data-2e`'s nine year
+collections are exactly that (2-band uint8 field-interior/field-boundary
+probability, no `renders`, no `classification:classes`, no sidecar), so
+each built a 14,593-item mosaic that could never serve a tile. Two rules
+follow, neither of them a new rung:
+
+- an item-level mosaic candidate whose collection METADATA proves no rung
+  can match (`presets.no_rung_can_match`) is refused **before its scan**,
+  with one warning naming the collection, the asset and the band count.
+  Deliberately conservative — a **non-empty** `presets` override, a
+  classes sidecar, `renders`, `classification:classes`, or a declared band
+  count of 1, 3, 4 or none at all all keep it buildable — so wrong
+  metadata costs a build, never a servable mosaic. Two things that look
+  like they should and do **not**: `mosaic: true` opts an id into being
+  BUILT and says nothing about how to render it, and `presets: {}` earns
+  nothing from `from_override`, so neither buys a scan that still serves
+  nothing (the warning names the `rasters.{raster ID}.presets` key that
+  would). Per-band `statistics` does not either, on an unservable count:
+  `from_statistics` requires `band_count == 1`, so it cannot earn that
+  rung on a 2-band or 5+-band asset however complete it is;
+- a mosaic that was built and still earns nothing produces one warning
+  carrying its item count and the ladder's own missing-field reason, and
+  every run logs `raster records catalog=... built=N written=M` per
+  catalog (`manifest.log_raster_record_invariant`), at WARNING when the
+  two differ. The reason used to live only on the record, so a run could
+  publish nine unservable mosaics and report nothing at all.
 
 **Item-level COG mosaics (`kind: "cog-mosaic"`, Task 17 of the plan).**
 Opt-in through overrides (`rasters.{catalog}/{collection path}/mosaic/
@@ -2111,14 +2139,35 @@ it):
   `href` for this asset key is skipped entirely — it contributes to
   `items`, `tiles` AND `item_count` nowhere.
 - Href resolution — the one step a client cannot skip or substitute
-  another URL join for: `_resolve_item_href(items_url, item_id, href)`
-  = `urljoin(f"{items_url.rsplit('/', 1)[0]}/{item_id}/", href)`. A
-  STAC item's own (usually relative) asset href resolves against
-  `{items_url's own directory}/{item_id}/`, NOT against `items_url`
-  itself — an item's assets live in a subdirectory next to the
-  collection's `items.parquet`, one level below where a naive
-  `urljoin(items_url, href)` would land. This is the exact string
-  stored in `items`; no `tiles` entry ever repeats it.
+  another URL join for. A STAC item's asset href is relative to the
+  **item**, and `items.parquet` does not say where the item is, so the
+  base comes from the collection's own `rel="item"` links
+  (`mosaics.item_bases`): each, resolved against the collection's href,
+  names one item's JSON, and its directory is that item's own directory.
+  An asset href that carries its own scheme needs no base and is used
+  as-is. A relative one whose item id no `rel="item"` link names is
+  **skipped**, never resolved against a guessed base, and folded into one
+  summary warning naming the href and the reason. This is the exact
+  string stored in `items`; no `tiles` entry ever repeats it.
+
+  Before this rule the base was assumed to be
+  `{items_url's own directory}/{item_id}/` — the item one level below the
+  collection. That is true for many publishers and false for others, and
+  when it is false every resolved href 404s while the run reports nothing:
+  `planet-disasterdata`'s `colombia-earthquake-2026-08-10` collections
+  published mosaics of URLs nobody serves (its items live under
+  `items/<item id>/`, two levels down) while the sibling `nepal-flash-
+  flood-2026-08-26` ones worked only because their mirror stores absolute
+  hrefs. Measured across all 472 live mirrors on 2026-12-14: 414 carry
+  absolute hrefs and never reach this at all; of the 58 carrying relative
+  ones, resolving through `rel="item"` links reproduces the old answer for
+  all 37 that already served and corrects all 19 that 404ed (each verified
+  `206` after), with 0 regressions; the remaining 2 have no such links and
+  are now refused with a warning instead of silently serving 404s.
+  Relative hrefs are **legal** — stac-geoparquet says of an asset href
+  "Relative and absolute URI are both allowed", and neither it nor
+  `portolan-spec` requires absolute — so the warning names the missing
+  item links, never a spec violation.
 - **Href gate (final review, I1).** `items.parquet` is third-party,
   publisher-supplied data, up to `MAX_MOSAIC_ITEMS` (50,000) rows of it
   per collection — the single most attacker-influenced input this phase

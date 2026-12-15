@@ -273,6 +273,13 @@ MIRROR_TYPE = "application/vnd.apache.parquet"
 #: COGs -- so the ROLE, never the key, is what this resolves on.
 OVERVIEW_ROLE = "overview"
 
+#: STAC's own link relation naming one of a collection's items. A static
+#: STAC collection lists one per item, and resolved against the
+#: collection's own href each gives that ITEM's absolute location -- the
+#: only authoritative base a relative asset href in the item mirror can be
+#: resolved against. See ``item_bases``.
+ITEM_LINK_REL = "item"
+
 #: The STAC property names an items table may carry a ground sample
 #: distance under, in the order ``mosaic_for`` prefers them (#36 G3):
 #: ``gsd`` directly -- which STAC defines as METRES, whatever the item's
@@ -751,15 +758,104 @@ def _row_gsd(
     return None, None
 
 
-def _resolve_item_href(items_url: str, item_id: str, href: str) -> str:
-    """An item asset's own (usually relative) href, resolved against that
-    item's own directory -- ``{items_url's own directory}/{item id}/``,
-    the real shape every registry collection measured for this task uses
-    (a STAC item's assets are relative to the ITEM's own location, which
-    is a subdirectory next to the collection's ``items.parquet``, not to
-    the parquet file's own directory directly)."""
-    base = items_url.rsplit("/", 1)[0] + "/"
-    return urljoin(f"{base}{item_id}/", href)
+def item_bases(
+    collection_original: Mapping[str, Any], collection_href: str
+) -> dict[str, str]:
+    """``{item id: that item's own absolute directory}``, read from the
+    collection's own ``rel="item"`` links.
+
+    **Why this exists.** A STAC item's asset hrefs are relative to the
+    ITEM, and the item mirror (``items.parquet``) does not say where the
+    item is. The pre-existing code assumed the item sits one level below
+    the collection -- ``{collection dir}/{item id}/`` -- which is true for
+    many publishers and false for others, and when it is false every
+    resolved href 404s and the mosaic quietly serves nothing.
+
+    A static STAC collection lists one ``rel="item"`` link per item, and
+    each names that item's own JSON. Resolved against the collection's
+    href, its directory is exactly the base a relative asset href needs.
+    This is read from ``original`` -- the collection JSON the crawl
+    already holds -- so it costs no extra request and no extra byte of
+    the item scan.
+
+    Keyed by the item JSON's filename stem, which is the item id for every
+    publisher measured. First link wins on a duplicate stem, so the result
+    does not depend on link order beyond the document's own.
+
+    Measured across all 472 registry mirrors on 2026-12-14: 414 carry
+    absolute asset hrefs and never reach this at all; of the 58 that carry
+    relative ones, 56 have ``rel="item"`` links, and resolving through
+    them reproduces the old answer for all 37 that already worked while
+    correcting all 19 that 404ed. The remaining 2 have no such links and
+    no absolute base anywhere -- see ``_resolve_item_href``.
+    """
+    links = collection_original.get("links")
+    if not isinstance(links, (list, tuple)):
+        return {}
+    bases: dict[str, str] = {}
+    for link in links:
+        if not isinstance(link, Mapping) or link.get("rel") != ITEM_LINK_REL:
+            continue
+        href = link.get("href")
+        if not isinstance(href, str) or not href:
+            continue
+        absolute = urljoin(collection_href, href)
+        name = absolute.rsplit("/", 1)[-1]
+        stem = name.rsplit(".", 1)[0] if "." in name else name
+        if not stem or stem in bases:
+            continue
+        bases[stem] = absolute.rsplit("/", 1)[0] + "/"
+    return bases
+
+
+def _has_scheme(href: str) -> bool:
+    """Whether ``href`` names its own scheme, i.e. whether ``urljoin``
+    would ignore any base given with it. Such an href needs no base and is
+    never refused for lacking one -- it still faces the https/deny-host/
+    allowlist gate in ``mosaic_for`` exactly as before."""
+    return bool(urlsplit(href).scheme)
+
+
+def _resolve_item_href(
+    items_url: str,
+    item_id: str,
+    href: str,
+    item_bases_by_id: Mapping[str, str] | None = None,
+) -> str | None:
+    """An item asset's own href resolved against that item's own
+    directory, or ``None`` when it is relative and nothing says where the
+    item is.
+
+    ``item_bases_by_id`` is ``item_bases``' map for the collection this
+    mirror belongs to:
+
+    * **a mapping** -- authoritative. An href with its own scheme is
+      returned as-is (it needs no base). A relative one is resolved
+      against this item's own directory when the map names it, and
+      otherwise returns ``None``: resolving it against a GUESSED base is
+      what produced the silent 404s this function exists to stop, so a
+      row whose item location is genuinely unknown is refused and
+      reported rather than pointed at a URL nobody published.
+    * **``None``** -- the caller has no collection context (a unit test, a
+      one-off), so the pre-existing ``{collection dir}/{item id}/``
+      convention applies and nothing is ever refused for lacking a base.
+      The same precedent ``mosaic_for``'s own ``allowed_hosts=None``
+      already sets, and for the same reason: such a caller is never
+      silently emptied.
+
+    Either way the RESOLVED href is what ``mosaic_for`` gates, so an
+    absolute href in a hostile row still cannot escape the host rules by
+    overriding ``urljoin``'s base.
+    """
+    if item_bases_by_id is None:
+        legacy = items_url.rsplit("/", 1)[0] + "/"
+        return urljoin(f"{legacy}{item_id}/", href)
+    if _has_scheme(href):
+        return href
+    base = item_bases_by_id.get(item_id)
+    if base is None:
+        return None
+    return urljoin(base, href)
 
 
 def count_items(items_url: str) -> tuple[int | None, list[str]]:
@@ -1009,6 +1105,7 @@ def mosaic_for(
     max_items: int = MAX_MOSAIC_ITEMS,
     denied_hosts: AbstractSet[str] = frozenset(),
     allowed_hosts: AbstractSet[str] | None = None,
+    item_bases_by_id: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Build one MosaicJSON-shaped document for ``asset_key`` of every
     item in ``items_url``'s table (task-17 brief).
@@ -1048,6 +1145,17 @@ def mosaic_for(
     ``None`` (the default) runs the denylist alone, the pre-#39
     behaviour, so a caller that has no registry-derived host set -- a
     unit test, a one-off -- is never silently emptied.
+
+    **Relative asset hrefs.** ``item_bases_by_id`` is ``item_bases``' map
+    for this mirror's collection; see ``_resolve_item_href`` for what a
+    mapping and a ``None`` each mean. A row whose asset href is relative
+    and whose item location that map does not name is skipped rather than
+    resolved against a guess, and the skipped rows are folded into ONE
+    summary warning (the same one-warning-per-kind rule the host gates
+    above follow, and for the same reason: a mirror can have up to
+    ``max_items`` rows). That warning is the whole point of the change:
+    such a collection used to build a document full of 404s and report
+    nothing at all.
 
     **GSD-derived ``maxzoom`` (#36 G3).** The one scan below also reads
     whichever of ``gsd``/``proj:transform``/``proj:code`` the mirror
@@ -1126,6 +1234,8 @@ def mosaic_for(
     used = 0
     denied = 0
     not_allowed = 0
+    unresolved = 0
+    unresolved_example: str | None = None
     refused_hosts: set[str] = set()
     # #36 G3: the FINEST zoom any surviving row resolves at -- the finest
     # item is what the mosaic can genuinely show, so refusing above the
@@ -1146,9 +1256,14 @@ def mosaic_for(
         ):
             continue
         row_bbox = [float(xmin), float(ymin), float(xmax), float(ymax)]
-        if item_bbox is None:
-            item_bbox = row_bbox
-        resolved = _resolve_item_href(items_url, item_id, href)
+        resolved = _resolve_item_href(items_url, item_id, href, item_bases_by_id)
+        if resolved is None:
+            # Relative, and nothing says where this item is. Counted, not
+            # guessed -- see _resolve_item_href.
+            unresolved += 1
+            if unresolved_example is None:
+                unresolved_example = href
+            continue
         # I1 (final review): the one href path that bypassed
         # rasters._cog_skip_reason's own https/deny-host gate -- a
         # hostile or malformed items.parquet row (http://, a metadata-
@@ -1176,6 +1291,24 @@ def mosaic_for(
                 if host is not None:
                     refused_hosts.add(host)
                 continue
+        # Only now, past EVERY gate (review of this PR, finding 1): this is
+        # the first row the mosaic actually serves. It used to be latched
+        # before the gates below, so a row that was then skipped -- for an
+        # unresolvable relative href, a non-https or denied host, or a host
+        # outside the allowlist -- still seeded the document's ``minzoom``
+        # resolution proxy and its ``bounds`` fallback, and no surviving
+        # row ever overwrote it. A mosaic could therefore take its zoom
+        # floor from an item it does not contain.
+        #
+        # Still the FIRST surviving row's bbox rather than a union of all
+        # of them: ``mosaic_minzoom`` reads it as ONE item's span, its only
+        # proxy for item resolution, so a union would collapse every
+        # mosaic to ``MOSAIC_QUADKEY_ZOOM``. (``bounds`` would arguably
+        # prefer the union, but it is only reached when the collection
+        # declares no extent of its own, and widening it is a document-
+        # value change beyond this fix.)
+        if item_bbox is None:
+            item_bbox = row_bbox
         index = href_index.get(resolved)
         if index is None:
             index = len(items)
@@ -1195,6 +1328,20 @@ def mosaic_for(
         if row_zoom is not None:
             gsd_zoom = row_zoom if gsd_zoom is None else max(gsd_zoom, row_zoom)
 
+    if unresolved:
+        # Named as the publisher-data problem it is, with the href that
+        # could not be placed, and WITHOUT claiming a spec violation:
+        # stac-geoparquet says of an asset href "Relative and absolute URI
+        # are both allowed", so a relative one is legal and the missing
+        # piece is the collection's own rel="item" links.
+        warnings.append(
+            f"mosaic for {items_url!r} asset {asset_key!r}: {unresolved} item href(s) "
+            f"skipped -- relative (e.g. {unresolved_example!r}) with no resolvable "
+            "base: the collection has no rel=\"item\" link naming the item's own "
+            "location, so where the asset lives cannot be known. Relative hrefs are "
+            "legal; publish the collection's item links, or absolute asset hrefs, to "
+            "make this collection mosaicable"
+        )
     if denied:
         warnings.append(
             f"mosaic for {items_url!r} asset {asset_key!r}: {denied} item href(s) "

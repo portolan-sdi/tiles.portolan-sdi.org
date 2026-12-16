@@ -69,7 +69,7 @@ describe("CdnStack", () => {
     );
   });
 
-  it("keeps the first three behaviours in contracts §2 order, before any origin-declaration behaviour", () => {
+  it("keeps the first four behaviours in contracts §2 order, before any origin-declaration behaviour", () => {
     // DEFAULT_TEST_CONTEXT's default gatewayRegions (config.ts) is
     // [us-west-2, eu-central-1], so one /__origin/eu-central-1/* behaviour
     // (Task 7) follows these three -- this test only pins their order and
@@ -87,8 +87,9 @@ describe("CdnStack", () => {
       distribution.Properties.DistributionConfig.CacheBehaviors.map(
         (b) => b.PathPattern,
       );
-    expect(pathPatterns.slice(0, 3)).toEqual([
+    expect(pathPatterns.slice(0, 4)).toEqual([
       "*.json",
+      "/thumbnails/*",
       "/vector/*",
       "/basemaps/tiles/*",
     ]);
@@ -120,6 +121,7 @@ describe("CdnStack", () => {
       CacheBehaviors.map((b) => [b.PathPattern, b.ResponseHeadersPolicyId]),
     );
     expect(byPattern["*.json"]).toBe(SIMPLE_CORS_POLICY_ID);
+    expect(byPattern["/thumbnails/*"]).toBe(SIMPLE_CORS_POLICY_ID);
     expect(byPattern["/vector/*"]).toBeUndefined();
     expect(byPattern["/basemaps/tiles/*"]).toBeUndefined();
   });
@@ -378,7 +380,7 @@ describe("CdnStack", () => {
     );
   });
 
-  it("attaches the viewer-request CloudFront Function (runtime 2.0) to every behavior", () => {
+  it("attaches the viewer-request CloudFront Function (runtime 2.0) to every behavior but /thumbnails/*", () => {
     const distributions = template.findResources(
       "AWS::CloudFront::Distribution",
     );
@@ -399,6 +401,10 @@ describe("CdnStack", () => {
       ...distribution.Properties.DistributionConfig.CacheBehaviors,
     ];
     for (const behavior of behaviors) {
+      // "/thumbnails/*" is the one deliberate exception: static PNGs the
+      // sync job mirrored, no URI rewriting or region routing to do, and
+      // the shared function has no size headroom left (see cdn-stack.ts).
+      if ((behavior as { PathPattern?: string }).PathPattern === "/thumbnails/*") continue;
       const eventTypes = behavior.FunctionAssociations.map((a) => a.EventType);
       expect(eventTypes).toContain("viewer-request");
     }
@@ -408,7 +414,7 @@ describe("CdnStack", () => {
     });
   });
 
-  it("attaches a viewer-response CloudFront Function (runtime 2.0) on exactly the two site behaviours (issue #13)", () => {
+  it("attaches a viewer-response CloudFront Function (runtime 2.0) on exactly the three site behaviours (issue #13)", () => {
     const distributions = template.findResources(
       "AWS::CloudFront::Distribution",
     );
@@ -434,16 +440,23 @@ describe("CdnStack", () => {
       return behavior.FunctionAssociations.map((a) => a.EventType);
     }
 
-    // Default behaviour (site bucket) and "*.json" get viewer-response.
+    // Default behaviour (site bucket), "*.json" and "/thumbnails/*" get
+    // viewer-response.
     expect(eventTypes(DefaultCacheBehavior)).toContain("viewer-response");
     const jsonBehavior = CacheBehaviors.find((b) => b.PathPattern === "*.json");
     expect(jsonBehavior).toBeDefined();
     expect(eventTypes(jsonBehavior!)).toContain("viewer-response");
+    const thumbnailBehavior = CacheBehaviors.find(
+      (b) => b.PathPattern === "/thumbnails/*",
+    );
+    expect(thumbnailBehavior).toBeDefined();
+    expect(eventTypes(thumbnailBehavior!)).toContain("viewer-response");
 
     // Every other (gateway / origin-declaration) behaviour has no
     // viewer-response association at all.
     for (const behavior of CacheBehaviors) {
       if (behavior.PathPattern === "*.json") continue;
+      if (behavior.PathPattern === "/thumbnails/*") continue;
       expect(eventTypes(behavior)).not.toContain("viewer-response");
     }
 
@@ -583,6 +596,7 @@ describe("CdnStack", () => {
     expect(Origins.some((o) => o.Id?.startsWith("gateway-"))).toBe(false);
     expect(CacheBehaviors.map((b) => b.PathPattern)).toEqual([
       "*.json",
+      "/thumbnails/*",
       "/vector/*",
       "/basemaps/tiles/*",
     ]);
@@ -723,6 +737,7 @@ describe("CdnStack", () => {
         );
       expect(pathPatterns).toEqual([
         "*.json",
+        "/thumbnails/*",
         "/vector/*",
         "/basemaps/tiles/*",
         "/rendered/*",
@@ -956,6 +971,7 @@ describe("CdnStack", () => {
         );
       expect(pathPatterns).toEqual([
         "*.json",
+        "/thumbnails/*",
         "/vector/*",
         "/basemaps/tiles/*",
         "/rendered/*",
@@ -1230,7 +1246,7 @@ describe("CdnStack", () => {
       ViewerProtocolPolicy: "redirect-to-https",
     };
 
-    const EXPECTED_FIRST_THREE_CACHE_BEHAVIORS = [
+    const EXPECTED_FIRST_FOUR_CACHE_BEHAVIORS = [
       {
         AllowedMethods: ["GET", "HEAD", "OPTIONS"],
         CachePolicyId: CACHING_OPTIMIZED_POLICY_ID,
@@ -1251,6 +1267,24 @@ describe("CdnStack", () => {
           },
         ],
         PathPattern: "*.json",
+        ResponseHeadersPolicyId: SIMPLE_CORS_POLICY_ID,
+        TargetOriginId: "CdnStackDistributionOrigin1486778D3",
+        ViewerProtocolPolicy: "redirect-to-https",
+      },
+      {
+        AllowedMethods: ["GET", "HEAD", "OPTIONS"],
+        CachePolicyId: CACHING_OPTIMIZED_POLICY_ID,
+        CachedMethods: ["GET", "HEAD", "OPTIONS"],
+        Compress: true,
+        FunctionAssociations: [
+          {
+            EventType: "viewer-response",
+            FunctionARN: {
+              "Fn::GetAtt": ["ViewerResponseFunction8FFC6665", "FunctionARN"],
+            },
+          },
+        ],
+        PathPattern: "/thumbnails/*",
         ResponseHeadersPolicyId: SIMPLE_CORS_POLICY_ID,
         TargetOriginId: "CdnStackDistributionOrigin1486778D3",
         ViewerProtocolPolicy: "redirect-to-https",
@@ -1315,11 +1349,11 @@ describe("CdnStack", () => {
       expect(Origins.slice(0, 2)).toEqual(EXPECTED_ORIGINS);
     });
 
-    it("keeps the default behaviour and the first three additional behaviours unchanged", () => {
+    it("keeps the default behaviour and the first four additional behaviours unchanged", () => {
       const { DefaultCacheBehavior, CacheBehaviors } = distributionConfig();
       expect(DefaultCacheBehavior).toEqual(EXPECTED_DEFAULT_BEHAVIOR);
-      expect((CacheBehaviors as unknown[]).slice(0, 3)).toEqual(
-        EXPECTED_FIRST_THREE_CACHE_BEHAVIORS,
+      expect((CacheBehaviors as unknown[]).slice(0, 4)).toEqual(
+        EXPECTED_FIRST_FOUR_CACHE_BEHAVIORS,
       );
     });
   });

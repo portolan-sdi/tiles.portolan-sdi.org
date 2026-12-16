@@ -34,6 +34,7 @@ from . import routing as routing_mod
 from . import routing_table as routing_table_mod
 from . import sources as sources_mod
 from . import styles as styles_mod
+from . import thumbnails as thumbnails_mod
 from . import usagestats as usagestats_mod
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="skip_styles",
         action="store_true",
         help="Skip style resolution (for tests and development)",
+    )
+    build.add_argument(
+        "--skip-thumbnails",
+        dest="skip_thumbnails",
+        action="store_true",
+        help="Skip collection-thumbnail mirroring (for tests and development)",
     )
     build.add_argument(
         "--skip-pages",
@@ -786,6 +793,7 @@ async def _run_build(args: argparse.Namespace) -> int:
             partial=bool(
                 catalog_filter
                 or args.skip_styles
+                or args.skip_thumbnails
                 or args.skip_basemaps
                 or args.skip_pages
                 or args.skip_compat
@@ -819,6 +827,24 @@ async def _run_build(args: argparse.Namespace) -> int:
             manifest.set_styles(
                 result.full, manifest.all_previous_styles(result.previous_full)
             )
+
+        thumbnail_files: dict[str, bytes] = {}
+        thumbnail_warnings: list[str] = []
+        if can_write and not args.skip_thumbnails:
+            # contracts.md §2 ``/thumbnails/…``: mirror each crawled
+            # collection's declared thumbnail.png into the site tree, so
+            # the CDN serves it cacheable whatever the publisher's own
+            # host sends. Soft-fail per collection, like styles.
+            with stages.stage(
+                "thumbnails", collections=len(result.collections)
+            ) as thumbnail_fields:
+                thumbnail_files, thumbnail_warnings = await thumbnails_mod.build_thumbnails(
+                    collections=result.collections,
+                    previous_full=result.previous_full,
+                    client=client,
+                )
+                thumbnail_fields["files"] = len(thumbnail_files)
+                thumbnail_fields["warnings"] = len(thumbnail_warnings)
 
     documents: documents_mod.DocumentsWritten | None = None
     rendered_pages: pages_mod.PagesWritten | None = None
@@ -865,6 +891,23 @@ async def _run_build(args: argparse.Namespace) -> int:
                 siteio.write_site_file(args.out, relative_path, body)
                 write_written.append(relative_path)
         guard.finish_counts(style_file_counts, write_warnings)
+
+        write_warnings.extend(thumbnail_warnings)
+        thumbnail_file_counts: dict[str, int] = {}
+        for relative_path, body in thumbnail_files.items():
+            # contracts.md §8: "any site-bucket key the writer refuses is
+            # skipped with a warning and the run continues".
+            with guard.item_guard(
+                "thumbnail file",
+                relative_path,
+                write_warnings,
+                skipped=write_skipped,
+                key=relative_path,
+                counts=thumbnail_file_counts,
+            ):
+                siteio.write_site_file(args.out, relative_path, body)
+                write_written.append(relative_path)
+        guard.finish_counts(thumbnail_file_counts, write_warnings)
 
         # task-13 brief B1: with ``--catalog`` the documents and pages
         # describe only the named catalogs -- the manifests still carry

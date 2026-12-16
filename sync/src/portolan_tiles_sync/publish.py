@@ -159,6 +159,13 @@ def headers_for_key(key: str) -> tuple[str, str]:
     filesystem artifact such as ``.DS_Store`` landing in the built tree hits
     this and aborts the whole run -- it is not silently skipped.
     """
+    if key == "thumbnails":
+        # The /thumbnails discovery document (contracts.md §2/§9):
+        # deliberately suffixless at the bare prefix, because a
+        # thumbnails/*.json key is hoisted to the `*.json` behaviour whose
+        # viewer-request function has no /thumbnails route, while the bare
+        # key is served by the function-less /thumbnails* behaviour.
+        return ("application/json", JSON_CACHE_CONTROL)
     suffix = Path(key).suffix
     try:
         content_type, cache_control = _CONTENT_TYPES[suffix]

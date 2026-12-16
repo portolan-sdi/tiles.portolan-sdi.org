@@ -414,6 +414,8 @@ assigned and kept stable across runs.
 | `/vector/{tileset ID}/{v}/{z}/{x}/{y}.mvt` (also `.pbf`) | gateway | versioned (issue #18): immutable once `v` matches; otherwise served exactly like the unversioned route above, never a 404 |
 | `/vector/{tileset ID}/tilejson.json` | site bucket | `tiles[]` points at the versioned route |
 | `/styles/{catalog}/{collection path}/{style ID}.json` | site bucket | |
+| `/thumbnails` | site bucket | self-describing discovery document (JSON): the URL template, how to fill it, an example -- point an agent at this bare path (a trailing slash is a 404) |
+| `/thumbnails/{catalog}/{collection path}/thumbnail.png` | site bucket | the collection's publisher thumbnail, mirrored nightly by the sync job and served CDN-cached (`public, max-age=86400`) with CORS -- for browser apps whose publishers serve thumbnails uncacheable |
 | `/basemaps/tiles/{set}/{build}/{z}/{x}/{y}.mvt` (also `.pbf`) | gateway | immutable |
 | `/basemaps/{set}.json` | site bucket | TileJSON pointing at the current build |
 | `/basemaps/styles/{name}.json` | site bucket | |

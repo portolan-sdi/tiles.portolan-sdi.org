@@ -424,6 +424,34 @@ export class CdnStack extends Stack {
           origin: siteOrigin,
           ...siteBehaviorOptions,
         },
+        // contracts.md §2 "/thumbnails*": static PNGs the sync job's
+        // thumbnails stage mirrored into the site bucket. Deliberately NO
+        // viewer-request function: the shared function sits at its 10 KiB
+        // size floor (edge-code-generated.test.ts's headroom gate -- the
+        // same wall that forced /raster onto a second function), and these
+        // keys need no rewriting or region routing. An unpublished path is
+        // S3's 403, mapped to /errors/404.json by errorResponses below;
+        // path traversal is normalized away by CloudFront before the
+        // origin request, and manifest/* is denied to CloudFront by the
+        // bucket policy regardless. The viewer-response function still
+        // attaches, so responses carry the same CORS headers as every
+        // other site document.
+        // The pattern is "/thumbnails*" (no slash before the star) so the
+        // BARE /thumbnails path also lands here: it serves the suffixless
+        // self-describing discovery document the sync job publishes under
+        // the site-bucket key "thumbnails" (contracts.md §2). With the
+        // slash, /thumbnails would fall to the default behaviour, whose
+        // viewer-request function has no such route and answers 404.
+        "/thumbnails*": {
+          origin: siteOrigin,
+          ...siteBehaviorOptions,
+          functionAssociations: [
+            {
+              function: viewerResponseFunction,
+              eventType: cloudfront.FunctionEventType.VIEWER_RESPONSE,
+            },
+          ],
+        },
         "/vector/*": {
           origin: gatewayOrigin,
           ...commonBehaviorOptions,

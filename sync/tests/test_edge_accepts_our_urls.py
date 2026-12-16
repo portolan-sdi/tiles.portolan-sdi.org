@@ -132,6 +132,12 @@ def _published_uris(full: dict, tree: Path) -> list[str]:
         elif key.endswith("/index.html"):
             # §2 routes the directory URL; the edge rewrites it to index.html.
             uris.append("/" + key[: -len("index.html")])
+        elif key == "thumbnails" or key.startswith("thumbnails/"):
+            # Served by its own CloudFront behaviour with NO viewer-request
+            # function (contracts.md §2/§5), so the route table deliberately
+            # does not know these keys -- routing one through the function
+            # here would assert the wrong thing.
+            continue
         elif key.startswith("ogc/") and key.endswith("/index.json"):
             # contracts.md §16 / edge routeOgc: a client never requests this
             # storage key directly -- it requests the resource path (with or

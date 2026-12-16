@@ -108,6 +108,50 @@ class TestThumbnailCandidate:
         assert thumbnail_candidate(collection) is None
 
 
+def test_discovery_document_is_self_describing_json():
+    """The /thumbnails discovery document (contracts.md §2): a client or
+    agent pointed at the bare path must learn the template, how to fill
+    it, and what a 404 means, from the body alone -- and publish must
+    know how to serve the suffixless key."""
+    import json as json_mod
+
+    from portolan_tiles_sync.publish import headers_for_key
+    from portolan_tiles_sync.thumbnails import DISCOVERY_KEY, discovery_document
+
+    doc = discovery_document()
+    # Round-trips as JSON and carries the load-bearing fields.
+    body = json_mod.dumps(doc)
+    assert json_mod.loads(body) == doc
+    assert doc["endpoint"].endswith("/thumbnails/{catalog}/{collection_path}/thumbnail.png")
+    assert "index.json" in doc["how_to_fill_the_template"]["catalog"]
+    assert doc["example"].startswith("https://tiles.portolan-sdi.org/thumbnails/")
+    assert "a_404_means" in doc
+
+    # The suffixless key is the one exact-match carve-out in headers_for_key.
+    assert headers_for_key(DISCOVERY_KEY) == (
+        "application/json",
+        "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400",
+    )
+    # Everything else suffixless still refuses to publish.
+    try:
+        headers_for_key("thumbnailsx")
+    except ValueError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("suffixless key other than the discovery key must refuse")
+
+
+def test_build_thumbnails_always_includes_the_discovery_document():
+    files, warnings = _run(
+        [make_collection()], lambda request: httpx.Response(200, content=PNG_BODY)
+    )
+    assert warnings == []
+    assert set(files) == {"thumbnails"}
+    import json as json_mod
+
+    assert json_mod.loads(files["thumbnails"].decode("utf-8"))["schema"] == 1
+
+
 def test_output_path_shape():
     assert (
         thumbnail_output_path("x-314maps", "urban-development-and-planning/parcels")
@@ -138,7 +182,8 @@ def test_build_thumbnails_publishes_a_valid_png_under_the_collection_slot():
     files, warnings = _run([collection], lambda request: httpx.Response(200, content=PNG_BODY))
 
     assert warnings == []
-    assert files == {"thumbnails/cat/roads/thumbnail.png": PNG_BODY}
+    assert files["thumbnails/cat/roads/thumbnail.png"] == PNG_BODY
+    assert set(files) == {"thumbnails", "thumbnails/cat/roads/thumbnail.png"}
 
 
 def test_build_thumbnails_rejects_a_body_without_png_magic():
@@ -150,7 +195,7 @@ def test_build_thumbnails_rejects_a_body_without_png_magic():
         [collection], lambda request: httpx.Response(200, content=b"<html>not a png</html>")
     )
 
-    assert files == {}
+    assert set(files) == {"thumbnails"}
     assert any("magic bytes missing" in warning for warning in warnings)
 
 
@@ -171,7 +216,8 @@ def test_build_thumbnails_soft_fails_a_fetch_error_and_continues():
 
     files, warnings = _run([bad, good], handler)
 
-    assert files == {"thumbnails/cat/good/thumbnail.png": PNG_BODY}
+    assert set(files) == {"thumbnails", "thumbnails/cat/good/thumbnail.png"}
+    assert files["thumbnails/cat/good/thumbnail.png"] == PNG_BODY
     assert any("cat/bad" in warning for warning in warnings)
 
 
@@ -185,7 +231,7 @@ def test_build_thumbnails_costs_no_request_for_an_undeclared_thumbnail():
     files, warnings = _run([make_collection()], handler)
 
     assert requested == []
-    assert files == {}
+    assert set(files) == {"thumbnails"}
     assert warnings == []
 
 
@@ -206,6 +252,7 @@ def test_collection_path_slots_match_the_styles_stage():
     files, _warnings = _run([first, second], lambda request: httpx.Response(200, content=PNG_BODY))
 
     assert set(files) == {
+        "thumbnails",
         "thumbnails/cat/a-b/thumbnail.png",
         "thumbnails/cat/a-b-2/thumbnail.png",
     }

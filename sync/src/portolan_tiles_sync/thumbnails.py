@@ -35,6 +35,7 @@ does not blank a thumbnail that was fine yesterday.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import posixpath
 from collections.abc import Mapping, Sequence
@@ -64,6 +65,18 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 #: ``styles.fetch_capped``.)
 THUMBNAIL_ASSET_KEY = "thumbnail"
 THUMBNAIL_ROLE = "thumbnail"
+
+#: The self-describing discovery document's site-bucket key (contracts.md
+#: §2 ``/thumbnails``). Deliberately suffixless and at the bare prefix: a
+#: ``thumbnails/index.json`` key would be hoisted to the ``*.json``
+#: behaviour, whose viewer-request function has no ``/thumbnails`` route
+#: (and no byte headroom to gain one), while the bare key is served by the
+#: ``/thumbnails*`` behaviour straight from the bucket -- the same
+#: behaviour-order reasoning that made ``/raster/…/info`` suffixless.
+DISCOVERY_KEY = "thumbnails"
+
+#: The service's public base URL, matching ``styles.PUBLIC_BASE``.
+PUBLIC_BASE = "https://tiles.portolan-sdi.org"
 
 
 @dataclass(frozen=True)
@@ -123,6 +136,56 @@ def thumbnail_output_path(catalog: str, collection_path: str) -> str:
     return posixpath.join("thumbnails", catalog, collection_path, "thumbnail.png")
 
 
+def discovery_document() -> dict[str, Any]:
+    """The JSON served at ``/thumbnails`` (contracts.md §2): what this
+    endpoint is and how a client -- human or agent -- uses it without any
+    other context. Static and deterministic (no per-run counts or listings,
+    which would drift under ``--catalog`` partial runs); discovery of WHICH
+    collections exist belongs to ``/index.json`` and the per-catalog
+    indexes it links, and this document says so."""
+    return {
+        "schema": 1,
+        "service": "tiles.portolan-sdi.org",
+        "what": (
+            "CDN-cached mirrors of Portolan collection thumbnails. Each is the "
+            "publisher's own thumbnail.png (the STAC asset with role 'thumbnail' "
+            "on the collection), fetched by the nightly sync and served here "
+            "cacheable -- many publisher hosts serve the original uncacheable."
+        ),
+        "endpoint": (
+            f"{PUBLIC_BASE}/thumbnails/{{catalog}}/{{collection_path}}/thumbnail.png"
+        ),
+        "how_to_fill_the_template": {
+            "catalog": (
+                "A catalog ID from the 'catalogs' list in "
+                f"{PUBLIC_BASE}/index.json."
+            ),
+            "collection_path": (
+                "The collection's path segments as published by this service: the "
+                "same '{catalog}/{collection_path}' prefix that catalog's tileset "
+                "IDs use in its index document "
+                f"({PUBLIC_BASE}/catalogs/{{catalog}}/index.json), and the same "
+                "directory the collection's styles are served under."
+            ),
+        },
+        "example": (
+            f"{PUBLIC_BASE}/thumbnails/x-314maps/"
+            "urban-development-and-planning/parcels/thumbnail.png"
+        ),
+        "response": "image/png, Cache-Control: public, max-age=86400, CORS-enabled.",
+        "a_404_means": (
+            "The collection declares no PNG thumbnail asset, the path is not a "
+            "collection this service publishes, or the sync has not run since "
+            "the collection appeared."
+        ),
+        "freshness": "Mirrored on each sync run (nightly); not a live proxy.",
+        "docs": (
+            "https://github.com/portolan-sdi/tiles.portolan-sdi.org"
+            "/blob/main/docs/contracts.md"
+        ),
+    }
+
+
 async def build_thumbnails(
     *,
     collections: Sequence[Collection],
@@ -160,7 +223,13 @@ async def build_thumbnails(
         return_exceptions=True,
     )
 
-    files: dict[str, bytes] = {}
+    files: dict[str, bytes] = {
+        # Written every run the stage itself runs, even when no collection
+        # declares a thumbnail: the endpoint must describe itself either way.
+        DISCOVERY_KEY: json.dumps(
+            discovery_document(), indent=1, sort_keys=True
+        ).encode("utf-8")
+    }
     for candidate, result in zip(candidates, results, strict=True):
         label = f"{candidate.catalog}/{candidate.collection_id}"
         if isinstance(result, BaseException):

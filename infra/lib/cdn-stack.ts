@@ -424,7 +424,7 @@ export class CdnStack extends Stack {
           origin: siteOrigin,
           ...siteBehaviorOptions,
         },
-        // contracts.md §2 "/thumbnails/*": static PNGs the sync job's
+        // contracts.md §2 "/thumbnails*": static PNGs the sync job's
         // thumbnails stage mirrored into the site bucket. Deliberately NO
         // viewer-request function: the shared function sits at its 10 KiB
         // size floor (edge-code-generated.test.ts's headroom gate -- the
@@ -436,7 +436,13 @@ export class CdnStack extends Stack {
         // bucket policy regardless. The viewer-response function still
         // attaches, so responses carry the same CORS headers as every
         // other site document.
-        "/thumbnails/*": {
+        // The pattern is "/thumbnails*" (no slash before the star) so the
+        // BARE /thumbnails path also lands here: it serves the suffixless
+        // self-describing discovery document the sync job publishes under
+        // the site-bucket key "thumbnails" (contracts.md §2). With the
+        // slash, /thumbnails would fall to the default behaviour, whose
+        // viewer-request function has no such route and answers 404.
+        "/thumbnails*": {
           origin: siteOrigin,
           ...siteBehaviorOptions,
           functionAssociations: [

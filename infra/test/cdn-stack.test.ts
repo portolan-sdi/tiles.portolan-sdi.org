@@ -89,7 +89,7 @@ describe("CdnStack", () => {
       );
     expect(pathPatterns.slice(0, 4)).toEqual([
       "*.json",
-      "/thumbnails/*",
+      "/thumbnails*",
       "/vector/*",
       "/basemaps/tiles/*",
     ]);
@@ -121,7 +121,7 @@ describe("CdnStack", () => {
       CacheBehaviors.map((b) => [b.PathPattern, b.ResponseHeadersPolicyId]),
     );
     expect(byPattern["*.json"]).toBe(SIMPLE_CORS_POLICY_ID);
-    expect(byPattern["/thumbnails/*"]).toBe(SIMPLE_CORS_POLICY_ID);
+    expect(byPattern["/thumbnails*"]).toBe(SIMPLE_CORS_POLICY_ID);
     expect(byPattern["/vector/*"]).toBeUndefined();
     expect(byPattern["/basemaps/tiles/*"]).toBeUndefined();
   });
@@ -401,10 +401,10 @@ describe("CdnStack", () => {
       ...distribution.Properties.DistributionConfig.CacheBehaviors,
     ];
     for (const behavior of behaviors) {
-      // "/thumbnails/*" is the one deliberate exception: static PNGs the
+      // "/thumbnails*" is the one deliberate exception: static PNGs the
       // sync job mirrored, no URI rewriting or region routing to do, and
       // the shared function has no size headroom left (see cdn-stack.ts).
-      if ((behavior as { PathPattern?: string }).PathPattern === "/thumbnails/*") continue;
+      if ((behavior as { PathPattern?: string }).PathPattern === "/thumbnails*") continue;
       const eventTypes = behavior.FunctionAssociations.map((a) => a.EventType);
       expect(eventTypes).toContain("viewer-request");
     }
@@ -440,14 +440,14 @@ describe("CdnStack", () => {
       return behavior.FunctionAssociations.map((a) => a.EventType);
     }
 
-    // Default behaviour (site bucket), "*.json" and "/thumbnails/*" get
+    // Default behaviour (site bucket), "*.json" and "/thumbnails*" get
     // viewer-response.
     expect(eventTypes(DefaultCacheBehavior)).toContain("viewer-response");
     const jsonBehavior = CacheBehaviors.find((b) => b.PathPattern === "*.json");
     expect(jsonBehavior).toBeDefined();
     expect(eventTypes(jsonBehavior!)).toContain("viewer-response");
     const thumbnailBehavior = CacheBehaviors.find(
-      (b) => b.PathPattern === "/thumbnails/*",
+      (b) => b.PathPattern === "/thumbnails*",
     );
     expect(thumbnailBehavior).toBeDefined();
     expect(eventTypes(thumbnailBehavior!)).toContain("viewer-response");
@@ -456,7 +456,7 @@ describe("CdnStack", () => {
     // viewer-response association at all.
     for (const behavior of CacheBehaviors) {
       if (behavior.PathPattern === "*.json") continue;
-      if (behavior.PathPattern === "/thumbnails/*") continue;
+      if (behavior.PathPattern === "/thumbnails*") continue;
       expect(eventTypes(behavior)).not.toContain("viewer-response");
     }
 
@@ -596,7 +596,7 @@ describe("CdnStack", () => {
     expect(Origins.some((o) => o.Id?.startsWith("gateway-"))).toBe(false);
     expect(CacheBehaviors.map((b) => b.PathPattern)).toEqual([
       "*.json",
-      "/thumbnails/*",
+      "/thumbnails*",
       "/vector/*",
       "/basemaps/tiles/*",
     ]);
@@ -737,7 +737,7 @@ describe("CdnStack", () => {
         );
       expect(pathPatterns).toEqual([
         "*.json",
-        "/thumbnails/*",
+        "/thumbnails*",
         "/vector/*",
         "/basemaps/tiles/*",
         "/rendered/*",
@@ -971,7 +971,7 @@ describe("CdnStack", () => {
         );
       expect(pathPatterns).toEqual([
         "*.json",
-        "/thumbnails/*",
+        "/thumbnails*",
         "/vector/*",
         "/basemaps/tiles/*",
         "/rendered/*",
@@ -1284,7 +1284,7 @@ describe("CdnStack", () => {
             },
           },
         ],
-        PathPattern: "/thumbnails/*",
+        PathPattern: "/thumbnails*",
         ResponseHeadersPolicyId: SIMPLE_CORS_POLICY_ID,
         TargetOriginId: "CdnStackDistributionOrigin1486778D3",
         ViewerProtocolPolicy: "redirect-to-https",

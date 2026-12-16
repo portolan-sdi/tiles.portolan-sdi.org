@@ -108,7 +108,8 @@ real render-extension data, not a fabricated id, and keeps it (§18 point
 | `/vector/{tileset ID}/{v}/{z}/{x}/{y}.mvt` and `.pbf` (issue #18) | gateway | the versioned route; same extension rules as the unversioned route. The gateway alone decides whether `v` is current (§4): an exact match serves with the immutable policy (200 and the empty-tile 204 alike); a mismatch or unknown `v` (PR #19 review ruling A) serves the tileset's CURRENT tile under the exact same mutable policy the unversioned route uses -- never a 404. The edge forwards this path to the gateway **unchanged** -- it never checks `v` itself, so a stale or wrong `v` still reaches the gateway and is served, rather than 404ing at the edge |
 | `/vector/{tileset ID}/tilejson.json` | site bucket | `tiles[]` is the versioned template (§8) |
 | `/styles/{catalog}/{collection path}/{style ID}.json` | site bucket | |
-| `/thumbnails/{catalog}/{collection path}/thumbnail.png` | site bucket | the collection's publisher thumbnail, mirrored by the sync job's thumbnails stage (one GET per crawled collection that declares a PNG asset with role `thumbnail`; body must start with the PNG magic bytes). `{collection path}` is the same sticky slot the collection's styles publish under. Served by its **own CloudFront behaviour with no viewer-request function** (§5): the shared function has no size headroom left, and these static keys need no rewriting -- an unpublished path is S3's 403, mapped to the 404 document |
+| `/thumbnails` | site bucket key `thumbnails` | the endpoint's **self-describing discovery document** (JSON, written by the sync job's thumbnails stage every run it executes): what the endpoint is, the URL template, how to fill it, an example, and what a 404 means -- so a client or agent pointed at the bare path needs no other context. Suffixless on purpose: a `thumbnails/*.json` key would be hoisted to the `*.json` behaviour, whose viewer-request function has no `/thumbnails` route (and no byte headroom to gain one) -- the same behaviour-order reasoning that made `/raster/…/info` suffixless. `Content-Type: application/json` via `headers_for_key`'s exact-key rule (§9). `/thumbnails/` **with** a trailing slash is a 404 (no function rewrites it to an index key): point clients at the bare path |
+| `/thumbnails/{catalog}/{collection path}/thumbnail.png` | site bucket | the collection's publisher thumbnail, mirrored by the sync job's thumbnails stage (one GET per crawled collection that declares a PNG asset with role `thumbnail`; body must start with the PNG magic bytes). `{collection path}` is the same sticky slot the collection's styles publish under. Served by its **own CloudFront behaviour (`/thumbnails*`) with no viewer-request function** (§5): the shared function has no size headroom left, and these static keys need no rewriting -- an unpublished path is S3's 403, mapped to the 404 document |
 | `/basemaps/tiles/{set}/{build}/{z}/{x}/{y}.mvt` and `.pbf` | gateway | immutable |
 | `/basemaps/{set}.json` | site bucket | TileJSON pointing at the current build |
 | `/basemaps/styles/{name}.json` | site bucket | |
@@ -179,7 +180,7 @@ gateway, which is the only place that decides -- and, since PR #19 review
 ruling A, serves it under the mutable policy rather than 404ing (§4).
 
 CloudFront cache behaviors, in order: `*.json` → site bucket;
-`/thumbnails/*` → site bucket (no viewer-request function -- §5);
+`/thumbnails*` → site bucket (no viewer-request function -- §5; no slash before the star, so the bare `/thumbnails` discovery document lands here too);
 `/vector/*` → gateway; `/basemaps/tiles/*` → gateway; `/rendered/*` →
 rasterizer; **`/raster/*` → raster-data**; default → site bucket. The cache key is
 the path only: no query strings, headers or cookies anywhere, except the
@@ -424,9 +425,9 @@ re-fetched by each.
   regions is generated at synth time from `gatewayRegions` and never
   hand-edited.
 
-### No viewer-request function for `/thumbnails/*`
+### No viewer-request function for `/thumbnails*`
 
-`/thumbnails/*` is the one behaviour with **no viewer-request function at
+`/thumbnails*` is the one behaviour with **no viewer-request function at
 all**: the shared function sits at its size floor (the generated-code
 test's headroom gate -- the same wall that pushed `/raster` onto a second
 function), and these are static site-bucket PNGs that need no URI
@@ -441,7 +442,7 @@ site-bucket document.
 ### A second viewer-request function for `/raster/*` (phase 3)
 
 Every rule above describes `edge/viewer-request.js`, attached to every
-cache behaviour except `/raster/*` and `/thumbnails/*` (which has none --
+cache behaviour except `/raster/*` and `/thumbnails*` (which has none --
 see above). Phase 3 retires this section's implicit
 "one function pair" assumption: `/raster/*` is attached to its **own**,
 independent CloudFront viewer-request function (own source file, own
@@ -1157,6 +1158,7 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 | `.html` | `text/html; charset=utf-8` | same |
 | `.pbf` (fonts) | `application/protobuf` | `public, max-age=31536000, immutable` |
 | `.png` | `image/png` | `public, max-age=86400` (a site-bucket object only -- a `/raster` or `/rendered` tile's `.png` comes from a Lambda, never the bucket, and is governed instead by §17's or §14's own table) |
+| exact key `thumbnails` (suffixless) | `application/json` | the ordinary `.json` row -- the `/thumbnails` discovery document (§2); the one suffixless key `headers_for_key` accepts, by exact match, everything else without a recognized suffix still refuses to publish |
 | `.css`, `.js` | `text/css`, `text/javascript` | `public, max-age=86400` |
 | `.xml` (prefix `wmts/`) | `application/xml` | `public, max-age=300, s-maxage=3600, stale-while-revalidate=86400` (the ordinary generated-document row) |
 | prefix `ogc/` (always `.json`) | `application/json` | the ordinary `.json` row |

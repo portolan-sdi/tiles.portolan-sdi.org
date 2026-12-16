@@ -173,10 +173,10 @@ ENDPOINTS = {
     "raster_tiles": f"{PUBLIC_BASE}/raster/{{raster_id}}/{{preset}}/{{z}}/{{x}}/{{y}}.png",
     "raster_tilejson": f"{PUBLIC_BASE}/raster/{{raster_id}}/{{preset}}/tilejson.json",
     # contracts.md §2 /thumbnails: the mirrored collection thumbnail and its
-    # self-describing discovery document (served suffixless at the bare
-    # prefix -- see publish.headers_for_key's exact-key rule).
+    # self-describing discovery document (served suffixless -- see
+    # publish.headers_for_key's exact-key rule).
     "thumbnail": f"{PUBLIC_BASE}/thumbnails/{{catalog}}/{{collection_path}}/thumbnail.png",
-    "thumbnails_index": f"{PUBLIC_BASE}/thumbnails",
+    "thumbnails_index": f"{PUBLIC_BASE}/thumbnails/index",
 }
 
 #: Every ``lookup/{prefix}.json`` shard key (issue #3): the 256 two-lowercase-

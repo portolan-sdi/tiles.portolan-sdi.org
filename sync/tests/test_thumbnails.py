@@ -132,9 +132,11 @@ def test_discovery_document_is_self_describing_json():
         "application/json",
         "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400",
     )
-    # Everything else suffixless still refuses to publish.
+    # Everything else suffixless still refuses to publish -- including the
+    # bare key "thumbnails", which must never come back: as a FILE in the
+    # sync job's local tree it blocks every thumbnails/* write under it.
     try:
-        headers_for_key("thumbnailsx")
+        headers_for_key("thumbnails")
     except ValueError:
         pass
     else:  # pragma: no cover
@@ -146,10 +148,10 @@ def test_build_thumbnails_always_includes_the_discovery_document():
         [make_collection()], lambda request: httpx.Response(200, content=PNG_BODY)
     )
     assert warnings == []
-    assert set(files) == {"thumbnails"}
+    assert set(files) == {"thumbnails/index"}
     import json as json_mod
 
-    assert json_mod.loads(files["thumbnails"].decode("utf-8"))["schema"] == 1
+    assert json_mod.loads(files["thumbnails/index"].decode("utf-8"))["schema"] == 1
 
 
 def test_output_path_shape():
@@ -183,7 +185,7 @@ def test_build_thumbnails_publishes_a_valid_png_under_the_collection_slot():
 
     assert warnings == []
     assert files["thumbnails/cat/roads/thumbnail.png"] == PNG_BODY
-    assert set(files) == {"thumbnails", "thumbnails/cat/roads/thumbnail.png"}
+    assert set(files) == {"thumbnails/index", "thumbnails/cat/roads/thumbnail.png"}
 
 
 def test_build_thumbnails_rejects_a_body_without_png_magic():
@@ -195,7 +197,7 @@ def test_build_thumbnails_rejects_a_body_without_png_magic():
         [collection], lambda request: httpx.Response(200, content=b"<html>not a png</html>")
     )
 
-    assert set(files) == {"thumbnails"}
+    assert set(files) == {"thumbnails/index"}
     assert any("magic bytes missing" in warning for warning in warnings)
 
 
@@ -216,7 +218,7 @@ def test_build_thumbnails_soft_fails_a_fetch_error_and_continues():
 
     files, warnings = _run([bad, good], handler)
 
-    assert set(files) == {"thumbnails", "thumbnails/cat/good/thumbnail.png"}
+    assert set(files) == {"thumbnails/index", "thumbnails/cat/good/thumbnail.png"}
     assert files["thumbnails/cat/good/thumbnail.png"] == PNG_BODY
     assert any("cat/bad" in warning for warning in warnings)
 
@@ -231,7 +233,7 @@ def test_build_thumbnails_costs_no_request_for_an_undeclared_thumbnail():
     files, warnings = _run([make_collection()], handler)
 
     assert requested == []
-    assert set(files) == {"thumbnails"}
+    assert set(files) == {"thumbnails/index"}
     assert warnings == []
 
 
@@ -252,7 +254,32 @@ def test_collection_path_slots_match_the_styles_stage():
     files, _warnings = _run([first, second], lambda request: httpx.Response(200, content=PNG_BODY))
 
     assert set(files) == {
-        "thumbnails",
+        "thumbnails/index",
         "thumbnails/cat/a-b/thumbnail.png",
         "thumbnails/cat/a-b-2/thumbnail.png",
     }
+
+
+def test_every_build_output_key_writes_into_one_local_tree(tmp_path):
+    """Regression for the 2026-12-16 sync failure: the discovery document
+    was keyed bare ``thumbnails``, which siteio wrote as a FILE -- and then
+    every ``thumbnails/…/thumbnail.png`` write failed with NotADirectory,
+    3,302 keys were skipped, and the too-many-skipped guard refused the
+    manifests. Every key build_thumbnails returns must co-exist in one
+    local tree, whatever order they are written in."""
+    from portolan_tiles_sync import siteio
+
+    collection = make_collection(
+        assets={"thumbnail": {"href": "./thumbnail.png", "roles": ["thumbnail"]}}
+    )
+    files, warnings = _run(
+        [collection], lambda request: httpx.Response(200, content=PNG_BODY)
+    )
+    assert warnings == []
+    assert len(files) == 2
+    for order in (sorted(files), sorted(files, reverse=True)):
+        out = tmp_path / ("fwd" if order == sorted(files) else "rev")
+        for key in order:
+            siteio.write_site_file(out, key, files[key])
+        for key in order:
+            assert siteio.site_path(out, key).read_bytes() == files[key]

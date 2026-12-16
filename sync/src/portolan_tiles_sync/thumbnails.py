@@ -168,9 +168,11 @@ def discovery_document() -> dict[str, Any]:
                 "directory the collection's styles are served under."
             ),
         },
+        # The example must be a collection the live catalog actually
+        # publishes: x-314maps/property-and-land/parcels is the tileset id
+        # in https://tiles.portolan-sdi.org/catalogs/x-314maps/index.json.
         "example": (
-            f"{PUBLIC_BASE}/thumbnails/x-314maps/"
-            "urban-development-and-planning/parcels/thumbnail.png"
+            f"{PUBLIC_BASE}/thumbnails/x-314maps/property-and-land/parcels/thumbnail.png"
         ),
         "response": "image/png, Cache-Control: public, max-age=86400, CORS-enabled.",
         "a_404_means": (

@@ -67,13 +67,16 @@ THUMBNAIL_ASSET_KEY = "thumbnail"
 THUMBNAIL_ROLE = "thumbnail"
 
 #: The self-describing discovery document's site-bucket key (contracts.md
-#: §2 ``/thumbnails``). Deliberately suffixless and at the bare prefix: a
-#: ``thumbnails/index.json`` key would be hoisted to the ``*.json``
-#: behaviour, whose viewer-request function has no ``/thumbnails`` route
-#: (and no byte headroom to gain one), while the bare key is served by the
-#: ``/thumbnails*`` behaviour straight from the bucket -- the same
-#: behaviour-order reasoning that made ``/raster/…/info`` suffixless.
-DISCOVERY_KEY = "thumbnails"
+#: §2 ``/thumbnails/index``). Suffixless because a ``.json`` key would be
+#: hoisted to the ``*.json`` behaviour, whose viewer-request function has
+#: no ``/thumbnails`` route (and no byte headroom to gain one) -- the same
+#: behaviour-order reasoning that made ``/raster/…/info`` suffixless. And
+#: UNDER the prefix, never the bare key ``thumbnails``: S3 keys are flat,
+#: but the sync job writes a local tree first, where a FILE named
+#: ``thumbnails`` makes every ``thumbnails/…/thumbnail.png`` write fail
+#: with NotADirectory -- the 2026-12-16 sync run lost all 3,302 thumbnail
+#: keys to exactly that and tripped the too-many-skipped guard.
+DISCOVERY_KEY = "thumbnails/index"
 
 #: The service's public base URL, matching ``styles.PUBLIC_BASE``.
 PUBLIC_BASE = "https://tiles.portolan-sdi.org"
@@ -137,7 +140,7 @@ def thumbnail_output_path(catalog: str, collection_path: str) -> str:
 
 
 def discovery_document() -> dict[str, Any]:
-    """The JSON served at ``/thumbnails`` (contracts.md §2): what this
+    """The JSON served at ``/thumbnails/index`` (contracts.md §2): what this
     endpoint is and how a client -- human or agent -- uses it without any
     other context. Static and deterministic (no per-run counts or listings,
     which would drift under ``--catalog`` partial runs); discovery of WHICH

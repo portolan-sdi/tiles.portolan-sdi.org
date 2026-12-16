@@ -437,11 +437,13 @@ export class CdnStack extends Stack {
         // attaches, so responses carry the same CORS headers as every
         // other site document.
         // The pattern is "/thumbnails*" (no slash before the star) so the
-        // BARE /thumbnails path also lands here: it serves the suffixless
-        // self-describing discovery document the sync job publishes under
-        // the site-bucket key "thumbnails" (contracts.md §2). With the
-        // slash, /thumbnails would fall to the default behaviour, whose
-        // viewer-request function has no such route and answers 404.
+        // BARE /thumbnails path lands here too and gets the same
+        // S3-mapped 404 JSON as any other unpublished key, instead of
+        // falling to the default behaviour's edge-function 404. The
+        // discovery document lives at /thumbnails/index (contracts.md §2)
+        // -- it cannot live at the bare key: S3 keys are flat, but the
+        // sync job writes a local tree first, where a FILE named
+        // "thumbnails" breaks every thumbnails/* write under it.
         "/thumbnails*": {
           origin: siteOrigin,
           ...siteBehaviorOptions,

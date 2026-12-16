@@ -132,7 +132,7 @@ def _published_uris(full: dict, tree: Path) -> list[str]:
         elif key.endswith("/index.html"):
             # §2 routes the directory URL; the edge rewrites it to index.html.
             uris.append("/" + key[: -len("index.html")])
-        elif key == "thumbnails" or key.startswith("thumbnails/"):
+        elif key.startswith("thumbnails/"):
             # Served by its own CloudFront behaviour with NO viewer-request
             # function (contracts.md §2/§5), so the route table deliberately
             # does not know these keys -- routing one through the function

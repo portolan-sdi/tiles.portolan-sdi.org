@@ -16,10 +16,17 @@ which version/commit is pinned, and its licence.
 
 ## What's generated vs. vendored vs. fetched
 
-- **Generated and committed**: `basemaps/styles/*.json` (8 files), written by
+- **Generated and committed**: `basemaps/styles/*.json` (10 files), written by
   `node build-styles.mjs` (see `package.json`'s `"build"` script). Five
-  Protomaps flavors from `@protomaps/basemaps`, plus three rewritten
-  Overture styles (`overture-{default,dark,positron}`).
+  Protomaps flavors from `@protomaps/basemaps`, two of this service's own
+  colour flavors over the same Protomaps source
+  (`portolan-{positron,light}`, defined in `basemaps/portolan-flavors.mjs`),
+  plus three rewritten Overture styles (`overture-{default,dark,positron}`).
+  The two `portolan-*` styles are colour tokens only: they are fed to the
+  same upstream `layers()` generator as the five named flavors, so the layer
+  list, filters and zoom ramps come from `@protomaps/basemaps` and track it
+  across version bumps. Neither adds a font or a sprite sheet -- both reuse
+  the existing glyph route and the upstream `v4/light` sprites.
 - **Vendored and committed**: `basemaps/vendor/overture/{style.json,
   style-dark.json,style-positron.json}`, an unmodified copy of three style
   documents from the `overture-pmtiles-styles` repository (see that

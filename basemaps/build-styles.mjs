@@ -77,6 +77,23 @@ function toOverlayLayers(generated) {
   );
 }
 
+// Upstream sets country, region, neighbourhood and ocean labels in all
+// caps. Google Maps sets all of them in mixed case and carries the
+// hierarchy with weight, size and colour instead, which is easier to read
+// at a glance and far kinder to long names and non-Latin scripts. Regions
+// step up to Medium to keep some presence once the caps are gone;
+// countries already use it.
+function withMixedCaseLabels(generated) {
+  return generated.map((layer) => {
+    if (!layer.layout || layer.layout["text-transform"] !== "uppercase") {
+      return layer;
+    }
+    const { "text-transform": _dropped, ...layout } = layer.layout;
+    if (layer.id === "places_region") layout["text-font"] = ["Noto Sans Medium"];
+    return { ...layer, layout };
+  });
+}
+
 // The shield sprite carries its own opaque pill, so its text colour has to
 // be set independently of the road-label colour the generator derives it
 // from. See `shieldTextColor` in basemaps/portolan-flavors.mjs.
@@ -90,6 +107,7 @@ function withShieldTextColor(generated, color) {
 
 function buildPortolanStyle({ name, flavor, overlayOnly = false, shieldTextColor }) {
   let generated = layers("protomaps", flavor, { lang: PROTOMAPS_LANGUAGE });
+  generated = withMixedCaseLabels(generated);
   if (overlayOnly) generated = toOverlayLayers(generated);
   if (shieldTextColor) generated = withShieldTextColor(generated, shieldTextColor);
   return {

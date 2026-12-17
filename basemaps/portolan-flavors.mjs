@@ -326,8 +326,9 @@ export const PORTOLAN_HYBRID = {
   // roads at similar opacities turn a city into an undifferentiated white
   // web over imagery, so the residential end is held well back and only
   // motorways get the warm amber that every hybrid basemap uses to mark
-  // them. Imagery reads through the lower classes rather than being
-  // painted out.
+  // them -- a muted khaki rather than a bright amber, the tone Google's
+  // hybrid uses, which marks the road without glowing off the imagery.
+  // Imagery reads through the lower classes rather than being painted out.
   minor_service_casing: "rgba(0, 0, 0, 0.34)",
   minor_casing: "rgba(0, 0, 0, 0.4)",
   link_casing: "rgba(0, 0, 0, 0.5)",
@@ -337,11 +338,11 @@ export const PORTOLAN_HYBRID = {
   minor_service: "rgba(255, 255, 255, 0.34)",
   minor_a: "rgba(255, 255, 255, 0.4)",
   minor_b: "rgba(255, 255, 255, 0.55)",
-  link: "rgba(255, 246, 226, 0.78)",
+  link: "rgba(240, 230, 205, 0.8)",
   major_casing_early: "rgba(0, 0, 0, 0.52)",
-  major: "rgba(255, 249, 235, 0.88)",
+  major: "rgba(246, 240, 225, 0.88)",
   highway_casing_early: "rgba(0, 0, 0, 0.6)",
-  highway: "rgba(255, 219, 148, 0.95)",
+  highway: "rgba(228, 209, 161, 0.95)",
   railway: "rgba(255, 255, 255, 0.42)",
 
   // Boundaries in the brand's yellow-green: the one hue here that no
@@ -356,9 +357,9 @@ export const PORTOLAN_HYBRID = {
   bridges_highway_casing: "rgba(0, 0, 0, 0.55)",
   bridges_other: "rgba(255, 255, 255, 0.34)",
   bridges_minor: "rgba(255, 255, 255, 0.55)",
-  bridges_link: "rgba(255, 246, 226, 0.78)",
-  bridges_major: "rgba(255, 249, 235, 0.88)",
-  bridges_highway: "rgba(255, 219, 148, 0.95)",
+  bridges_link: "rgba(240, 230, 205, 0.8)",
+  bridges_major: "rgba(246, 240, 225, 0.88)",
+  bridges_highway: "rgba(228, 209, 161, 0.95)",
 
   // Labels: white, stepped by opacity rather than by hue, every one of
   // them haloed.

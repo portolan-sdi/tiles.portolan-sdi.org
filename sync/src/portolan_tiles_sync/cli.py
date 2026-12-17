@@ -123,7 +123,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--skip-basemaps",
         dest="skip_basemaps",
         action="store_true",
-        help="Skip resolving Protomaps/Overture basemaps (for tests; no network)",
+        help="Skip resolving the service's own vector basemaps (for tests; no network)",
     )
     build.add_argument(
         "--skip-compat",

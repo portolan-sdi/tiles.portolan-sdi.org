@@ -5,7 +5,7 @@
 A public, keyless CDN and tile service for the [Portolan](https://www.portolan-sdi.org/)
 spatial data infrastructure. **Live** at `https://tiles.portolan-sdi.org`
 (phase 1: vector tiles and basemaps — about 5,000 vector tilesets from
-about 100 catalogs, plus 7 basemap tilesets).
+about 100 catalogs, plus the Protomaps/OpenStreetMap basemap).
 
 Phase 2 (rendered PNG/WebP/JPEG tiles, WMTS, and OGC API - Tiles — see
 "Rendered tiles, WMTS and OGC API - Tiles" below) is **live**: the
@@ -136,12 +136,11 @@ like this one.
 - A basemap style:
   `https://tiles.portolan-sdi.org/basemaps/styles/{name}.json`, e.g.
   [`/basemaps/styles/protomaps-light.json`](https://tiles.portolan-sdi.org/basemaps/styles/protomaps-light.json).
-  Current basemap style names: `protomaps-{light,dark,white,grayscale,black}`,
-  `portolan-{positron,light,hybrid}` and `overture-{default,dark,positron}`.
+  Current basemap style names: `protomaps-{light,dark,white,grayscale,black}`
+  and `portolan-{positron,light,bright,dark,hybrid}`.
 
-  The three `portolan-*` styles are this service's own cartography over the
-  same Protomaps/OpenStreetMap tiles, for a client that wants a pale
-  backdrop its own data can sit on top of:
+  The five `portolan-*` styles are this service's own cartography over the
+  same Protomaps/OpenStreetMap tiles:
   - **`portolan-positron`** — a port of the CARTO/Stamen "Positron" basemap
     (warm off-white land, blue-grey water, white roads, dusty-rose
     boundaries). Use it where you would otherwise reach for CARTO Positron
@@ -149,6 +148,18 @@ like this one.
   - **`portolan-light`** — Portolan's own light flavor: still a backdrop,
     but on a warm paper base with land cover differentiated enough to read
     as landscape (sage woodland, warmer farmland, muted teal water).
+  - **`portolan-bright`** — the higher-contrast counterpart to
+    `portolan-light`, ported from the Overture Maps Explorer's default
+    flavor: cream land, a saturated sky-blue sea, white roads with a warm
+    tan reserved for motorways, and land cover that reads as land cover at
+    continental zooms. For a preview whose overlay is a single outline or a
+    sparse point layer, where a near-blank canvas has nothing to say.
+  - **`portolan-dark`** — Portolan's dark flavor, ported from the same
+    source's dark one. Unlike `protomaps-dark`, which paints water
+    *lighter* than land, this keeps Overture's direction: a blue-tinted
+    near-black sea under slightly lighter land, so the land stays the
+    surface an overlay is drawn on and the coastline does not become the
+    brightest thing in frame.
   - **`portolan-hybrid`** — roads, boundaries and labels over transparency,
     for drawing on top of satellite or aerial imagery. White marks with
     dark halos, yellow-green administrative boundaries, road fills slightly
@@ -405,7 +416,7 @@ served correctly, just without that latency win.
 | Directory | Contents |
 |---|---|
 | `.github/` | CI/CD workflows (`ci.yml`, `validate-sources.yml`, `sync.yml`, `deploy.yml`) and `CODEOWNERS` |
-| `basemaps/` | Builds and vendors the Protomaps/Overture basemap styles, fonts and sprites served under `/basemaps` |
+| `basemaps/` | Builds and vendors the basemap styles, fonts and sprites served under `/basemaps` |
 | `docs/` | `plan.md` (design), `contracts.md` (binding interfaces) and `runbook/` (operations) |
 | `edge/` | The CloudFront Function (`viewer-request.js`) that routes every request, plus its tests |
 | `engines/pmtiles-gateway/` | The Rust Lambda that serves vector (and some raster) tiles out of remote PMTiles archives |

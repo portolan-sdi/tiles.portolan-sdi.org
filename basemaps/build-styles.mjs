@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Builds the MapLibre style documents served at
 // `/basemaps/styles/{name}.json` (docs/contracts.md §2): five Protomaps
-// flavors generated from `@protomaps/basemaps`, and three Overture Maps
-// styles rewritten from the vendored copies in `basemaps/vendor/overture/`
-// (task 8). Run with `node build-styles.mjs [outDir]`; `outDir` defaults to
+// flavors generated from `@protomaps/basemaps`, plus this service's own
+// colour flavors over the same generator (basemaps/portolan-flavors.mjs).
+// Run with `node build-styles.mjs [outDir]`; `outDir` defaults to
 // `basemaps/styles/` next to this script (tests pass a scratch directory so
 // a regeneration check never touches the committed output).
 //
@@ -25,18 +25,6 @@ export const PUBLIC_HOST = new URL(PUBLIC_BASE).host;
 const PROTOMAPS_FLAVORS = ["light", "dark", "white", "grayscale", "black"];
 const PROTOMAPS_LANGUAGE = "en";
 const PROTOMAPS_ATTRIBUTION = "© OpenStreetMap contributors, Protomaps";
-
-// vendored file -> (published style id, Overture Maps Explorer style name)
-const OVERTURE_STYLES = [
-  { vendored: "style.json", id: "overture-default" },
-  { vendored: "style-dark.json", id: "overture-dark" },
-  { vendored: "style-positron.json", id: "overture-positron" },
-];
-
-// Matches a vendored Overture source's `pmtiles://` URL and captures the
-// theme (task brief: `pmtiles://https://tiles.overturemaps.org/{release}/{theme}.pmtiles`).
-const OVERTURE_PMTILES_RE =
-  /^pmtiles:\/\/https:\/\/tiles\.overturemaps\.org\/[^/]+\/([a-z]+)\.pmtiles$/;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -63,10 +51,11 @@ function buildProtomapsStyle(flavor) {
 
 // Same generator and same `protomaps` source as buildProtomapsStyle above,
 // but with one of this service's own colour flavors
-// (`basemaps/portolan-flavors.mjs`) in place of a `namedFlavor()`. Both
-// reuse the upstream `light` sprite sheet: sprites are five prebuilt sheets
-// fetched from protomaps/basemaps-assets, there is no per-flavor generation
-// step to hook into, and `light` is the one that suits a pale basemap.
+// (`basemaps/portolan-flavors.mjs`) in place of a `namedFlavor()`. Sprites
+// are five prebuilt sheets fetched from protomaps/basemaps-assets with the
+// ink already baked in and no per-flavor generation step to hook into, so a
+// Portolan flavor picks whichever of the five suits it -- `light` for the
+// pale ones, which is the default here, `dark` for `portolan-dark`.
 // An overlay-only flavor keeps just the marks that carry information the
 // imagery underneath cannot: lines and labels. Every area fill, and the
 // background, is dropped, so the style is transparent wherever it does not
@@ -126,6 +115,7 @@ function buildPortolanStyle({
   overlayOnly = false,
   shieldTextColor,
   waterLabelHaloColor,
+  sprite = "light",
 }) {
   let generated = layers("protomaps", flavor, { lang: PROTOMAPS_LANGUAGE });
   generated = withMixedCaseLabels(generated);
@@ -146,51 +136,8 @@ function buildPortolanStyle({
     },
     layers: generated,
     glyphs: `${PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`,
-    sprite: `${PUBLIC_BASE}/basemaps/sprites/v4/light`,
+    sprite: `${PUBLIC_BASE}/basemaps/sprites/v4/${sprite}`,
   };
-}
-
-/**
- * Rewrite one vendored Overture style: each `pmtiles://.../{theme}.pmtiles`
- * source becomes this service's own TileJSON; glyphs point at this
- * service's own fonts route; any other source (and the layers that use it)
- * is dropped and reported (task brief).
- */
-function rewriteOvertureStyle(vendored) {
-  const survivingSources = {};
-  const droppedSources = [];
-  for (const [key, source] of Object.entries(vendored.sources ?? {})) {
-    const match = typeof source.url === "string" && source.url.match(OVERTURE_PMTILES_RE);
-    if (match) {
-      const theme = match[1];
-      survivingSources[key] = {
-        type: "vector",
-        url: `${PUBLIC_BASE}/basemaps/overture-${theme}.json`,
-      };
-    } else {
-      droppedSources.push(key);
-    }
-  }
-
-  const survivingLayers = [];
-  const droppedLayers = [];
-  for (const layer of vendored.layers ?? []) {
-    if (layer.source === undefined || layer.source in survivingSources) {
-      survivingLayers.push(layer);
-    } else {
-      droppedLayers.push(layer.id);
-    }
-  }
-
-  const style = {
-    version: vendored.version,
-    name: vendored.name,
-    sources: survivingSources,
-    layers: survivingLayers,
-    glyphs: `${PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`,
-  };
-
-  return { style, droppedSources, droppedLayers };
 }
 
 // A real URL this job cares about either has a scheme followed by "//"
@@ -266,20 +213,6 @@ async function main() {
   for (const portolanFlavor of PORTOLAN_FLAVORS) {
     const style = buildPortolanStyle(portolanFlavor);
     const filePath = path.join(outDir, `${portolanFlavor.id}.json`);
-    await writeFile(filePath, `${JSON.stringify(style, null, 2)}\n`);
-    written.push(filePath);
-  }
-
-  const vendorDir = path.join(__dirname, "vendor", "overture");
-  for (const { vendored, id } of OVERTURE_STYLES) {
-    const raw = await readFile(path.join(vendorDir, vendored), "utf-8");
-    const { style, droppedSources, droppedLayers } = rewriteOvertureStyle(JSON.parse(raw));
-    if (droppedSources.length > 0 || droppedLayers.length > 0) {
-      console.warn(
-        `${id}: dropped sources=${JSON.stringify(droppedSources)} layers=${JSON.stringify(droppedLayers)}`,
-      );
-    }
-    const filePath = path.join(outDir, `${id}.json`);
     await writeFile(filePath, `${JSON.stringify(style, null, 2)}\n`);
     written.push(filePath);
   }

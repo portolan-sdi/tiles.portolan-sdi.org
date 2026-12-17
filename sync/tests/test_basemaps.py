@@ -133,7 +133,7 @@ def test_sources_basemaps_yaml_matches_its_schema():
     jsonschema.validate(document, schema)
 
 
-def test_load_basemaps_config_reads_protomaps_and_overture():
+def test_load_basemaps_config_reads_protomaps():
     config = load_basemaps_config(SOURCES_YAML)
     assert isinstance(config, BasemapsConfig)
     assert [s.name for s in config.single] == ["protomaps"]
@@ -144,20 +144,16 @@ def test_load_basemaps_config_reads_protomaps_and_overture():
     assert protomaps.attribution == "© OpenStreetMap contributors, Protomaps"
     assert protomaps.flavors == ("light", "dark", "white", "grayscale", "black")
 
-    assert [s.name for s in config.releases] == ["overture"]
-    overture = config.releases[0]
-    assert overture.themes == (
-        "base",
-        "buildings",
-        "divisions",
-        "transportation",
-        "places",
-        "addresses",
-    )
-    assert overture.license is None
-    assert overture.attribution == "© OpenStreetMap contributors, Overture Maps Foundation"
-    assert "{release}" in overture.url_template
-    assert "{theme}" in overture.url_template
+
+def test_load_basemaps_config_tolerates_no_releases_set():
+    """`sources/basemaps.yaml` has published no `kind: releases` set since
+    the Overture styles were withdrawn (issue #63). The release-discovery
+    machinery is kept -- #63's replacement will want it -- so what the live
+    config must prove is only that an empty `releases` tuple is a normal
+    state, not a missing-config error. The machinery itself is exercised
+    against `releases_cfg()` fixtures throughout this module."""
+    config = load_basemaps_config(SOURCES_YAML)
+    assert config.releases == ()
 
 
 # --- S3 listing parsing -------------------------------------------------------

@@ -2,8 +2,14 @@
 # §2 /basemaps/... routes). Validated against schema/sources-basemaps.schema.json.
 #
 # This is config, not code: values here are read verbatim by
-# sync/src/portolan_tiles_sync/basemaps.py. Nothing here is copied; both sets
-# are read in place from public buckets in AWS us-west-2.
+# sync/src/portolan_tiles_sync/basemaps.py. Nothing here is copied; the data
+# is read in place from a public bucket in AWS us-west-2.
+#
+# An Overture Maps `kind: releases` set used to sit alongside Protomaps here.
+# It was withdrawn because its tiles exceed the gateway's 4 MiB limit across
+# z4-z7 -- see issue #63, which tracks building Overture-sourced tiles that
+# work as a basemap. The `kind: releases` support in the schema and in
+# basemaps.py is deliberately kept for that work; it is simply unused today.
 schema: 1
 sets:
   protomaps:
@@ -13,10 +19,3 @@ sets:
     license: ODbL
     attribution: "© OpenStreetMap contributors, Protomaps"
     flavors: [light, dark, white, grayscale, black]
-  overture:
-    kind: releases
-    listing_url: "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/?list-type=2&prefix=tiles/&delimiter=/"
-    url_template: "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/{release}/{theme}.pmtiles"
-    themes: [base, buildings, divisions, transportation, places, addresses]
-    license: null
-    attribution: "© OpenStreetMap contributors, Overture Maps Foundation"

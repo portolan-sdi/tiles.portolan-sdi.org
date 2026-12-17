@@ -338,7 +338,32 @@ def test_the_writer_refuses_a_traversing_basemap_key(tmp_path):
 # C: sources/basemaps.yaml validation at config load
 # ---------------------------------------------------------------------------
 
-GOOD_YAML = (REPO_ROOT / "sources" / "basemaps.yaml").read_text()
+# A valid config carrying one set of each kind, mutated field by field by the
+# tests below. This is a fixture rather than a copy of the live
+# `sources/basemaps.yaml`, which publishes no `kind: releases` set since the
+# Overture styles were withdrawn (issue #63) -- the schema and loader still
+# support `releases` and #63's replacement will want it, so the validation
+# rules for that kind have to keep being exercised whether or not any set in
+# production uses them. `test_the_committed_basemaps_yaml_loads_without_errors`
+# below is the one test here that reads the real file.
+GOOD_YAML = """\
+schema: 1
+sets:
+  protomaps:
+    kind: single
+    href: https://data.source.coop/protomaps/openstreetmap/v4.pmtiles
+    read_url: https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/protomaps/openstreetmap/v4.pmtiles
+    license: ODbL
+    attribution: "© OpenStreetMap contributors, Protomaps"
+    flavors: [light, dark, white, grayscale, black]
+  example-releases:
+    kind: releases
+    listing_url: "https://example-tiles.s3.us-west-2.amazonaws.com/?list-type=2&prefix=tiles/&delimiter=/"
+    url_template: "https://example-tiles.s3.us-west-2.amazonaws.com/tiles/{release}/{theme}.pmtiles"
+    themes: [base, buildings, divisions, transportation, places, addresses]
+    license: null
+    attribution: "© OpenStreetMap contributors, Example"
+"""
 FLAVORS_LINE = "flavors: [light, dark, white, grayscale, black]"
 THEMES_LINE = "themes: [base, buildings, divisions, transportation, places, addresses]"
 
@@ -349,11 +374,20 @@ def write_yaml(tmp_path: Path, text: str) -> Path:
     return path
 
 
-def test_the_committed_basemaps_yaml_loads_without_errors(tmp_path):
+def test_the_good_yaml_fixture_is_itself_valid(tmp_path):
+    """Every mutation test below asserts that *breaking* this text produces
+    an error, which proves nothing unless the unbroken text is clean."""
     result = load_basemaps_config_file(write_yaml(tmp_path, GOOD_YAML))
     assert result.errors == ()
     assert [cfg.name for cfg in result.config.single] == ["protomaps"]
-    assert [cfg.name for cfg in result.config.releases] == ["overture"]
+    assert [cfg.name for cfg in result.config.releases] == ["example-releases"]
+
+
+def test_the_committed_basemaps_yaml_loads_without_errors(tmp_path):
+    committed = (REPO_ROOT / "sources" / "basemaps.yaml").read_text()
+    result = load_basemaps_config_file(write_yaml(tmp_path, committed))
+    assert result.errors == ()
+    assert [cfg.name for cfg in result.config.single] == ["protomaps"]
 
 
 BAD_SET_NAMES = [
@@ -807,7 +841,7 @@ def test_an_unlinkable_basemap_style_name_gets_no_link(tmp_path):
 
 def test_one_broken_set_does_not_suppress_a_sibling_whose_name_it_prefixes(tmp_path):
     text = GOOD_YAML.replace(
-        "\n  overture:\n",
+        "\n  example-releases:\n",
         "\n  protomaps-extra:\n"
         "    kind: single\n"
         "    href: https://example.com/a.pmtiles\n"

@@ -1,4 +1,4 @@
-"""Resolve the service's own vector basemaps (Protomaps + Overture) into
+"""Resolve the service's own vector basemaps into
 ``manifest/full.json``/``manifest/gateway.json`` entries and TileJSON
 documents (task 8; docs/contracts.md §2 ``/basemaps/...`` routes, §3 the
 ``basemaps`` map of gateway.json, §6 the ``basemaps`` section of full.json,
@@ -11,10 +11,12 @@ Two kinds of basemap set, configured in ``sources/basemaps.yaml``
   is the archive's own 12-hex version token, so a new build simply means the
   URL now serves different bytes.
 - ``releases``: several archives (one per "theme") published together under
-  a dated release string (Overture). The build identifier is the release
-  string; a release's six theme archives each live at their own URL
-  (``url_template``), so an older release can still be re-probed on its own
-  for as long as the publisher keeps it around.
+  a dated release string. The build identifier is the release string; a
+  release's theme archives each live at their own URL (``url_template``), so
+  an older release can still be re-probed on its own for as long as the
+  publisher keeps it around. No set in ``sources/basemaps.yaml`` is of this
+  kind today -- the Overture set that was, was withdrawn (issue #63) -- but
+  the support is kept, and tested against fixtures, for #63's replacement.
 
 ``resolve_basemaps`` is the async orchestrator; ``resolve_single`` and
 ``resolve_releases`` are its per-set-kind halves, exercised directly by
@@ -37,7 +39,7 @@ Shared modules this builds on, rather than restating (review fix round 5):
 - ``urlsafety.ensure_safe_to_fetch``: in front of the listing fetch here,
   and already in front of every archive range request inside ``probe.py``.
   Nothing this module fetches is a compiled-in constant: the Protomaps
-  ``read_url``, the Overture listing URL and ``url_template`` all come from
+  ``read_url``, a ``releases`` set's listing URL and ``url_template`` all come from
   ``sources/basemaps.yaml``, a previous manifest's ``read_url``/
   ``previous_read_url`` come from disk, and a later listing page's URL comes
   from the listing's own ``NextContinuationToken``. ``PUBLIC_BASE`` is the
@@ -100,7 +102,7 @@ MAX_LISTING_PAGES = 10
 
 #: Review I1: the newest releases ``resolve_releases`` will probe looking
 #: for one that probes completely, before falling back to "no release
-#: currently probes completely". Unsliced, a theme Overture stops
+#: currently probes completely". Unsliced, a theme the publisher stops
 #: publishing (or a bucket that starts 503-ing) made it walk every release
 #: in the listing, each with its own retries -- bounded enough to run past
 #: sync.yml's job timeout and publish nothing at all, for the whole
@@ -332,7 +334,7 @@ def load_basemaps_config(path: str | Path) -> BasemapsConfig:
 
 
 # ---------------------------------------------------------------------------
-# S3 bucket-listing XML (Overture release discovery)
+# S3 bucket-listing XML (`kind: releases` release discovery)
 # ---------------------------------------------------------------------------
 
 
@@ -1102,7 +1104,8 @@ def build_tilejson(
 
 def discover_style_references(styles_dir: Path) -> dict[str, list[str]]:
     """Map each basemap set name (a TileJSON filename stem, e.g.
-    ``"protomaps"``, ``"overture-base"``) to the sorted style IDs
+    ``"protomaps"``, or ``"{set}-{theme}"`` for a ``releases`` set) to the
+    sorted style IDs
     (``basemaps/styles/*.json`` filename stems) whose sources reference its
     TileJSON, for full.json's ``styles`` list (contracts.md §6).
     """
@@ -1200,7 +1203,7 @@ def tilejson_for_single(cfg: SingleSetConfig, entry: Mapping[str, Any]) -> dict[
 
 
 # ---------------------------------------------------------------------------
-# releases (Overture)
+# releases
 # ---------------------------------------------------------------------------
 
 
@@ -1272,8 +1275,8 @@ async def resolve_releases(
 
     The candidate loop below tries at most ``MAX_RELEASE_CANDIDATES``
     releases, newest first, and is bounded by a wall-clock deadline in the
-    style of ``probe.probe_many`` (review I1): unbounded, one theme
-    Overture stopped publishing (or a bucket that started 503-ing) made it
+    style of ``probe.probe_many`` (review I1): unbounded, one theme the
+    publisher stopped publishing (or a bucket that started 503-ing) made it
     walk every release in the listing with its own retries each, long
     enough to run past the whole sync job's timeout and publish nothing at
     all -- not just this basemap set. Either limit reached falls through
@@ -1412,9 +1415,14 @@ def tilejson_for_theme(
 ) -> dict[str, Any]:
     set_name = f"{cfg.name}-{theme}"
     source_href = cfg.url_template.format(release=entry["build"], theme=theme)
+    # The description is built from ``cfg.name``, not a hardcoded publisher:
+    # this function is generic over any ``kind: releases`` set, and the one
+    # set that ever used it (Overture) was withdrawn with issue #63. A
+    # literal "Overture Maps" here would have mislabelled whatever set
+    # #63's replacement turns out to be.
     return build_tilejson(
         set_name=set_name,
-        description=f"Overture Maps {theme} theme",
+        description=f"{cfg.name} {theme} theme",
         build=entry["build"],
         header=entry["header"],
         vector_layers=entry.get("vector_layers", []),

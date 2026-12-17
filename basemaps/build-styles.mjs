@@ -17,6 +17,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { layers, namedFlavor } from "@protomaps/basemaps";
+import { PORTOLAN_FLAVORS } from "./portolan-flavors.mjs";
 
 export const PUBLIC_BASE = "https://tiles.portolan-sdi.org";
 export const PUBLIC_HOST = new URL(PUBLIC_BASE).host;
@@ -57,6 +58,29 @@ function buildProtomapsStyle(flavor) {
     layers: layers("protomaps", namedFlavor(flavor), { lang: PROTOMAPS_LANGUAGE }),
     glyphs: `${PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`,
     sprite: `${PUBLIC_BASE}/basemaps/sprites/v4/${flavor}`,
+  };
+}
+
+// Same generator and same `protomaps` source as buildProtomapsStyle above,
+// but with one of this service's own colour flavors
+// (`basemaps/portolan-flavors.mjs`) in place of a `namedFlavor()`. Both
+// reuse the upstream `light` sprite sheet: sprites are five prebuilt sheets
+// fetched from protomaps/basemaps-assets, there is no per-flavor generation
+// step to hook into, and `light` is the one that suits a pale basemap.
+function buildPortolanStyle({ name, flavor }) {
+  return {
+    version: 8,
+    name,
+    sources: {
+      protomaps: {
+        type: "vector",
+        url: `${PUBLIC_BASE}/basemaps/protomaps.json`,
+        attribution: PROTOMAPS_ATTRIBUTION,
+      },
+    },
+    layers: layers("protomaps", flavor, { lang: PROTOMAPS_LANGUAGE }),
+    glyphs: `${PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`,
+    sprite: `${PUBLIC_BASE}/basemaps/sprites/v4/light`,
   };
 }
 
@@ -169,6 +193,13 @@ async function main() {
   for (const flavor of PROTOMAPS_FLAVORS) {
     const style = buildProtomapsStyle(flavor);
     const filePath = path.join(outDir, `protomaps-${flavor}.json`);
+    await writeFile(filePath, `${JSON.stringify(style, null, 2)}\n`);
+    written.push(filePath);
+  }
+
+  for (const portolanFlavor of PORTOLAN_FLAVORS) {
+    const style = buildPortolanStyle(portolanFlavor);
+    const filePath = path.join(outDir, `${portolanFlavor.id}.json`);
     await writeFile(filePath, `${JSON.stringify(style, null, 2)}\n`);
     written.push(filePath);
   }

@@ -136,8 +136,19 @@ like this one.
 - A basemap style:
   `https://tiles.portolan-sdi.org/basemaps/styles/{name}.json`, e.g.
   [`/basemaps/styles/protomaps-light.json`](https://tiles.portolan-sdi.org/basemaps/styles/protomaps-light.json).
-  Current basemap style names: `protomaps-{light,dark,white,grayscale,black}`
-  and `overture-{default,dark,positron}`.
+  Current basemap style names: `protomaps-{light,dark,white,grayscale,black}`,
+  `portolan-{positron,light}` and `overture-{default,dark,positron}`.
+
+  The two `portolan-*` styles are this service's own cartography over the
+  same Protomaps/OpenStreetMap tiles, for a client that wants a pale
+  backdrop its own data can sit on top of:
+  - **`portolan-positron`** — a port of the CARTO/Stamen "Positron" basemap
+    (warm off-white land, blue-grey water, white roads, dusty-rose
+    boundaries). Use it where you would otherwise reach for CARTO Positron
+    or Esri Light Gray Canvas; `protomaps-light` is a notably darker grey.
+  - **`portolan-light`** — Portolan's own light flavor: still a backdrop,
+    but on a warm paper base with land cover differentiated enough to read
+    as landscape (sage woodland, warmer farmland, muted teal water).
 
 ### Rendered tiles, WMTS and OGC API - Tiles
 

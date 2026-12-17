@@ -29,6 +29,9 @@ PUBLIC_HOST = "tiles.portolan-sdi.org"
 # PUBLIC_BASE by parsing and needs no host argument.
 
 PROTOMAPS_FLAVORS = ("light", "dark", "white", "grayscale", "black")
+# This service's own hand-authored colour flavors over the same protomaps
+# source (basemaps/portolan-flavors.mjs).
+PORTOLAN_STYLE_IDS = ("portolan-positron", "portolan-light")
 OVERTURE_STYLE_IDS = ("overture-default", "overture-dark", "overture-positron")
 OVERTURE_THEMES = ("base", "buildings", "divisions", "transportation")
 
@@ -126,6 +129,33 @@ def test_protomaps_styles_are_valid_json_with_layers():
         assert len(document["layers"]) > 0
 
 
+# --- Portolan styles: same protomaps source, own colours --------------------
+
+
+@pytest.mark.parametrize("style_id", PORTOLAN_STYLE_IDS)
+def test_portolan_style_has_the_three_expected_urls(style_id):
+    document = _load(style_id)
+    source = document["sources"]["protomaps"]
+    assert source["type"] == "vector"
+    assert source["url"] == f"{PUBLIC_BASE}/basemaps/protomaps.json"
+    assert document["glyphs"] == f"{PUBLIC_BASE}/basemaps/fonts/{{fontstack}}/{{range}}.pbf"
+    # Sprites are five prebuilt upstream sheets; these two reuse `light`.
+    assert document["sprite"] == f"{PUBLIC_BASE}/basemaps/sprites/v4/light"
+    assert document["version"] == 8
+    assert len(document["layers"]) > 0
+
+
+@pytest.mark.parametrize("style_id", PORTOLAN_STYLE_IDS)
+def test_portolan_style_layers_match_the_protomaps_layer_structure(style_id):
+    """These are colour flavors fed to the same upstream `layers()`
+    generator, so their layer ids must track protomaps-light exactly. If
+    this fails after a @protomaps/basemaps bump, the flavors are fine --
+    just rerun `node build-styles.mjs` and commit."""
+    portolan = [layer["id"] for layer in _load(style_id)["layers"]]
+    reference = [layer["id"] for layer in _load("protomaps-light")["layers"]]
+    assert portolan == reference
+
+
 # --- Overture styles: rewritten sources + glyphs, no pmtiles:// survives -----
 
 
@@ -154,7 +184,9 @@ def test_overture_style_layers_only_reference_surviving_sources(style_id):
 
 def test_discover_style_references_against_the_real_committed_styles():
     references = discover_style_references(STYLES_DIR)
-    assert references["protomaps"] == sorted(f"protomaps-{f}" for f in PROTOMAPS_FLAVORS)
+    assert references["protomaps"] == sorted(
+        [f"protomaps-{f}" for f in PROTOMAPS_FLAVORS] + list(PORTOLAN_STYLE_IDS)
+    )
     for theme in OVERTURE_THEMES:
         assert references[f"overture-{theme}"] == sorted(OVERTURE_STYLE_IDS)
     # places/addresses are not referenced by any vendored Overture style.

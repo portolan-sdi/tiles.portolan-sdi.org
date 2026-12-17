@@ -31,7 +31,10 @@ PUBLIC_HOST = "tiles.portolan-sdi.org"
 PROTOMAPS_FLAVORS = ("light", "dark", "white", "grayscale", "black")
 # This service's own hand-authored colour flavors over the same protomaps
 # source (basemaps/portolan-flavors.mjs).
-PORTOLAN_STYLE_IDS = ("portolan-positron", "portolan-light")
+PORTOLAN_STYLE_IDS = ("portolan-positron", "portolan-light", "portolan-hybrid")
+# portolan-hybrid is an overlay: lines and labels over transparency, for a
+# client to draw on top of its own imagery.
+PORTOLAN_OVERLAY_STYLE_IDS = ("portolan-hybrid",)
 OVERTURE_STYLE_IDS = ("overture-default", "overture-dark", "overture-positron")
 OVERTURE_THEMES = ("base", "buildings", "divisions", "transportation")
 
@@ -145,7 +148,24 @@ def test_portolan_style_has_the_three_expected_urls(style_id):
     assert len(document["layers"]) > 0
 
 
-@pytest.mark.parametrize("style_id", PORTOLAN_STYLE_IDS)
+@pytest.mark.parametrize("style_id", PORTOLAN_OVERLAY_STYLE_IDS)
+def test_portolan_overlay_style_draws_no_areas(style_id):
+    """An overlay style must be transparent wherever it does not draw a
+    line or a label: no background, no area fills, and nothing but the
+    protomaps vector source (never a raster imagery source, which
+    contracts.md §8's URL backstop would reject anyway)."""
+    document = _load(style_id)
+    types = {layer["type"] for layer in document["layers"]}
+    assert "background" not in types
+    assert "fill" not in types
+    assert types <= {"line", "symbol"}
+    assert set(document["sources"]) == {"protomaps"}
+    assert document["sources"]["protomaps"]["type"] == "vector"
+
+
+@pytest.mark.parametrize(
+    "style_id", [s for s in PORTOLAN_STYLE_IDS if s not in PORTOLAN_OVERLAY_STYLE_IDS]
+)
 def test_portolan_style_layers_match_the_protomaps_layer_structure(style_id):
     """These are colour flavors fed to the same upstream `layers()`
     generator, so their layer ids must track protomaps-light exactly. If

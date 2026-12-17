@@ -67,7 +67,31 @@ function buildProtomapsStyle(flavor) {
 // reuse the upstream `light` sprite sheet: sprites are five prebuilt sheets
 // fetched from protomaps/basemaps-assets, there is no per-flavor generation
 // step to hook into, and `light` is the one that suits a pale basemap.
-function buildPortolanStyle({ name, flavor }) {
+// An overlay-only flavor keeps just the marks that carry information the
+// imagery underneath cannot: lines and labels. Every area fill, and the
+// background, is dropped, so the style is transparent wherever it does not
+// draw something. Layer order is otherwise untouched.
+function toOverlayLayers(generated) {
+  return generated.filter(
+    (layer) => layer.type !== "background" && layer.type !== "fill",
+  );
+}
+
+// The shield sprite carries its own opaque pill, so its text colour has to
+// be set independently of the road-label colour the generator derives it
+// from. See `shieldTextColor` in basemaps/portolan-flavors.mjs.
+function withShieldTextColor(generated, color) {
+  return generated.map((layer) =>
+    layer.id === "roads_shields"
+      ? { ...layer, paint: { ...layer.paint, "text-color": color } }
+      : layer,
+  );
+}
+
+function buildPortolanStyle({ name, flavor, overlayOnly = false, shieldTextColor }) {
+  let generated = layers("protomaps", flavor, { lang: PROTOMAPS_LANGUAGE });
+  if (overlayOnly) generated = toOverlayLayers(generated);
+  if (shieldTextColor) generated = withShieldTextColor(generated, shieldTextColor);
   return {
     version: 8,
     name,
@@ -78,7 +102,7 @@ function buildPortolanStyle({ name, flavor }) {
         attribution: PROTOMAPS_ATTRIBUTION,
       },
     },
-    layers: layers("protomaps", flavor, { lang: PROTOMAPS_LANGUAGE }),
+    layers: generated,
     glyphs: `${PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`,
     sprite: `${PUBLIC_BASE}/basemaps/sprites/v4/light`,
   };

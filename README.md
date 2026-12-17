@@ -137,7 +137,7 @@ like this one.
   `https://tiles.portolan-sdi.org/basemaps/styles/{name}.json`, e.g.
   [`/basemaps/styles/protomaps-light.json`](https://tiles.portolan-sdi.org/basemaps/styles/protomaps-light.json).
   Current basemap style names: `protomaps-{light,dark,white,grayscale,black}`,
-  `portolan-{positron,light}` and `overture-{default,dark,positron}`.
+  `portolan-{positron,light,hybrid}` and `overture-{default,dark,positron}`.
 
   The two `portolan-*` styles are this service's own cartography over the
   same Protomaps/OpenStreetMap tiles, for a client that wants a pale
@@ -149,6 +149,18 @@ like this one.
   - **`portolan-light`** — Portolan's own light flavor: still a backdrop,
     but on a warm paper base with land cover differentiated enough to read
     as landscape (sage woodland, warmer farmland, muted teal water).
+  - **`portolan-hybrid`** — roads, boundaries and labels over transparency,
+    for drawing on top of satellite or aerial imagery. White marks with
+    dark halos, yellow-green administrative boundaries, road fills slightly
+    transparent so imagery reads through. It ships **no imagery and no
+    background**: add your own raster source beneath it. This service does
+    not proxy or re-host third-party imagery, so which imagery you use —
+    and its terms of use — stays with you.
+
+    ```js
+    map.addSource("imagery", { type: "raster", tiles: ["https://…/{z}/{x}/{y}.jpg"], tileSize: 256 });
+    map.addLayer({ id: "imagery", type: "raster", source: "imagery" }, map.getStyle().layers[0].id);
+    ```
 
 ### Rendered tiles, WMTS and OGC API - Tiles
 

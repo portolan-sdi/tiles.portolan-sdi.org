@@ -280,11 +280,13 @@ export const PORTOLAN_LIGHT = {
 const HALO = "rgba(0, 0, 0, 0.72)";
 
 export const PORTOLAN_HYBRID = {
-  // Transparent: the imagery below is the background. The fills below it
-  // are filtered out of the generated layer list and are listed only
-  // because the Flavor shape requires every key.
+  // Transparent: the imagery below is the background. These fills are
+  // filtered out of the generated layer list and are listed only because
+  // the Flavor shape requires every key. Three tokens that look like they
+  // belong in this group are not in it -- `earth`, `water` and `pier`
+  // below -- because the generator spends them on marks that survive the
+  // filter. Check before adding a key here.
   background: "rgba(0, 0, 0, 0)",
-  earth: "rgba(0, 0, 0, 0)",
   park_a: "rgba(0, 0, 0, 0)",
   park_b: "rgba(0, 0, 0, 0)",
   hospital: "rgba(0, 0, 0, 0)",
@@ -302,12 +304,23 @@ export const PORTOLAN_HYBRID = {
   zoo: "rgba(0, 0, 0, 0)",
   military: "rgba(0, 0, 0, 0)",
   buildings: "rgba(0, 0, 0, 0)",
-  pier: "rgba(0, 0, 0, 0)",
 
-  // Not transparent, because the water *fill* is filtered out while the
-  // river and stream *lines* are kept, and both read this one token. A
-  // visible blue is what separates a watercourse from a road here; left
-  // transparent, every river disappeared.
+  // The generator spends `earth` on the text-halo-color of `places_country`
+  // and `pois`, not only on the dropped earth fill. Transparent here left
+  // country names and every POI label as bare white text on arbitrary
+  // imagery -- the two label classes most likely to land on bright ground,
+  // and precisely what the halos exist to prevent.
+  earth: HALO,
+
+  // `pier` colours the `roads_pier` *line*, which survives the filter.
+  // Transparent made it a dead layer; piers and jetties are visible
+  // structures on imagery and worth drawing.
+  pier: "rgba(255, 255, 255, 0.5)",
+
+  // The water *fill* is filtered out while the river and stream *lines*
+  // are kept, and both read this one token. A visible blue is what
+  // separates a watercourse from a road here; left transparent, every
+  // river disappeared.
   water: "rgba(146, 198, 224, 0.8)",
 
   // Runways read as lines over imagery, so these are kept.
@@ -426,5 +439,10 @@ export const PORTOLAN_FLAVORS = [
     // on it and every shield reads blank. Shields are the one mark here
     // drawn on an opaque background of their own, so they get ink.
     shieldTextColor: "#1f2d36",
+    // Water labels take their halo from `water`, which here must stay a
+    // visible blue for the river lines. That left pale text on a pale blue
+    // halo over imagery of unknown brightness, so they get the same dark
+    // halo every other label has.
+    waterLabelHaloColor: HALO,
   },
 ];

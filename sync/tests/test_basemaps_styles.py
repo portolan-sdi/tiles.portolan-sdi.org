@@ -240,3 +240,47 @@ def test_regenerating_styles_produces_identical_bytes(tmp_path):
             f"{name} differs from the committed output; rerun "
             "`node build-styles.mjs` in basemaps/ and commit the result"
         )
+
+
+@pytest.mark.parametrize("style_id", PORTOLAN_STYLE_IDS)
+def test_portolan_styles_set_place_labels_in_mixed_case(style_id):
+    """Upstream puts country, region, neighbourhood and ocean labels in
+    all caps; `withMixedCaseLabels` takes the transform off. Pinned
+    because an upstream release that adds another uppercase layer would
+    otherwise reintroduce the caps silently."""
+    document = _load(style_id)
+    shouting = [
+        layer["id"]
+        for layer in document["layers"]
+        if layer.get("layout", {}).get("text-transform") == "uppercase"
+    ]
+    assert shouting == []
+
+
+@pytest.mark.parametrize("style_id", PORTOLAN_OVERLAY_STYLE_IDS)
+def test_portolan_overlay_shields_are_not_painted_in_the_road_label_colour(style_id):
+    """The generator paints shield text with `roads_label_major`, which an
+    overlay needs to keep white so road names read over imagery -- but the
+    shield sprite is a white pill, so white text renders every shield
+    blank. `withShieldTextColor` overrides that one layer, and keys on the
+    literal id, so this also catches an upstream rename turning the
+    override into a silent no-op."""
+    layers = {layer["id"]: layer for layer in _load(style_id)["layers"]}
+    assert "roads_shields" in layers, "the override keys on this id"
+    shield = layers["roads_shields"]["paint"]["text-color"]
+    assert shield != layers["roads_labels_major"]["paint"]["text-color"]
+
+
+@pytest.mark.parametrize("style_id", PORTOLAN_OVERLAY_STYLE_IDS)
+def test_portolan_overlay_layers_track_the_protomaps_layer_structure(style_id):
+    """The non-overlay flavors are compared against protomaps-light
+    directly. An overlay drops the areas, so it is compared against the
+    same list filtered the way `toOverlayLayers` filters it -- which keeps
+    the "tracks upstream" guarantee the palette-only design rests on."""
+    overlay = [layer["id"] for layer in _load(style_id)["layers"]]
+    reference = [
+        layer["id"]
+        for layer in _load("protomaps-light")["layers"]
+        if layer["type"] in ("line", "symbol")
+    ]
+    assert overlay == reference

@@ -604,7 +604,7 @@
         "pier"
       ],
       "paint": {
-        "line-color": "rgba(0, 0, 0, 0)",
+        "line-color": "rgba(255, 255, 255, 0.5)",
         "line-width": [
           "interpolate",
           [
@@ -2777,7 +2777,7 @@
       },
       "paint": {
         "text-color": "rgba(225, 240, 245, 0.9)",
-        "text-halo-color": "rgba(146, 198, 224, 0.8)",
+        "text-halo-color": "rgba(0, 0, 0, 0.72)",
         "text-halo-width": 1
       }
     },
@@ -4609,7 +4609,7 @@
       "paint": {
         "text-color": "rgba(225, 240, 245, 0.9)",
         "text-halo-width": 1,
-        "text-halo-color": "rgba(146, 198, 224, 0.8)"
+        "text-halo-color": "rgba(0, 0, 0, 0.72)"
       }
     },
     {
@@ -6411,7 +6411,7 @@
       },
       "paint": {
         "text-color": "rgba(225, 240, 245, 0.9)",
-        "text-halo-color": "rgba(146, 198, 224, 0.8)",
+        "text-halo-color": "rgba(0, 0, 0, 0.72)",
         "text-halo-width": 1
       }
     },
@@ -8512,9 +8512,9 @@
             ]
           ],
           "#f9bcde",
-          "rgba(0, 0, 0, 0)"
+          "rgba(0, 0, 0, 0.72)"
         ],
-        "text-halo-color": "rgba(0, 0, 0, 0)",
+        "text-halo-color": "rgba(0, 0, 0, 0.72)",
         "text-halo-width": 1
       }
     },
@@ -11685,7 +11685,7 @@
       },
       "paint": {
         "text-color": "#ffffff",
-        "text-halo-color": "rgba(0, 0, 0, 0)",
+        "text-halo-color": "rgba(0, 0, 0, 0.72)",
         "text-halo-width": 1
       }
     }

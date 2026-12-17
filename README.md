@@ -139,7 +139,7 @@ like this one.
   Current basemap style names: `protomaps-{light,dark,white,grayscale,black}`,
   `portolan-{positron,light,hybrid}` and `overture-{default,dark,positron}`.
 
-  The two `portolan-*` styles are this service's own cartography over the
+  The three `portolan-*` styles are this service's own cartography over the
   same Protomaps/OpenStreetMap tiles, for a client that wants a pale
   backdrop its own data can sit on top of:
   - **`portolan-positron`** — a port of the CARTO/Stamen "Positron" basemap

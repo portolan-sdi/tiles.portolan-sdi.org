@@ -71,9 +71,13 @@ function buildProtomapsStyle(flavor) {
 // imagery underneath cannot: lines and labels. Every area fill, and the
 // background, is dropped, so the style is transparent wherever it does not
 // draw something. Layer order is otherwise untouched.
+// Keep lines and symbols, which is the contract the tests assert, rather
+// than naming the types to drop. Stated this way a future upstream area
+// type -- fill-extrusion, say -- is left out on its own instead of
+// silently shipping as the only opaque thing in a transparent style.
 function toOverlayLayers(generated) {
   return generated.filter(
-    (layer) => layer.type !== "background" && layer.type !== "fill",
+    (layer) => layer.type === "line" || layer.type === "symbol",
   );
 }
 
@@ -105,11 +109,31 @@ function withShieldTextColor(generated, color) {
   );
 }
 
-function buildPortolanStyle({ name, flavor, overlayOnly = false, shieldTextColor }) {
+// Water label halos come from the `water` token, which the hybrid needs to
+// keep as a visible blue for its river lines. See `waterLabelHaloColor` in
+// basemaps/portolan-flavors.mjs.
+function withWaterLabelHalo(generated, color) {
+  return generated.map((layer) =>
+    layer.type === "symbol" && layer.id.startsWith("water_")
+      ? { ...layer, paint: { ...layer.paint, "text-halo-color": color } }
+      : layer,
+  );
+}
+
+function buildPortolanStyle({
+  name,
+  flavor,
+  overlayOnly = false,
+  shieldTextColor,
+  waterLabelHaloColor,
+}) {
   let generated = layers("protomaps", flavor, { lang: PROTOMAPS_LANGUAGE });
   generated = withMixedCaseLabels(generated);
   if (overlayOnly) generated = toOverlayLayers(generated);
   if (shieldTextColor) generated = withShieldTextColor(generated, shieldTextColor);
+  if (waterLabelHaloColor) {
+    generated = withWaterLabelHalo(generated, waterLabelHaloColor);
+  }
   return {
     version: 8,
     name,

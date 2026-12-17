@@ -10749,7 +10749,7 @@
         "text-anchor": "center"
       },
       "paint": {
-        "text-color": "#9a9183",
+        "text-color": "#857c6e",
         "text-halo-color": "#fbfaf6",
         "text-halo-width": 1
       }
@@ -12050,7 +12050,7 @@
         ]
       },
       "paint": {
-        "text-color": "#6e6659",
+        "text-color": "#3f3a30",
         "text-halo-color": "#f8f6f1",
         "text-halo-width": 1
       }

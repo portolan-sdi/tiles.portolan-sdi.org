@@ -100,13 +100,18 @@ export const PORTOLAN_POSITRON = {
   roads_label_major: "#78889a",
   roads_label_major_halo: "#ffffff",
   ocean_label: "#8fa3b3",
+  // Place labels run darkest at the top of the hierarchy and lighten
+  // downwards: country, city, state, neighbourhood, address. Upstream had
+  // country lighter than city, which reads as backwards once the labels
+  // are no longer in all caps -- the caps were doing the ranking, and with
+  // them gone the colour has to.
   subplace_label: "#8a97a3",
   subplace_label_halo: "#ffffff",
   city_label: "#5b6b78",
   city_label_halo: "#ffffff",
-  state_label: "#9aa7b2",
+  state_label: "#7b8a96",
   state_label_halo: "#ffffff",
-  country_label: "#697b89",
+  country_label: "#3c4b5a",
   address_label: "#9aa5ae",
   address_label_halo: "#ffffff",
 
@@ -217,13 +222,15 @@ export const PORTOLAN_LIGHT = {
   roads_label_major: "#7d776a",
   roads_label_major_halo: "#fbfaf6",
   ocean_label: "#7f9aa3",
+  // Same ranking as Portolan Positron, in this flavor's warm family:
+  // country darkest, then city, state, neighbourhood, address.
   subplace_label: "#8d8678",
   subplace_label_halo: "#fbfaf6",
   city_label: "#4f4a40",
   city_label_halo: "#fbfaf6",
-  state_label: "#9a9183",
+  state_label: "#857c6e",
   state_label_halo: "#fbfaf6",
-  country_label: "#6e6659",
+  country_label: "#3f3a30",
   address_label: "#9d9688",
   address_label_halo: "#fbfaf6",
 

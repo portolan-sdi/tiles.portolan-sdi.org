@@ -80,7 +80,23 @@ def _parse(html: str) -> _TagBalanceChecker:
     return checker
 
 
-ALLOWED_HOSTS = {"tiles.portolan-sdi.org", "unpkg.com", "browser.portolan-sdi.org"}
+ALLOWED_HOSTS = {
+    "tiles.portolan-sdi.org",
+    "unpkg.com",
+    "browser.portolan-sdi.org",
+    # basemaps/index.html's one-sentence Overture status note links to the
+    # tracking issue (basemapmeta.OVERTURE_TRACKING_ISSUE_URL) on every
+    # build, regardless of what basemaps the manifest publishes.
+    "github.com",
+    # portolan-hybrid's pages link the EOX imagery's licence text itself
+    # (pages.EOX_IMAGERY["license_url"]) as a real <a href> -- the one EOX
+    # fact shown as a link rather than plain text, since it is the licence
+    # a reader actually needs to go read. This is a navigation link, not a
+    # resource load, so it is not in CSP_CONTENT_WITH_EOX's img-src/
+    # connect-src (that widening is for tiles.maps.eox.at only); it only
+    # needs acknowledging here.
+    "creativecommons.org",
+}
 
 
 def _publisher_hosts(full: dict) -> set[str]:
@@ -993,96 +1009,31 @@ def test_write_pages_writes_robots_txt(built_pages):
     assert "Allow: /" in text
 
 
-# --- index.html basemaps section ------------------------------------------
+# --- index.html basemaps paragraph (basemaps-pages design doc, 2026-12-17:
+# the old per-style list is gone; the root page now carries one paragraph,
+# in every build regardless of what the manifest publishes, ending in a
+# link to /basemaps/). The style-list tests this section used to hold
+# (route-safety skipping, hostile-set-name truncation) now live in
+# test_basemaps_pages.py, against basemaps/index.html and
+# basemaps/{name}/index.html -- the pages that actually show styles now. --
 
 
-def test_index_html_has_no_basemaps_section_when_manifest_has_none(built_pages):
+def test_index_html_has_no_basemaps_style_list_and_links_basemaps(built_pages):
     out_dir, _full, _gateway = built_pages
     text = (out_dir / "index.html").read_text()
-    assert "Basemaps" not in text
+    assert 'href="/basemaps/"' in text
+    # the old per-style <li> list and its style-JSON links are gone.
+    assert "/basemaps/styles/" not in text
 
 
-def test_index_html_lists_basemap_style_urls_when_present(tmp_path):
-    full, gateway = build_full_and_gateway()
-    full["basemaps"] = {
-        "streets": {
-            "build": "2026-11-20",
-            "read_url": "https://example.org/streets.pmtiles",
-            "version": "abc123abc123",
-            "header": {},
-            "attribution": "Basemap Co.",
-            "license": "ODbL",
-            "styles": ["light", "dark"],
-        }
-    }
-    pages.write_pages(tmp_path, full)
-    text = (tmp_path / "index.html").read_text()
-    assert "Basemaps" in text
-    assert f"{PUBLIC_BASE}/basemaps/styles/light.json" in text
-    assert f"{PUBLIC_BASE}/basemaps/styles/dark.json" in text
-
-
-def test_index_html_skips_a_basemap_style_whose_name_is_not_route_safe(tmp_path):
-    # review fix round 4, item 3: pages.py built the basemap style "url"
-    # from the raw style name, so a name with a control character, a NUL or
-    # a bidi override landed verbatim inside an href. A style link is now
-    # emitted only for a name matching ^[A-Za-z0-9._~-]{1,64}$; any other
-    # name is skipped entirely -- no link, no text.
-    full, _gateway = build_full_and_gateway()
-    hostile = ["dark\x00", "da\u202erk", "dark\u0007", "../../etc/passwd", "a b", "x" * 65, ""]
-    full["basemaps"] = {
-        "streets": {
-            "build": "2026-11-20",
-            "read_url": "https://example.org/streets.pmtiles",
-            "version": "abc123abc123",
-            "header": {},
-            "attribution": "Basemap Co.",
-            "license": "ODbL",
-            "styles": [*hostile, "light-v1.0_final~2"],
-        }
-    }
-    pages.write_pages(tmp_path, full)
-    text = (tmp_path / "index.html").read_text()
-    checker = _parse(text)
-    assert checker.errors == []
-    # the one route-safe name is linked...
-    assert f"{PUBLIC_BASE}/basemaps/styles/light-v1.0_final~2.json" in text
-    # ...and none of the hostile ones appear at all, in an href or as text.
-    assert "passwd" not in text
-    assert "\x00" not in text and "\u202e" not in text and "\x07" not in text
-    assert "x" * 65 not in text
-    assert text.count("/basemaps/styles/") == 1
-
-
-def test_index_html_truncates_a_hostile_basemap_set_name(tmp_path):
-    # review fix round 3, item 3: a basemap *set* name is
-    # operator-chosen display text like any other, so its visible text
-    # goes through sanitize.display_text. (An over-long *style* name no
-    # longer reaches a page at all -- review fix round 4, item 3 skips
-    # it, since its name is what the style URL is built from.)
-    full, _gateway = build_full_and_gateway()
-    huge_set = "S" * 50_000
-    full["basemaps"] = {
-        huge_set: {
-            "build": "2026-11-20",
-            "read_url": "https://example.org/streets.pmtiles",
-            "version": "abc123abc123",
-            "header": {},
-            "attribution": "Basemap Co.",
-            "license": "ODbL",
-            "styles": ["light"],
-        }
-    }
-    pages.write_pages(tmp_path, full)
-    text = (tmp_path / "index.html").read_text()
-    checker = _parse(text)
-    assert checker.errors == []
-    # the <code> text node is truncated (201 chars = 200 + ellipsis).
-    display_set_match = re.search(r"<code>(S+(?:…)?)</code>", text)
-    assert display_set_match, "basemap set <code> text not found"
-    assert len(display_set_match.group(1)) == 201
-    # the style link itself is unaffected.
-    assert f'{PUBLIC_BASE}/basemaps/styles/light.json' in text
+def test_index_html_links_basemaps_even_with_no_basemaps_built(built_pages):
+    # The paragraph (like the catalogs one above it) is unconditional: it
+    # does not wait for the manifest to have basemaps, the same way
+    # catalogs_index.html's own existence never waited for catalogs.
+    out_dir, full, _gateway = built_pages
+    assert full.get("basemaps") in (None, {})
+    text = (out_dir / "index.html").read_text()
+    assert 'href="/basemaps/"' in text
 
 
 # --- hostile manifest: permanent regression test (review fix round 1, item 5) --

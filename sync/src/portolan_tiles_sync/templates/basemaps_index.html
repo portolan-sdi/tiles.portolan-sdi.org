@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Basemaps &middot; Portolan Tiles{% endblock %}
+{% block head_extra %}
+<link rel="stylesheet" href="{{ maplibre_css_url }}" integrity="{{ maplibre_css_integrity }}" crossorigin="anonymous">
+{% endblock %}
+{% block content %}
+<h1>Basemaps</h1>
+<p>
+Alongside the catalogs this service mirrors, it also publishes a set of
+basemap styles: ready-made cartography for a client's own data to sit on
+top of, with no server of its own required (every style URL below is a
+plain, public MapLibre style document). Click a name below to preview it
+on the map; each one also has its own page with the style's URL,
+attribution and licence, and snippets for using it in MapLibre, QGIS and
+OpenLayers.
+</p>
+
+<section class="basemap-compare" aria-labelledby="basemap-compare-heading">
+<h2 id="basemap-compare-heading">Compare styles</h2>
+<div id="basemap-switcher-map" class="basemap-switcher-map" role="region"
+     aria-label="Preview map. Use the style names below to switch which basemap it shows; the view (centre and zoom) stays the same across styles so they are easy to compare."
+     data-basemap-switcher
+     {% if default_card %}data-default-style-url="{{ default_card.style_url }}" data-default-style-name="{{ default_card.name }}"{% endif %}
+     data-eox-tile-url="{{ eox.tile_url }}"
+     data-eox-tile-size="{{ eox.tile_size }}"
+     data-eox-max-zoom="{{ eox.max_zoom }}"
+     data-eox-attribution="{{ eox.attribution }}"></div>
+<noscript><p class="notice">Enable JavaScript to see the live preview map. Every style name below still links to its own page with a map of its own.</p></noscript>
+</section>
+
+{% if not families %}
+<p class="notice">No basemap styles are published yet.</p>
+{% endif %}
+
+{% for family in families %}
+<section aria-labelledby="basemap-family-{{ family.id }}-heading">
+<h2 id="basemap-family-{{ family.id }}-heading">{{ family.title }}</h2>
+<ul class="basemap-cards">
+{% for style in family.styles %}
+<li>
+<a class="basemap-card{% if default_card and style.name == default_card.name %} is-active{% endif %}"
+   href="{{ style.detail_url }}"
+   data-basemap-switch
+   data-style-url="{{ style.style_url }}"
+   data-style-name="{{ style.name }}"
+   {% if default_card and style.name == default_card.name %}aria-current="true"{% endif %}>
+<span class="basemap-card-title">{{ style.title }}</span>
+<span class="basemap-card-desc">{{ style.description }}</span>
+<span class="basemap-card-link">See this style's own page &rarr;</span>
+</a>
+</li>
+{% endfor %}
+</ul>
+</section>
+{% endfor %}
+
+<p class="notice">
+{{ overture_note }}
+<a href="{{ overture_tracking_issue_url }}" rel="noopener noreferrer nofollow">Tracking issue #63</a>.
+</p>
+{% endblock %}
+{% block scripts_extra %}
+<script src="{{ maplibre_js_url }}" integrity="{{ maplibre_js_integrity }}" crossorigin="anonymous"></script>
+{% endblock %}

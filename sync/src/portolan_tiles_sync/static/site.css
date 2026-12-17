@@ -830,3 +830,66 @@ code {
     width: 3.25rem;
   }
 }
+
+/* /basemaps/ and /basemaps/{name}/ (basemaps-pages design doc). Reuses the
+   existing tokens (--card-bg/--border/--accent) and the .preview-map /
+   .tileset sizing conventions rather than inventing a parallel scale. */
+
+.basemap-switcher-map,
+.basemap-detail-map {
+  width: 100%;
+  height: 480px;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  margin: 0.75rem 0;
+}
+
+.basemap-cards {
+  list-style: none;
+  padding: 0;
+  margin: 0.75rem 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  gap: 0.75rem;
+}
+
+.basemap-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  height: 100%;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  padding: 0.75rem 1rem;
+  background: var(--card-bg);
+  text-decoration: none;
+  color: inherit;
+}
+
+.basemap-card:hover,
+.basemap-card:focus-visible {
+  border-color: var(--accent);
+}
+
+.basemap-card.is-active {
+  border-color: var(--accent);
+  border-width: 2px;
+  padding: calc(0.75rem - 1px) calc(1rem - 1px);
+}
+
+.basemap-card-title {
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.basemap-card-desc {
+  color: var(--muted);
+  font-size: 0.9rem;
+  flex-grow: 1;
+}
+
+.basemap-card-link {
+  font-size: 0.85rem;
+  color: var(--accent);
+}
+

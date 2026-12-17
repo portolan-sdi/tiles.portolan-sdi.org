@@ -195,6 +195,13 @@ const CASES = [
   ['basemaps tile route rejects raster .webp extension', '/basemaps/tiles/world/2026-11-20/5/10/20.webp', 404],
   ['basemaps tile route rejects raster .avif extension', '/basemaps/tiles/world/2026-11-20/5/10/20.avif', 404],
 
+  // /basemaps/ and /basemaps/{name}/ pages (2026-12-17)
+  ['basemaps index rewritten to index.html', '/basemaps/', '/basemaps/index.html'],
+  ['basemaps style page rewritten to index.html', '/basemaps/portolan-light/', '/basemaps/portolan-light/index.html'],
+  ['basemaps style page without trailing slash -> 404', '/basemaps/portolan-light', 404],
+  ['basemaps style page with extra nesting -> 404', '/basemaps/portolan-light/extra/', 404],
+  ['basemaps style page id with invalid char -> 404', '/basemaps/porto lan/', 404],
+
   // /basemaps/{set}.json
   ['basemaps set json forwarded unchanged', '/basemaps/world.json', '/basemaps/world.json'],
   ['basemaps set json with embedded slash -> 404', '/basemaps/foo/bar.json', 404],

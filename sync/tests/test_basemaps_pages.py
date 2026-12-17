@@ -1,0 +1,308 @@
+"""Tests for the ``/basemaps/`` landing page and its per-style detail pages
+(``docs/superpowers/specs/2026-12-17-basemaps-pages-design.md``, plus the
+coordinator's two mid-build changes: a single switcher map rather than one
+map per card, and Overture dropped from the pages entirely in favour of a
+one-sentence status note).
+
+Conventions follow ``test_pages.py`` (the ``_TagBalanceChecker``/
+``_assert_only_known_hosts`` helpers are imported from there rather than
+duplicated) and ``_manifest_fixtures.build_full_and_gateway()`` for the
+base manifest every test starts from and overrides ``full["basemaps"]``
+on, the same way the existing basemap-adjacent tests in test_pages.py do.
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+from _manifest_fixtures import PUBLIC_BASE, build_full_and_gateway
+from test_pages import _assert_only_known_hosts, _parse, _publisher_hosts
+
+from portolan_tiles_sync import basemapmeta, pages
+
+
+@pytest.fixture
+def built_pages(tmp_path):
+    """Same fixture as ``test_pages.py``'s own (default manifest, no
+    basemaps at all) -- kept as a separate definition rather than an
+    import, since a fixture imported by name into a second test module
+    reads, to a linter, as an unused import shadowed by every test
+    function parameter of the same name."""
+    full, gateway = build_full_and_gateway()
+    pages.write_pages(tmp_path, full)
+    return tmp_path, full, gateway
+
+
+def _header(minzoom: int = 0, maxzoom: int = 15) -> dict:
+    return {
+        "tile_type": "mvt",
+        "tile_compression": "gzip",
+        "minzoom": minzoom,
+        "maxzoom": maxzoom,
+        "bounds": [-180, -85, 180, 85],
+        "center": [0, 0, 2],
+    }
+
+
+#: A realistic ``full["basemaps"]`` for these tests: one "protomaps" set
+#: feeding both the protomaps-* flavors and every portolan-* style (exactly
+#: how the real build works -- portolan-positron/light/bright/dark/hybrid
+#: are all generated from the same upstream protomaps.json source; see
+#: basemaps/portolan-flavors.mjs).
+def _basemaps_full(extra_styles: list[str] | None = None, **overrides):
+    full, _gateway = build_full_and_gateway()
+    styles = [
+        "portolan-positron",
+        "portolan-light",
+        "portolan-bright",
+        "portolan-dark",
+        "portolan-hybrid",
+        "protomaps-light",
+        "protomaps-dark",
+        "protomaps-white",
+        "protomaps-grayscale",
+        "protomaps-black",
+        *(extra_styles or []),
+    ]
+    entry = {
+        "build": "2026-11-20",
+        "read_url": "https://example.org/protomaps.pmtiles",
+        "version": "abc123abc123",
+        "header": _header(),
+        "attribution": "© OpenStreetMap contributors, Protomaps",
+        "license": "ODbL",
+        "styles": styles,
+        **overrides,
+    }
+    full["basemaps"] = {"protomaps": entry}
+    return full
+
+
+def _headings(text: str) -> list[str]:
+    return re.findall(r"<h2[^>]*>([^<]+)</h2>", text)
+
+
+# --- basemaps/index.html: families, order, no Overture ---------------------
+
+
+def test_basemaps_index_is_always_written(built_pages):
+    out_dir, _full, _gateway = built_pages
+    assert (out_dir / "basemaps" / "index.html").exists()
+
+
+def test_basemaps_index_lists_every_published_style_portolan_first(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    for style_name in full["basemaps"]["protomaps"]["styles"]:
+        assert f'data-style-name="{style_name}"' in text
+        assert f'href="/basemaps/{style_name}/"' in text
+
+    headings = _headings(text)
+    assert headings.index("Portolan styles") < headings.index("Protomaps styles")
+
+
+def test_portolan_family_orders_positron_light_bright_dark_hybrid(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    expected_order = [
+        "portolan-positron",
+        "portolan-light",
+        "portolan-bright",
+        "portolan-dark",
+        "portolan-hybrid",
+    ]
+    positions = [text.index(f'data-style-name="{name}"') for name in expected_order]
+    assert positions == sorted(positions)
+
+
+def test_no_overture_heading_or_styles_anywhere(tmp_path):
+    # Overture is gone from these pages entirely (coordinator note,
+    # 2026-12-17): no "Experimental"/"Overture" section, no overture-*
+    # entries in the switcher, even when transitionally still present in
+    # the build -- see test_unknown_style_falls_back_to_other_family below
+    # for what happens to such a style instead.
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    assert "Overture styles" not in text
+    assert "Experimental" not in text
+    assert "overture-" not in text.lower()
+    # The one permitted mention is the status note's own exact sentence.
+    assert text.count(basemapmeta.OVERTURE_NOTE) == 1
+
+
+def test_overture_status_note_always_present_and_links_the_tracking_issue(built_pages):
+    # Present even on the default fixture, which publishes no basemaps at
+    # all -- the note is about future work, not about what is published.
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "basemaps" / "index.html").read_text()
+    assert basemapmeta.OVERTURE_NOTE in text
+    assert f'href="{basemapmeta.OVERTURE_TRACKING_ISSUE_URL}"' in text
+    assert "issues/63" in text
+
+
+def test_basemaps_index_says_so_when_nothing_is_published_yet(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "basemaps" / "index.html").read_text()
+    assert "No basemap styles are published yet." in text
+
+
+# --- per-style detail pages --------------------------------------------------
+
+
+def test_one_detail_page_per_published_style(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    for style_name in full["basemaps"]["protomaps"]["styles"]:
+        detail = tmp_path / "basemaps" / style_name / "index.html"
+        assert detail.exists(), style_name
+
+
+def test_detail_page_has_dl_facts_and_three_snippets(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "portolan-positron" / "index.html").read_text()
+    style_url = f"{PUBLIC_BASE}/basemaps/styles/portolan-positron.json"
+    assert style_url in text
+    assert "ODbL" in text
+    assert "0&ndash;15" in text
+    assert "Use in MapLibre" in text
+    assert "Use in QGIS" in text
+    assert "Use in OpenLayers" in text
+    # The snippets themselves carry the real style URL, not a placeholder.
+    assert text.count(style_url) >= 3
+
+
+def test_detail_page_checker_finds_no_structural_problems(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "portolan-light" / "index.html").read_text()
+    checker = _parse(text)
+    assert checker.errors == []
+    assert checker.on_attrs == []
+    assert checker.javascript_urls == []
+
+
+# --- route-unsafe style names: no page, no link -----------------------------
+
+
+def test_non_route_safe_style_name_gets_no_page_and_no_link(tmp_path):
+    hostile = "dark\x00"
+    full = _basemaps_full(extra_styles=[hostile])
+    result = pages.write_pages(tmp_path, full)
+    assert not (tmp_path / "basemaps" / hostile).exists()
+    assert not any(key.startswith(f"basemaps/{hostile}") for key in result.keys)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    assert "\x00" not in text
+
+
+# --- a style in the manifest absent from basemapmeta.STYLE_META -----------
+
+
+def test_unknown_style_falls_back_to_other_family_with_a_warning(tmp_path):
+    full = _basemaps_full(extra_styles=["mystery-flavor"])
+    result = pages.write_pages(tmp_path, full)
+    index_text = (tmp_path / "basemaps" / "index.html").read_text()
+    assert "Other styles" in index_text
+    assert 'data-style-name="mystery-flavor"' in index_text
+    assert (tmp_path / "basemaps" / "mystery-flavor" / "index.html").exists()
+    assert any("mystery-flavor" in warning for warning in result.warnings)
+
+
+# --- a metadata row ahead of the manifest (portolan-bright/-dark as of
+# 2026-12-17) must not produce a dead link or an empty card ------------------
+
+
+def test_a_metadata_row_with_no_published_style_produces_no_link_or_page(tmp_path):
+    full = _basemaps_full()
+    # Drop portolan-bright from what the manifest actually built, even
+    # though basemapmeta.STYLE_META still describes it (it is a real row,
+    # just ahead of this build).
+    full["basemaps"]["protomaps"]["styles"] = [
+        name for name in full["basemaps"]["protomaps"]["styles"] if name != "portolan-bright"
+    ]
+    assert "portolan-bright" in basemapmeta.STYLE_META
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    assert "portolan-bright" not in text
+    assert not (tmp_path / "basemaps" / "portolan-bright").exists()
+
+
+# --- portolan-hybrid: EOX imagery, attribution, licence, widened CSP -------
+
+
+def _csp_of(text: str) -> str:
+    match = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)"', text)
+    assert match
+    import html as _html
+
+    return _html.unescape(match.group(1))
+
+
+def test_hybrid_detail_page_carries_eox_attribution_and_cc_license_statement(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "portolan-hybrid" / "index.html").read_text()
+    assert pages.EOX_IMAGERY["attribution"] in text
+    assert "CC BY-NC-SA" in text
+    assert pages.EOX_IMAGERY["license_url"] in text
+    assert "non-commercial" in text.lower()
+    assert "supply your own imagery" in text.lower() or "supply their own imagery" in text.lower()
+
+
+def test_hybrid_pages_widen_csp_and_other_pages_stay_strict(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    hybrid_detail = (tmp_path / "basemaps" / "portolan-hybrid" / "index.html").read_text()
+    other_detail = (tmp_path / "basemaps" / "portolan-positron" / "index.html").read_text()
+    index_text = (tmp_path / "basemaps" / "index.html").read_text()
+
+    hybrid_csp = _csp_of(hybrid_detail)
+    other_csp = _csp_of(other_detail)
+    index_csp = _csp_of(index_text)
+
+    assert "tiles.maps.eox.at" in hybrid_csp
+    assert "tiles.maps.eox.at" in index_csp  # the index's hybrid card can load it too.
+    assert "tiles.maps.eox.at" not in other_csp
+    assert "default-src 'none'" in other_csp
+    assert "default-src 'none'" in hybrid_csp
+
+
+def test_basemaps_index_csp_stays_strict_with_no_hybrid_published(tmp_path):
+    full = _basemaps_full()
+    full["basemaps"]["protomaps"]["styles"] = [
+        name for name in full["basemaps"]["protomaps"]["styles"] if name != "portolan-hybrid"
+    ]
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    assert "tiles.maps.eox.at" not in _csp_of(text)
+
+
+def test_hybrid_detail_map_div_carries_eox_data_attributes(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "portolan-hybrid" / "index.html").read_text()
+    assert f'data-eox-tile-url="{pages.EOX_IMAGERY["tile_url"]}"' in text
+    assert 'data-eox-tile-size="256"' in text
+
+
+def test_non_hybrid_detail_map_div_carries_no_eox_attributes(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "portolan-positron" / "index.html").read_text()
+    assert "data-eox-tile-url" not in text
+
+
+# --- only known hosts, across every basemaps page ---------------------------
+
+
+def test_basemaps_pages_only_use_known_hosts(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    publisher_hosts = _publisher_hosts(full)
+    for path in sorted((tmp_path / "basemaps").rglob("*.html")):
+        checker = _parse(path.read_text())
+        _assert_only_known_hosts(checker.srcs, extra_hosts=publisher_hosts)

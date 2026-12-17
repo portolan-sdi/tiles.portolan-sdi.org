@@ -889,3 +889,71 @@ def test_a_vector_tileset_option_with_no_layers_still_has_no_preview():
         f"console.log(JSON.stringify(m.buildOutlineStyle({json.dumps(option)})));"
     )
     assert result is None
+
+
+# --- /basemaps/ switcher: click interception and the EOX imagery source
+# (basemaps-pages design doc, 2026-12-17 switcher override) ----------------
+
+
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        ({"button": 0}, True),
+        ({"button": 1}, False),  # middle-click: let the browser open a new tab.
+        ({"button": 2}, False),  # right-click.
+        ({"button": 0, "metaKey": True}, False),  # cmd/ctrl-click: new tab.
+        ({"button": 0, "ctrlKey": True}, False),
+        ({"button": 0, "shiftKey": True}, False),  # new window.
+        ({"button": 0, "altKey": True}, False),  # "save as" in some browsers.
+    ],
+)
+def test_should_intercept_click_only_hijacks_a_plain_left_click(event, expected):
+    result = _run_node(f"console.log(JSON.stringify(m.shouldInterceptClick({json.dumps(event)})));")
+    assert result is expected
+
+
+def _fake_map_element(attrs):
+    """A JS object literal standing in for the ``<div data-basemap-*>``
+    element ``eoxSourceFromElement`` reads -- just enough of the DOM
+    element API (``getAttribute``) for the pure function under test,
+    without a real DOM (this project's Node tests never pull one in)."""
+    return (
+        "{ getAttribute: function (name) { "
+        f"return ({json.dumps(attrs)})[name] !== undefined ? ({json.dumps(attrs)})[name] : null; "
+        "} }"
+    )
+
+
+def test_eox_source_from_element_is_null_with_no_tile_url_attribute():
+    result = _run_node(
+        f"console.log(JSON.stringify(m.eoxSourceFromElement({_fake_map_element({})})));"
+    )
+    assert result is None
+
+
+def test_eox_source_from_element_builds_a_raster_source():
+    attrs = {
+        "data-eox-tile-url": "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg",
+        "data-eox-tile-size": "256",
+        "data-eox-max-zoom": "18",
+        "data-eox-attribution": "EOxCloudless https://cloudless.eox.at by EOX IT Services GmbH",
+    }
+    result = _run_node(
+        f"console.log(JSON.stringify(m.eoxSourceFromElement({_fake_map_element(attrs)})));"
+    )
+    assert result == {
+        "type": "raster",
+        "tiles": [attrs["data-eox-tile-url"]],
+        "tileSize": 256,
+        "attribution": attrs["data-eox-attribution"],
+        "maxzoom": 18,
+    }
+
+
+def test_eox_source_from_element_defaults_tile_size_when_malformed():
+    attrs = {"data-eox-tile-url": "https://tiles.maps.eox.at/{z}/{y}/{x}.jpg"}
+    result = _run_node(
+        f"console.log(JSON.stringify(m.eoxSourceFromElement({_fake_map_element(attrs)})));"
+    )
+    assert result["tileSize"] == 256
+    assert "maxzoom" not in result

@@ -187,6 +187,9 @@ function routeStats(uri) {
 
 function routeBasemaps(uri) {
   var rest = uri.slice('/basemaps/'.length);
+  // /basemaps/ and /basemaps/{name}/ pages (2026-12-17), same rewrite as
+  // routeCatalogs' /catalogs/ and /catalogs/{catalog}/.
+  if (rest === '') return '/basemaps/index.html';
   if (rest.indexOf('tiles/') === 0) {
     var segs = rest.slice('tiles/'.length).split('/');
     if (segs.length !== 5) return null;
@@ -213,6 +216,14 @@ function routeBasemaps(uri) {
     var path = rest.slice('sprites/'.length);
     if (path.length === 0) return null;
     return allValid(path.split('/')) ? uri : null;
+  }
+  // A style's own page directory, e.g. "/basemaps/portolan-light/" --
+  // checked after the four reserved prefixes above, so those bare
+  // prefixes stay unroutable instead of matching as a style name.
+  var segs = rest.split('/');
+  if (segs.length === 2 && segs[1] === '') {
+    var name = segs[0];
+    return name !== '' && SEG_RE.test(name) ? '/basemaps/' + name + '/index.html' : null;
   }
   var setId = stripExt(rest, ['.json']);
   return setId !== null && setId.indexOf('/') === -1 && SEG_RE.test(setId) ? uri : null;

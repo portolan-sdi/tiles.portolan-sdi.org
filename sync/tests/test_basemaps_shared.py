@@ -801,17 +801,37 @@ def test_documents_and_pages_read_the_basemaps_section_this_step_writes(tmp_path
     documents = documents_mod.write_documents(out_dir=tmp_path, full=full, gateway=gateway)
     rendered = pages_mod.write_pages(out_dir=tmp_path, full=full)
     assert documents.warnings == []
-    assert rendered.warnings == []
+    # basemapmeta deliberately no longer describes any overture-* style
+    # (coordinator note, 2026-12-17: Overture is dropped from the
+    # /basemaps/ pages entirely) -- "overture-default" here still gets a
+    # page, through the safe fallback, with exactly the one warning that
+    # fallback records.
+    assert len(rendered.warnings) == 1
+    assert "overture-default" in rendered.warnings[0]
 
     index = json.loads((tmp_path / "index.json").read_text())
     assert index["endpoints"]["basemap_tilejson"].endswith("/basemaps/{set}.json")
     assert index["endpoints"]["basemap_style"].endswith("/basemaps/styles/{name}.json")
 
+    # The root page no longer lists basemap styles itself (basemaps-pages
+    # design doc) -- it just links to /basemaps/, which does, Portolan/
+    # Protomaps styles through basemapmeta and "overture-default" through
+    # the fallback, each with its own detail page.
     landing = (tmp_path / "index.html").read_text()
-    for set_name in ("protomaps", "overture-base"):
-        assert set_name in landing
+    assert 'href="/basemaps/"' in landing
+
+    basemaps_index = (tmp_path / "basemaps" / "index.html").read_text()
     for style_name in ("protomaps-light", "protomaps-dark", "overture-default"):
-        assert f"/basemaps/styles/{style_name}.json" in landing
+        assert f'data-style-name="{style_name}"' in basemaps_index
+        assert (tmp_path / "basemaps" / style_name / "index.html").exists()
+
+    # The set name itself (operator/publisher-chosen, like any other
+    # display text) shows up on each style's own detail page, in its
+    # "Basemap set(s)" row.
+    protomaps_detail = (tmp_path / "basemaps" / "protomaps-light" / "index.html").read_text()
+    assert cfg.name in protomaps_detail
+    overture_detail = (tmp_path / "basemaps" / "overture-default" / "index.html").read_text()
+    assert "overture-base" in overture_detail
 
 
 def test_an_unlinkable_basemap_style_name_gets_no_link(tmp_path):
@@ -833,10 +853,17 @@ def test_an_unlinkable_basemap_style_name_gets_no_link(tmp_path):
         "warnings": [],
     }
     rendered = pages_mod.write_pages(out_dir=tmp_path, full=full)
-    landing = (tmp_path / "index.html").read_text()
-    assert "/basemaps/styles/ok-style.json" in landing
-    assert "evil" not in landing
-    assert rendered.warnings == []
+    # The root page no longer lists styles itself; /basemaps/ and
+    # "ok-style"'s own detail page do (basemaps-pages design doc).
+    basemaps_index = (tmp_path / "basemaps" / "index.html").read_text()
+    assert "/basemaps/styles/ok-style.json" in basemaps_index
+    assert "evil" not in basemaps_index
+    ok_style_detail = (tmp_path / "basemaps" / "ok-style" / "index.html").read_text()
+    assert "/basemaps/styles/ok-style.json" in ok_style_detail
+    # "ok-style" has no entry in basemapmeta.STYLE_META, so it gets the one
+    # fallback warning that is expected whenever that happens -- not zero.
+    assert len(rendered.warnings) == 1
+    assert "ok-style" in rendered.warnings[0]
 
 
 def test_one_broken_set_does_not_suppress_a_sibling_whose_name_it_prefixes(tmp_path):

@@ -22,14 +22,14 @@ range-request details of PMTiles yourself.
 <a href="/index.json">API index</a> (lists the basemap style and tile endpoints too)
 </p>
 </section>
-{% if basemaps %}
 <section>
 <h2>Basemaps</h2>
-<ul class="basemaps">
-{% for basemap in basemaps %}
-<li><code>{{ basemap.display_set }}</code> &mdash; <a href="{{ basemap.url }}">{{ basemap.display_style }}</a></li>
-{% endfor %}
-</ul>
+<p>
+This service also publishes a set of basemap styles -- plain cartography to
+put a catalog's own data on top of, with no publisher of its own: several
+Portolan styles (light and dark backdrops, plus lines and labels for
+drawing over your own imagery) and the five standard Protomaps flavors.
+<a href="/basemaps/">See what each one looks like and how to use it</a>.
+</p>
 </section>
-{% endif %}
 {% endblock %}

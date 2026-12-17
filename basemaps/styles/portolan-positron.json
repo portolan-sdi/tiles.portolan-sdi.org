@@ -4970,8 +4970,7 @@
           12
         ],
         "text-letter-spacing": 0.1,
-        "text-max-width": 9,
-        "text-transform": "uppercase"
+        "text-max-width": 9
       },
       "paint": {
         "text-color": "#8fa3b3",
@@ -9819,8 +9818,7 @@
           14,
           18,
           24
-        ],
-        "text-transform": "uppercase"
+        ]
       },
       "paint": {
         "text-color": "#8a97a3",
@@ -10732,7 +10730,7 @@
           ]
         ],
         "text-font": [
-          "Noto Sans Regular"
+          "Noto Sans Medium"
         ],
         "text-size": [
           "interpolate",
@@ -10748,11 +10746,10 @@
           16
         ],
         "text-radial-offset": 0.2,
-        "text-anchor": "center",
-        "text-transform": "uppercase"
+        "text-anchor": "center"
       },
       "paint": {
-        "text-color": "#9aa7b2",
+        "text-color": "#7b8a96",
         "text-halo-color": "#ffffff",
         "text-halo-width": 1
       }
@@ -12050,11 +12047,10 @@
           2,
           22,
           2
-        ],
-        "text-transform": "uppercase"
+        ]
       },
       "paint": {
-        "text-color": "#697b89",
+        "text-color": "#3c4b5a",
         "text-halo-color": "#fafaf8",
         "text-halo-width": 1
       }

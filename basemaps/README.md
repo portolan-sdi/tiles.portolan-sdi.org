@@ -16,17 +16,23 @@ which version/commit is pinned, and its licence.
 
 ## What's generated vs. vendored vs. fetched
 
-- **Generated and committed**: `basemaps/styles/*.json` (10 files), written by
+- **Generated and committed**: `basemaps/styles/*.json` (11 files), written by
   `node build-styles.mjs` (see `package.json`'s `"build"` script). Five
-  Protomaps flavors from `@protomaps/basemaps`, two of this service's own
+  Protomaps flavors from `@protomaps/basemaps`, three of this service's own
   colour flavors over the same Protomaps source
-  (`portolan-{positron,light}`, defined in `basemaps/portolan-flavors.mjs`),
+  (`portolan-{positron,light,hybrid}`, defined in `basemaps/portolan-flavors.mjs`),
   plus three rewritten Overture styles (`overture-{default,dark,positron}`).
-  The two `portolan-*` styles are colour tokens only: they are fed to the
+  The three `portolan-*` styles are colour tokens only: they are fed to the
   same upstream `layers()` generator as the five named flavors, so the layer
   list, filters and zoom ramps come from `@protomaps/basemaps` and track it
-  across version bumps. Neither adds a font or a sprite sheet -- both reuse
-  the existing glyph route and the upstream `v4/light` sprites.
+  across version bumps. None of them adds a font or a sprite sheet -- all
+  reuse the existing glyph route and the upstream `v4/light` sprites.
+  `portolan-hybrid` is additionally marked `overlayOnly`, which drops every
+  `background` and `fill` layer from the generated list, so the style is
+  transparent apart from its lines and labels. It ships no imagery source:
+  this service does not proxy or re-host third-party imagery, and
+  contracts.md §8's URL backstop would reject a foreign host in a style
+  anyway, so the client supplies the imagery underneath.
 - **Vendored and committed**: `basemaps/vendor/overture/{style.json,
   style-dark.json,style-positron.json}`, an unmodified copy of three style
   documents from the `overture-pmtiles-styles` repository (see that

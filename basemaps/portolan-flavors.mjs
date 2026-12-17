@@ -100,13 +100,18 @@ export const PORTOLAN_POSITRON = {
   roads_label_major: "#78889a",
   roads_label_major_halo: "#ffffff",
   ocean_label: "#8fa3b3",
+  // Place labels run darkest at the top of the hierarchy and lighten
+  // downwards: country, city, state, neighbourhood, address. Upstream had
+  // country lighter than city, which reads as backwards once the labels
+  // are no longer in all caps -- the caps were doing the ranking, and with
+  // them gone the colour has to.
   subplace_label: "#8a97a3",
   subplace_label_halo: "#ffffff",
   city_label: "#5b6b78",
   city_label_halo: "#ffffff",
-  state_label: "#9aa7b2",
+  state_label: "#7b8a96",
   state_label_halo: "#ffffff",
-  country_label: "#697b89",
+  country_label: "#3c4b5a",
   address_label: "#9aa5ae",
   address_label_halo: "#ffffff",
 
@@ -217,13 +222,15 @@ export const PORTOLAN_LIGHT = {
   roads_label_major: "#7d776a",
   roads_label_major_halo: "#fbfaf6",
   ocean_label: "#7f9aa3",
+  // Same ranking as Portolan Positron, in this flavor's warm family:
+  // country darkest, then city, state, neighbourhood, address.
   subplace_label: "#8d8678",
   subplace_label_halo: "#fbfaf6",
   city_label: "#4f4a40",
   city_label_halo: "#fbfaf6",
-  state_label: "#9a9183",
+  state_label: "#857c6e",
   state_label_halo: "#fbfaf6",
-  country_label: "#6e6659",
+  country_label: "#3f3a30",
   address_label: "#9d9688",
   address_label_halo: "#fbfaf6",
 
@@ -249,7 +256,193 @@ export const PORTOLAN_LIGHT = {
   },
 };
 
+// `portolan-hybrid`: roads, boundaries and labels for drawing on top of
+// satellite or aerial imagery -- the "hybrid" of a hybrid basemap, without
+// the imagery.
+//
+// It ships no imagery source and no background, and `buildPortolanStyle()`
+// drops every area fill (earth, land cover, land use, water, buildings) from
+// the generated layer list, leaving lines and symbols over transparency. The
+// client supplies the imagery underneath, as its own raster source beneath
+// this style's layers.
+//
+// That is a deliberate split, not a shortcut. The Overture style this is
+// modelled on embeds Esri World Imagery as a raster source; this service
+// neither proxies nor re-hosts third-party imagery, and contracts.md §8's
+// URL backstop would reject the style for naming a foreign host anyway.
+// Shipping the overlay alone keeps the choice of imagery -- and its terms of
+// use -- with whoever is actually displaying it.
+//
+// Everything is therefore tuned for legibility over a dark, noisy, arbitrary
+// background: white or near-white marks, every label carrying a dark halo,
+// and road fills slightly transparent so imagery reads through them rather
+// than being blanked out.
+const HALO = "rgba(0, 0, 0, 0.72)";
+
+export const PORTOLAN_HYBRID = {
+  // Transparent: the imagery below is the background. These fills are
+  // filtered out of the generated layer list and are listed only because
+  // the Flavor shape requires every key. Three tokens that look like they
+  // belong in this group are not in it -- `earth`, `water` and `pier`
+  // below -- because the generator spends them on marks that survive the
+  // filter. Check before adding a key here.
+  background: "rgba(0, 0, 0, 0)",
+  park_a: "rgba(0, 0, 0, 0)",
+  park_b: "rgba(0, 0, 0, 0)",
+  hospital: "rgba(0, 0, 0, 0)",
+  industrial: "rgba(0, 0, 0, 0)",
+  school: "rgba(0, 0, 0, 0)",
+  wood_a: "rgba(0, 0, 0, 0)",
+  wood_b: "rgba(0, 0, 0, 0)",
+  pedestrian: "rgba(0, 0, 0, 0)",
+  scrub_a: "rgba(0, 0, 0, 0)",
+  scrub_b: "rgba(0, 0, 0, 0)",
+  glacier: "rgba(0, 0, 0, 0)",
+  sand: "rgba(0, 0, 0, 0)",
+  beach: "rgba(0, 0, 0, 0)",
+  aerodrome: "rgba(0, 0, 0, 0)",
+  zoo: "rgba(0, 0, 0, 0)",
+  military: "rgba(0, 0, 0, 0)",
+  buildings: "rgba(0, 0, 0, 0)",
+
+  // The generator spends `earth` on the text-halo-color of `places_country`
+  // and `pois`, not only on the dropped earth fill. Transparent here left
+  // country names and every POI label as bare white text on arbitrary
+  // imagery -- the two label classes most likely to land on bright ground,
+  // and precisely what the halos exist to prevent.
+  earth: HALO,
+
+  // `pier` colours the `roads_pier` *line*, which survives the filter.
+  // Transparent made it a dead layer; piers and jetties are visible
+  // structures on imagery and worth drawing.
+  pier: "rgba(255, 255, 255, 0.5)",
+
+  // The water *fill* is filtered out while the river and stream *lines*
+  // are kept, and both read this one token. A visible blue is what
+  // separates a watercourse from a road here; left transparent, every
+  // river disappeared.
+  water: "rgba(146, 198, 224, 0.8)",
+
+  // Runways read as lines over imagery, so these are kept.
+  runway: "rgba(255, 255, 255, 0.55)",
+
+  // Tunnels: visible but clearly subordinate, since the imagery shows no
+  // tunnel at all.
+  tunnel_other_casing: "rgba(0, 0, 0, 0.35)",
+  tunnel_minor_casing: "rgba(0, 0, 0, 0.35)",
+  tunnel_link_casing: "rgba(0, 0, 0, 0.35)",
+  tunnel_major_casing: "rgba(0, 0, 0, 0.4)",
+  tunnel_highway_casing: "rgba(0, 0, 0, 0.45)",
+  tunnel_other: "rgba(255, 255, 255, 0.3)",
+  tunnel_minor: "rgba(255, 255, 255, 0.3)",
+  tunnel_link: "rgba(255, 255, 255, 0.35)",
+  tunnel_major: "rgba(255, 255, 255, 0.4)",
+  tunnel_highway: "rgba(255, 255, 255, 0.45)",
+
+  // Roads: a dark casing gives the fill something to sit against on pale
+  // imagery (desert, snow, cloud) as well as dark.
+  //
+  // The hierarchy is carried by warmth as well as brightness. All-white
+  // roads at similar opacities turn a city into an undifferentiated white
+  // web over imagery, so the residential end is held well back and only
+  // motorways get the warm amber that every hybrid basemap uses to mark
+  // them -- a muted khaki rather than a bright amber, the tone Google's
+  // hybrid uses, which marks the road without glowing off the imagery.
+  // Imagery reads through the lower classes rather than being painted out.
+  minor_service_casing: "rgba(0, 0, 0, 0.34)",
+  minor_casing: "rgba(0, 0, 0, 0.4)",
+  link_casing: "rgba(0, 0, 0, 0.5)",
+  major_casing_late: "rgba(0, 0, 0, 0.52)",
+  highway_casing_late: "rgba(0, 0, 0, 0.6)",
+  other: "rgba(255, 255, 255, 0.3)",
+  minor_service: "rgba(255, 255, 255, 0.34)",
+  minor_a: "rgba(255, 255, 255, 0.4)",
+  minor_b: "rgba(255, 255, 255, 0.55)",
+  link: "rgba(240, 230, 205, 0.8)",
+  major_casing_early: "rgba(0, 0, 0, 0.52)",
+  major: "rgba(246, 240, 225, 0.88)",
+  highway_casing_early: "rgba(0, 0, 0, 0.6)",
+  highway: "rgba(228, 209, 161, 0.95)",
+  railway: "rgba(255, 255, 255, 0.42)",
+
+  // Boundaries in the brand's yellow-green: the one hue here that no
+  // satellite imagery produces naturally, so an administrative line is
+  // never mistaken for something on the ground.
+  boundaries: "rgba(192, 216, 91, 0.85)",
+
+  bridges_other_casing: "rgba(0, 0, 0, 0.4)",
+  bridges_minor_casing: "rgba(0, 0, 0, 0.45)",
+  bridges_link_casing: "rgba(0, 0, 0, 0.5)",
+  bridges_major_casing: "rgba(0, 0, 0, 0.5)",
+  bridges_highway_casing: "rgba(0, 0, 0, 0.55)",
+  bridges_other: "rgba(255, 255, 255, 0.34)",
+  bridges_minor: "rgba(255, 255, 255, 0.55)",
+  bridges_link: "rgba(240, 230, 205, 0.8)",
+  bridges_major: "rgba(246, 240, 225, 0.88)",
+  bridges_highway: "rgba(228, 209, 161, 0.95)",
+
+  // Labels: white, stepped by opacity rather than by hue, every one of
+  // them haloed.
+  roads_label_minor: "rgba(255, 255, 255, 0.85)",
+  roads_label_minor_halo: HALO,
+  roads_label_major: "#ffffff",
+  roads_label_major_halo: HALO,
+  ocean_label: "rgba(225, 240, 245, 0.9)",
+  subplace_label: "rgba(255, 255, 255, 0.85)",
+  subplace_label_halo: HALO,
+  city_label: "#ffffff",
+  city_label_halo: HALO,
+  state_label: "rgba(255, 255, 255, 0.8)",
+  state_label_halo: HALO,
+  country_label: "#ffffff",
+  address_label: "rgba(255, 255, 255, 0.75)",
+  address_label_halo: HALO,
+
+  // Bright enough to hold up against imagery of any brightness; the
+  // muted versions used by the light flavors disappear over dark ground.
+  pois: {
+    blue: "#a8dcf5",
+    green: "#b6e8a2",
+    lapis: "#b4c6f7",
+    pink: "#f9bcde",
+    red: "#ffb3a0",
+    slategray: "#d6dbe6",
+    tangerine: "#ffd194",
+    turquoise: "#a5f0ec",
+  },
+
+  // Filtered out with the other fills; present because the shape needs it.
+  landcover: {
+    grassland: "rgba(0, 0, 0, 0)",
+    barren: "rgba(0, 0, 0, 0)",
+    urban_area: "rgba(0, 0, 0, 0)",
+    farmland: "rgba(0, 0, 0, 0)",
+    glacier: "rgba(0, 0, 0, 0)",
+    scrub: "rgba(0, 0, 0, 0)",
+    forest: "rgba(0, 0, 0, 0)",
+  },
+};
+
 export const PORTOLAN_FLAVORS = [
   { id: "portolan-positron", name: "Portolan Positron", flavor: PORTOLAN_POSITRON },
   { id: "portolan-light", name: "Portolan Light", flavor: PORTOLAN_LIGHT },
+  {
+    id: "portolan-hybrid",
+    name: "Portolan Hybrid",
+    flavor: PORTOLAN_HYBRID,
+    // Drop every area fill and the background, leaving lines and symbols
+    // over transparency. See the comment on PORTOLAN_HYBRID above.
+    overlayOnly: true,
+    // The generator paints road shield text with `roads_label_major`, the
+    // same token it uses for road name labels. Over imagery those labels
+    // must be white, but a shield's white sprite pill then gets white text
+    // on it and every shield reads blank. Shields are the one mark here
+    // drawn on an opaque background of their own, so they get ink.
+    shieldTextColor: "#1f2d36",
+    // Water labels take their halo from `water`, which here must stay a
+    // visible blue for the river lines. That left pale text on a pale blue
+    // halo over imagery of unknown brightness, so they get the same dark
+    // halo every other label has.
+    waterLabelHaloColor: HALO,
+  },
 ];

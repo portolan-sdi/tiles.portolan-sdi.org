@@ -67,7 +67,73 @@ function buildProtomapsStyle(flavor) {
 // reuse the upstream `light` sprite sheet: sprites are five prebuilt sheets
 // fetched from protomaps/basemaps-assets, there is no per-flavor generation
 // step to hook into, and `light` is the one that suits a pale basemap.
-function buildPortolanStyle({ name, flavor }) {
+// An overlay-only flavor keeps just the marks that carry information the
+// imagery underneath cannot: lines and labels. Every area fill, and the
+// background, is dropped, so the style is transparent wherever it does not
+// draw something. Layer order is otherwise untouched.
+// Keep lines and symbols, which is the contract the tests assert, rather
+// than naming the types to drop. Stated this way a future upstream area
+// type -- fill-extrusion, say -- is left out on its own instead of
+// silently shipping as the only opaque thing in a transparent style.
+function toOverlayLayers(generated) {
+  return generated.filter(
+    (layer) => layer.type === "line" || layer.type === "symbol",
+  );
+}
+
+// Upstream sets country, region, neighbourhood and ocean labels in all
+// caps. Google Maps sets all of them in mixed case and carries the
+// hierarchy with weight, size and colour instead, which is easier to read
+// at a glance and far kinder to long names and non-Latin scripts. Regions
+// step up to Medium to keep some presence once the caps are gone;
+// countries already use it.
+function withMixedCaseLabels(generated) {
+  return generated.map((layer) => {
+    if (!layer.layout || layer.layout["text-transform"] !== "uppercase") {
+      return layer;
+    }
+    const { "text-transform": _dropped, ...layout } = layer.layout;
+    if (layer.id === "places_region") layout["text-font"] = ["Noto Sans Medium"];
+    return { ...layer, layout };
+  });
+}
+
+// The shield sprite carries its own opaque pill, so its text colour has to
+// be set independently of the road-label colour the generator derives it
+// from. See `shieldTextColor` in basemaps/portolan-flavors.mjs.
+function withShieldTextColor(generated, color) {
+  return generated.map((layer) =>
+    layer.id === "roads_shields"
+      ? { ...layer, paint: { ...layer.paint, "text-color": color } }
+      : layer,
+  );
+}
+
+// Water label halos come from the `water` token, which the hybrid needs to
+// keep as a visible blue for its river lines. See `waterLabelHaloColor` in
+// basemaps/portolan-flavors.mjs.
+function withWaterLabelHalo(generated, color) {
+  return generated.map((layer) =>
+    layer.type === "symbol" && layer.id.startsWith("water_")
+      ? { ...layer, paint: { ...layer.paint, "text-halo-color": color } }
+      : layer,
+  );
+}
+
+function buildPortolanStyle({
+  name,
+  flavor,
+  overlayOnly = false,
+  shieldTextColor,
+  waterLabelHaloColor,
+}) {
+  let generated = layers("protomaps", flavor, { lang: PROTOMAPS_LANGUAGE });
+  generated = withMixedCaseLabels(generated);
+  if (overlayOnly) generated = toOverlayLayers(generated);
+  if (shieldTextColor) generated = withShieldTextColor(generated, shieldTextColor);
+  if (waterLabelHaloColor) {
+    generated = withWaterLabelHalo(generated, waterLabelHaloColor);
+  }
   return {
     version: 8,
     name,
@@ -78,7 +144,7 @@ function buildPortolanStyle({ name, flavor }) {
         attribution: PROTOMAPS_ATTRIBUTION,
       },
     },
-    layers: layers("protomaps", flavor, { lang: PROTOMAPS_LANGUAGE }),
+    layers: generated,
     glyphs: `${PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`,
     sprite: `${PUBLIC_BASE}/basemaps/sprites/v4/light`,
   };

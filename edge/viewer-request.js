@@ -83,19 +83,28 @@ function validTile(zs, xs, ys, maxZ) {
   return x >= 0 && x < max && y >= 0 && y < max;
 }
 
+// Hosted glyph families beyond Noto Sans, each served as '<Family>
+// Regular|Medium|Italic' (Medium = the emphasis cut). Prefix match on the
+// stack's first face; anything else falls back to Noto, so no well-formed
+// glyph request ever 404s (docs/plan.md).
+var FONT_FAMILIES = ['Red Hat Text'];
+
 function fontFace(decodedStack) {
   var first = decodedStack.split(',')[0].trim().toLowerCase();
-  if (first.indexOf('italic') !== -1 || first.indexOf('oblique') !== -1) return 'Noto Sans Italic';
-  if (
-    first.indexOf('bold') !== -1 ||
-    first.indexOf('medium') !== -1 ||
-    first.indexOf('semibold') !== -1 ||
-    first.indexOf('black') !== -1 ||
-    first.indexOf('heavy') !== -1
-  ) {
-    return 'Noto Sans Medium';
+  var cut =
+    first.indexOf('italic') !== -1 || first.indexOf('oblique') !== -1
+      ? ' Italic'
+      : first.indexOf('bold') !== -1 ||
+          first.indexOf('medium') !== -1 ||
+          first.indexOf('semibold') !== -1 ||
+          first.indexOf('black') !== -1 ||
+          first.indexOf('heavy') !== -1
+        ? ' Medium'
+        : ' Regular';
+  for (var i = 0; i < FONT_FAMILIES.length; i++) {
+    if (first.indexOf(FONT_FAMILIES[i].toLowerCase()) === 0) return FONT_FAMILIES[i] + cut;
   }
-  return 'Noto Sans Regular';
+  return 'Noto Sans' + cut;
 }
 
 function fontsRoute(rawStack, rawRangeExt) {

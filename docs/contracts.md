@@ -404,10 +404,16 @@ re-fetched by each.
 - The viewer's query string is always removed.
 - Fonts: `{range}` must be `{start}-{end}` with `start` a multiple of 256,
   `end = start + 255`, `end ≤ 65535`. The fontstack is split on `,`; the first
-  face decides: contains `italic` or `oblique` (case-insensitive) →
-  `Noto Sans Italic`; else contains `bold`, `medium`, `semibold`, `black` or
-  `heavy` → `Noto Sans Medium`; else `Noto Sans Regular`. The URI is rewritten
-  to `/basemaps/fonts/{face, percent-encoded}/{range}.pbf`.
+  face decides, in two parts. Family: if the face (lowercased) starts with a
+  hosted family name from `edge/viewer-request.js`'s `FONT_FAMILIES` list,
+  that family; else `Noto Sans`. Cut: contains `italic` or `oblique`
+  (case-insensitive) → `Italic`; else contains `bold`, `medium`, `semibold`,
+  `black` or `heavy` → `Medium`; else `Regular`. The result is
+  `{family} {cut}` — every hosted family is published as exactly those three
+  directories, with `Medium` holding the family's emphasis cut whatever its
+  true weight — and an unrecognised family always lands on a Noto directory,
+  so no well-formed glyph request 404s. The URI is rewritten to
+  `/basemaps/fonts/{face, percent-encoded}/{range}.pbf`.
 - Source file `edge/viewer-request.js` must stay under 10,240 bytes; the
   generated code (§11's region set injected into the committed source)
   must also stay under 10,240 bytes, checked at the maximum region count.

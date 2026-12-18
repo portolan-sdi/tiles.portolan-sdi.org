@@ -47,6 +47,18 @@ export const KNOWN_FAMILIES = [
   "Nunito Regular",
   "Nunito Medium",
   "Nunito Italic",
+  "Inter Regular",
+  "Inter Medium",
+  "Inter Italic",
+  "Fira Sans Regular",
+  "Fira Sans Medium",
+  "Fira Sans Italic",
+  "PT Sans Regular",
+  "PT Sans Medium",
+  "PT Sans Italic",
+  "Montserrat Regular",
+  "Montserrat Medium",
+  "Montserrat Italic",
 ];
 
 // Replica of `FONT_FAMILIES` + `fontFace()` in edge/viewer-request.js.
@@ -55,7 +67,7 @@ export const KNOWN_FAMILIES = [
 // budget -- infra/test/edge-code-generated.test.ts -- that a build-time
 // import would disturb). If you change edge/viewer-request.js's
 // FONT_FAMILIES or fontFace, change these too, in the same commit.
-export const FONT_FAMILIES = ["Red Hat Text", "Nunito"];
+export const FONT_FAMILIES = ["Red Hat Text", "Nunito", "Inter", "Fira Sans", "PT Sans", "Montserrat"];
 
 export function fontFace(decodedStack) {
   const first = decodedStack.split(",")[0].trim().toLowerCase();

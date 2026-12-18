@@ -129,15 +129,37 @@ def test_with_no_token_map_directory_every_style_is_still_offered(tmp_path, monk
     assert 'data-style-name="protomaps-light"' in text
 
 
-def test_customize_page_keeps_the_strict_csp(tmp_path):
-    # Both fetches the page makes -- the committed style and its token map --
-    # are same-origin, so connect-src 'self' already covers them and nothing
-    # needs widening. No EOX imagery here either.
+def test_customize_page_widens_csp_and_carries_imagery_config_for_hybrid(tmp_path):
+    # portolan-hybrid is offered, so the customizer must be able to draw the
+    # same EOX imagery under it as /basemaps/ and the hybrid detail page do:
+    # the CSP widens to CSP_CONTENT_WITH_EOX and the map element carries the
+    # data-eox-* attributes site.js's eoxSourceFromElement reads. The two
+    # always travel together (the context computes both from one needs_eox).
     pages.write_pages(tmp_path, _basemaps_full())
-    csp = _csp_of(_page(tmp_path))
+    text = _page(tmp_path)
+    csp = _csp_of(text)
+    assert csp == pages.CSP_CONTENT_WITH_EOX
+    assert "tiles.maps.eox.at" in csp
+    assert 'data-eox-tile-url="' in text
+    assert f'data-eox-attribution="{html.escape(pages.EOX_IMAGERY["attribution"])}"' in text
+
+
+def test_customize_page_keeps_the_strict_csp_without_hybrid(tmp_path):
+    # Without hybrid among the offered styles both fetches the page makes --
+    # the committed style and its token map -- are same-origin, so
+    # connect-src 'self' already covers them and nothing is widened, and no
+    # imagery config rides on the map element for site.js to act on.
+    full = _basemaps_full()
+    full["basemaps"]["protomaps"]["styles"] = [
+        name for name in PORTOLAN_STYLES if name != "portolan-hybrid"
+    ]
+    pages.write_pages(tmp_path, full)
+    text = _page(tmp_path)
+    csp = _csp_of(text)
     assert csp == pages.CSP_CONTENT
     assert "connect-src 'self';" in csp
     assert "tiles.maps.eox.at" not in csp
+    assert "data-eox-tile-url" not in text
 
 
 def test_customize_page_is_a_full_viewport_app_not_a_document(tmp_path):

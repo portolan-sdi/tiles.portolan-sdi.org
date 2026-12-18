@@ -122,6 +122,108 @@ STACKS.push(
   },
 );
 
+// Four more hosted families (user request 2026-12-18: "a variety of nice
+// styles for cartography"), all from the same pinned google/fonts commit:
+//   Inter       - neutral grotesque, exceptional small-size legibility
+//                 (VF with an optical-size axis; pinned at opsz=14, the
+//                 text-size design. Emphasis: its Medium 500, which Inter's
+//                 higher stroke contrast keeps clearly distinct).
+//   Fira Sans   - humanist, warm, strong at small sizes (true statics
+//                 upstream, served unmodified).
+//   PT Sans     - designed by ParaType for public signage and wayfinding,
+//                 a classic cartographic voice (statics; no Medium cut
+//                 exists, so 'PT Sans Medium' holds Bold 700. OFL with
+//                 Reserved Font Names "PT Sans"/"ParaType": the TTFs are
+//                 served unmodified into PBFs - the same posture as the
+//                 bundled Noto (RFN "Noto") and Red Hat Text (RFN "Red
+//                 Hat") stacks).
+//   Montserrat  - geometric display face for maps that want personality
+//                 (VF, no RFN; emphasis SemiBold 600 - like Nunito, its
+//                 500 sits too close to Regular at label sizes).
+const GF = (family, file) =>
+  `https://raw.githubusercontent.com/google/fonts/${GOOGLE_FONTS_COMMIT}/ofl/${family}/${file}`;
+
+STACKS.push(
+  {
+    dir: 'Inter Regular',
+    noto: 'Noto Sans Regular',
+    url: GF('inter', 'Inter%5Bopsz,wght%5D.ttf'),
+    sha256: '29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031',
+    instance: 'opsz=14 wght=400',
+  },
+  {
+    dir: 'Inter Medium',
+    noto: 'Noto Sans Medium',
+    url: GF('inter', 'Inter%5Bopsz,wght%5D.ttf'),
+    sha256: '29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031',
+    instance: 'opsz=14 wght=500',
+  },
+  {
+    dir: 'Inter Italic',
+    noto: 'Noto Sans Italic',
+    url: GF('inter', 'Inter-Italic%5Bopsz,wght%5D.ttf'),
+    sha256: 'acd98e64795781b2058f07b18475e0ecee2a0fe2b42a49e2f9e37d0d6bf66ce6',
+    instance: 'opsz=14 wght=400',
+  },
+  {
+    dir: 'Fira Sans Regular',
+    noto: 'Noto Sans Regular',
+    url: GF('firasans', 'FiraSans-Regular.ttf'),
+    sha256: 'c29556a2719bf613ef3d5e070e40d903a8965d9c081beca1375dc1e6e0f93c23',
+  },
+  {
+    dir: 'Fira Sans Medium',
+    noto: 'Noto Sans Medium',
+    url: GF('firasans', 'FiraSans-Medium.ttf'),
+    sha256: 'cbc1842cbed8c1d1146ba7c9db97d8f28c9bedfd25f41c5b0e1259ca48622328',
+  },
+  {
+    dir: 'Fira Sans Italic',
+    noto: 'Noto Sans Italic',
+    url: GF('firasans', 'FiraSans-Italic.ttf'),
+    sha256: 'a4204f9a8029c1c55daa5385ac95936f74abea3e232770f1fb2862a19d1dfa13',
+  },
+  {
+    dir: 'PT Sans Regular',
+    noto: 'Noto Sans Regular',
+    url: GF('ptsans', 'PT_Sans-Web-Regular.ttf'),
+    sha256: '9cc831490532009bae2b3ce0d39c62adfc889060beb421593bfd9d2396d0f10a',
+  },
+  {
+    dir: 'PT Sans Medium',
+    noto: 'Noto Sans Medium',
+    url: GF('ptsans', 'PT_Sans-Web-Bold.ttf'),
+    sha256: '3128bd5ecf01816e59a23d54c57a7a6b14615b07db53ff277c77376010265b05',
+  },
+  {
+    dir: 'PT Sans Italic',
+    noto: 'Noto Sans Italic',
+    url: GF('ptsans', 'PT_Sans-Web-Italic.ttf'),
+    sha256: '5a90fe2d0cd798700935240580bdcc12c0ffc9102c0c7163b3418e13bc21debd',
+  },
+  {
+    dir: 'Montserrat Regular',
+    noto: 'Noto Sans Regular',
+    url: GF('montserrat', 'Montserrat%5Bwght%5D.ttf'),
+    sha256: '0f7b311b2f3279e4eef9b2f968bcdbab6e28f4daeb1f049f4f278a902bcd82f7',
+    instance: 'wght=400',
+  },
+  {
+    dir: 'Montserrat Medium',
+    noto: 'Noto Sans Medium',
+    url: GF('montserrat', 'Montserrat%5Bwght%5D.ttf'),
+    sha256: '0f7b311b2f3279e4eef9b2f968bcdbab6e28f4daeb1f049f4f278a902bcd82f7',
+    instance: 'wght=600',
+  },
+  {
+    dir: 'Montserrat Italic',
+    noto: 'Noto Sans Italic',
+    url: GF('montserrat', 'Montserrat-Italic%5Bwght%5D.ttf'),
+    sha256: '51607f316bc020e59f03cbf51543eecffbea501c0b31d73e5b82927c5cca442c',
+    instance: 'wght=400',
+  },
+);
+
 const LICENSES = [
   {
     file: 'RedHatFont-LICENSE.txt',
@@ -133,12 +235,33 @@ const LICENSES = [
     url: `${NUNITO_BASE}/OFL.txt`,
     sha256: '580df76c95a1ec5ab878ceb25bb3d85c6a076804e9c970c8c6972aea775fdf65',
   },
+  {
+    file: 'Inter-OFL.txt',
+    url: GF('inter', 'OFL.txt'),
+    sha256: '5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57',
+  },
+  {
+    file: 'FiraSans-OFL.txt',
+    url: GF('firasans', 'OFL.txt'),
+    sha256: '8f24842e9174beda18a556c2ae7d54f5dc444340c19a3a9ef77e23bca366adbd',
+  },
+  {
+    file: 'PTSans-OFL.txt',
+    url: GF('ptsans', 'OFL.txt'),
+    sha256: '2758cf7a872827f39661cf8cc24188113c030447aefb5ca7145993650076ca8c',
+  },
+  {
+    file: 'Montserrat-OFL.txt',
+    url: GF('montserrat', 'OFL.txt'),
+    sha256: '8b7141c03fa4f8d44e6345d5d4931709290f0f67875e452e95ac1fd3a027802e',
+  },
 ];
 
-// Instance a variable font at one axis location with the pinned fonttools,
-// via temp files (varLib.instancer is file-in/file-out). Requires `uvx` on
-// PATH - true locally (uv is this repo's Python runner) and in sync.yml's
-// job, which sets up uv before this script runs.
+// Instance a variable font at one axis location (space-separated
+// `axis=value` pairs) with the pinned fonttools, via temp files
+// (varLib.instancer is file-in/file-out). Requires `uvx` on PATH - true
+// locally (uv is this repo's Python runner) and in sync.yml's job, which
+// sets up uv before this script runs.
 function instanceStatic(vfBytes, axis) {
   const work = mkdtempSync(join(tmpdir(), 'portolan-instancer-'));
   try {
@@ -147,7 +270,7 @@ function instanceStatic(vfBytes, axis) {
     writeFileSync(vfPath, vfBytes);
     const run = spawnSync(
       'uvx',
-      ['--from', `fonttools==${FONTTOOLS_VERSION}`, 'fonttools', 'varLib.instancer', vfPath, axis, '-o', outPath],
+      ['--from', `fonttools==${FONTTOOLS_VERSION}`, 'fonttools', 'varLib.instancer', vfPath, ...axis.split(' '), '-o', outPath],
       { stdio: ['ignore', 'ignore', 'pipe'] },
     );
     if (run.status !== 0) {

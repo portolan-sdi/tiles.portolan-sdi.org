@@ -164,6 +164,12 @@ When you are done, check that the style still validates (the validate function i
 
 <div class="customize-map-column">
 <div id="basemap-customize-map" class="customize-map" role="region"
+     {% if eox %}
+     data-eox-tile-url="{{ eox.tile_url }}"
+     data-eox-tile-size="{{ eox.tile_size }}"
+     data-eox-max-zoom="{{ eox.max_zoom }}"
+     data-eox-attribution="{{ eox.attribution }}"
+     {% endif %}
      aria-label="Live preview of the style you are customizing. Changes in the panel beside it are applied here as you make them."></div>
 <noscript><p class="notice">This page needs JavaScript: the whole customizer runs in your browser. Every style it offers is linked in the panel and has a page of its own.</p></noscript>
 <p id="customize-status" class="visually-hidden" role="status" aria-live="polite"></p>

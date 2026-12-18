@@ -2312,6 +2312,29 @@
     });
     map.addControl(new maplibregl.NavigationControl());
 
+    // portolan-hybrid gets the same EOX imagery underneath here as on
+    // /basemaps/ and its own detail page (data-eox-* on the map element;
+    // absent when the hybrid style isn't offered). NOT the switcher's
+    // pendingStyleNames queue: that pairs each style.load with the
+    // setStyle(url) that caused it, but this map's setStyle(doc) usually
+    // takes MapLibre's diff path, which fires no style.load at all -- and
+    // the diff also strips the runtime-added imagery layer (absent from
+    // every patched doc). So instead one persistent styledata listener
+    // re-asserts the invariant after every style mutation, full load or
+    // diff: hybrid on screen means imagery underneath, anything else means
+    // none. ensureEoxImagery/removeEoxImagery are both idempotent no-ops
+    // when the map is already right, so firing often is free, and a
+    // styledata that lands between a switch's state change and its doc
+    // applying is corrected by the next one a frame later.
+    var eoxSource = eoxSourceFromElement(mapEl);
+    map.on("styledata", function () {
+      if (state.name === "portolan-hybrid") {
+        ensureEoxImagery(map, eoxSource);
+      } else {
+        removeEoxImagery(map);
+      }
+    });
+
     function announce(text) {
       if (statusEl) {
         statusEl.textContent = text;

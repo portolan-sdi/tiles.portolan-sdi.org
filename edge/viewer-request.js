@@ -87,7 +87,7 @@ function validTile(zs, xs, ys, maxZ) {
 // Regular|Medium|Italic' (Medium = the emphasis cut). Prefix match on the
 // stack's first face; anything else falls back to Noto, so no well-formed
 // glyph request ever 404s (docs/plan.md).
-var FONT_FAMILIES = ['Red Hat Text', 'Nunito'];
+var FONT_FAMILIES = ['Red Hat Text', 'Nunito', 'Inter', 'Fira Sans', 'PT Sans', 'Montserrat'];
 
 function fontFace(decodedStack) {
   var first = decodedStack.split(',')[0].trim().toLowerCase();

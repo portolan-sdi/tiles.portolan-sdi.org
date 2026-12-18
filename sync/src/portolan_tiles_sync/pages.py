@@ -1224,7 +1224,15 @@ def _basemaps_openlayers_context(
 #: the two agree, so a one-sided edit fails the suite rather than the browser.
 #: Extending this list is the whole job of adding a family to the picker --
 #: nothing else in this package, the templates or ``site.js`` names a family.
-HOSTED_FONT_FAMILIES = ["Noto Sans", "Red Hat Text", "Nunito"]
+HOSTED_FONT_FAMILIES = [
+    "Noto Sans",
+    "Red Hat Text",
+    "Nunito",
+    "Inter",
+    "Fira Sans",
+    "PT Sans",
+    "Montserrat",
+]
 
 #: The cuts each family is served in. A style's default stack is spelled
 #: ``<Family> <Cut>``, which is what makes a family swap on
@@ -1402,9 +1410,12 @@ def _basemaps_customize_context(
     Nothing here is server-side rendering of a *customised* style: the page
     fetches the committed ``/basemaps/styles/{name}.json`` and its token map
     (``TOKENMAP_ASSET_TEMPLATE``) from this same origin and does all the work
-    client-side. That is why the CSP stays ``CSP_CONTENT`` untouched --
-    ``connect-src 'self'`` already covers both fetches, and this page talks to
-    no host but this one plus the pinned CDN.
+    client-side. ``connect-src 'self'`` covers both fetches, so the CSP is
+    ``CSP_CONTENT`` -- except when ``portolan-hybrid`` is among the offered
+    styles, which (exactly as on ``/basemaps/`` and the hybrid detail page)
+    widens it to ``CSP_CONTENT_WITH_EOX`` and passes ``EOX_IMAGERY`` through,
+    so the customizer can draw the same imagery under hybrid that every
+    other page showing it does.
 
     Only styles with a committed token map are offered
     (``_customizable_style_names``): without one there is nowhere to write a
@@ -1431,8 +1442,14 @@ def _basemaps_customize_context(
         (card for card in cards if card["name"] == CUSTOMIZE_DEFAULT_STYLE_NAME),
         cards[0] if cards else None,
     )
+    # Hybrid among the offered styles is what turns the imagery machinery
+    # on, mirroring _basemaps_index_context's needs_eox: the CSP widening
+    # and the data-eox-* attributes always travel together, so the page can
+    # never hold imagery config its CSP would then block.
+    needs_eox = any(card["name"] == "portolan-hybrid" for card in cards)
     return {
-        "csp": CSP_CONTENT,
+        "csp": CSP_CONTENT_WITH_EOX if needs_eox else CSP_CONTENT,
+        "eox": EOX_IMAGERY if needs_eox else None,
         "maplibre_js_url": MAPLIBRE_JS_URL,
         "maplibre_css_url": MAPLIBRE_CSS_URL,
         "maplibre_js_integrity": MAPLIBRE_JS_INTEGRITY,

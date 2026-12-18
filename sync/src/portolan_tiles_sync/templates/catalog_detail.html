@@ -58,6 +58,16 @@ or approximate.</p>
 {% endif %}
 </select>
 </p>
+{# A collection may publish several styles for one tileset (contracts.md
+   caps it at 20). The preview used to show only the first and give a
+   reader no way to reach the others. This picker is populated by site.js
+   from the selected <option>'s data-styles, and hidden whenever the
+   tileset has fewer than two styles, so a catalog that publishes one
+   style per tileset looks exactly as it did. #}
+<p id="style-picker-row" hidden>
+<label for="style-picker">Style</label><br>
+<select id="style-picker"></select>
+</p>
 <div id="preview-map" class="preview-map"{% if basemap_style_url %} data-basemap-url="{{ basemap_style_url }}"{% endif %}></div>
 <p id="preview-message" class="notice" hidden></p>
 {% if raster_previews_remaining %}

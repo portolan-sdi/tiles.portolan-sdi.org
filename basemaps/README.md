@@ -28,6 +28,46 @@ which version/commit is pinned, and its licence.
   reuse the existing glyph route, and all but `portolan-dark` the upstream
   `v4/light` sprites (`portolan-dark` takes `v4/dark`, since the `light`
   sheet's POI glyphs are dark marks that vanish on a dark land fill).
+
+  All ten styles, the Protomaps flavors included, get one transform on top of
+  whatever the generator emitted: every symbol `text-field` is collapsed to a
+  single-section `Formatted` by wrapping it in `to-string`
+  (`withStringTextFields`). This is for renderers other than MapLibre.
+  Upstream emits each label as a `format` expression with one section per
+  script, so it can request a script-specific face. `ol-mapbox-style` turns a
+  Formatted with more than one section into an OpenLayers **rich-text array**
+  of text/font pairs; for `symbol-placement: line` that routes to the
+  text-on-path renderer, whose `measureAndCacheTextWidth` calls
+  `text.split('\n')` and throws `TypeError: e.split is not a function` —
+  inside the render loop, so one such label blanks the whole map rather than
+  itself. That is why only the line-placement layers trigger it
+  (`roads_labels_major` at minzoom 11, `roads_labels_minor`,
+  `water_waterway_label`); every other placement goes through `createLabel`,
+  which handles the array. (It is *not* about the numeric `shield_text` /
+  `addr_housenumber` properties — the spec stringifies a non-string
+  text-field into a single section on its own, so those two layers were never
+  at fault. OpenLayers 10.5.0 also added a guard that flattens the array, so
+  a consumer on a newer `ol` loses the per-section fonts instead of crashing;
+  one on 10.4.x or older still goes blank.)
+
+  The wrap is lossless here: the text, newlines included, is byte-identical,
+  and the only thing it flattens is that per-section `text-font`, which this
+  service cannot honour anyway (the edge maps every fontstack onto Noto Sans
+  Regular/Italic/Medium — contracts.md §5).
+
+  The `to-string` cannot simply go round the whole field.
+  `places_region`'s text-field is a top-level `["step", ["zoom"], …]`, and the
+  style spec allows `["zoom"]` only as the direct input of a top-level `step`
+  or `interpolate` — burying the curve inside a `to-string` makes the
+  document invalid, and `maplibre-gl` validates on load and refuses to apply
+  an invalid style at all (a permanently blank map, with `style.load` never
+  firing). So the wrap goes on each of the curve's output branches instead.
+  `basemaps/build-styles.test.mjs` pins both properties by evaluating the
+  real upstream expressions, before and after, across the zooms and property
+  sets that reach each branch; `basemaps/validate-styles.mjs` (`pnpm run
+  validate`, and a CI step) runs the real style-spec validator over the
+  committed documents.
+
   `portolan-hybrid` is additionally marked `overlayOnly`, which drops every
   `background` and `fill` layer from the generated list, so the style is
   transparent apart from its lines and labels. It ships no imagery source:

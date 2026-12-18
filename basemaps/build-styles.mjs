@@ -32,6 +32,105 @@ function defaultOutDir() {
   return path.join(__dirname, "styles");
 }
 
+// Every label the generator emits is a `format` expression with one section
+// per script, so it can ask for a script-specific face. That is what breaks
+// OpenLayers, and the mechanism is worth stating precisely, because the
+// obvious guess is wrong:
+//
+//   - NOT the numeric tile properties. `roads_shields` and `address_label`
+//     read `shield_text` and `addr_housenumber`, which are numbers in the
+//     tiles, but the style spec coerces any non-string text-field into a
+//     single-section Formatted whose text is already stringified
+//     (coercion.ts's `Formatted.fromString(valueToString(...))`), and
+//     ol-mapbox-style then takes `textField.toString()`. Those two layers
+//     were never at fault.
+//   - The real cause is MULTI-section. ol-mapbox-style turns a Formatted
+//     with more than one section into an OpenLayers rich-text ARRAY of
+//     text/font pairs (`stylefunction.js`, the `sections.length === 1`
+//     branch and its else), and hands it to `Text#setText`. For
+//     `symbol-placement: line` that routes to the DRAW_CHARS /
+//     text-on-path path, whose `measureAndCacheTextWidth` calls
+//     `text.split('\n')` -- hence `TypeError: e.split is not a function`.
+//     Every other placement goes through `createLabel`, which handles the
+//     array, which is why only the line-placement layers
+//     (`roads_labels_major` at minzoom 11, `roads_labels_minor`,
+//     `water_waterway_label`) take the map down. It happens inside the
+//     render loop, so one such label blanks every layer, not just itself.
+//     ol added an `Array.isArray(text)` guard there in 10.5.0, so a
+//     consumer on a newer ol loses the per-section fonts instead of
+//     crashing; one on 10.4.x or older still goes blank.
+//
+// Collapsing each field to a single section is lossless here. The text is
+// unchanged, newlines included, so a bilingual label still renders as its
+// two lines ("Delhi\nदिल्ली"). The one thing it flattens is that
+// per-section `text-font` -- and this service cannot honour that anyway:
+// edge/viewer-request.js maps every requested fontstack onto Noto Sans
+// Regular/Italic/Medium, so the script-specific arm was already being served
+// plain Noto Sans before this change.
+//
+// `to-string` is what does the collapsing. It cannot simply go round the
+// whole field, though: `places_region`'s text-field is a top-level
+// `["step", ["zoom"], ...]`, and the style spec allows `["zoom"]` ONLY as
+// the direct input of a top-level step or interpolate. Burying the curve
+// inside a `to-string` makes the document invalid, and maplibre-gl's
+// `Style._load` validates by default and refuses to apply an invalid style
+// at all -- a blank map forever, with `style.load` never firing. So the wrap
+// goes on the curve's output branches instead, which keeps the curve where
+// the spec wants it and still leaves every branch a single section.
+const ZOOM_CURVE_OPS = new Set([
+  "step",
+  "interpolate",
+  "interpolate-hcl",
+  "interpolate-lab",
+]);
+
+function isZoomInput(value) {
+  return Array.isArray(value) && value.length === 1 && value[0] === "zoom";
+}
+
+/** The indices of `expression`'s output positions if it is a `step` or
+ * `interpolate` fed directly by `["zoom"]`, else null.
+ *
+ * `["step", ["zoom"], out, stop, out, ...]` puts outputs at 2, 4, 6, ...;
+ * `["interpolate", type, ["zoom"], stop, out, ...]` at 4, 6, 8, ... */
+function zoomCurveOutputIndices(expression) {
+  if (!Array.isArray(expression) || !ZOOM_CURVE_OPS.has(expression[0])) {
+    return null;
+  }
+  const isStep = expression[0] === "step";
+  if (!isZoomInput(expression[isStep ? 1 : 2])) return null;
+  const indices = [];
+  for (let i = isStep ? 2 : 4; i < expression.length; i += 2) indices.push(i);
+  return indices;
+}
+
+/** `field`, with every branch that actually produces text wrapped in
+ * `to-string`. Idempotent: a second pass finds each branch already wrapped
+ * and returns it untouched. */
+function toStringTextField(field) {
+  // A literal string is already fine, and `to-string` is idempotent but not
+  // worth nesting.
+  if (typeof field === "string") return field;
+  if (Array.isArray(field) && field[0] === "to-string") return field;
+  const outputs = zoomCurveOutputIndices(field);
+  if (outputs === null) return ["to-string", field];
+  // Wrapping the curve itself would bury `["zoom"]` inside a `to-string`,
+  // which the style spec rejects outright -- see the comment above.
+  const wrapped = [...field];
+  for (const i of outputs) wrapped[i] = toStringTextField(field[i]);
+  return wrapped;
+}
+
+export function withStringTextFields(generated) {
+  return generated.map((layer) => {
+    const field = layer.layout?.["text-field"];
+    if (layer.type !== "symbol" || field === undefined) return layer;
+    const next = toStringTextField(field);
+    if (next === field) return layer;
+    return { ...layer, layout: { ...layer.layout, "text-field": next } };
+  });
+}
+
 function buildProtomapsStyle(flavor) {
   return {
     version: 8,
@@ -43,7 +142,9 @@ function buildProtomapsStyle(flavor) {
         attribution: PROTOMAPS_ATTRIBUTION,
       },
     },
-    layers: layers("protomaps", namedFlavor(flavor), { lang: PROTOMAPS_LANGUAGE }),
+    layers: withStringTextFields(
+      layers("protomaps", namedFlavor(flavor), { lang: PROTOMAPS_LANGUAGE }),
+    ),
     glyphs: `${PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`,
     sprite: `${PUBLIC_BASE}/basemaps/sprites/v4/${flavor}`,
   };
@@ -118,6 +219,7 @@ function buildPortolanStyle({
   sprite = "light",
 }) {
   let generated = layers("protomaps", flavor, { lang: PROTOMAPS_LANGUAGE });
+  generated = withStringTextFields(generated);
   generated = withMixedCaseLabels(generated);
   if (overlayOnly) generated = toOverlayLayers(generated);
   if (shieldTextColor) generated = withShieldTextColor(generated, shieldTextColor);

@@ -159,6 +159,17 @@ ENDPOINTS = {
     "catalog_page": f"{PUBLIC_BASE}/catalogs/{{catalog}}/",
     "basemap_tilejson": f"{PUBLIC_BASE}/basemaps/{{set}}.json",
     "basemap_style": f"{PUBLIC_BASE}/basemaps/styles/{{name}}.json",
+    # fixed URLs (no placeholder), same pattern as `thumbnails_index` below:
+    # the human/agent landing pages this document's own `catalogs` array and
+    # the basemaps section don't otherwise name directly.
+    "catalogs_index": f"{PUBLIC_BASE}/catalogs/",
+    "basemaps_index": f"{PUBLIC_BASE}/basemaps/",
+    "basemap_page": f"{PUBLIC_BASE}/basemaps/{{name}}/",
+    # the site-root agent entry point (`llmstxt.build_llms_txt`, called from
+    # pages.py) -- named here too so a client that only ever reads
+    # `index.json` still finds it, without having to know the convention in
+    # advance.
+    "llms_txt": f"{PUBLIC_BASE}/llms.txt",
     "href_lookup_shard": f"{PUBLIC_BASE}/lookup/{{prefix}}.json",
     # task-15 brief: the three new endpoint families (contracts.md §15/§16).
     "wmts_capabilities": f"{PUBLIC_BASE}/wmts/{{catalog}}/1.0.0/WMTSCapabilities.xml",

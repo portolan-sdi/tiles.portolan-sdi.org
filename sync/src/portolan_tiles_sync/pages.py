@@ -38,7 +38,7 @@ from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader, Template
 
-from . import basemapmeta, documents, guard, sanitize, siteio
+from . import basemapmeta, documents, guard, llmstxt, sanitize, siteio
 from .styles import PUBLIC_BASE
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -1276,6 +1276,10 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
 
     siteio.write_site_file(out_dir, "robots.txt", ROBOTS_TXT)
     written.append("robots.txt")
+
+    llms_txt = llmstxt.build_llms_txt(basemap_sources, eox_imagery=EOX_IMAGERY)
+    siteio.write_site_file(out_dir, "llms.txt", llms_txt)
+    written.append("llms.txt")
 
     return PagesWritten(keys=written, warnings=warnings, skipped=skipped)
 

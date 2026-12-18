@@ -1009,6 +1009,50 @@ def test_write_pages_writes_robots_txt(built_pages):
     assert "Allow: /" in text
 
 
+# --- llms.txt (basemaps-docs brief: a site-root agent entry point) -----------
+
+
+def test_write_pages_writes_llms_txt(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "llms.txt").read_text()
+    # Route families and gotchas are static facts, present regardless of
+    # what this build's manifest publishes (the default fixture has no
+    # basemaps at all -- see test_basemaps_pages.py for the dynamic,
+    # basemap-name-listing content).
+    assert text.startswith("# tiles.portolan-sdi.org")
+    lines = text.splitlines()
+    assert lines[1] == ""  # llms.txt shape: H1, a blank line, then a blockquote
+    assert lines[2].startswith(">")
+    assert "/index.json" in text
+    assert documents.ENDPOINTS["catalog_index"] in text
+    assert "manifest/full.json" in text and "never served" in text
+    assert "overture-*" in text and "404" in text
+    assert "Noto Sans" in text
+    assert "429" in text
+    assert "(none published yet" in text  # no basemaps in this fixture
+    # Root-level agent guidance: the registry relationship and the
+    # Portolan skills, per the basemaps-docs brief's "root guidance" ask.
+    # Assert the full URLs, not bare hostnames. A bare-host substring
+    # check is both weaker (it would pass on any string containing the
+    # host anywhere) and trips CodeQL's
+    # py/incomplete-url-substring-sanitization, which cannot tell a test
+    # assertion from a URL allowlist check.
+    assert "https://registry.portolan-sdi.org/v0.1/catalogs.json" in text
+    assert "https://registry.portolan-sdi.org/v0.1/collections.parquet" in text
+    assert "portolan_registry:id" in text
+    assert "https://github.com/portolan-sdi/portolan-skills" in text
+    assert "reading-portolan" in text
+
+
+def test_llms_txt_is_not_html(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "llms.txt").read_text()
+    # Plain markdown, not run through the HTML page machinery: no <html>,
+    # no CSP meta tag, no Jinja template artifacts.
+    assert "<html" not in text
+    assert "<!DOCTYPE" not in text
+
+
 # --- index.html basemaps paragraph (basemaps-pages design doc, 2026-12-17:
 # the old per-style list is gone; the root page now carries one paragraph,
 # in every build regardless of what the manifest publishes, ending in a

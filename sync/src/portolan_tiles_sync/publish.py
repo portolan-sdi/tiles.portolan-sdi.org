@@ -73,6 +73,9 @@ NEVER_DELETE_KEYS = frozenset(
         "index.json",
         "errors/404.json",
         "robots.txt",
+        # the agent-facing entry point (contracts.md §2/§9): always written
+        # by write_pages, same "route fixture" reasoning as robots.txt above.
+        "llms.txt",
     }
 )
 #: issue #3: every lookup/{prefix}.json shard is always written, just like
@@ -144,6 +147,12 @@ _CONTENT_TYPES: dict[str, tuple[str, str]] = {
     ".css": ("text/css", DAY_CACHE_CONTROL),
     ".js": ("text/javascript", DAY_CACHE_CONTROL),
     ".xml": ("application/xml", JSON_CACHE_CONTROL),
+    # Also covers the site-root `llms.txt` agent guide (contracts.md §2/§9) --
+    # an ordinary suffix row, not an exact-key special case, since `.txt` is
+    # never consulted by `partition_uploads_for_unknown_basemap_assets` for
+    # anything under `basemaps/fonts/`/`basemaps/sprites/` the way `.md`
+    # would have been (review I3); see `robots.txt`, which already used
+    # this same row before `llms.txt` existed.
     ".txt": ("text/plain; charset=utf-8", JSON_CACHE_CONTROL),
     ".ico": ("image/x-icon", JSON_CACHE_CONTROL),
     ".svg": ("image/svg+xml", JSON_CACHE_CONTROL),

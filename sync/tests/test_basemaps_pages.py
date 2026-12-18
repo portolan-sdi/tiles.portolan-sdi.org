@@ -456,9 +456,15 @@ def test_index_has_no_per_family_heading_or_old_card_markup(tmp_path):
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "basemaps" / "index.html").read_text()
-    # Only the one <h2> heading now ("Compare styles") -- no per-family
-    # <h2> any more.
-    assert _headings(text) == ["Compare styles"]
+    # No per-family <h2> any more -- only "Compare styles" plus the
+    # basemaps-docs brief's usage/customization sections (correction 2),
+    # which are static prose, present regardless of what this build's
+    # manifest publishes.
+    assert _headings(text) == [
+        "Compare styles",
+        "Using a style directly",
+        "Customizing a style's cartography",
+    ]
     # The old per-style card and its three-part contents are gone outright.
     assert "basemap-card" not in text
     assert "See this style's own page" not in text
@@ -568,3 +574,46 @@ def test_index_structural_checker_finds_no_problems(tmp_path):
     assert checker.errors == []
     assert checker.on_attrs == []
     assert checker.javascript_urls == []
+
+
+# --- llms.txt: real basemap style names and zoom range ----------------------
+
+
+def test_llms_txt_lists_every_published_basemap_style_with_its_zoom_range(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "llms.txt").read_text()
+    for name in (
+        "portolan-positron",
+        "portolan-light",
+        "portolan-bright",
+        "portolan-dark",
+        "portolan-hybrid",
+        "protomaps-light",
+        "protomaps-dark",
+        "protomaps-white",
+        "protomaps-grayscale",
+        "protomaps-black",
+    ):
+        assert f"[{name}]({pages.documents.ENDPOINTS['basemap_style'].format(name=name)})" in text
+        assert "zoom 0\u201315" in text
+        assert f"/basemaps/styles/{name}.json" in text
+    # The withdrawn Overture styles are named only as a prose gotcha, never
+    # as a live link alongside the real ones.
+    assert "/basemaps/styles/overture-" not in text
+
+
+def test_llms_txt_names_the_hybrid_license_verbatim(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "llms.txt").read_text()
+    assert pages.EOX_IMAGERY["attribution"] in text
+    assert pages.EOX_IMAGERY["license_url"] in text
+    assert "CC BY-NC-SA" in text
+    assert "non-commercial" in text.lower()
+
+
+def test_llms_txt_names_no_published_basemaps_when_none_are_built(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "llms.txt").read_text()
+    assert "(none published yet" in text

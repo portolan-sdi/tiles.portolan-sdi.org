@@ -37,10 +37,11 @@ async function assertMatchesRoutingOff(result, regions, method, uri, qs) {
 // 700 bytes of headroom -- infra/test/edge-code-generated.test.ts (PR #19
 // review, finding E2; lowered from 896 by the final review's C2 ruling).
 // This is just a loose sanity cap on the raw, human-readable source, same
-// as viewer-request.test.js's own (also raised to 17 KiB by that ruling).
-test('the committed source stays under a loose 17 KiB sanity cap', () => {
+// as viewer-request.test.js's own (also raised to 17.25 KiB -- see that
+// file's comment -- by the basemaps-docs brief's `/llms.txt` addition).
+test('the committed source stays under a loose 17.25 KiB sanity cap', () => {
   const size = fs.statSync(SOURCE_PATH).size;
-  assert.ok(size < 17 * 1024, `viewer-request.js is ${size} bytes, must stay under 17 KiB`);
+  assert.ok(size < 17.25 * 1024, `viewer-request.js is ${size} bytes, must stay under 17.25 KiB`);
 });
 
 // --- Positive cases ---------------------------------------------------------

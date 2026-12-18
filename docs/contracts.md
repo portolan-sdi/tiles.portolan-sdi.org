@@ -101,6 +101,7 @@ real render-extension data, not a fabricated id, and keeps it (§18 point
 |---|---|---|
 | `/` | site bucket `index.html` | |
 | `/index.json`, `/lookup.json`, `/robots.txt`, `/favicon.ico` | site bucket | |
+| `/llms.txt` | site bucket | the agent-facing entry point (`llmstxt.build_llms_txt`, called from pages.py): a terse, generated map of this service's own routes and gotchas, in the [llms.txt](https://llmstxt.org/) shape (H1, one-line blockquote, H2 link lists), with every URL read from `documents.ENDPOINTS` rather than retyped. `headers_for_key` serves it `text/plain; charset=utf-8` via the ordinary `.txt` row (§9). Not to be confused with the repository-root `AGENTS.md`, a different convention for a coding agent working on this codebase -- that file lives in source control and is never written into the site tree. This service is not a Portolan catalog, so it does not serve a catalog's own `AGENTS.md` either -- see "For agents" in README.md |
 | `/assets/{file}` | site bucket | CSS/JS/images for the pages |
 | `/catalogs/`, `/catalogs/{catalog}/` | site bucket `…/index.html` | catalog pages live under `/catalogs/` so a catalog ID can never collide with a route prefix |
 | `/catalogs/{catalog}/index.json` | site bucket | |
@@ -1128,8 +1129,8 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   rendered in the browser from the catalog index. Any page over 2 MiB is
   replaced by a short page that links to the catalog's `index.json`.
 - `publish` never deletes `lookup.json`, `index.json`, `errors/404.json`,
-  `robots.txt`, any `lookup/{prefix}.json` shard, or its own two
-  `manifest/` bookkeeping objects.
+  `robots.txt`, `llms.txt`, any `lookup/{prefix}.json` shard, or its own
+  two `manifest/` bookkeeping objects.
 
 - `errors/404.json`: `{"error":"not found"}` — served by CloudFront when the
   site bucket has no object for a routed path.
@@ -1200,6 +1201,7 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
 | prefix `lookup/` (any suffix `headers_for_key` recognizes, in practice always `.json`) | `application/json` | `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400` (longer `s-maxage`: a shard is immutable for one build's lifetime) |
 | prefix `stats/` (the four documents of §13) | `application/json` | the ordinary `.json` row above (`s-maxage=3600`) -- no prefix override; stats documents are rewritten nightly and are replaceable, unlike a `lookup/` shard |
 | `.html` | `text/html; charset=utf-8` | same |
+| `.txt` | `text/plain; charset=utf-8` | the ordinary `.json` row's cache-control above (same TTL as any other generated document). Covers both `robots.txt` and `llms.txt` (the agent-facing entry point, §2; `llmstxt.build_llms_txt`, called from `pages.py`) -- a plain `_CONTENT_TYPES` suffix row, not an exact-key special case: that table also decides which third-party files under `basemaps/fonts/`/`basemaps/sprites/` count as a recognized suffix (`partition_uploads_for_unknown_basemap_assets`, review I3), and `.txt` was already a generic row there before `llms.txt` existed, so adding `llms.txt` introduced no new risk there the way a global `.md` row would have |
 | `.pbf` (fonts) | `application/protobuf` | `public, max-age=31536000, immutable` |
 | `.png` | `image/png` | `public, max-age=86400` (a site-bucket object only -- a `/raster` or `/rendered` tile's `.png` comes from a Lambda, never the bucket, and is governed instead by §17's or §14's own table) |
 | exact key `thumbnails/index` (suffixless) | `application/json` | the ordinary `.json` row -- the `/thumbnails/index` discovery document (§2); the one suffixless key `headers_for_key` accepts, by exact match, everything else without a recognized suffix still refuses to publish |

@@ -72,7 +72,12 @@ you host the one JSON file and nothing else.
 <section class="customize-section" aria-labelledby="customize-font-heading">
 <h2 id="customize-font-heading">Typeface</h2>
 <label class="customize-field" for="customize-font">Label font
-<select id="customize-font" data-font-select>
+{# autocomplete="off": site.js sets this control from the loaded style's
+   own font token, and without this Chrome restores whatever was chosen
+   before on a reload or a back-navigation, so the picker can name a
+   family the map is not drawing (seen in production on 2026-12-18,
+   showing Inter over a Nunito map). #}
+<select id="customize-font" data-font-select autocomplete="off">
 {# No `selected` here: site.js sets the picker to whichever family the
    loaded style's own font token names, so it opens on the truth rather
    than on whichever family happens to be listed first. #}

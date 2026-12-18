@@ -989,6 +989,7 @@ code {
 .basemap-map-stage .basemap-switcher-map {
   position: absolute;
   inset: 0;
+}
 
 /* /basemaps/customize/ is an app, not a document: the map fills everything
    the site header leaves, and the controls live in a scrolling panel beside
@@ -1184,6 +1185,7 @@ body.app-shell main.customize-shell {
   border-color: var(--accent);
   border-width: 2px;
   padding: calc(0.3rem - 1px) calc(0.85rem - 1px);
+}
 
 /* Narrow screens: one column, map first and tall enough to be worth looking
    at, panel scrolling below it. The grid order is swapped rather than the
@@ -1411,3 +1413,56 @@ body.app-shell main.customize-shell {
   border: 0;
 }
 
+
+/* The two things a reader can DO from /basemaps/ besides look at a style,
+   given their own block near the top of the page. Before this they were
+   two inline links inside body paragraphs, which is how the customizer
+   went unnoticed. Anchors rather than buttons: both are navigations, so
+   they keep middle-click, open-in-new-tab and the browser's own focus
+   handling for free. */
+
+.basemap-cta-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: 0.75rem;
+  margin: 1.25rem 0 1.75rem;
+}
+
+.basemap-cta {
+  display: block;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card-bg);
+  text-decoration: none;
+  color: inherit;
+}
+
+.basemap-cta:hover,
+.basemap-cta:focus-visible {
+  border-color: var(--accent);
+}
+
+/* The primary of the two reads as the accented one at a glance, without
+   relying on colour alone: it also carries the heavier title. */
+.basemap-cta-primary {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}
+
+.basemap-cta-title {
+  display: block;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.basemap-cta-primary .basemap-cta-title {
+  font-weight: 700;
+}
+
+.basemap-cta-note {
+  display: block;
+  margin-top: 0.2rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+}

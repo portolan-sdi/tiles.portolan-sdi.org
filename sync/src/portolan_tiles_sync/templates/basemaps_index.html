@@ -61,12 +61,28 @@ URL on this page is a plain, public MapLibre style document that needs
 no server of its own. To preview a style, select it. To view two styles
 at once, use the compare controls. These styles are not MapLibre-only:
 <a href="/basemaps/openlayers/">the same styles rendered in OpenLayers</a>
-is a live page of its own. To change the colours or the typeface and
-take the result away as your own style document, use
-<a href="/basemaps/customize/">the customizer</a>. Agents: see
+is a live page of its own. Agents: see
 <a href="/llms.txt">/llms.txt</a> for a machine-readable summary of this
 service's routes and gotchas.
 </p>
+
+{# The customizer was reachable only from two prose links buried in
+   paragraphs, so a reader scanning the page never saw that the styles are
+   editable at all. It is the one thing here that changes a style rather
+   than displaying one, which is why it leads and the OpenLayers page sits
+   beside it rather than in the same visual weight. #}
+<div class="basemap-cta-row">
+<a class="basemap-cta basemap-cta-primary" href="/basemaps/customize/">
+<span class="basemap-cta-title">Customize a style</span>
+<span class="basemap-cta-note">Change the colours and typeface in the
+browser, then download the result as your own style document.</span>
+</a>
+<a class="basemap-cta" href="/basemaps/openlayers/">
+<span class="basemap-cta-title">View in OpenLayers</span>
+<span class="basemap-cta-note">The same styles rendered outside
+MapLibre.</span>
+</a>
+</div>
 
 <section class="basemap-compare" aria-labelledby="basemap-compare-heading">
 <h2 id="basemap-compare-heading">Compare styles</h2>

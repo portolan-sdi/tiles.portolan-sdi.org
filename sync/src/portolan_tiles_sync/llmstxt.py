@@ -90,7 +90,7 @@ def build_llms_txt(
         f"\u2013{_zoom(basemap_sources[name].get('maxzoom'))}, "
         f"[its own page]({e['basemap_page'].format(name=name)})"
         for name in names
-    ) or "- (none published yet -- see /index.json)"
+    ) or "- (none published yet; see /index.json)"
     eox = eox_imagery
     # "A, B and C" from the live list, so adding a family to the build
     # updates this file rather than leaving it to be noticed later.
@@ -108,9 +108,9 @@ def build_llms_txt(
 > (COG/Zarr) tiles, and a set of ready-made basemap styles, for the
 > [Portolan](https://www.portolan-sdi.org/) geospatial data infrastructure.
 
-Nothing here exists that a Portolan publisher's own files don't already
-have -- this service only adds convenience (a cache, a TileJSON, a
-ready-made style) for a client that doesn't want to speak PMTiles range
+Every dataset served here comes from a Portolan publisher's own files. This
+service adds only convenience: a cache, a TileJSON document and a
+ready-made style, for a client that does not want to make PMTiles range
 requests or run its own server. The [Portolan registry]({REGISTRY_BASE}/)
 lists what data exists; this service serves tiles for it.
 
@@ -122,7 +122,7 @@ lists what data exists; this service serves tiles for it.
   two ever disagree.
 - `{e["catalog_index"]}`: one catalog's tilesets, styles and raster
   records, each with a ready-to-paste URL. `{{catalog}}` is the registry's
-  own `portolan_registry:id` for that catalog -- see "The registry" below.
+  own `portolan_registry:id` for that catalog. See "The registry" below.
 - [{PUBLIC_BASE}/lookup.json]({PUBLIC_BASE}/lookup.json) and
   `{e["href_lookup_shard"]}`: resolve a
   publisher's own archive URL to the tileset/raster ID(s) served here.
@@ -130,18 +130,18 @@ lists what data exists; this service serves tiles for it.
 ## Routes
 
 - Vector tiles: `{e["tiles"]}`; TileJSON at `{e["tilejson"]}`. Paste the
-  plain `tiles` URL anywhere persistent -- TileJSON's own `tiles[]` entry
-  carries a *versioned*, immutable-cached route instead, meant to be
-  refetched, not pasted.
+  plain `tiles` URL anywhere persistent. TileJSON's own `tiles[]` entry
+  carries a versioned, immutable-cached route, which is meant to be
+  refetched rather than pasted.
 - Styles: `{e["style"]}` (one per tileset) and `{e["basemap_style"]}`
-  (basemaps) -- each is a plain, public MapLibre style document. Load it
-  directly; no server, API key or build step needed.
+  (basemaps). Each is a plain, public MapLibre style document. Load it
+  directly; no server, API key or build step is needed.
 - [Basemaps]({e["basemaps_index"]}): human index with a live compare map;
   one page per style at `{e["basemap_page"]}`, TileJSON at
-  `{e["basemap_tilejson"]}`. The basemaps page also covers customizing a
-  style's cartography -- read it before editing paint properties.
+  `{e["basemap_tilejson"]}`. Read the basemaps page before editing paint
+  properties: it covers customizing a style's cartography.
 - Rendered PNG/WebP/JPEG of a vector or raster style: `{e["rendered_tiles"]}`
-  (PNG/WebP are transparent; JPEG composites onto black -- a chiitiler
+  (PNG/WebP are transparent; JPEG composites onto black, a chiitiler
   limitation).
 - WMTS: `{e["wmts_capabilities"]}`.
 - OGC API - Tiles: `{e["ogc_landing"]}` (landing page; one *collection* per
@@ -158,11 +158,11 @@ lists what data exists; this service serves tiles for it.
 ## The registry and the Portolan skills
 
 - [{REGISTRY_BASE}/]({REGISTRY_BASE}/): the Portolan registry's own site
-  (HTML) -- browse what's published.
+  (HTML). Browse what is published.
 - [{REGISTRY_BASE}/v0.1/catalogs.json]({REGISTRY_BASE}/v0.1/catalogs.json):
   a STAC Catalog whose `rel: child` links are every registered Portolan
-  catalog, each carrying a `portolan_registry:id` -- **that id is the
-  `{{catalog}}` segment in every route this service serves** (verified: a
+  catalog, each carrying a `portolan_registry:id`. That id is the
+  `{{catalog}}` segment in every route this service serves (verified: a
   registry child's `portolan_registry:id` is the exact string this
   service's `/catalogs/{{catalog}}/index.json` expects).
 - [{REGISTRY_BASE}/v0.1/collections.parquet]({REGISTRY_BASE}/v0.1/collections.parquet):
@@ -178,61 +178,60 @@ lists what data exists; this service serves tiles for it.
   (grade a published catalog's quality) and `register-catalog` (submit a
   catalog to the registry above).
 
-## Gotchas that will cost you time if you skip them
+## Gotchas
 
 - **Only a fixed set of typefaces is hosted.** `/basemaps/fonts/{{fontstack}}/{{range}}.pbf`
   serves {font_families_prose}, each in three cuts (Regular, Medium,
   Italic), where Medium is the family's emphasis cut whatever its real
   weight. The stack's first face decides: the family is matched by
-  prefix and the cut by weight keyword. **Any family outside that list
-  falls back to Noto Sans**, so a style's `text-font` naming anything
-  else is silently ignored rather than failing. A `200` from this route
-  therefore proves nothing about whether the typeface you named exists:
-  an invented family name returns real Noto Sans bytes. To change a
-  style's typeface, use one of the hosted families, or the customizer
-  at {customize_url}.
-- **The Overture-palette basemap styles were withdrawn, not deprecated.**
-  `overture-*` style names 404. The two colour palettes survive as
+  prefix and the cut by weight keyword. Any family outside that list
+  falls back to Noto Sans, so a style's `text-font` naming anything else
+  is ignored rather than failing. A `200` from this route therefore does
+  not prove that the typeface you named exists, because an invented
+  family name returns real Noto Sans bytes. To change a style's
+  typeface, use one of the hosted families, or the customizer at
+  {customize_url}.
+- **The Overture-palette basemap styles were withdrawn.** `overture-*`
+  style names return 404. The two colour palettes survive as
   `portolan-bright`/`portolan-dark`, ported onto the Protomaps data; the
   original Overture tiles exceeded this service's tile-size limit. See
   `basemaps/README.md` and issue #63 in the source repository.
-- **A tile over 4 MiB decompressed answers 502**, not a partial tile --
-  mostly a global dataset's lowest zooms.
+- **A tile over 4 MiB decompressed answers 502** rather than a partial
+  tile. This mostly affects a global dataset's lowest zooms.
 - **`/raster/*` exists only for a record with a published preset.** A
   raster collection with none is left off `/raster`, WMTS and OGC
   entirely; its catalog page names the reason. There is no
-  render-parameter query string anywhere under `/raster` -- a named
-  preset is the only way to choose rendering, and any query string is
-  silently ignored.
+  render-parameter query string anywhere under `/raster`. A named preset
+  is the only way to choose rendering, and any query string is ignored.
 - **`manifest/*` is private.** `manifest/full.json` and
   `manifest/gateway.json` are never served; every path under `manifest/`
   404s at the edge by design. Use `/index.json`, a catalog index, or
   `/lookup.json` instead.
-- **`portolan-hybrid` ships no imagery of its own** -- lines, boundaries
-  and labels over transparency, meant to sit on satellite/aerial imagery
-  you supply. Its own page (and the `/basemaps/` preview, where built)
-  stands that imagery in with EOX's EOxCloudless Sentinel-2 mosaic,
-  licensed {eox["license"]} ({eox["license_url"]}) -- **non-commercial
-  use only**. Required attribution for that specific imagery:
-  "{eox["attribution"]}". This service hosts and proxies none of it --
-  if you reuse this style, you supply your own imagery under your own
-  provider's terms.
-- **Keyless, CORS-open, rate-limited.** No account or API key anywhere;
-  every response carries `Access-Control-Allow-Origin: *`; a WAF rule
-  returns `429` above 3,000 requests/5 minutes from one IP, with two
-  exceptions that matter if you are budgeting a crawl: `/rendered/*` is
-  five times tighter at 600, and `/raster/*` is looser at 12,000.
+- **`portolan-hybrid` ships no imagery of its own.** It draws lines,
+  boundaries and labels over transparency, and is meant to sit on
+  satellite or aerial imagery that you supply. Its own page, and the
+  `/basemaps/` preview where built, stand that imagery in with EOX's
+  EOxCloudless Sentinel-2 mosaic, licensed {eox["license"]}
+  ({eox["license_url"]}), for non-commercial use only. Required
+  attribution for that specific imagery: "{eox["attribution"]}". This
+  service hosts and proxies none of it. To reuse this style, supply your
+  own imagery under your own provider's terms.
+- **Keyless, CORS-open, rate-limited.** There is no account or API key.
+  Every response carries `Access-Control-Allow-Origin: *`. A WAF rule
+  returns `429` above 3,000 requests per 5 minutes from one IP. Two
+  exceptions matter when budgeting a crawl: the limit for `/rendered/*`
+  is 600, and the limit for `/raster/*` is 12,000.
 
 ## What not to do
 
-- Don't invent query parameters on `/raster/*` -- none are read.
-- Don't treat a `200` from the fonts route as proof a typeface exists.
-- Don't paste a `/basemaps/tiles/{{set}}/{{build}}/...` URL anywhere
-  persistent -- `{{build}}` changes on every basemap rebuild; use the
-  style or TileJSON URL above instead and let the client resolve it.
-- Don't fetch anything under `manifest/` -- it is never public.
-- Don't redistribute `portolan-hybrid`'s stand-in imagery, or reuse EOX's
-  tiles commercially, without meeting the licence above.
+- Do not invent query parameters on `/raster/*`. None are read.
+- Do not treat a `200` from the fonts route as proof a typeface exists.
+- Do not paste a `/basemaps/tiles/{{set}}/{{build}}/...` URL anywhere
+  persistent. `{{build}}` changes on every basemap rebuild; use the style
+  or TileJSON URL above instead and let the client resolve it.
+- Do not fetch anything under `manifest/`. It is never public.
+- Do not redistribute `portolan-hybrid`'s stand-in imagery, or reuse
+  EOX's tiles commercially, without meeting the licence above.
 
 ## Optional
 

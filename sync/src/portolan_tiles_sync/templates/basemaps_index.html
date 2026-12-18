@@ -59,9 +59,9 @@
 Ready-made cartography to display beneath your own data. Every style
 URL on this page is a plain, public MapLibre style document that needs
 no server of its own. To preview a style, select it. To view two styles
-at once, use the compare controls. These styles are not MapLibre-only:
-<a href="/basemaps/openlayers/">the same styles rendered in OpenLayers</a>
-is a live page of its own. Agents: see
+at once, use the compare controls. To see the same styles rendered outside
+MapLibre, open
+<a href="/basemaps/openlayers/">the OpenLayers page</a>. Agents: see
 <a href="/llms.txt">/llms.txt</a> for a machine-readable summary of this
 service's routes and gotchas.
 </p>
@@ -120,7 +120,7 @@ MapLibre.</span>
      aria-orientation="vertical" aria-label="Swipe position between the left and right styles"
      aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"></div>
 </div>
-<noscript><p class="notice">To use the live preview map and to compare styles, enable JavaScript. Without it, each style name still links to that style's own page, which includes a map.</p></noscript>
+<noscript><p class="notice">The live preview map and the compare controls require JavaScript. Without it, each style name links to that style's own page, which includes a map.</p></noscript>
 {# Review fix round 6, item 6: nothing else on this page tells a
    screen-reader user that clicking a chip actually changed the map -- the
    visible change is only on the map canvas and the clicked chip's own
@@ -145,14 +145,14 @@ MapLibre.</span>
 <h2 id="basemap-usage-heading">Using a style directly</h2>
 <p>
 Every style URL above is a plain, public MapLibre style document at
-<code>https://tiles.portolan-sdi.org/basemaps/styles/{name}.json</code> &mdash;
-no server, API key or build step of your own. Each style's own page shows
-its current zoom range, which is the same for every style because they
-all draw from one Protomaps/OpenStreetMap source, plus ready-to-paste
-snippets for the three clients below. Attribution for the underlying
-OpenStreetMap data, which is licensed ODbL, is carried in every style
-document already; display it as you would for any other tileset on this
-service.
+<code>https://tiles.portolan-sdi.org/basemaps/styles/{name}.json</code>.
+You do not need a server, an API key or a build step of your own. Each
+style's own page shows its current zoom range, which is the same for every
+style because they all draw from one Protomaps/OpenStreetMap source, and
+gives ready-to-paste snippets for the three clients below. Attribution for
+the underlying OpenStreetMap data, which is licensed ODbL, is already
+carried in every style document. Display it as you would for any other
+tileset on this service.
 </p>
 <details>
 <summary>MapLibre GL JS</summary>
@@ -167,7 +167,7 @@ service.
 <summary>QGIS</summary>
 <pre>Vector Tiles &rarr; New Generic Connection
 Style URL: https://tiles.portolan-sdi.org/basemaps/styles/portolan-light.json
-Source URL: leave blank -- QGIS parses it from the style above.</pre>
+Source URL: leave blank. QGIS parses it from the style above.</pre>
 </details>
 <details>
 <summary>OpenLayers</summary>
@@ -175,51 +175,51 @@ Source URL: leave blank -- QGIS parses it from the style above.</pre>
 apply("map", "https://tiles.portolan-sdi.org/basemaps/styles/portolan-light.json");</pre>
 </details>
 <p>
-Want the vector tiles themselves rather than a style? TileJSON for a
-basemap set is at <code>/basemaps/{set}.json</code> (e.g.
-<a href="/basemaps/protomaps.json">/basemaps/protomaps.json</a>). Don't
+To use the vector tiles themselves rather than a style, read the TileJSON
+for a basemap set at <code>/basemaps/{set}.json</code> (for example,
+<a href="/basemaps/protomaps.json">/basemaps/protomaps.json</a>). Do not
 paste the raw <code>/basemaps/tiles/{set}/{build}/{z}/{x}/{y}.pbf</code>
-URL anywhere persistent &mdash; <code>{build}</code> changes on every
-basemap rebuild; let the style or TileJSON URL resolve it for you instead.
+URL anywhere persistent. <code>{build}</code> changes on every basemap
+rebuild. Use the style or TileJSON URL instead and let the client resolve
+it.
 </p>
 </section>
 
 <section aria-labelledby="basemap-customize-heading">
 <h2 id="basemap-customize-heading">Customizing a style's cartography</h2>
 <p>
-A style document above is just JSON &mdash; fetch it, edit it, and load
-your edited copy instead of the original URL. Nothing about these tiles
-requires using this page's own colours.
+A style document above is JSON. Fetch it, edit it, and load your edited
+copy instead of the original URL. These tiles do not require the colours
+this page uses.
 </p>
 <ul>
 <li>
 <strong>Recolour or re-theme.</strong> Fetch a style URL, change a
 layer's <code>paint</code> properties (fill colours, line widths, label
-halo colours, and so on), and save the result as your own file. The
-<code>layers</code> array's <code>id</code>/<code>source-layer</code>
-values are what you match against to find the layer you want; the vector
-tiles underneath never change, only how you draw them.
+halo colours, and so on), and save the result as your own file. To find
+the layer you want, match on the <code>layers</code> array's
+<code>id</code> and <code>source-layer</code> values. An edit changes only
+how the vector tiles are drawn; the tiles themselves do not change.
 </li>
 <li>
-<strong>Keep these tiles, swap only the cartography.</strong> Every style
-above reads from the same underlying Protomaps/OpenStreetMap vector
-tiles &mdash; only the colours and layer visibility differ between them.
-Copy the <code>sources</code> block out of any published style
-document, or point your own source's <code>url</code> at
-<code>https://tiles.portolan-sdi.org/basemaps/protomaps.json</code>,
-then write your own <code>layers</code> list against it, the same way
-the styles above are each just a different colour treatment of the same
-Protomaps source. Use that TileJSON URL rather than a
+<strong>Keep these tiles, swap only the cartography.</strong> Copy the
+<code>sources</code> block out of any published style document, or point
+your own source's <code>url</code> at
+<code>https://tiles.portolan-sdi.org/basemaps/protomaps.json</code>, then
+write your own <code>layers</code> list against it. Every style above
+reads from the same Protomaps/OpenStreetMap vector tiles and differs only
+in colour and layer visibility, so each one is already an example of this.
+Use that TileJSON URL rather than a
 <code>/basemaps/tiles/{set}/{build}/&hellip;</code> URL: it resolves the
 current <code>{build}</code> for you, so your style keeps working after
 the next basemap rebuild.
 </li>
 <li>
 <strong>Host your own modified copy.</strong> A style document is static
-JSON with no server-side logic; serve your edited copy from anywhere
-(your own bucket, a gist, a static site) and point MapLibre/QGIS/
-OpenLayers at that URL instead of this service's. This service's own
-copy is unaffected and keeps serving the original.
+JSON with no server-side logic. Serve your edited copy from anywhere
+(your own bucket, a gist, a static site) and point MapLibre, QGIS or
+OpenLayers at that URL instead of this service's. This service's own copy
+keeps serving the original.
 </li>
 </ul>
 <p class="notice">
@@ -228,33 +228,33 @@ copy is unaffected and keeps serving the original.
 {% for family in font_families %}<code>{{ family }}</code>{% if not loop.last %}, {% endif %}{% endfor %},
 each in three cuts: <code>Regular</code>, <code>Medium</code> and
 <code>Italic</code>, where <code>Medium</code> is the family's emphasis
-cut whatever its real weight. A stack is written
-<code>&lt;Family&gt; &lt;Cut&gt;</code>, and the edge reads the first
-face in the stack: it matches the family by prefix and the cut by weight
-keyword. Name any other family and the request falls back to Noto Sans,
-so the edit is ignored rather than failing. That means a
-<code>200</code> from the fonts route proves nothing about whether the
-typeface you asked for exists, since an invented name still returns real
-Noto Sans glyphs. To change a style's typeface, pick one of the families
-above, or use <a href="/basemaps/customize/">the customizer</a>, which
-rewrites the font tokens for you.
+cut whatever its real weight. Write a stack as
+<code>&lt;Family&gt; &lt;Cut&gt;</code>. The edge reads the first face in
+the stack, matching the family by prefix and the cut by weight keyword. If
+you name any other family, the request falls back to Noto Sans and the
+edit has no effect. A <code>200</code> from the fonts route therefore does
+not prove that the typeface you asked for exists, because an invented name
+still returns real Noto Sans glyphs. To change a style's typeface, use one
+of the families above, or use
+<a href="/basemaps/customize/">the customizer</a>, which rewrites the font
+tokens for you.
 </p>
 <p>
-<code>portolan-hybrid</code> is overlay-only: it has no background or
-imagery layer of its own, by design, so loading it alone shows roads,
-boundaries and labels over nothing. Add your own raster imagery source
-beneath it (see its own page for a worked example and the EOX preview
-imagery's non-commercial license terms) &mdash; this service does not
-proxy or host any imagery for it.
+<code>portolan-hybrid</code> is overlay-only. It has no background or
+imagery layer of its own, so loading it alone shows roads, boundaries and
+labels over nothing. Add your own raster imagery source beneath it. Its
+own page has a worked example and the EOX preview imagery's
+non-commercial license terms. This service does not host or proxy any
+imagery for it.
 </p>
 <p>
-These style documents are themselves generated, not hand-written:
+These style documents are generated.
 <code>basemaps/portolan-flavors.mjs</code> in the source repository
 defines the five <code>portolan-*</code> colour flavors as plain colour-
-token objects fed to the same layer generator the five <code>protomaps-*</code>
-flavors use, so a future upstream release carries both along with it. Read
-that file if you want to add a new flavor of your own to this pattern,
-rather than hand-editing a generated style document layer by layer.
+token objects, fed to the same layer generator the five <code>protomaps-*</code>
+flavors use, so a future upstream release carries both along with it. To
+add a flavor of your own, start from that file rather than hand-editing a
+generated style document layer by layer.
 </p>
 </section>
 {% endblock %}

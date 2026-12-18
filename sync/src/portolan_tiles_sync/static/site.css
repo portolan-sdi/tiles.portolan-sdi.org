@@ -860,8 +860,17 @@ code {
    _basemaps_openlayers_context). The colour is portolan-dark's own earth
    fill, so the overlay sits on the same value the Portolan dark style was
    drawn against (verified against basemaps/styles/portolan-dark.json's own
-   ``earth`` paint, not guessed). */
-.basemap-switcher-map.is-overlay-only {
+   ``earth`` paint, not guessed).
+
+   Scoped to the STATE class alone, never to a layout class. It was
+   ``.basemap-switcher-map.is-overlay-only``, and the moment the
+   OpenLayers map changed layout class the selector matched nothing at
+   all: no error, it simply stopped applying, and portolan-hybrid (which
+   has no background layer of its own) would have drawn its white roads
+   and labels on the page's white background in light mode. site.js
+   scopes the toggle to one element by id, so the layout class was never
+   carrying meaning in this selector. */
+.is-overlay-only {
   background: #1c1c1e;
 }
 

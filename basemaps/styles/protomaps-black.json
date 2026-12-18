@@ -8726,12 +8726,12 @@
           "sort_key"
         ],
         "text-field": [
-          "to-string",
+          "step",
           [
-            "step",
-            [
-              "zoom"
-            ],
+            "zoom"
+          ],
+          [
+            "to-string",
             [
               "coalesce",
               [
@@ -8742,8 +8742,11 @@
                 "get",
                 "ref"
               ]
-            ],
-            6,
+            ]
+          ],
+          6,
+          [
+            "to-string",
             [
               "case",
               [

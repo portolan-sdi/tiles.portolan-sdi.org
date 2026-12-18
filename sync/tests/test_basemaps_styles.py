@@ -273,34 +273,149 @@ def test_portolan_overlay_layers_track_the_protomaps_layer_structure(style_id):
     assert overlay == reference
 
 
-# --- every label evaluates to a string, for OpenLayers ----------------------
+# --- every label collapses to one Formatted section, for OpenLayers --------
+
+#: Operators that may take ``["zoom"]`` as their input, and where their
+#: output positions sit. The style spec allows ``["zoom"]`` ONLY as the direct
+#: input of one of these at the very top of a property's expression.
+_ZOOM_CURVE_OUTPUTS = {
+    "step": (1, 2),  # ["step", input, out, stop, out, ...]
+    "interpolate": (2, 4),  # ["interpolate", type, input, stop, out, ...]
+    "interpolate-hcl": (2, 4),
+    "interpolate-lab": (2, 4),
+}
 
 
-def test_every_committed_style_wraps_its_text_fields_in_to_string():
-    """Every symbol text-field the generator emits is a ``format``
-    expression, and two of them (``roads_shields``, ``address_label``) read
-    tile properties that are numbers. MapLibre coerces both on the way to
-    the glyph atlas; ol-mapbox-style calls ``.split('\\n')`` on whatever it
-    gets and throws, and because that runs inside the render loop it blanks
-    the entire map rather than one label. ``withStringTextFields`` wraps
-    each field in ``to-string``.
+def _zoom_curve_output_indices(expression: object) -> list[int] | None:
+    """``expression``'s output positions if it is a zoom curve, else None."""
+    if not isinstance(expression, list) or not expression:
+        return None
+    positions = _ZOOM_CURVE_OUTPUTS.get(expression[0])
+    if positions is None:
+        return None
+    input_at, first_output = positions
+    if expression[input_at : input_at + 1] != [["zoom"]]:
+        return None
+    return list(range(first_output, len(expression), 2))
 
-    Pinned over the committed output, for every style and not just the
-    Portolan ones, so an upstream release that adds a symbol layer fails
-    here instead of quietly shipping a style that blanks an OpenLayers map
-    from the zoom its first label appears at.
+
+def _text_producing_branches(field: object) -> list[object]:
+    """Every sub-expression of ``field`` that actually produces label text.
+
+    For an ordinary field that is the field itself. For a top-level zoom
+    curve it is each of the curve's outputs, recursively -- the curve has to
+    stay at the top level (see the zoom test below), so it is the branches
+    underneath it that carry the ``to-string``.
     """
+    outputs = _zoom_curve_output_indices(field)
+    if outputs is None:
+        return [field]
+    branches: list[object] = []
+    for index in outputs:
+        branches.extend(_text_producing_branches(field[index]))
+    return branches
+
+
+def _symbol_text_fields(document: dict) -> list[tuple[str, object]]:
+    return [
+        (layer["id"], layer["layout"]["text-field"])
+        for layer in document["layers"]
+        if layer.get("type") == "symbol" and "text-field" in layer.get("layout", {})
+    ]
+
+
+def _committed_styles() -> list[tuple[Path, dict]]:
     style_files = sorted(STYLES_DIR.glob("*.json"))
     assert style_files, "expected committed style documents under basemaps/styles/"
-    for style_file in style_files:
-        document = json.loads(style_file.read_text())
-        for layer in document["layers"]:
-            if layer.get("type") != "symbol":
-                continue
-            field = layer.get("layout", {}).get("text-field")
-            if field is None:
-                continue
-            assert isinstance(field, list) and field[0] == "to-string", (
-                f"{style_file.name}: layer {layer['id']} has a text-field that "
-                f"can evaluate to a non-string: {json.dumps(field)[:80]}"
+    return [(path, json.loads(path.read_text())) for path in style_files]
+
+
+def test_every_committed_style_collapses_its_text_fields_to_one_section():
+    """Every symbol ``text-field`` must evaluate to a single-section
+    ``Formatted``.
+
+    Upstream emits each label as a multi-section ``format`` expression, one
+    section per script so it can ask for a script-specific face. The style
+    spec stringifies a non-string ``text-field`` into a single-section
+    ``Formatted`` on its own, and ol-mapbox-style takes
+    ``textField.toString()`` when there is one section -- so a single section
+    is fine for OpenLayers. SEVERAL sections are not: ol-mapbox-style turns
+    those into an OpenLayers rich-text array, which the text-on-path renderer
+    that ``symbol-placement: line`` layers use cannot handle, and the throw
+    lands inside the render loop and blanks the whole map rather than one
+    label. ``withStringTextFields`` wraps each text-producing branch in
+    ``to-string``, which collapses it to one section.
+
+    Pinned over the committed output, for every style and not just the
+    Portolan ones, so an upstream release that adds a symbol layer fails here
+    instead of quietly shipping a style that blanks an OpenLayers map from
+    the zoom its first label appears at.
+    """
+    for path, document in _committed_styles():
+        for layer_id, field in _symbol_text_fields(document):
+            for branch in _text_producing_branches(field):
+                ok = isinstance(branch, str) or (
+                    isinstance(branch, list) and branch and branch[0] == "to-string"
+                )
+                assert ok, (
+                    f"{path.name}: layer {layer_id} has a text-field branch that can "
+                    f"evaluate to several Formatted sections: {json.dumps(branch)[:80]}"
+                )
+
+
+def test_every_committed_style_keeps_zoom_at_the_top_of_its_text_field():
+    """``["zoom"]`` may appear only as the direct input of a TOP-LEVEL
+    ``step``/``interpolate``.
+
+    This is a hard style-spec rule, and breaking it is not cosmetic:
+    maplibre-gl's ``Style._load`` validates by default and refuses to apply a
+    document with an error-severity finding, so the map never renders at all
+    and ``style.load`` never fires -- including on this service's own basemap
+    pages, which wait on that event. ``places_region``'s text-field is a
+    top-level ``["step", ["zoom"], ...]``, so wrapping the field as a whole in
+    ``to-string`` would bury the curve and invalidate all ten styles; the
+    wrap goes on the curve's branches instead.
+
+    ``basemaps/validate-styles.mjs`` runs the real validator over the same
+    files in CI. This is the same invariant, checked here with no Node
+    toolchain, for the layer that actually has a zoom curve.
+    """
+    for path, document in _committed_styles():
+        for layer_id, field in _symbol_text_fields(document):
+            outputs = _zoom_curve_output_indices(field)
+            scopes = (
+                [field[index] for index in outputs] if outputs is not None else [field]
             )
+            for scope in scopes:
+                assert not _mentions_zoom(scope), (
+                    f"{path.name}: layer {layer_id} uses ['zoom'] somewhere other than "
+                    f"the input of a top-level step/interpolate, which makes the whole "
+                    f"style invalid: {json.dumps(field)[:80]}"
+                )
+
+
+def _mentions_zoom(node: object) -> bool:
+    if isinstance(node, list):
+        if node == ["zoom"]:
+            return True
+        return any(_mentions_zoom(value) for value in node)
+    if isinstance(node, dict):
+        return any(_mentions_zoom(value) for value in node.values())
+    return False
+
+
+def test_places_region_still_steps_on_zoom():
+    """Guards the two tests above against passing vacuously.
+
+    They would both hold trivially if the generator stopped emitting a zoom
+    curve here -- and that is exactly the case the regression hid in.
+    """
+    for path, document in _committed_styles():
+        fields = dict(_symbol_text_fields(document))
+        if "places_region" not in fields:
+            continue  # portolan-hybrid drops fills, not this label; be tolerant
+        field = fields["places_region"]
+        assert _zoom_curve_output_indices(field) is not None, (
+            f"{path.name}: places_region's text-field is no longer a top-level zoom "
+            f"curve -- re-check whether the branch-wrapping above is still needed"
+        )

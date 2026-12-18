@@ -13,7 +13,7 @@ importers:
         version: 5.7.2
     devDependencies:
       '@maplibre/maplibre-gl-style-spec':
-        specifier: ^27.6.0
+        specifier: 27.6.0
         version: 27.6.0
 
 packages:

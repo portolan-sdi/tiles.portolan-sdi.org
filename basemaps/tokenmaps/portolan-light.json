@@ -1,0 +1,1020 @@
+{
+  "style": "portolan-light",
+  "derivedChangesSkipped": 0,
+  "tokens": {
+    "background": {
+      "value": "#f7f5f0",
+      "paths": [
+        [
+          "layers",
+          0,
+          "paint",
+          "background-color"
+        ]
+      ]
+    },
+    "earth": {
+      "value": "#f8f6f1",
+      "paths": [
+        [
+          "layers",
+          1,
+          "paint",
+          "fill-color"
+        ],
+        [
+          "layers",
+          3,
+          "paint",
+          "fill-color",
+          13
+        ],
+        [
+          "layers",
+          66,
+          "paint",
+          "text-color",
+          13
+        ],
+        [
+          "layers",
+          66,
+          "paint",
+          "text-halo-color"
+        ],
+        [
+          "layers",
+          70,
+          "paint",
+          "text-halo-color"
+        ]
+      ]
+    },
+    "park_b": {
+      "value": "#cfe0bf",
+      "paths": [
+        [
+          "layers",
+          3,
+          "paint",
+          "fill-color",
+          2
+        ],
+        [
+          "layers",
+          4,
+          "paint",
+          "fill-color"
+        ]
+      ]
+    },
+    "wood_b": {
+      "value": "#c7dbb6",
+      "paths": [
+        [
+          "layers",
+          3,
+          "paint",
+          "fill-color",
+          4
+        ]
+      ]
+    },
+    "scrub_b": {
+      "value": "#d6e0ba",
+      "paths": [
+        [
+          "layers",
+          3,
+          "paint",
+          "fill-color",
+          6
+        ]
+      ]
+    },
+    "hospital": {
+      "value": "#f2e9e7",
+      "paths": [
+        [
+          "layers",
+          5,
+          "paint",
+          "fill-color"
+        ]
+      ]
+    },
+    "industrial": {
+      "value": "#eeedea",
+      "paths": [
+        [
+          "layers",
+          6,
+          "paint",
+          "fill-color"
+        ]
+      ]
+    },
+    "school": {
+      "value": "#f0ece2",
+      "paths": [
+        [
+          "layers",
+          7,
+          "paint",
+          "fill-color"
+        ]
+      ]
+    },
+    "pedestrian": {
+      "value": "#eeebe2",
+      "paths": [
+        [
+          "layers",
+          17,
+          "paint",
+          "fill-color"
+        ]
+      ]
+    },
+    "glacier": {
+      "value": "#f4f7f8",
+      "paths": [
+        [
+          "layers",
+          3,
+          "paint",
+          "fill-color",
+          8
+        ]
+      ]
+    },
+    "sand": {
+      "value": "#f3eddc",
+      "paths": [
+        [
+          "layers",
+          3,
+          "paint",
+          "fill-color",
+          10
+        ]
+      ]
+    },
+    "beach": {
+      "value": "#f4ecd6",
+      "paths": [
+        [
+          "layers",
+          8,
+          "paint",
+          "fill-color"
+        ]
+      ]
+    },
+    "aerodrome": {
+      "value": "#eceef0",
+      "paths": [
+        [
+          "layers",
+          10,
+          "paint",
+          "fill-color"
+        ]
+      ]
+    },
+    "runway": {
+      "value": "#fbfaf7",
+      "paths": [
+        [
+          "layers",
+          11,
+          "paint",
+          "line-color"
+        ],
+        [
+          "layers",
+          12,
+          "paint",
+          "line-color"
+        ],
+        [
+          "layers",
+          13,
+          "paint",
+          "fill-color"
+        ]
+      ]
+    },
+    "zoo": {
+      "value": "#e8eee4",
+      "paths": [
+        [
+          "layers",
+          3,
+          "paint",
+          "fill-color",
+          12
+        ],
+        [
+          "layers",
+          9,
+          "paint",
+          "fill-color"
+        ]
+      ]
+    },
+    "water": {
+      "value": "#bcd5dc",
+      "paths": [
+        [
+          "layers",
+          14,
+          "paint",
+          "fill-color"
+        ],
+        [
+          "layers",
+          15,
+          "paint",
+          "line-color"
+        ],
+        [
+          "layers",
+          16,
+          "paint",
+          "line-color"
+        ],
+        [
+          "layers",
+          58,
+          "paint",
+          "text-halo-color"
+        ],
+        [
+          "layers",
+          61,
+          "paint",
+          "text-halo-color"
+        ],
+        [
+          "layers",
+          63,
+          "paint",
+          "text-halo-color"
+        ]
+      ]
+    },
+    "tunnel_other_casing": {
+      "value": "#eae6dd",
+      "paths": [
+        [
+          "layers",
+          19,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "tunnel_minor_casing": {
+      "value": "#eae6dd",
+      "paths": [
+        [
+          "layers",
+          20,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "tunnel_link_casing": {
+      "value": "#e6e1d6",
+      "paths": [
+        [
+          "layers",
+          21,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "tunnel_major_casing": {
+      "value": "#e2dccf",
+      "paths": [
+        [
+          "layers",
+          22,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "tunnel_highway_casing": {
+      "value": "#ded6c6",
+      "paths": [
+        [
+          "layers",
+          23,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "tunnel_other": {
+      "value": "#f3f0e9",
+      "paths": [
+        [
+          "layers",
+          24,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "tunnel_minor": {
+      "value": "#f3f0e9",
+      "paths": [
+        [
+          "layers",
+          25,
+          "paint",
+          "line-color"
+        ],
+        [
+          "layers",
+          26,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "tunnel_major": {
+      "value": "#f1ede4",
+      "paths": [
+        [
+          "layers",
+          27,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "tunnel_highway": {
+      "value": "#f1ede4",
+      "paths": [
+        [
+          "layers",
+          28,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "pier": {
+      "value": "#eeebe3",
+      "paths": [
+        [
+          "layers",
+          18,
+          "paint",
+          "fill-color"
+        ],
+        [
+          "layers",
+          30,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "buildings": {
+      "value": "#e6e1d6",
+      "paths": [
+        [
+          "layers",
+          29,
+          "paint",
+          "fill-color"
+        ]
+      ]
+    },
+    "minor_service_casing": {
+      "value": "#eae5db",
+      "paths": [
+        [
+          "layers",
+          31,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "minor_casing": {
+      "value": "#e4ded1",
+      "paths": [
+        [
+          "layers",
+          32,
+          "paint",
+          "line-color"
+        ],
+        [
+          "layers",
+          33,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "major_casing_late": {
+      "value": "#ddd5c4",
+      "paths": [
+        [
+          "layers",
+          34,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "highway_casing_late": {
+      "value": "#d3c8b2",
+      "paths": [
+        [
+          "layers",
+          35,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "other": {
+      "value": "#f4f1ea",
+      "paths": [
+        [
+          "layers",
+          36,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "minor_service": {
+      "value": "#fdfcf9",
+      "paths": [
+        [
+          "layers",
+          38,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "minor_a": {
+      "value": "#fdfcf9",
+      "paths": [
+        [
+          "layers",
+          39,
+          "paint",
+          "line-color",
+          4
+        ]
+      ]
+    },
+    "minor_b": {
+      "value": "#ffffff",
+      "paths": [
+        [
+          "layers",
+          39,
+          "paint",
+          "line-color",
+          6
+        ]
+      ]
+    },
+    "link": {
+      "value": "#ffffff",
+      "paths": [
+        [
+          "layers",
+          37,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "major_casing_early": {
+      "value": "#ddd5c4",
+      "paths": [
+        [
+          "layers",
+          40,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "major": {
+      "value": "#ffffff",
+      "paths": [
+        [
+          "layers",
+          41,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "highway_casing_early": {
+      "value": "#d3c8b2",
+      "paths": [
+        [
+          "layers",
+          42,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "highway": {
+      "value": "#fffdf7",
+      "paths": [
+        [
+          "layers",
+          43,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "railway": {
+      "value": "#bfbdb2",
+      "paths": [
+        [
+          "layers",
+          44,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "boundaries": {
+      "value": "#b9ae97",
+      "paths": [
+        [
+          "layers",
+          45,
+          "paint",
+          "line-color"
+        ],
+        [
+          "layers",
+          46,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "bridges_other_casing": {
+      "value": "#eae5db",
+      "paths": [
+        [
+          "layers",
+          47,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "bridges_minor_casing": {
+      "value": "#e4ded1",
+      "paths": [
+        [
+          "layers",
+          48,
+          "paint",
+          "line-color"
+        ],
+        [
+          "layers",
+          49,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "bridges_major_casing": {
+      "value": "#ddd5c4",
+      "paths": [
+        [
+          "layers",
+          50,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "bridges_highway_casing": {
+      "value": "#d3c8b2",
+      "paths": [
+        [
+          "layers",
+          55,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "bridges_other": {
+      "value": "#f4f1ea",
+      "paths": [
+        [
+          "layers",
+          51,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "bridges_minor": {
+      "value": "#ffffff",
+      "paths": [
+        [
+          "layers",
+          52,
+          "paint",
+          "line-color"
+        ],
+        [
+          "layers",
+          53,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "bridges_major": {
+      "value": "#ffffff",
+      "paths": [
+        [
+          "layers",
+          54,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "bridges_highway": {
+      "value": "#fffdf7",
+      "paths": [
+        [
+          "layers",
+          56,
+          "paint",
+          "line-color"
+        ]
+      ]
+    },
+    "roads_label_minor": {
+      "value": "#938c7e",
+      "paths": [
+        [
+          "layers",
+          60,
+          "paint",
+          "text-color"
+        ]
+      ]
+    },
+    "roads_label_minor_halo": {
+      "value": "#fbfaf6",
+      "paths": [
+        [
+          "layers",
+          60,
+          "paint",
+          "text-halo-color"
+        ]
+      ]
+    },
+    "roads_label_major": {
+      "value": "#7d776a",
+      "paths": [
+        [
+          "layers",
+          64,
+          "paint",
+          "text-color"
+        ],
+        [
+          "layers",
+          65,
+          "paint",
+          "text-color"
+        ]
+      ]
+    },
+    "roads_label_major_halo": {
+      "value": "#fbfaf6",
+      "paths": [
+        [
+          "layers",
+          65,
+          "paint",
+          "text-halo-color"
+        ]
+      ]
+    },
+    "ocean_label": {
+      "value": "#7f9aa3",
+      "paths": [
+        [
+          "layers",
+          58,
+          "paint",
+          "text-color"
+        ],
+        [
+          "layers",
+          61,
+          "paint",
+          "text-color"
+        ],
+        [
+          "layers",
+          63,
+          "paint",
+          "text-color"
+        ]
+      ]
+    },
+    "subplace_label": {
+      "value": "#8d8678",
+      "paths": [
+        [
+          "layers",
+          62,
+          "paint",
+          "text-color"
+        ],
+        [
+          "layers",
+          67,
+          "paint",
+          "text-color"
+        ]
+      ]
+    },
+    "subplace_label_halo": {
+      "value": "#fbfaf6",
+      "paths": [
+        [
+          "layers",
+          62,
+          "paint",
+          "text-halo-color"
+        ],
+        [
+          "layers",
+          67,
+          "paint",
+          "text-halo-color"
+        ]
+      ]
+    },
+    "city_label": {
+      "value": "#4f4a40",
+      "paths": [
+        [
+          "layers",
+          69,
+          "paint",
+          "text-color"
+        ]
+      ]
+    },
+    "city_label_halo": {
+      "value": "#fbfaf6",
+      "paths": [
+        [
+          "layers",
+          69,
+          "paint",
+          "text-halo-color"
+        ]
+      ]
+    },
+    "state_label": {
+      "value": "#857c6e",
+      "paths": [
+        [
+          "layers",
+          68,
+          "paint",
+          "text-color"
+        ]
+      ]
+    },
+    "state_label_halo": {
+      "value": "#fbfaf6",
+      "paths": [
+        [
+          "layers",
+          68,
+          "paint",
+          "text-halo-color"
+        ]
+      ]
+    },
+    "country_label": {
+      "value": "#3f3a30",
+      "paths": [
+        [
+          "layers",
+          70,
+          "paint",
+          "text-color"
+        ]
+      ]
+    },
+    "address_label": {
+      "value": "#9d9688",
+      "paths": [
+        [
+          "layers",
+          57,
+          "paint",
+          "text-color"
+        ]
+      ]
+    },
+    "address_label_halo": {
+      "value": "#fbfaf6",
+      "paths": [
+        [
+          "layers",
+          57,
+          "paint",
+          "text-halo-color"
+        ]
+      ]
+    },
+    "pois.blue": {
+      "value": "#3f7f9c",
+      "paths": [
+        [
+          "layers",
+          66,
+          "paint",
+          "text-color",
+          8
+        ]
+      ]
+    },
+    "pois.green": {
+      "value": "#4f8a5c",
+      "paths": [
+        [
+          "layers",
+          66,
+          "paint",
+          "text-color",
+          2
+        ]
+      ]
+    },
+    "pois.lapis": {
+      "value": "#52679e",
+      "paths": [
+        [
+          "layers",
+          66,
+          "paint",
+          "text-color",
+          4
+        ]
+      ]
+    },
+    "pois.pink": {
+      "value": "#a85f84",
+      "paths": [
+        [
+          "layers",
+          66,
+          "paint",
+          "text-color",
+          12
+        ]
+      ]
+    },
+    "pois.slategray": {
+      "value": "#746f81",
+      "paths": [
+        [
+          "layers",
+          66,
+          "paint",
+          "text-color",
+          6
+        ]
+      ]
+    },
+    "pois.tangerine": {
+      "value": "#a87242",
+      "paths": [
+        [
+          "layers",
+          66,
+          "paint",
+          "text-color",
+          10
+        ]
+      ]
+    },
+    "landcover.grassland": {
+      "value": "#e8efdd",
+      "paths": [
+        [
+          "layers",
+          2,
+          "paint",
+          "fill-color",
+          3
+        ]
+      ]
+    },
+    "landcover.barren": {
+      "value": "#f3eedf",
+      "paths": [
+        [
+          "layers",
+          2,
+          "paint",
+          "fill-color",
+          5
+        ]
+      ]
+    },
+    "landcover.urban_area": {
+      "value": "#eeece7",
+      "paths": [
+        [
+          "layers",
+          2,
+          "paint",
+          "fill-color",
+          7
+        ]
+      ]
+    },
+    "landcover.farmland": {
+      "value": "#eaefd9",
+      "paths": [
+        [
+          "layers",
+          2,
+          "paint",
+          "fill-color",
+          9
+        ]
+      ]
+    },
+    "landcover.glacier": {
+      "value": "#f6f9fa",
+      "paths": [
+        [
+          "layers",
+          2,
+          "paint",
+          "fill-color",
+          11
+        ]
+      ]
+    },
+    "landcover.scrub": {
+      "value": "#ebeed8",
+      "paths": [
+        [
+          "layers",
+          2,
+          "paint",
+          "fill-color",
+          13
+        ]
+      ]
+    },
+    "landcover.forest": {
+      "value": "#dfe9d4",
+      "paths": [
+        [
+          "layers",
+          2,
+          "paint",
+          "fill-color",
+          14
+        ]
+      ]
+    }
+  }
+}

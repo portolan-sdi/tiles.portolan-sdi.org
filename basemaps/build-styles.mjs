@@ -200,9 +200,97 @@ export function findForeignUrls(node, found = []) {
   return found;
 }
 
+// --- Token maps (the customize page's ground truth) -----------------------
+//
+// For each Portolan style, a committed JSON document mapping every flavor
+// token (and the two entry-level colours, shieldTextColor /
+// waterLabelHaloColor) to the exact paths its colour landed at in the
+// generated style. Built empirically: rebuild the style with one token set
+// to a sentinel colour and record every path whose value becomes exactly
+// the sentinel. The customize page (assets/site.js) patches the committed
+// style at these paths, so a "change the water" edit lands on every layer
+// at every zoom precisely where the generator put that token -- no
+// client-side copy of the generator, no drift.
+//
+// A token the generator transforms before writing (rather than using
+// verbatim) would produce a changed-but-not-sentinel value; those paths are
+// deliberately not recorded (patching them with a flat colour would destroy
+// the derivation), and their count is reported per build so a future
+// upstream change that starts deriving colours is noticed here.
+
+const SENTINEL = "#0a1b2c";
+
+function* tokenEntries(flavor) {
+  for (const [key, value] of Object.entries(flavor)) {
+    if (typeof value === "string") {
+      yield [key, value, (f, v) => ({ ...f, [key]: v })];
+    } else if (value && typeof value === "object") {
+      for (const [sub, subValue] of Object.entries(value)) {
+        if (typeof subValue !== "string") continue;
+        yield [
+          `${key}.${sub}`,
+          subValue,
+          (f, v) => ({ ...f, [key]: { ...f[key], [sub]: v } }),
+        ];
+      }
+    }
+  }
+}
+
+function diffPaths(base, perturbed, pathSoFar, exact, changed) {
+  if (typeof base === "string" || typeof perturbed === "string") {
+    if (base !== perturbed) {
+      if (perturbed === SENTINEL) exact.push([...pathSoFar]);
+      else changed.count += 1;
+    }
+    return;
+  }
+  if (Array.isArray(base) && Array.isArray(perturbed)) {
+    const n = Math.max(base.length, perturbed.length);
+    for (let i = 0; i < n; i++) {
+      pathSoFar.push(i);
+      diffPaths(base[i], perturbed[i], pathSoFar, exact, changed);
+      pathSoFar.pop();
+    }
+    return;
+  }
+  if (base && perturbed && typeof base === "object" && typeof perturbed === "object") {
+    for (const key of new Set([...Object.keys(base), ...Object.keys(perturbed)])) {
+      pathSoFar.push(key);
+      diffPaths(base[key], perturbed[key], pathSoFar, exact, changed);
+      pathSoFar.pop();
+    }
+  }
+}
+
+function buildTokenMap(entry) {
+  const base = buildPortolanStyle(entry);
+  if (JSON.stringify(base).includes(SENTINEL)) {
+    throw new Error(`token-map sentinel ${SENTINEL} already appears in ${entry.id}`);
+  }
+  const tokens = {};
+  const changed = { count: 0 };
+  const perturbEntryColor = (field) => (entry[field] ? [[field, entry[field], null]] : []);
+  const entryLevel = [...perturbEntryColor("shieldTextColor"), ...perturbEntryColor("waterLabelHaloColor")];
+  for (const [name, value, apply] of [...tokenEntries(entry.flavor), ...entryLevel]) {
+    const perturbedEntry = apply
+      ? { ...entry, flavor: apply(entry.flavor, SENTINEL) }
+      : { ...entry, [name]: SENTINEL };
+    const perturbed = buildPortolanStyle(perturbedEntry);
+    const exact = [];
+    diffPaths(base, perturbed, [], exact, changed);
+    if (exact.length > 0) tokens[name] = { value, paths: exact };
+  }
+  return { style: entry.id, derivedChangesSkipped: changed.count, tokens };
+}
+
 async function main() {
   const outDir = path.resolve(process.argv[2] ?? defaultOutDir());
+  const tokenMapsDir = path.resolve(
+    process.argv[3] ?? path.join(path.dirname(outDir), "tokenmaps"),
+  );
   await mkdir(outDir, { recursive: true });
+  await mkdir(tokenMapsDir, { recursive: true });
 
   const written = [];
 
@@ -213,11 +301,17 @@ async function main() {
     written.push(filePath);
   }
 
+  const tokenMapsWritten = [];
   for (const portolanFlavor of PORTOLAN_FLAVORS) {
     const style = buildPortolanStyle(portolanFlavor);
     const filePath = path.join(outDir, `${portolanFlavor.id}.json`);
     await writeFile(filePath, `${JSON.stringify(style, null, 2)}\n`);
     written.push(filePath);
+
+    const tokenMap = buildTokenMap(portolanFlavor);
+    const tokenMapPath = path.join(tokenMapsDir, `${portolanFlavor.id}.json`);
+    await writeFile(tokenMapPath, `${JSON.stringify(tokenMap, null, 2)}\n`);
+    tokenMapsWritten.push(tokenMapPath);
   }
 
   const violations = [];
@@ -237,6 +331,7 @@ async function main() {
   }
 
   console.log(`Wrote ${written.length} style(s) to ${outDir}`);
+  console.log(`Wrote ${tokenMapsWritten.length} token map(s) to ${tokenMapsDir}`);
 }
 
 // Only run the build when this file is executed directly (`node

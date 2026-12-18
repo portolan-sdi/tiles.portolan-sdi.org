@@ -32,6 +32,40 @@ function defaultOutDir() {
   return path.join(__dirname, "styles");
 }
 
+// Every label the generator emits is a `format` expression, so evaluating
+// one yields a Formatted object rather than a string -- and two layers
+// (`roads_shields`, `address_label`) read `shield_text` and
+// `addr_housenumber`, which are numbers in the tiles. MapLibre coerces both
+// to text on the way to the glyph atlas and never notices. OpenLayers, via
+// ol-mapbox-style, calls `.split('\n')` on whatever it gets, throws on
+// anything that is not a string, and because that happens inside the render
+// loop it takes down every layer in the map, not just the label at fault.
+// A consumer sees the whole basemap go blank from the zoom where the first
+// such label appears (`roads_labels_major`, minzoom 11).
+//
+// Wrapping each text-field in `to-string` is lossless here. The text is
+// unchanged, newlines included, so a bilingual label still renders as its
+// two lines ("Delhi\nदिल्ली"). The one thing `to-string` flattens is the
+// per-section `text-font` the generator uses to ask for a script-specific
+// face -- and this service cannot honour that anyway: edge/viewer-request.js
+// maps every requested fontstack onto Noto Sans Regular/Italic/Medium, so
+// the script-specific arm was already being served plain Noto Sans before
+// this change.
+export function withStringTextFields(generated) {
+  return generated.map((layer) => {
+    const field = layer.layout?.["text-field"];
+    if (layer.type !== "symbol" || field === undefined) return layer;
+    // A literal string is already fine, and `to-string` is idempotent but
+    // not worth nesting.
+    if (typeof field === "string") return layer;
+    if (Array.isArray(field) && field[0] === "to-string") return layer;
+    return {
+      ...layer,
+      layout: { ...layer.layout, "text-field": ["to-string", field] },
+    };
+  });
+}
+
 function buildProtomapsStyle(flavor) {
   return {
     version: 8,
@@ -43,7 +77,9 @@ function buildProtomapsStyle(flavor) {
         attribution: PROTOMAPS_ATTRIBUTION,
       },
     },
-    layers: layers("protomaps", namedFlavor(flavor), { lang: PROTOMAPS_LANGUAGE }),
+    layers: withStringTextFields(
+      layers("protomaps", namedFlavor(flavor), { lang: PROTOMAPS_LANGUAGE }),
+    ),
     glyphs: `${PUBLIC_BASE}/basemaps/fonts/{fontstack}/{range}.pbf`,
     sprite: `${PUBLIC_BASE}/basemaps/sprites/v4/${flavor}`,
   };
@@ -118,6 +154,7 @@ function buildPortolanStyle({
   sprite = "light",
 }) {
   let generated = layers("protomaps", flavor, { lang: PROTOMAPS_LANGUAGE });
+  generated = withStringTextFields(generated);
   generated = withMixedCaseLabels(generated);
   if (overlayOnly) generated = toOverlayLayers(generated);
   if (shieldTextColor) generated = withShieldTextColor(generated, shieldTextColor);

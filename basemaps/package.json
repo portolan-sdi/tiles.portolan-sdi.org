@@ -10,5 +10,8 @@
   },
   "dependencies": {
     "@protomaps/basemaps": "5.7.2"
+  },
+  "devDependencies": {
+    "@maplibre/maplibre-gl-style-spec": "^27.6.0"
   }
 }

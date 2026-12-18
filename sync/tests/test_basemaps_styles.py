@@ -271,3 +271,36 @@ def test_portolan_overlay_layers_track_the_protomaps_layer_structure(style_id):
         if layer["type"] in ("line", "symbol")
     ]
     assert overlay == reference
+
+
+# --- every label evaluates to a string, for OpenLayers ----------------------
+
+
+def test_every_committed_style_wraps_its_text_fields_in_to_string():
+    """Every symbol text-field the generator emits is a ``format``
+    expression, and two of them (``roads_shields``, ``address_label``) read
+    tile properties that are numbers. MapLibre coerces both on the way to
+    the glyph atlas; ol-mapbox-style calls ``.split('\\n')`` on whatever it
+    gets and throws, and because that runs inside the render loop it blanks
+    the entire map rather than one label. ``withStringTextFields`` wraps
+    each field in ``to-string``.
+
+    Pinned over the committed output, for every style and not just the
+    Portolan ones, so an upstream release that adds a symbol layer fails
+    here instead of quietly shipping a style that blanks an OpenLayers map
+    from the zoom its first label appears at.
+    """
+    style_files = sorted(STYLES_DIR.glob("*.json"))
+    assert style_files, "expected committed style documents under basemaps/styles/"
+    for style_file in style_files:
+        document = json.loads(style_file.read_text())
+        for layer in document["layers"]:
+            if layer.get("type") != "symbol":
+                continue
+            field = layer.get("layout", {}).get("text-field")
+            if field is None:
+                continue
+            assert isinstance(field, list) and field[0] == "to-string", (
+                f"{style_file.name}: layer {layer['id']} has a text-field that "
+                f"can evaluate to a non-string: {json.dumps(field)[:80]}"
+            )

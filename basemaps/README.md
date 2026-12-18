@@ -28,6 +28,22 @@ which version/commit is pinned, and its licence.
   reuse the existing glyph route, and all but `portolan-dark` the upstream
   `v4/light` sprites (`portolan-dark` takes `v4/dark`, since the `light`
   sheet's POI glyphs are dark marks that vanish on a dark land fill).
+
+  All ten styles, the Protomaps flavors included, get one transform on top of
+  whatever the generator emitted: every symbol `text-field` is wrapped in
+  `to-string` (`withStringTextFields`). This is for renderers other than
+  MapLibre. Upstream emits each label as a `format` expression, and
+  `roads_shields` / `address_label` read tile properties that are numbers;
+  MapLibre coerces both on the way to the glyph atlas, but OpenLayers (via
+  `ol-mapbox-style`) calls `.split('\n')` on whatever a text-field evaluates
+  to and throws on anything else — inside the render loop, so one bad label
+  blanks the whole map rather than itself. The wrap is lossless: the text,
+  newlines included, is byte-identical, and the only thing `to-string`
+  flattens is the per-section `text-font` upstream uses to request a
+  script-specific face, which this service cannot honour anyway (the edge
+  maps every fontstack onto Noto Sans Regular/Italic/Medium — contracts.md
+  §5). `basemaps/build-styles.test.mjs` pins the losslessness by evaluating
+  the real upstream expressions both ways and diffing the text.
   `portolan-hybrid` is additionally marked `overlayOnly`, which drops every
   `background` and `fill` layer from the generated list, so the style is
   transparent apart from its lines and labels. It ships no imagery source:

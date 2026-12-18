@@ -50,13 +50,19 @@ test("findForeignUrls reports a dangerous scheme regardless of host", () => {
 //
 // `createPropertyExpression` is used rather than `createExpression`, and with
 // the real `v8.layout_symbol["text-field"]` spec rather than a hand-written
-// stand-in. Both matter. In spec v27 the signature is
-// `(expression, rootKey, propertySpec, globalState)`, so a spec passed
-// third-from-left lands in `rootKey` and leaves `propertySpec` undefined --
-// which skips the `formatted` coercion AND the zoom-curve check, the exact
-// check that catches a `to-string` wrapped around a top-level `["step",
-// ["zoom"], ...]`. An earlier version of this file did that, and shipped an
-// invalid document green.
+// stand-in. Both matter. The signature is `(expression, rootKey,
+// propertySpec, globalState)`, so a spec passed third-from-left lands in
+// `rootKey` and leaves `propertySpec` undefined -- which skips the
+// `formatted` coercion AND the zoom-curve check, the exact check that catches
+// a `to-string` wrapped around a top-level `["step", ["zoom"], ...]`. An
+// earlier version of this file did that, and shipped an invalid document
+// green.
+//
+// The pin is 26.11.0 rather than the newest 27.x on purpose: it is the major
+// `ol-mapbox-style` 13.11.0 resolves for itself (`^26.4.1`), so these tests
+// reason about the same coercion and validation semantics the renderer this
+// change is for actually runs. Both majors behave identically on everything
+// checked here (same signature, same zoom-curve finding).
 import { layers, namedFlavor } from "@protomaps/basemaps";
 import { createPropertyExpression, v8 } from "@maplibre/maplibre-gl-style-spec";
 import { validateStyleMin } from "@maplibre/maplibre-gl-style-spec";

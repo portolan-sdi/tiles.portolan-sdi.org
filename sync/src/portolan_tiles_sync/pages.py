@@ -1363,7 +1363,7 @@ CUSTOMIZE_COLOR_GROUPS = [
         "anchor": "highway",
         "blurb": (
             "Every road class with its casing, plus tunnels, bridges, rail, "
-            "runways and the text on route shields -- the casing/fill offset "
+            "runways and the text on route shields. The casing/fill offset "
             "that keeps a road readable is preserved."
         ),
     },

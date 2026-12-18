@@ -22,14 +22,20 @@ range-request details of PMTiles yourself.
 <a href="/index.json">API index</a> (lists the basemap style and tile endpoints too)
 </p>
 </section>
-{% if basemaps %}
 <section>
 <h2>Basemaps</h2>
-<ul class="basemaps">
-{% for basemap in basemaps %}
-<li><code>{{ basemap.display_set }}</code> &mdash; <a href="{{ basemap.url }}">{{ basemap.display_style }}</a></li>
-{% endfor %}
-</ul>
+<p>
+{# Review fix round 6, item 7: this paragraph is unconditional (like the
+   catalogs one above it, and like the /basemaps/ link
+   test_index_html_links_basemaps_even_with_no_basemaps_built pins), so
+   it must stay true in a --skip-basemaps build too, where /basemaps/
+   itself says "No basemap styles are published yet." It used to name
+   specific styles ("several Portolan styles... the five standard
+   Protomaps flavors"), which was false in exactly that build. #}
+This service also publishes a set of basemap styles -- plain cartography to
+put a catalog's own data on top of, with no publisher of its own.
+<a href="/basemaps/">See which styles are published right now, what each
+one looks like, and how to use it</a>.
+</p>
 </section>
-{% endif %}
 {% endblock %}

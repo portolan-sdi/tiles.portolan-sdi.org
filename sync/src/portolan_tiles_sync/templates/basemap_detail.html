@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}{{ style.title }} &middot; Portolan Tiles{% endblock %}
+{% block head_extra %}
+<link rel="stylesheet" href="{{ maplibre_css_url }}" integrity="{{ maplibre_css_integrity }}" crossorigin="anonymous">
+{% endblock %}
+{% block content %}
+<p><a href="/basemaps/">&larr; All basemaps</a></p>
+<h1>{{ style.title }}</h1>
+<p>{{ style.description }}</p>
+
+{% if eox %}
+<p class="notice">
+<strong>This style ships no imagery or background of its own</strong> --
+it is lines, boundaries and labels only, meant to be drawn on top of
+satellite or aerial imagery you supply. The map below, and this page's own
+example, use EOX's EOxCloudless Sentinel-2 mosaic as a stand-in so the
+style is visible at all; that imagery is licensed {{ eox.license }}
+(<a href="{{ eox.license_url }}" rel="noopener noreferrer nofollow">{{ eox.license_url }}</a>)
+&mdash; non-commercial use only, and EOX states this binds direct use of
+its service endpoints. This service hosts and proxies none of it: if you
+use this style yourself, you supply your own imagery, under your own
+imagery provider's terms, not this page's. Required attribution for the
+imagery shown here: <em>{{ eox.attribution }}</em>.
+</p>
+{% endif %}
+
+<div id="basemap-detail-map" class="basemap-detail-map" role="region"
+     aria-label="Live preview of the {{ style.title }} style."
+     data-style-url="{{ style.style_url }}"
+     {% if eox %}
+     data-eox-tile-url="{{ eox.tile_url }}"
+     data-eox-tile-size="{{ eox.tile_size }}"
+     data-eox-max-zoom="{{ eox.max_zoom }}"
+     data-eox-attribution="{{ eox.attribution }}"
+     {% endif %}></div>
+<noscript><p class="notice">Enable JavaScript to see the live preview map. The facts below (style URL, attribution, licence and ready-to-paste snippets) are all here either way.</p></noscript>
+
+<dl>
+<dt>Style URL</dt><dd><a href="{{ style.style_url }}">{{ style.style_url }}</a></dd>
+<dt>Basemap set{{ 's' if display_sets|length != 1 }}</dt>
+<dd>{% if display_sets %}{{ display_sets|join(', ') }}{% else %}&mdash;{% endif %}</dd>
+<dt>Zoom range</dt>
+<dd>{% if minzoom is not none %}{{ minzoom }}{% else %}&mdash;{% endif %}&ndash;{% if maxzoom is not none %}{{ maxzoom }}{% else %}&mdash;{% endif %}</dd>
+{% if attribution %}
+<dt>Attribution</dt><dd>{{ attribution }}</dd>
+{% endif %}
+{% if license %}
+<dt>License</dt><dd>{{ license }}</dd>
+{% endif %}
+</dl>
+
+<details>
+<summary>Use in MapLibre</summary>
+<pre>{{ maplibre_snippet }}</pre>
+</details>
+<details>
+<summary>Use in QGIS</summary>
+<pre>{{ qgis_snippet }}</pre>
+</details>
+<details>
+<summary>Use in OpenLayers</summary>
+<pre>{{ openlayers_snippet }}</pre>
+</details>
+{% endblock %}
+{% block scripts_extra %}
+<script src="{{ maplibre_js_url }}" integrity="{{ maplibre_js_integrity }}" crossorigin="anonymous"></script>
+{% endblock %}

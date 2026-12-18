@@ -956,6 +956,249 @@
     });
   }
 
+  // --- /basemaps/ and /basemaps/{name}/ live maps (basemaps-pages design
+  // doc, 2026-12-17 switcher override) -----------------------------------
+  //
+  // Unlike initMapPreview() above, neither of these two init functions
+  // needs to combine a basemap with an overlay style, or race a basemap
+  // fetch against one: every basemap style URL here is already a complete,
+  // self-contained MapLibre style, so map.setStyle(url) (a string, which
+  // MapLibre fetches itself) is the whole job. The one thing neither style
+  // document can supply is imagery under portolan-hybrid (it is
+  // overlayOnly by design -- see pages.py's EOX_IMAGERY comment) -- that is
+  // added/removed here, directly, as one small raster source+layer, rather
+  // than through buildCombinedStyle's style-merging machinery, which exists
+  // to combine a vector basemap with a tileset's own vector overlay, not to
+  // add one raster layer under an otherwise-complete style.
+
+  //: The source AND layer id the EOX imagery raster is added/removed
+  //: under, on every map that can show it. One fixed id (not derived from
+  //: anything per-page) is what makes "is it already there" a single
+  //: map.getSource() check.
+  var EOX_LAYER_ID = "eox-imagery";
+
+  // The EOX raster source config from a map element's data-eox-* attributes
+  // (pages.py's EOX_IMAGERY, written once per page by _basemaps_index_context
+  // / _basemap_detail_context), or null when the page carries none -- a
+  // style page for a non-hybrid style never has these attributes at all,
+  // and that absence is exactly what tells this code never to touch the
+  // map's sources/layers for imagery.
+  function eoxSourceFromElement(mapEl) {
+    var tileUrl = mapEl.getAttribute("data-eox-tile-url");
+    if (!tileUrl) {
+      return null;
+    }
+    var tileSize = parseInt(mapEl.getAttribute("data-eox-tile-size"), 10);
+    var maxZoom = parseInt(mapEl.getAttribute("data-eox-max-zoom"), 10);
+    var source = {
+      type: "raster",
+      tiles: [tileUrl],
+      tileSize: isFinite(tileSize) ? tileSize : 256,
+      attribution: mapEl.getAttribute("data-eox-attribution") || "",
+    };
+    if (isFinite(maxZoom)) {
+      source.maxzoom = maxZoom;
+    }
+    return source;
+  }
+
+  // Adds the EOX raster source+layer beneath every other layer of
+  // whatever style is currently loaded, unless it is already there.
+  // Must only be called once the style has actually finished loading
+  // (map.isStyleLoaded()) -- addLayer()'s beforeId lookup needs the
+  // current style's own layer list to exist.
+  function ensureEoxImagery(map, eoxSource) {
+    if (!eoxSource || map.getSource(EOX_LAYER_ID)) {
+      return;
+    }
+    map.addSource(EOX_LAYER_ID, eoxSource);
+    var layers = map.getStyle().layers || [];
+    // portolan-hybrid is overlayOnly (no background, no fill): its first
+    // layer is already the bottom of the stack, so inserting before it
+    // puts the imagery underneath everything, exactly where it belongs.
+    var beforeId = layers.length ? layers[0].id : undefined;
+    map.addLayer({ id: EOX_LAYER_ID, type: "raster", source: EOX_LAYER_ID }, beforeId);
+  }
+
+  // Removes the EOX raster source+layer if present -- a defensive, always-
+  // idempotent cleanup run every time the switcher's shared map finishes
+  // loading a style that is NOT portolan-hybrid. setStyle()'s own diffing
+  // may already drop a source/layer absent from the target style on its
+  // own; this makes that certain rather than assumed, at negligible cost
+  // (two no-op checks) when it was not needed.
+  function removeEoxImagery(map) {
+    if (map.getLayer(EOX_LAYER_ID)) {
+      map.removeLayer(EOX_LAYER_ID);
+    }
+    if (map.getSource(EOX_LAYER_ID)) {
+      map.removeSource(EOX_LAYER_ID);
+    }
+  }
+
+  // Whether a click on a basemap-switch link should be hijacked to switch
+  // the shared map in place, instead of navigating. A plain left click
+  // (no modifier) is the only case this code ever intercepts: a
+  // middle-click, a ctrl/cmd/shift/alt-click, or any button but the
+  // primary one are every browser's own "open in a new tab/window" or
+  // "open in background" gestures, and the anchor's href -- a real link
+  // to /basemaps/{name}/ in every case, switcher or not -- must keep
+  // working for them exactly as if this script did not exist.
+  function shouldInterceptClick(event) {
+    if (event.button !== 0) {
+      return false;
+    }
+    return !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
+  }
+
+  function initBasemapSwitcher() {
+    var mapEl = document.getElementById("basemap-switcher-map");
+    if (!mapEl || typeof maplibregl === "undefined") {
+      return;
+    }
+    var links = Array.prototype.slice.call(
+      document.querySelectorAll("[data-basemap-switch]")
+    );
+    if (!links.length) {
+      return;
+    }
+
+    var eoxSource = eoxSourceFromElement(mapEl);
+    var defaultStyleUrl = mapEl.getAttribute("data-default-style-url");
+    var currentStyleName = mapEl.getAttribute("data-default-style-name") || "";
+    var statusEl = document.getElementById("basemap-switch-status");
+
+    var map = new maplibregl.Map({
+      container: "basemap-switcher-map",
+      style: defaultStyleUrl || { version: 8, sources: {}, layers: [] },
+      center: [0, 20],
+      zoom: 1,
+    });
+    map.addControl(new maplibregl.NavigationControl());
+
+    // Review fix round 6, item 7: a style.load event is not reliably
+    // attributable to the LATEST setStyle() call by reading currentStyleName
+    // live -- maplibre-gl's own Style.loadURL() (3.6.2 source) only guards
+    // clearing _loadStyleRequest against a stale response, not the _load()
+    // call that follows it and fires style.load, so a request superseded by
+    // a later switch can still complete and fire late. A fast
+    // light -> hybrid click could then have light's own late style.load see
+    // currentStyleName already reassigned to "portolan-hybrid" and add the
+    // EOX raster under the still-displayed light style for a frame. Each
+    // switch (including the map's own construction above) queues the name
+    // it expects in the order it was requested; the one persistent listener
+    // below always consumes the oldest queued name, so it acts on the style
+    // that actually just finished loading, not whatever name is live by the
+    // time the event arrives. Still one listener, not a fresh one-shot per
+    // switch (fix-round-1-F2's reasoning, noted here before this comment
+    // was rewritten, still holds against THAT pattern).
+    var pendingStyleNames = [currentStyleName];
+
+    map.on("style.load", function () {
+      var name = pendingStyleNames.length ? pendingStyleNames.shift() : currentStyleName;
+      if (name === "portolan-hybrid") {
+        ensureEoxImagery(map, eoxSource);
+      } else {
+        removeEoxImagery(map);
+      }
+    });
+
+    function cardTitle(link) {
+      var titleEl = link.querySelector(".basemap-card-title");
+      return titleEl ? titleEl.textContent : link.getAttribute("data-style-name");
+    }
+
+    function announce(text) {
+      // Review fix round 6, item 6: the only visible evidence a switch
+      // happened is the map canvas repainting and the clicked card's own
+      // look -- nothing tells a screen-reader user anything changed.
+      // role="status"/aria-live="polite" (basemaps_index.html) means this
+      // is read out without moving focus off the card just clicked.
+      if (statusEl) {
+        statusEl.textContent = text;
+      }
+    }
+
+    function setActiveLink(name) {
+      links.forEach(function (link) {
+        var isActive = link.getAttribute("data-style-name") === name;
+        link.classList.toggle("is-active", isActive);
+        if (isActive) {
+          link.setAttribute("aria-current", "true");
+        } else {
+          link.removeAttribute("aria-current");
+        }
+      });
+    }
+
+    links.forEach(function (link) {
+      link.addEventListener("click", function (event) {
+        if (!shouldInterceptClick(event)) {
+          return;
+        }
+        var name = link.getAttribute("data-style-name");
+        var url = link.getAttribute("data-style-url");
+        // Nothing to switch to, or it is already showing: let the click
+        // navigate. Every card is a real link to that style's own page,
+        // and says so ("See this style's own page"), so swallowing the
+        // click here would make the selected card -- which is one of them
+        // from first paint -- a dead link, keyboard included.
+        if (!url || name === currentStyleName) {
+          return;
+        }
+        event.preventDefault();
+        var previous = currentStyleName;
+        currentStyleName = name;
+        setActiveLink(name);
+        pendingStyleNames.push(name);
+        announce("Now showing " + cardTitle(link) + ".");
+        // A style URL that fails to load leaves the map showing the old
+        // style; without this the card would keep claiming the new one.
+        map.once("error", function () {
+          // This request never reaches Style._load() (loadURL's own catch
+          // swallows the failure first), so it will never shift off the
+          // queue above on its own -- drop it here, or every later switch's
+          // style.load would be matched against this dead entry instead.
+          var idx = pendingStyleNames.indexOf(name);
+          if (idx !== -1) {
+            pendingStyleNames.splice(idx, 1);
+          }
+          if (currentStyleName !== name) return;
+          currentStyleName = previous;
+          setActiveLink(previous);
+          announce("Could not load " + cardTitle(link) + "; still showing the previous style.");
+        });
+        // Diffed setStyle (MapLibre's default) never moves the camera --
+        // style.ts's diff skips every setCenter/setZoom/setBearing/
+        // setPitch command -- so the centre/zoom every card is compared
+        // at is preserved for free; no manual jumpTo needed.
+        map.setStyle(url);
+      });
+    });
+  }
+
+  function initBasemapDetailMap() {
+    var mapEl = document.getElementById("basemap-detail-map");
+    if (!mapEl || typeof maplibregl === "undefined") {
+      return;
+    }
+    var styleUrl = mapEl.getAttribute("data-style-url");
+    if (!styleUrl) {
+      return;
+    }
+    var eoxSource = eoxSourceFromElement(mapEl);
+
+    var map = new maplibregl.Map({
+      container: "basemap-detail-map",
+      style: styleUrl,
+      center: [0, 20],
+      zoom: 1,
+    });
+    map.addControl(new maplibregl.NavigationControl());
+    map.on("style.load", function () {
+      ensureEoxImagery(map, eoxSource);
+    });
+  }
+
   function initPagination() {
     var button = document.getElementById("load-more-tilesets");
     if (!button) {
@@ -1004,6 +1247,8 @@
       initSearch("tileset-search", "tileset-sections", "[data-tileset-section]");
       initMapPreview();
       initPagination();
+      initBasemapSwitcher();
+      initBasemapDetailMap();
     });
   }
 
@@ -1031,6 +1276,9 @@
       truncationNotice: truncationNotice,
       stylesNotice: stylesNotice,
       styleCount: styleCount,
+      shouldInterceptClick: shouldInterceptClick,
+      eoxSourceFromElement: eoxSourceFromElement,
+      EOX_LAYER_ID: EOX_LAYER_ID,
     };
   }
 })();

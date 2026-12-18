@@ -38,7 +38,7 @@ from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader, Template
 
-from . import documents, guard, sanitize, siteio
+from . import basemapmeta, documents, guard, sanitize, siteio
 from .styles import PUBLIC_BASE
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -73,6 +73,80 @@ CSP_CONTENT = (
     f"style-src 'self' {CDN_ORIGIN}; "
     "img-src 'self' data: blob:; "
     "connect-src 'self'; "
+    "worker-src blob:; "
+    "child-src blob:; "
+    "base-uri 'none'; "
+    "form-action 'none'"
+)
+
+#: ``portolan-hybrid`` is overlayOnly (lines and symbols, no background, no
+#: fill: basemaps/portolan-flavors.mjs's comment on ``PORTOLAN_HYBRID``) --
+#: a map of it alone is nearly blank, so its own card on ``/basemaps/`` and
+#: its detail page draw EOX's EOxCloudless Sentinel-2 imagery underneath.
+#:
+#: This is a stopgap, not a recommendation (basemaps-pages design doc
+#: override, 2026-12-17): once the Source Cooperative Sentinel-2 quarterly
+#: cloudless mosaics this service mirrors are served as raster tiles of
+#: their own, the hybrid pages' imagery should move to those instead. Every
+#: fact about the imagery actually shown -- its tile URL, tile size, max
+#: zoom, attribution and licence -- lives in this one dict, so that swap is
+#: a one-place change: replace the values below; nothing in the rest of
+#: this module, the templates, or ``site.js`` needs to change shape, since
+#: they all read ``eox.*`` rather than hard-coding any of this.
+#:
+#: Verified facts (2026-12-17), not assumed:
+#: - URL axis order is ``{z}/{y}/{x}`` (row before column) -- NOT the usual
+#:   ``{z}/{x}/{y}``. MapLibre substitutes a raster "tiles" template by
+#:   placeholder *name*, not position, so writing the template with the
+#:   placeholders in this literal order is correct, not a bug.
+#: - 256x256 JPEG tiles exist through z18; native Sentinel-2 ground detail
+#:   runs out around z13-14, same as it would for any Sentinel-2 mosaic.
+#: - Licence is CC BY-NC-SA 4.0 and EOX states this binds direct use of the
+#:   service endpoints (non-commercial only) -- this service hosts and
+#:   proxies none of it, so every page that shows this imagery also says,
+#:   plainly, that a reader supplies their own imagery under their own
+#:   terms.
+EOX_IMAGERY = {
+    "tile_url": "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg",
+    "tile_size": 256,
+    "max_zoom": 18,
+    "attribution": (
+        "EOxCloudless https://cloudless.eox.at by EOX IT Services GmbH "
+        "(Contains modified Copernicus Sentinel data 2025)"
+    ),
+    "license": "CC BY-NC-SA 4.0",
+    "license_url": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+}
+
+#: Host EOX's imagery tiles load from -- only ever added to the CSP of the
+#: two pages that can show ``portolan-hybrid`` with imagery under it
+#: (its own detail page, and ``/basemaps/`` when the manifest actually
+#: built that style): every other page keeps ``CSP_CONTENT`` untouched.
+_EOX_HOST = "https://tiles.maps.eox.at"
+
+#: Widened CSP for the hybrid detail page and, conditionally, the
+#: ``/basemaps/`` landing page (design doc, "The hybrid page" bullet):
+#: identical to ``CSP_CONTENT`` except ``connect-src`` also allows
+#: ``_EOX_HOST`` -- NOT ``img-src`` (review fix round 6, item 1; do not
+#: "restore" it there). Verified against the maplibre-gl 3.6.2 bundle this
+#: service pins (``MAPLIBRE_VERSION``): ``RasterTileSource.loadTile`` calls
+#: ``ImageRequest.getImage(params, cb)`` with no third argument, so
+#: ``supportImageRefresh`` defaults ``true``, ``canUseHTMLImageElement`` is
+#: ``false``, and every raster tile -- EOX's included -- is fetched via
+#: ``makeRequest`` (``fetch``/XHR, governed by ``connect-src``) and decoded
+#: with ``createImageBitmap``; a raster source never reaches ``new
+#: Image()``, the one path that would need ``_EOX_HOST`` in ``img-src``.
+#: The decoded bitmap itself is then drawn from a ``blob:`` object URL,
+#: already covered by ``CSP_CONTENT``'s ``img-src 'self' data: blob:``. So
+#: ``_EOX_HOST`` belongs only in ``connect-src``; adding it to ``img-src``
+#: as well would be a needless widening with nothing in this bundle that
+#: uses it.
+CSP_CONTENT_WITH_EOX = (
+    "default-src 'none'; "
+    f"script-src 'self' {CDN_ORIGIN}; "
+    f"style-src 'self' {CDN_ORIGIN}; "
+    "img-src 'self' data: blob:; "
+    f"connect-src 'self' {_EOX_HOST}; "
     "worker-src blob:; "
     "child-src blob:; "
     "base-uri 'none'; "
@@ -255,9 +329,9 @@ def _default_basemap_style_url(full: Mapping[str, Any]) -> str | None:
     did before this feature, with a plain background (pages-brief part
     1: "the basemap is an enhancement, never a dependency").
 
-    Reads ``full["basemaps"]`` the same way ``_basemap_style_entries``
-    does for ``index.html``'s own basemap list, rather than hard-coding
-    the route a second time."""
+    Reads ``full["basemaps"]`` the same way ``_basemap_style_sources`` does
+    for the ``/basemaps/`` pages, rather than hard-coding the route a
+    second time."""
     for entry in full.get("basemaps", {}).values():
         if DEFAULT_BASEMAP_STYLE_NAME in (entry.get("styles") or []):
             return f"{PUBLIC_BASE}/basemaps/styles/{DEFAULT_BASEMAP_STYLE_NAME}.json"
@@ -370,6 +444,105 @@ def _maplibre_snippet(tileset: Mapping[str, Any]) -> str:
     so the server- and client-rendered snippets are byte-identical."""
     source_id = tileset["id"].replace("/", "-")
     return json.dumps({"sources": {source_id: _maplibre_source(tileset)}}, indent=2)
+
+
+#: The generic "add your own imagery" snippet README.md's own "basemap
+#: style URLs" section shows for ``portolan-hybrid`` -- repeated here
+#: (never re-derived from EOX_IMAGERY) because it is deliberately generic:
+#: a reader's own imagery is not EOX's, and showing EOX's concrete URL here
+#: would read as "this is where you get imagery from", which is exactly
+#: the claim this service does not make (non-goal: "no imagery hosted or
+#: proxied by this service"). The placeholder host is the same one
+#: README.md uses.
+_HYBRID_IMAGERY_PLACEHOLDER_TILE_URL = "https://…/{z}/{x}/{y}.jpg"
+
+
+def _basemap_maplibre_snippet(style_url: str, *, is_hybrid: bool) -> str:
+    """The "Use in MapLibre" snippet for a basemap *style* page (as opposed
+    to ``_maplibre_snippet``, which is for one tileset's own overlay
+    style). Every interpolated value is a JSON-encoded literal
+    (``json.dumps``), matching ``_maplibre_snippet``'s own rule, for the
+    same reason: no raw string concatenation into a code sample a reader
+    is told to paste verbatim."""
+
+    def lit(value: str) -> str:
+        return json.dumps(value, ensure_ascii=False)
+
+    lines = [
+        "const map = new maplibregl.Map({",
+        "  container: 'map',",
+        f"  style: {lit(style_url)},",
+        "});",
+    ]
+    if is_hybrid:
+        lines += [
+            "",
+            "// portolan-hybrid ships no imagery or background of its own --",
+            "// add your own raster source beneath it (replace the URL below",
+            "// with your own imagery; this page's own preview uses EOX's",
+            "// EOxCloudless Sentinel-2 mosaic, CC BY-NC-SA 4.0, non-commercial",
+            "// only -- see the licence note on this page before reusing it):",
+            "map.on('load', () => {",
+            "  map.addSource('imagery', {",
+            "    type: 'raster',",
+            f"    tiles: [{lit(_HYBRID_IMAGERY_PLACEHOLDER_TILE_URL)}],",
+            "    tileSize: 256,",
+            "  });",
+            "  map.addLayer(",
+            "    { id: 'imagery', type: 'raster', source: 'imagery' },",
+            "    map.getStyle().layers[0].id,",
+            "  );",
+            "});",
+        ]
+    return "\n".join(lines)
+
+
+def _basemap_qgis_snippet(style_url: str, *, is_hybrid: bool) -> str:
+    """The "Use in QGIS" snippet for a basemap style page. QGIS's "Vector
+    Tiles" connection (Data Source Manager -> Vector Tiles -> New Generic
+    Connection) takes a Style URL directly and parses the data source from
+    it, so Source URL is optional -- verified against QGIS's own
+    documentation (`Using Vector Tiles services`, qgis-documentation
+    user_manual/managing_data_source/opening_data.rst, 2026-12-17), not
+    assumed from the tileset-page QGIS snippet's shape."""
+    lines = [
+        "Connection type: Vector Tiles (Generic)",
+        f"Style URL: {style_url}",
+        "Source URL: leave blank -- QGIS parses it from the style above.",
+    ]
+    if is_hybrid:
+        lines += [
+            "",
+            "portolan-hybrid draws no imagery of its own: add a separate",
+            "XYZ/WMTS raster connection for your own imagery first, then add",
+            "this style's vector tile connection on top of it.",
+        ]
+    return "\n".join(lines)
+
+
+def _basemap_openlayers_snippet(style_url: str, *, is_hybrid: bool) -> str:
+    """The "Use in OpenLayers" snippet for a basemap style page, via
+    ol-mapbox-style's ``apply()`` (verified against its own README,
+    2026-12-17: ``apply(target, styleUrl)`` builds an entire map from a
+    style URL) -- the same function ``_tileset_section.html``'s own style
+    links already point a reader at ("apply it with ol-mapbox-style")."""
+
+    def lit(value: str) -> str:
+        return json.dumps(value, ensure_ascii=False)
+
+    lines = [
+        "import { apply } from 'ol-mapbox-style';",
+        "",
+        f"apply('map', {lit(style_url)});",
+    ]
+    if is_hybrid:
+        lines += [
+            "",
+            "// portolan-hybrid ships no imagery of its own; add your own",
+            "// raster layer to the map before calling apply(), so the",
+            "// overlay has something underneath it to draw on.",
+        ]
+    return "\n".join(lines)
 
 
 def _tileset_section(
@@ -677,41 +850,221 @@ def _catalog_detail_context(
     }
 
 
-def _basemap_style_entries(full: Mapping[str, Any]) -> list[dict[str, str]]:
-    """``{"set", "style", "display_set", "display_style", "url"}`` for
-    every basemap style named in the manifest's ``basemaps`` section
-    (contracts.md §6), for ``index.html``'s Basemaps section (review fix
-    round 1, item 5). Empty when there are no basemaps yet (basemaps.py
-    is a separate task).
+#: Review fix round 6, item 3: names ``BASEMAP_STYLE_NAME_RE`` admits but
+#: that still can't get a working page. ``edge/viewer-request.js``'s
+#: ``routeBasemaps`` checks these four literal prefixes (``tiles/``,
+#: ``styles/``, ``fonts/``, ``sprites/``) BEFORE it ever reaches its own
+#: page branch (correctly -- those routes must win), so a style named
+#: e.g. ``"styles"`` would be linked from ``/basemaps/`` and its own
+#: ``/basemaps/styles/`` page would 404 in production. A name ending
+#: ``.json`` is worse: the local write for its page is
+#: ``basemaps/{name}/index.html``, i.e. a directory literally named
+#: ``{name}.json`` -- which collides on this build's local output tree
+#: with the sibling file ``basemaps/{set}.json`` (the set's own TileJSON,
+#: written by ``cli.py``) whenever that file's stem matches, raising
+#: ``NotADirectory`` -- the same failure mode as the ``thumbnails/index``
+#: note in contracts.md §2.
+_RESERVED_BASEMAP_STYLE_NAMES = frozenset({"tiles", "styles", "fonts", "sprites"})
 
-    The set/style name is operator/publisher-chosen display text like any
-    other, so ``display_set``/``display_style`` go through
-    ``sanitize.display_text`` the same way (review fix round 3, item 3);
-    the ``url`` keeps the real, un-truncated style name, since the link
-    must still resolve.
 
-    Which is exactly why a style whose name is not ``BASEMAP_STYLE_NAME_RE``
-    is skipped outright (review fix round 4, item 3) -- no link and no text:
-    the ``url`` is built from the real name, so a name carrying a control
-    character, a NUL, a bidi override, a ``/`` or whitespace would land
-    verbatim inside an ``href``. There is no safe way to *show* such a
-    link, and a basemap style route could never resolve for such a name
-    anyway."""
-    entries = []
+def _basemap_style_sources(
+    full: Mapping[str, Any], warnings: list[str]
+) -> dict[str, dict[str, Any]]:
+    """For every ROUTE-SAFE basemap style name in the manifest's
+    ``basemaps`` section (contracts.md §6), the set name(s) it draws tiles
+    from plus that set's attribution/license/zoom range -- the facts a
+    style's own detail page shows beside the style URL itself, and the
+    source of truth for which styles get a ``/basemaps/{name}/`` page at
+    all. The single filter both the detail-page loop and the index context
+    read (``write_pages`` calls this once and passes the result to
+    ``_basemaps_index_context``), so a link on ``/basemaps/`` and the page
+    it points at can never disagree about which styles exist.
+
+    A style whose name is not ``BASEMAP_STYLE_NAME_RE``, or that IS one of
+    ``_RESERVED_BASEMAP_STYLE_NAMES``, or that ends ``.json``, is skipped
+    outright with a build warning (same rule, same reasoning, as the
+    pre-existing basemap-list code this replaces: the name becomes a route
+    segment, an ``href`` and a directory on disk, and there is no safe way
+    to show a link, or write a page, built from an unsafe name).
+
+    A style can be named by more than one set entry (an Overture style is
+    built from several theme archives, each its own ``full["basemaps"]``
+    entry, per ``basemaps.discover_style_references``); every matching set
+    name is kept, in sorted order, but attribution/license/zoom are taken
+    from the first one seen, since ``sources/basemaps.yaml`` gives every
+    entry under one top-level set exactly the same values for all three."""
+    result: dict[str, dict[str, Any]] = {}
     for set_name, entry in sorted(full.get("basemaps", {}).items()):
+        if not isinstance(entry, Mapping):
+            continue
+        header = entry.get("header") or {}
         for style_name in entry.get("styles") or []:
             if not isinstance(style_name, str) or not BASEMAP_STYLE_NAME_RE.fullmatch(style_name):
                 continue
-            entries.append(
+            if style_name in _RESERVED_BASEMAP_STYLE_NAMES or style_name.endswith(".json"):
+                if style_name not in result:
+                    warnings.append(
+                        f"basemap style {style_name!r} is a reserved name or ends '.json'; "
+                        "it would 404 at the edge or collide with a TileJSON file on disk, "
+                        "so it gets no page and no link on /basemaps/"
+                    )
+                continue
+            info = result.setdefault(
+                style_name,
                 {
-                    "set": set_name,
-                    "style": style_name,
-                    "display_set": sanitize.display_text(set_name, sanitize.MAX_TITLE_LENGTH),
-                    "display_style": sanitize.display_text(style_name, sanitize.MAX_TITLE_LENGTH),
-                    "url": f"{PUBLIC_BASE}/basemaps/styles/{style_name}.json",
-                }
+                    "sets": [],
+                    "attribution": entry.get("attribution") or "",
+                    "license": entry.get("license"),
+                    "minzoom": header.get("minzoom"),
+                    "maxzoom": header.get("maxzoom"),
+                },
             )
-    return entries
+            info["sets"].append(set_name)
+    return result
+
+
+def _warn_unknown_basemap_styles(style_names: Sequence[str], warnings: list[str]) -> None:
+    """Appends one warning per style the manifest publishes that
+    ``basemapmeta.STYLE_META`` does not describe (design doc Rules:
+    "never crash, never omit silently without a warning") -- called once
+    per ``write_pages`` run, over the full set of published style names,
+    so a style used by BOTH the index context and its own detail context
+    (every style is) is warned about exactly once, not twice."""
+    for style_name in style_names:
+        if style_name not in basemapmeta.STYLE_META:
+            warnings.append(
+                f"basemap style {style_name!r} has no entry in basemapmeta.STYLE_META; "
+                "showing it under 'Other styles' with a generic fallback description"
+            )
+
+
+def _basemap_card(style_name: str, info: Mapping[str, Any]) -> dict[str, Any]:
+    """The shared per-style dict both ``/basemaps/`` (as a card) and
+    ``/basemaps/{name}/`` (as its own header) are built from, so the two
+    pages can never show a different title or description for the same
+    style. Pure (no warning side effect, unlike an earlier version of this
+    function) -- see ``_warn_unknown_basemap_styles`` for that, called
+    once, separately, over every published style name."""
+    meta = basemapmeta.describe_style(style_name)
+    return {
+        "name": style_name,
+        "family": meta.family,
+        "title": meta.title,
+        "description": meta.description,
+        "standing": meta.standing,
+        "style_url": f"{PUBLIC_BASE}/basemaps/styles/{style_name}.json",
+        "detail_url": f"/basemaps/{style_name}/",
+        "is_hybrid": style_name == "portolan-hybrid",
+        "sets": list(info.get("sets") or []),
+    }
+
+
+def _basemaps_index_context(
+    full: Mapping[str, Any], sources: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    """Context for ``basemaps_index.html``: every published, route-safe
+    style grouped into its family section, Portolan first, Protomaps
+    second (design doc: "Portolan styles first... then Protomaps
+    styles") -- plus the one shared switcher map's default style and
+    whatever ``site.js`` needs to draw EOX imagery under
+    ``portolan-hybrid`` when a reader selects it.
+
+    ``sources`` is ``_basemap_style_sources(full, warnings)``'s result,
+    computed once by ``write_pages`` and passed in here rather than
+    recomputed (review fix round 6, item 7): the detail-page loop and this
+    index context must read the identical filtered set, and a second call
+    would either duplicate every build warning
+    ``_basemap_style_sources``/``_warn_unknown_basemap_styles`` emit or
+    require threading ``warnings`` through here too for no benefit.
+
+    No Overture section (coordinator note, 2026-12-17; see
+    ``basemapmeta``'s module docstring): this function never assumes an
+    ``overture-*`` family exists -- it walks only whatever families
+    ``basemapmeta.FAMILY_ORDER`` names and the manifest actually
+    populates, so Overture's removal from the build (a separate change)
+    needed no change here at all. The page instead always carries one
+    short, factual note (``basemapmeta.OVERTURE_NOTE``) that an
+    Overture-sourced basemap is being worked on, regardless of what the
+    manifest currently publishes.
+
+    Per the 2026-12-17 design override: ONE MapLibre map backs this whole
+    page, switched between styles by clicking a card (each card is a real
+    ``<a href="/basemaps/{name}/">`` first, so the page works with no JS
+    at all -- see basemaps_index.html and site.js's initBasemapSwitcher).
+    There is no longer a map per card, so no lazy IntersectionObserver
+    init and no shared-view broadcast to guard against feedback loops."""
+    cards_by_family: dict[str, list[dict[str, Any]]] = {}
+    for style_name in sorted(sources, key=basemapmeta.style_order_key):
+        card = _basemap_card(style_name, sources[style_name])
+        cards_by_family.setdefault(card["family"], []).append(card)
+
+    families = [
+        {
+            "id": family_id,
+            "title": basemapmeta.FAMILY_TITLES[family_id],
+            "styles": cards_by_family[family_id],
+        }
+        for family_id in basemapmeta.FAMILY_ORDER
+        if cards_by_family.get(family_id)
+    ]
+
+    default_card = families[0]["styles"][0] if families and families[0]["styles"] else None
+    needs_eox = any(
+        card["is_hybrid"] for family in families for card in family["styles"]
+    )
+
+    return {
+        "csp": CSP_CONTENT_WITH_EOX if needs_eox else CSP_CONTENT,
+        "maplibre_js_url": MAPLIBRE_JS_URL,
+        "maplibre_css_url": MAPLIBRE_CSS_URL,
+        "maplibre_js_integrity": MAPLIBRE_JS_INTEGRITY,
+        "maplibre_css_integrity": MAPLIBRE_CSS_INTEGRITY,
+        "families": families,
+        "default_card": default_card,
+        "overture_note": basemapmeta.OVERTURE_NOTE,
+        "overture_tracking_issue_url": basemapmeta.OVERTURE_TRACKING_ISSUE_URL,
+        # Review fix round 6, item 7: used to be unconditional, which
+        # contradicted site.js's own eoxSourceFromElement comment ("that
+        # absence is exactly what tells this code never to touch the
+        # map's sources") -- on this page the attributes were never
+        # absent, even with portolan-hybrid not published (needs_eox
+        # False) and the CSP correctly staying narrow. Matching that same
+        # ``needs_eox`` gate here is what makes the comment true again,
+        # and it's one fewer EOX-pointing attribute on a page that will
+        # never load EOX's imagery anyway.
+        "eox": EOX_IMAGERY if needs_eox else None,
+    }
+
+
+def _basemap_detail_context(style_name: str, info: Mapping[str, Any]) -> dict[str, Any]:
+    """Context for one ``basemaps/{name}/index.html`` (``basemap_detail.html``):
+    a full-width live map of this style alone, its facts, and
+    ready-to-paste snippets, matching ``_tileset_section.html``'s existing
+    ``<dl>`` + three ``<details>`` pattern (design doc: "A page per style:
+    a live map of that style alone, its URLs, and ready-to-paste snippets
+    for MapLibre, QGIS and OpenLayers")."""
+    card = _basemap_card(style_name, info)
+    is_hybrid = card["is_hybrid"]
+    style_url = card["style_url"]
+    return {
+        "csp": CSP_CONTENT_WITH_EOX if is_hybrid else CSP_CONTENT,
+        "maplibre_js_url": MAPLIBRE_JS_URL,
+        "maplibre_css_url": MAPLIBRE_CSS_URL,
+        "maplibre_js_integrity": MAPLIBRE_JS_INTEGRITY,
+        "maplibre_css_integrity": MAPLIBRE_CSS_INTEGRITY,
+        "style": card,
+        "display_sets": [
+            sanitize.display_text(set_name, sanitize.MAX_TITLE_LENGTH) for set_name in card["sets"]
+        ],
+        "attribution": sanitize.decode_plain_attribution_entities(info.get("attribution") or ""),
+        "license": info.get("license"),
+        "minzoom": info.get("minzoom"),
+        "maxzoom": info.get("maxzoom"),
+        "maplibre_snippet": _basemap_maplibre_snippet(style_url, is_hybrid=is_hybrid),
+        "qgis_snippet": _basemap_qgis_snippet(style_url, is_hybrid=is_hybrid),
+        "openlayers_snippet": _basemap_openlayers_snippet(style_url, is_hybrid=is_hybrid),
+        "eox": EOX_IMAGERY if is_hybrid else None,
+    }
 
 
 def _write_page(
@@ -760,7 +1113,6 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
         csp=CSP_CONTENT,
         counts=index_doc["counts"],
         catalogs=index_doc["catalogs"],
-        basemaps=_basemap_style_entries(full),
     )
     _write_page(
         out_dir,
@@ -786,6 +1138,51 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
         keys=written,
         warnings=warnings,
     )
+
+    # /basemaps/ (design doc: a landing page always exists, the way
+    # catalogs/index.html does, even with zero styles published yet) and
+    # one /basemaps/{name}/ per published, route-safe style. A style's own
+    # page failing to render (a future bad entry) never takes the landing
+    # page or any other style's page with it -- the same per-item
+    # isolation the catalog-page loop below uses.
+    basemap_sources = _basemap_style_sources(full, warnings)
+    _warn_unknown_basemap_styles(list(basemap_sources), warnings)
+    basemaps_context = _basemaps_index_context(full, basemap_sources)
+    basemaps_index_html = env.get_template("basemaps_index.html").render(**basemaps_context)
+    _write_page(
+        out_dir,
+        "basemaps/index.html",
+        basemaps_index_html,
+        env=env,
+        heading="Basemaps",
+        json_url="/index.json",
+        keys=written,
+        warnings=warnings,
+    )
+
+    basemap_detail_template = env.get_template("basemap_detail.html")
+    for style_name in sorted(basemap_sources, key=basemapmeta.style_order_key):
+        page_key = f"basemaps/{style_name}/index.html"
+        with guard.item_guard(
+            "basemap style page",
+            page_key,
+            warnings,
+            skipped=skipped,
+            key=page_key,
+            counts=page_counts,
+        ):
+            context = _basemap_detail_context(style_name, basemap_sources[style_name])
+            html = basemap_detail_template.render(**context)
+            _write_page(
+                out_dir,
+                page_key,
+                html,
+                env=env,
+                heading=context["style"]["title"],
+                json_url=f"{PUBLIC_BASE}/basemaps/styles/{style_name}.json",
+                keys=written,
+                warnings=warnings,
+            )
 
     detail_template = env.get_template("catalog_detail.html")
     for catalog_id in sorted(full.get("catalogs", {})):
@@ -844,7 +1241,9 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
 __all__ = [
     "CDN_ORIGIN",
     "CSP_CONTENT",
+    "CSP_CONTENT_WITH_EOX",
     "DEFAULT_BASEMAP_STYLE_NAME",
+    "EOX_IMAGERY",
     "MAPLIBRE_CSS_INTEGRITY",
     "MAPLIBRE_CSS_URL",
     "MAPLIBRE_JS_INTEGRITY",

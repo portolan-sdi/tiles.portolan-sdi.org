@@ -237,7 +237,8 @@ warnings alone.
 ## Other files in here
 
 `sources/basemaps.yaml` is a different admin file: it allowlists the
-service's own basemaps (Protomaps and Overture). It has its own schema,
+service's own basemaps (Protomaps today; see `basemaps/README.md`). It has
+its own schema,
 `schema/sources-basemaps.schema.json`, and its own loader in
 `sync/src/portolan_tiles_sync/basemaps.py`, but `validate-sources` checks
 it too and prints its errors in the same list as the files above. A set

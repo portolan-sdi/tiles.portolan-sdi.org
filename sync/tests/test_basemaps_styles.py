@@ -5,7 +5,7 @@
 If ``basemaps/node_modules`` happens to be present (a developer ran ``pnpm
 install`` locally), one extra test also regenerates the styles into a scratch
 directory with Node and diffs the bytes against the committed files, so a
-change to the generator or the vendored styles can't drift from what's
+change to the generator or the colour flavors can't drift from what's
 checked in (task brief).
 """
 
@@ -31,12 +31,20 @@ PUBLIC_HOST = "tiles.portolan-sdi.org"
 PROTOMAPS_FLAVORS = ("light", "dark", "white", "grayscale", "black")
 # This service's own hand-authored colour flavors over the same protomaps
 # source (basemaps/portolan-flavors.mjs).
-PORTOLAN_STYLE_IDS = ("portolan-positron", "portolan-light", "portolan-hybrid")
+PORTOLAN_STYLE_IDS = (
+    "portolan-positron",
+    "portolan-light",
+    "portolan-bright",
+    "portolan-dark",
+    "portolan-hybrid",
+)
 # portolan-hybrid is an overlay: lines and labels over transparency, for a
 # client to draw on top of its own imagery.
 PORTOLAN_OVERLAY_STYLE_IDS = ("portolan-hybrid",)
-OVERTURE_STYLE_IDS = ("overture-default", "overture-dark", "overture-positron")
-OVERTURE_THEMES = ("base", "buildings", "divisions", "transportation")
+# Sprites are five prebuilt upstream sheets with the ink baked in, so each
+# Portolan flavor takes whichever suits it. Only portolan-dark is dark
+# enough to need the `dark` sheet; the rest reuse `light`.
+PORTOLAN_SPRITE_SHEETS = {"portolan-dark": "dark"}
 
 
 def _load(style_id: str) -> dict:
@@ -85,9 +93,12 @@ def test_basemaps_readme_documents_every_ingredients_license():
         "SIL Open Font License",
         "tangrams/icons",
         "ODbL",
-        "Overture Maps Foundation",
-        "a512b6e249dc25de597350824643504a98764bb6",
         "028c18f713baecad011301ff7a69acc39bcc2ae7",
+        # The palette provenance for portolan-bright/-dark. The vendored
+        # style documents these colours were read off are deleted, so this
+        # commit is now the only pin on where they came from -- which makes
+        # it more load-bearing as a citation, not less.
+        "a512b6e249dc25de597350824643504a98764bb6",
     ):
         assert expected in readme, f"basemaps/README.md is missing {expected!r}"
 
@@ -142,8 +153,8 @@ def test_portolan_style_has_the_three_expected_urls(style_id):
     assert source["type"] == "vector"
     assert source["url"] == f"{PUBLIC_BASE}/basemaps/protomaps.json"
     assert document["glyphs"] == f"{PUBLIC_BASE}/basemaps/fonts/{{fontstack}}/{{range}}.pbf"
-    # Sprites are five prebuilt upstream sheets; these two reuse `light`.
-    assert document["sprite"] == f"{PUBLIC_BASE}/basemaps/sprites/v4/light"
+    sheet = PORTOLAN_SPRITE_SHEETS.get(style_id, "light")
+    assert document["sprite"] == f"{PUBLIC_BASE}/basemaps/sprites/v4/{sheet}"
     assert document["version"] == 8
     assert len(document["layers"]) > 0
 
@@ -176,29 +187,6 @@ def test_portolan_style_layers_match_the_protomaps_layer_structure(style_id):
     assert portolan == reference
 
 
-# --- Overture styles: rewritten sources + glyphs, no pmtiles:// survives -----
-
-
-@pytest.mark.parametrize("style_id", OVERTURE_STYLE_IDS)
-def test_overture_style_sources_point_at_our_own_tilejson(style_id):
-    document = _load(style_id)
-    assert document["glyphs"] == f"{PUBLIC_BASE}/basemaps/fonts/{{fontstack}}/{{range}}.pbf"
-    sources = document["sources"]
-    assert set(sources) == set(OVERTURE_THEMES)
-    for theme, source in sources.items():
-        assert source == {"type": "vector", "url": f"{PUBLIC_BASE}/basemaps/overture-{theme}.json"}
-
-
-@pytest.mark.parametrize("style_id", OVERTURE_STYLE_IDS)
-def test_overture_style_layers_only_reference_surviving_sources(style_id):
-    document = _load(style_id)
-    sources = set(document["sources"])
-    for layer in document["layers"]:
-        if "source" in layer:
-            message = f"{style_id}: layer {layer['id']!r} has a dangling source"
-            assert layer["source"] in sources, message
-
-
 # --- full.json's "styles" list: which committed style(s) reference each set -
 
 
@@ -207,11 +195,10 @@ def test_discover_style_references_against_the_real_committed_styles():
     assert references["protomaps"] == sorted(
         [f"protomaps-{f}" for f in PROTOMAPS_FLAVORS] + list(PORTOLAN_STYLE_IDS)
     )
-    for theme in OVERTURE_THEMES:
-        assert references[f"overture-{theme}"] == sorted(OVERTURE_STYLE_IDS)
-    # places/addresses are not referenced by any vendored Overture style.
-    assert "overture-places" not in references
-    assert "overture-addresses" not in references
+    # `protomaps` is the only set any committed style references: the
+    # Overture-sourced styles were withdrawn (issue #63) and nothing has
+    # replaced them yet.
+    assert set(references) == {"protomaps"}
 
 
 # --- optional regeneration check (only when node_modules is present) --------

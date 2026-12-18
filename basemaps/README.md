@@ -1,44 +1,41 @@
 # basemaps/
 
-Builds and vendors everything served under `/basemaps/styles/*.json`,
+Builds and fetches everything served under `/basemaps/styles/*.json`,
 `/basemaps/fonts/*` and `/basemaps/sprites/*` (task 8, `docs/contracts.md`
 §2). This file records, for each ingredient, where it comes from, exactly
 which version/commit is pinned, and its licence.
 
 | Ingredient | Origin | Pinned at | Licence |
 |---|---|---|---|
-| Overture style definitions | `overture-pmtiles-styles` (owner's own repo; vendored into `basemaps/vendor/overture/`, see its own `README.md`) | commit `a512b6e249dc25de597350824643504a98764bb6` (2026-05-06) | Style JSON derived from the Overture Maps Explorer; no separate licence stated for the style JSON/build tooling itself beyond that attribution |
 | `@protomaps/basemaps` (npm) | `github.com/protomaps/basemaps` | `5.7.2` (`basemaps/package.json`) | **BSD-3-Clause** (the installed package's own `package.json` `"license"` field) |
 | Fonts (`fonts/`) | `github.com/protomaps/basemaps-assets` | commit `028c18f713baecad011301ff7a69acc39bcc2ae7` (2025-10-31), fetched by `fetch-assets.sh` | **SIL Open Font License 1.1** (full text at `build/basemaps-licenses/OFL.txt`, outside the site tree -- see "What's generated vs. vendored vs. fetched" below; Copyright 2022 The Noto Project Authors, `github.com/notofonts`) |
 | Sprites (`sprites/v4/`) | `github.com/protomaps/basemaps-assets` | same commit as fonts | Derived from **MIT**-licensed `tangrams/icons` (`github.com/tangrams/icons/blob/master/LICENSE.md`), per that repository's own README |
 | Map data: Protomaps/OpenStreetMap | `data.source.coop/protomaps/openstreetmap/v4.pmtiles` | n/a (read live; `sources/basemaps.yaml`) | **ODbL** (© OpenStreetMap contributors) |
-| Map data: Overture Maps | `overturemaps-extras-us-west-2` S3 bucket | n/a (read live; `sources/basemaps.yaml`) | Overture Maps Foundation (see Overture's own terms; this service's attribution string is `© OpenStreetMap contributors, Overture Maps Foundation`, per `sources/basemaps.yaml`) |
+| Colour palettes: `portolan-bright`, `portolan-dark` | Overture Maps Explorer styles via `overture-pmtiles-styles` (`github.com/cholmes/overture-pmtiles-styles`, `style.json` and `style-dark.json`) | commit `a512b6e249dc25de597350824643504a98764bb6` (2026-05-06) | Style definitions derived from the Overture Maps Explorer; no separate licence stated for the style JSON itself beyond that attribution. **Colour values only** — not a layer list, not a style document; see `portolan-flavors.mjs` |
 
 ## What's generated vs. vendored vs. fetched
 
-- **Generated and committed**: `basemaps/styles/*.json` (11 files), written by
+- **Generated and committed**: `basemaps/styles/*.json` (10 files), written by
   `node build-styles.mjs` (see `package.json`'s `"build"` script). Five
-  Protomaps flavors from `@protomaps/basemaps`, three of this service's own
-  colour flavors over the same Protomaps source
-  (`portolan-{positron,light,hybrid}`, defined in `basemaps/portolan-flavors.mjs`),
-  plus three rewritten Overture styles (`overture-{default,dark,positron}`).
-  The three `portolan-*` styles are colour tokens only: they are fed to the
+  Protomaps flavors from `@protomaps/basemaps`, plus five of this service's
+  own colour flavors over the same Protomaps source
+  (`portolan-{positron,light,bright,dark,hybrid}`, defined in
+  `basemaps/portolan-flavors.mjs`).
+  The five `portolan-*` styles are colour tokens only: they are fed to the
   same upstream `layers()` generator as the five named flavors, so the layer
   list, filters and zoom ramps come from `@protomaps/basemaps` and track it
   across version bumps. None of them adds a font or a sprite sheet -- all
-  reuse the existing glyph route and the upstream `v4/light` sprites.
+  reuse the existing glyph route, and all but `portolan-dark` the upstream
+  `v4/light` sprites (`portolan-dark` takes `v4/dark`, since the `light`
+  sheet's POI glyphs are dark marks that vanish on a dark land fill).
   `portolan-hybrid` is additionally marked `overlayOnly`, which drops every
   `background` and `fill` layer from the generated list, so the style is
   transparent apart from its lines and labels. It ships no imagery source:
   this service does not proxy or re-host third-party imagery, and
   contracts.md §8's URL backstop would reject a foreign host in a style
   anyway, so the client supplies the imagery underneath.
-- **Vendored and committed**: `basemaps/vendor/overture/{style.json,
-  style-dark.json,style-positron.json}`, an unmodified copy of three style
-  documents from the `overture-pmtiles-styles` repository (see that
-  directory's own `README.md` for the full licence text quoted verbatim).
-  `style-satellite.json` is deliberately not vendored (it layers vector
-  labels over third-party raster imagery this service does not proxy).
+- **Vendored and committed**: nothing, as of the withdrawal of the
+  Overture-sourced styles (see below).
 - **Fetched, never committed**: `fonts/` and `sprites/v4/`, written by
   `fetch-assets.sh` into `build/site/basemaps/` (gitignored). Re-run
   `basemaps/fetch-assets.sh` to refresh them locally; nothing under
@@ -52,6 +49,29 @@ which version/commit is pinned, and its licence.
   commit carries one) are written to `build/basemaps-licenses/` instead --
   a sibling of `build/site/`, never served and never published, since
   neither is reachable by any route.
+
+## Withdrawn: the Overture-sourced styles
+
+`overture-{default,dark,positron}` used to be published here, rewritten
+from three style documents vendored under `basemaps/vendor/overture/`. They
+were withdrawn, along with the `overture` set in `sources/basemaps.yaml` and
+the vendored tree, because the underlying Overture PMTiles return 502 `tile
+exceeds the size limit` against this service's 4 MiB gateway limit across
+z4-z7 -- the continent-to-region range a basemap is used at most. Those
+archives are built for analysis, not for cartographic tile serving.
+
+An Overture-sourced basemap is still wanted; the work is tracked in
+[issue #63](https://github.com/portolan-sdi/tiles.portolan-sdi.org/issues/63),
+which is about producing Overture tiles that behave like Protomaps' do.
+Nothing was removed that #63 would have to rebuild: the generic
+`kind: releases` support in `schema/sources-basemaps.schema.json` and
+`sync/src/portolan_tiles_sync/basemaps.py` is kept and still tested (against
+fixtures -- no set in `sources/basemaps.yaml` is of that kind today).
+
+The two palettes live on: `portolan-bright` and `portolan-dark` are ports of
+the Overture Explorer default and dark flavors onto the Protomaps schema, so
+the cartography survived the tiles. See the provenance comments in
+`basemaps/portolan-flavors.mjs`.
 
 ## Verifying the URL backstop
 

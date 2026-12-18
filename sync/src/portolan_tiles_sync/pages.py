@@ -138,7 +138,16 @@ DEFAULT_BASEMAP_STYLE_NAME = "protomaps-light"
 #: background, exactly as it does when no basemaps were built at all --
 #: what it never does is fall back to ``DEFAULT_BASEMAP_STYLE_NAME``,
 #: whose light land and white labels would wash the heat layer out.
-STATS_BASEMAP_STYLE_NAMES = ("protomaps-dark", "protomaps-black", "overture-dark")
+#:
+#: ``portolan-dark`` leads since the Overture styles were withdrawn
+#: (issue #63): it was built for this, where ``protomaps-dark`` was not.
+#: Measured against each style's own ``earth`` fill, Portolan Dark's label
+#: colours sit at 5.7-9.7x the contrast ratio of Protomaps Dark's 1.5-3.8x,
+#: and it draws water *darker* than land rather than lighter -- which keeps
+#: the land reading as the surface a heat layer sits on top of.
+#: ``overture-dark`` was the third entry here until that withdrawal; it
+#: never failed loudly, it simply stopped being built and fell through.
+STATS_BASEMAP_STYLE_NAMES = ("portolan-dark", "protomaps-dark", "protomaps-black")
 
 
 @dataclass(frozen=True, slots=True)

@@ -21,11 +21,19 @@ OpenLayers.
      aria-label="Preview map. Use the style names below to switch which basemap it shows; the view (centre and zoom) stays the same across styles so they are easy to compare."
      data-basemap-switcher
      {% if default_card %}data-default-style-url="{{ default_card.style_url }}" data-default-style-name="{{ default_card.name }}"{% endif %}
+     {% if eox %}
      data-eox-tile-url="{{ eox.tile_url }}"
      data-eox-tile-size="{{ eox.tile_size }}"
      data-eox-max-zoom="{{ eox.max_zoom }}"
-     data-eox-attribution="{{ eox.attribution }}"></div>
+     data-eox-attribution="{{ eox.attribution }}"
+     {% endif %}></div>
 <noscript><p class="notice">Enable JavaScript to see the live preview map. Every style name below still links to its own page with a map of its own.</p></noscript>
+{# Review fix round 6, item 6: nothing else on this page tells a
+   screen-reader user that clicking a card actually changed the map -- the
+   visible change is only on the map canvas and the clicked card's own
+   look. site.js's initBasemapSwitcher writes the new style's title here
+   on every switch. #}
+<p id="basemap-switch-status" class="visually-hidden" role="status" aria-live="polite"></p>
 </section>
 
 {% if not families %}

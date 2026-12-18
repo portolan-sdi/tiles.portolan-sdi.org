@@ -25,11 +25,17 @@ range-request details of PMTiles yourself.
 <section>
 <h2>Basemaps</h2>
 <p>
+{# Review fix round 6, item 7: this paragraph is unconditional (like the
+   catalogs one above it, and like the /basemaps/ link
+   test_index_html_links_basemaps_even_with_no_basemaps_built pins), so
+   it must stay true in a --skip-basemaps build too, where /basemaps/
+   itself says "No basemap styles are published yet." It used to name
+   specific styles ("several Portolan styles... the five standard
+   Protomaps flavors"), which was false in exactly that build. #}
 This service also publishes a set of basemap styles -- plain cartography to
-put a catalog's own data on top of, with no publisher of its own: several
-Portolan styles (light and dark backdrops, plus lines and labels for
-drawing over your own imagery) and the five standard Protomaps flavors.
-<a href="/basemaps/">See what each one looks like and how to use it</a>.
+put a catalog's own data on top of, with no publisher of its own.
+<a href="/basemaps/">See which styles are published right now, what each
+one looks like, and how to use it</a>.
 </p>
 </section>
 {% endblock %}

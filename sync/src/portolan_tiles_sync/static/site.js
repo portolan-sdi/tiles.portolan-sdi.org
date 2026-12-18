@@ -1065,6 +1065,7 @@
     var eoxSource = eoxSourceFromElement(mapEl);
     var defaultStyleUrl = mapEl.getAttribute("data-default-style-url");
     var currentStyleName = mapEl.getAttribute("data-default-style-name") || "";
+    var statusEl = document.getElementById("basemap-switch-status");
 
     var map = new maplibregl.Map({
       container: "basemap-switcher-map",
@@ -1074,19 +1075,48 @@
     });
     map.addControl(new maplibregl.NavigationControl());
 
-    // One listener, registered once, handles every style load -- the
-    // initial one from the constructor above and every later setStyle()
-    // -- rather than a fresh one-shot listener per switch (fix-round-1-F2
-    // style staleness bugs come from exactly that pattern elsewhere in
-    // this file; a single idempotent listener keyed off the current
-    // selection has no such race to have).
+    // Review fix round 6, item 7: a style.load event is not reliably
+    // attributable to the LATEST setStyle() call by reading currentStyleName
+    // live -- maplibre-gl's own Style.loadURL() (3.6.2 source) only guards
+    // clearing _loadStyleRequest against a stale response, not the _load()
+    // call that follows it and fires style.load, so a request superseded by
+    // a later switch can still complete and fire late. A fast
+    // light -> hybrid click could then have light's own late style.load see
+    // currentStyleName already reassigned to "portolan-hybrid" and add the
+    // EOX raster under the still-displayed light style for a frame. Each
+    // switch (including the map's own construction above) queues the name
+    // it expects in the order it was requested; the one persistent listener
+    // below always consumes the oldest queued name, so it acts on the style
+    // that actually just finished loading, not whatever name is live by the
+    // time the event arrives. Still one listener, not a fresh one-shot per
+    // switch (fix-round-1-F2's reasoning, noted here before this comment
+    // was rewritten, still holds against THAT pattern).
+    var pendingStyleNames = [currentStyleName];
+
     map.on("style.load", function () {
-      if (currentStyleName === "portolan-hybrid") {
+      var name = pendingStyleNames.length ? pendingStyleNames.shift() : currentStyleName;
+      if (name === "portolan-hybrid") {
         ensureEoxImagery(map, eoxSource);
       } else {
         removeEoxImagery(map);
       }
     });
+
+    function cardTitle(link) {
+      var titleEl = link.querySelector(".basemap-card-title");
+      return titleEl ? titleEl.textContent : link.getAttribute("data-style-name");
+    }
+
+    function announce(text) {
+      // Review fix round 6, item 6: the only visible evidence a switch
+      // happened is the map canvas repainting and the clicked card's own
+      // look -- nothing tells a screen-reader user anything changed.
+      // role="status"/aria-live="polite" (basemaps_index.html) means this
+      // is read out without moving focus off the card just clicked.
+      if (statusEl) {
+        statusEl.textContent = text;
+      }
+    }
 
     function setActiveLink(name) {
       links.forEach(function (link) {
@@ -1107,17 +1137,40 @@
         }
         var name = link.getAttribute("data-style-name");
         var url = link.getAttribute("data-style-url");
+        // Nothing to switch to, or it is already showing: let the click
+        // navigate. Every card is a real link to that style's own page,
+        // and says so ("See this style's own page"), so swallowing the
+        // click here would make the selected card -- which is one of them
+        // from first paint -- a dead link, keyboard included.
         if (!url || name === currentStyleName) {
-          event.preventDefault();
           return;
         }
         event.preventDefault();
+        var previous = currentStyleName;
         currentStyleName = name;
         setActiveLink(name);
+        pendingStyleNames.push(name);
+        announce("Now showing " + cardTitle(link) + ".");
+        // A style URL that fails to load leaves the map showing the old
+        // style; without this the card would keep claiming the new one.
+        map.once("error", function () {
+          // This request never reaches Style._load() (loadURL's own catch
+          // swallows the failure first), so it will never shift off the
+          // queue above on its own -- drop it here, or every later switch's
+          // style.load would be matched against this dead entry instead.
+          var idx = pendingStyleNames.indexOf(name);
+          if (idx !== -1) {
+            pendingStyleNames.splice(idx, 1);
+          }
+          if (currentStyleName !== name) return;
+          currentStyleName = previous;
+          setActiveLink(previous);
+          announce("Could not load " + cardTitle(link) + "; still showing the previous style.");
+        });
         // Diffed setStyle (MapLibre's default) never moves the camera --
         // style.ts's diff skips every setCenter/setZoom/setBearing/
-        // setPitch/setRoll command -- so the centre/zoom every card is
-        // compared at is preserved for free; no manual jumpTo needed.
+        // setPitch command -- so the centre/zoom every card is compared
+        // at is preserved for free; no manual jumpTo needed.
         map.setStyle(url);
       });
     });

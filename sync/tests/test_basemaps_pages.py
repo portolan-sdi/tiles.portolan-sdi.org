@@ -590,6 +590,12 @@ def test_index_structural_checker_finds_no_problems(tmp_path):
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "basemaps" / "index.html").read_text()
+    checker = _parse(text)
+    assert checker.errors == []
+    assert checker.on_attrs == []
+    assert checker.javascript_urls == []
+
+
 # --- /basemaps/openlayers/: the same styles in a second renderer -----------
 #
 # The page exists because "these styles are plain MapLibre style documents,
@@ -723,6 +729,12 @@ def test_openlayers_page_has_no_inline_script_and_no_structural_problems(tmp_pat
     assert checker.errors == []
     assert checker.on_attrs == []
     assert checker.javascript_urls == []
+    # Every <script> on the page is a src= script (CSP has no
+    # 'unsafe-inline' and no nonce, so an inline one would simply not run).
+    assert checker.scripts
+    for script in checker.scripts:
+        assert script.get("src"), script
+    assert "data-ol-switcher" in text
 
 
 # --- llms.txt: real basemap style names and zoom range ----------------------
@@ -766,12 +778,7 @@ def test_llms_txt_names_no_published_basemaps_when_none_are_built(built_pages):
     out_dir, _full, _gateway = built_pages
     text = (out_dir / "llms.txt").read_text()
     assert "(none published yet" in text
-    # Every <script> on the page is a src= script (CSP has no
-    # 'unsafe-inline' and no nonce, so an inline one would simply not run).
-    assert checker.scripts
-    for script in checker.scripts:
-        assert script.get("src"), script
-    assert "data-ol-switcher" in text
+
 
 
 def test_basemaps_index_links_the_openlayers_page(tmp_path):

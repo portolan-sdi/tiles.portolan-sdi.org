@@ -1128,6 +1128,10 @@ def _basemaps_index_context(
         # and it's one fewer EOX-pointing attribute on a page that will
         # never load EOX's imagery anyway.
         "eox": EOX_IMAGERY if needs_eox else None,
+        # The customizing section names the hosted typefaces. Taken from
+        # the same list the edge and the customizer use, so adding a
+        # family cannot leave this page telling readers it is unsupported.
+        "font_families": HOSTED_FONT_FAMILIES,
     }
 
 
@@ -1713,7 +1717,11 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
     siteio.write_site_file(out_dir, "robots.txt", ROBOTS_TXT)
     written.append("robots.txt")
 
-    llms_txt = llmstxt.build_llms_txt(basemap_sources, eox_imagery=EOX_IMAGERY)
+    llms_txt = llmstxt.build_llms_txt(
+        basemap_sources,
+        eox_imagery=EOX_IMAGERY,
+        font_families=HOSTED_FONT_FAMILIES,
+    )
     siteio.write_site_file(out_dir, "llms.txt", llms_txt)
     written.append("llms.txt")
 

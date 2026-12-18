@@ -207,16 +207,21 @@ copy is unaffected and keeps serving the original.
 </li>
 </ul>
 <p class="notice">
-<strong>Fonts are not customizable today.</strong> Every
-<code>/basemaps/fonts/{fontstack}/{range}.pbf</code> request is aliased
-at the edge, by weight keyword only, onto one of three bundled Noto Sans
-faces (Regular, Medium, Italic) &mdash; the family name in a style's
-<code>text-font</code> is discarded before the request reaches a font at
-all. Editing <code>text-font</code> in a style document you fetch from
-here has no visible effect, and a <code>200</code> response from the
-fonts route proves nothing about whether the typeface you asked for
-exists: changing the typeface actually served is an edge-code and
-glyph-asset change, not a style edit.
+<strong>Only the hosted typefaces work in
+<code>text-font</code>.</strong> This service serves glyphs for
+{% for family in font_families %}<code>{{ family }}</code>{% if not loop.last %}, {% endif %}{% endfor %},
+each in three cuts: <code>Regular</code>, <code>Medium</code> and
+<code>Italic</code>, where <code>Medium</code> is the family's emphasis
+cut whatever its real weight. A stack is written
+<code>&lt;Family&gt; &lt;Cut&gt;</code>, and the edge reads the first
+face in the stack: it matches the family by prefix and the cut by weight
+keyword. Name any other family and the request falls back to Noto Sans,
+so the edit is ignored rather than failing. That means a
+<code>200</code> from the fonts route proves nothing about whether the
+typeface you asked for exists, since an invented name still returns real
+Noto Sans glyphs. To change a style's typeface, pick one of the families
+above, or use <a href="/basemaps/customize/">the customizer</a>, which
+rewrites the font tokens for you.
 </p>
 <p>
 <code>portolan-hybrid</code> is overlay-only: it has no background or

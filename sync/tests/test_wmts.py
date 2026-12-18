@@ -1125,3 +1125,91 @@ def test_layer_tier_classifies_each_kind_of_layer() -> None:
     assert wmts.layer_tier(full, "many/zzz-explicit-0000") == wmts.LAYER_TIER_EXPLICIT_RASTER
     # Not a raster record at all, so it came from full["tilesets"].
     assert wmts.layer_tier(full, "many/some-vector-tileset") == wmts.LAYER_TIER_TILESET
+
+
+# One admin-published tier must not shut the other out (2026-12-18)
+
+
+def _tiered_case(
+    tilesets: int, explicit: int, mosaics: int
+) -> tuple[dict[str, object], list[dict[str, str]]]:
+    """``(full, records)`` for a catalog of the given shape.
+
+    Tileset identifiers sort before the rasters' so that a plain
+    tier-order walk would hand every slot to the tilesets, which is the
+    shape the live catalog had.
+    """
+    full: dict[str, object] = {"rasters": {}}
+    rasters = full["rasters"]
+    assert isinstance(rasters, dict)
+    records: list[dict[str, str]] = []
+    for i in range(tilesets):
+        records.append({"identifier": f"many/aaa-tileset-{i:04d}"})
+    for i in range(explicit):
+        rid = f"many/zzz-explicit-{i:04d}"
+        rasters[rid] = {"kind": "cog"}
+        records.append({"identifier": rid})
+    for i in range(mosaics):
+        rid = f"many/aab-mosaic-{i:04d}"
+        rasters[rid] = {"kind": "cog-mosaic"}
+        records.append({"identifier": rid})
+    return full, records
+
+
+def _kept_counts(full: dict[str, object], records: list[dict[str, str]]) -> dict[str, int]:
+    kept, _omitted = wmts.admitted_catalog_layers(full, records)
+    ids = [record["identifier"] for record in kept]
+    return {
+        "total": len(ids),
+        "tilesets": len([i for i in ids if "tileset" in i]),
+        "explicit": len([i for i in ids if "explicit" in i]),
+        "mosaics": len([i for i in ids if "mosaic" in i]),
+    }
+
+
+def test_tilesets_alone_over_the_cap_do_not_shut_out_every_explicit_raster() -> None:
+    """The live regression: ``global-data`` reached 611 tilesets, so tier 0
+    filled all 500 slots and not one of its 101 explicitly-published
+    rasters reached the catalog-level document.
+
+    phase3-check reads exactly this -- it asserts
+    ``global-data/ftw-raster-2024`` is advertised there -- and it had been
+    failing on every main run since the catalog grew past the cap.
+    """
+    full, records = _tiered_case(tilesets=611, explicit=101, mosaics=448)
+    counts = _kept_counts(full, records)
+    assert counts == {"total": 500, "tilesets": 399, "explicit": 101, "mosaics": 0}
+
+
+def test_an_oversized_raster_tier_cannot_starve_the_tilesets_either() -> None:
+    """The reservation is capped at half the document, so the guarantee
+    cannot simply invert."""
+    full, records = _tiered_case(tilesets=400, explicit=400, mosaics=0)
+    counts = _kept_counts(full, records)
+    assert counts == {"total": 500, "tilesets": 250, "explicit": 250, "mosaics": 0}
+
+
+def test_a_tier_with_no_rival_still_uses_the_whole_budget() -> None:
+    """Reserving for a tier that has no layers must not waste slots."""
+    full, records = _tiered_case(tilesets=900, explicit=0, mosaics=100)
+    assert _kept_counts(full, records)["tilesets"] == wmts.MAX_WMTS_LAYERS_PER_DOCUMENT
+
+    full, records = _tiered_case(tilesets=0, explicit=900, mosaics=100)
+    assert _kept_counts(full, records)["explicit"] == wmts.MAX_WMTS_LAYERS_PER_DOCUMENT
+
+
+def test_auto_mosaics_still_come_last_and_reserve_nothing() -> None:
+    """#50's rule is unchanged: a bulk third-party proposal never displaces
+    a layer an admin published."""
+    full, records = _tiered_case(tilesets=450, explicit=100, mosaics=400)
+    counts = _kept_counts(full, records)
+    assert counts["mosaics"] == 0
+    assert counts["tilesets"] == 400
+    assert counts["explicit"] == 100
+
+
+def test_everything_is_kept_when_the_catalog_fits() -> None:
+    full, records = _tiered_case(tilesets=300, explicit=50, mosaics=0)
+    kept, omitted = wmts.admitted_catalog_layers(full, records)
+    assert len(kept) == 350
+    assert omitted == []

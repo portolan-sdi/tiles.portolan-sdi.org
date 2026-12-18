@@ -892,12 +892,52 @@ def admitted_catalog_layers(
     order layers appear in. A caller holding ``MAX_WMTS_LAYERS_PER_DOCUMENT``
     or fewer records should not call this at all -- there is nothing to
     choose between.
+
+    Strict tier order is not enough on its own, which is what #50 missed
+    and growth then exposed. Both ``LAYER_TIER_TILESET`` and
+    ``LAYER_TIER_EXPLICIT_RASTER`` are things an admin published, so
+    neither should be able to shut the other out entirely -- but taking
+    them in tier order alone lets the first swallow every slot. Measured
+    live on 2026-12-18: ``global-data`` had grown to 611 tilesets, so
+    tier 0 filled all 500 slots on its own and **none** of its 101
+    explicitly-published rasters appeared in the catalog-level document,
+    ``global-data/ftw-raster-2024`` included. #50's own note put that
+    layer at "322 of 622", which was true when the catalog held about 500
+    tilesets and silently stopped being true as it grew.
+
+    So each admin-published tier reserves what it needs, up to half the
+    document, before the other fills the rest. Half, rather than
+    unbounded, so the guarantee cannot invert and let rasters starve
+    tilesets either. Auto-detected mosaics reserve nothing and still come
+    last: #50's rule that bulk third-party proposals never displace
+    published layers is unchanged.
     """
-    by_priority = sorted(
-        records, key=lambda record: (layer_tier(full, record["identifier"]), record["identifier"])
+    by_tier: dict[int, list[Mapping[str, Any]]] = {}
+    for record in records:
+        by_tier.setdefault(layer_tier(full, record["identifier"]), []).append(record)
+    for tier_records in by_tier.values():
+        tier_records.sort(key=lambda record: record["identifier"])
+
+    reserved_cap = MAX_WMTS_LAYERS_PER_DOCUMENT // 2
+    kept: list[Mapping[str, Any]] = []
+    remaining = MAX_WMTS_LAYERS_PER_DOCUMENT
+    for tier in sorted(by_tier):
+        tier_records = by_tier[tier]
+        # What the admin-published tiers after this one have reserved, so
+        # this tier cannot take the slots they are owed.
+        held_back = sum(
+            min(len(by_tier[later]), reserved_cap)
+            for later in sorted(by_tier)
+            if later > tier and later != LAYER_TIER_AUTO_MOSAIC
+        )
+        take = max(0, min(len(tier_records), remaining - held_back))
+        kept.extend(tier_records[:take])
+        remaining -= take
+
+    kept_ids = {record["identifier"] for record in kept}
+    omitted = sorted(
+        record["identifier"] for record in records if record["identifier"] not in kept_ids
     )
-    kept = by_priority[:MAX_WMTS_LAYERS_PER_DOCUMENT]
-    omitted = sorted(record["identifier"] for record in by_priority[MAX_WMTS_LAYERS_PER_DOCUMENT:])
     kept.sort(key=lambda record: record["identifier"])
     return kept, omitted
 

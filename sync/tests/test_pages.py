@@ -1032,9 +1032,15 @@ def test_write_pages_writes_llms_txt(built_pages):
     assert "(none published yet" in text  # no basemaps in this fixture
     # Root-level agent guidance: the registry relationship and the
     # Portolan skills, per the basemaps-docs brief's "root guidance" ask.
-    assert "registry.portolan-sdi.org" in text
+    # Assert the full URLs, not bare hostnames. A bare-host substring
+    # check is both weaker (it would pass on any string containing the
+    # host anywhere) and trips CodeQL's
+    # py/incomplete-url-substring-sanitization, which cannot tell a test
+    # assertion from a URL allowlist check.
+    assert "https://registry.portolan-sdi.org/v0.1/catalogs.json" in text
+    assert "https://registry.portolan-sdi.org/v0.1/collections.parquet" in text
     assert "portolan_registry:id" in text
-    assert "github.com/portolan-sdi/portolan-skills" in text
+    assert "https://github.com/portolan-sdi/portolan-skills" in text
     assert "reading-portolan" in text
 
 

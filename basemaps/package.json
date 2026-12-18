@@ -6,9 +6,14 @@
   "type": "module",
   "scripts": {
     "build": "node build-styles.mjs",
+    "validate": "node validate-styles.mjs",
+    "check-fonts": "node check-fonts.mjs",
     "test": "node --test"
   },
   "dependencies": {
     "@protomaps/basemaps": "5.7.2"
+  },
+  "devDependencies": {
+    "@maplibre/maplibre-gl-style-spec": "26.11.0"
   }
 }

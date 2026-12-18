@@ -17,7 +17,14 @@ OpenLayers {{ ol_version }} through
 {% if default_card %}
 <section class="basemap-compare" aria-labelledby="ol-compare-heading">
 <h2 id="ol-compare-heading">The styles, in OpenLayers</h2>
-<div id="basemaps-openlayers-map" class="basemap-switcher-map" role="region"
+{# basemap-detail-map, not basemap-switcher-map: this page has ONE map and
+   no compare machinery. .basemap-switcher-map is sized only by
+   ".basemap-map-stage .basemap-switcher-map", which needs the stage wrapper
+   the index page uses for swipe/side-by-side. Without that ancestor the rule
+   never matches and the div collapses to 0x0, which is how this page shipped
+   with no visible map. .basemap-detail-map sizes itself, which is what a
+   standalone map needs. #}
+<div id="basemaps-openlayers-map" class="basemap-detail-map" role="region"
      aria-label="OpenLayers map. Use the style names below to switch which basemap it shows; the view stays the same across styles so they are easy to compare."
      data-ol-switcher
      data-default-style-url="{{ default_card.style_url }}"

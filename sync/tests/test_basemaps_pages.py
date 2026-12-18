@@ -818,3 +818,24 @@ def test_the_customize_font_picker_opts_out_of_form_restoration(tmp_path) -> Non
     pages.write_pages(tmp_path, _basemaps_full())
     html = (tmp_path / "basemaps" / "customize" / "index.html").read_text()
     assert 'data-font-select autocomplete="off"' in html
+
+
+def test_the_openlayers_map_has_a_class_that_gives_it_a_height(tmp_path) -> None:
+    """The OpenLayers page shipped with a 0x0 map div.
+
+    It carried `basemap-switcher-map`, which site.css sizes only through
+    `.basemap-map-stage .basemap-switcher-map`. That stage wrapper is the
+    index page's compare machinery; this page has one map and no compare,
+    so the rule never matched and the div collapsed. OpenLayers rendered
+    into a box with no height, so the page showed cards and no map.
+    """
+    pages.write_pages(tmp_path, _basemaps_full())
+    html = (tmp_path / "basemaps" / "openlayers" / "index.html").read_text()
+    css = (tmp_path / "assets" / "site.css").read_text()
+
+    assert 'id="basemaps-openlayers-map" class="basemap-detail-map"' in html
+    # The class must be one that sizes itself, with no ancestor required.
+    assert "\n.basemap-detail-map {" in css
+    # And the page must NOT rely on the stage-scoped rule it cannot satisfy.
+    assert 'id="basemaps-openlayers-map" class="basemap-switcher-map"' not in html
+    assert "basemap-map-stage" not in html

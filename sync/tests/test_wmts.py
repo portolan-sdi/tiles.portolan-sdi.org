@@ -171,9 +171,7 @@ def _minimal_full(**overrides: Any) -> dict[str, Any]:
         },
         "styles": {
             "trimet/roads/default": _style(is_default=True, result="ok"),
-            "trimet/roads/muted": _style(
-                title="Muted", is_default=False, result="ok_with_notes"
-            ),
+            "trimet/roads/muted": _style(title="Muted", is_default=False, result="ok_with_notes"),
         },
         "basemaps": {},
         "warnings": [],
@@ -534,9 +532,7 @@ def test_raster_layer_limits_come_from_the_record_not_an_archive_header() -> Non
     )
     records = wmts.layer_records(full, "trimet")
     record = records[0]
-    expected = wmts.layer_limits(
-        {"bounds": [-10.0, 35.0, 30.0, 60.0], "minzoom": 0, "maxzoom": 6}
-    )
+    expected = wmts.layer_limits({"bounds": [-10.0, 35.0, 30.0, 60.0], "minzoom": 0, "maxzoom": 6})
     assert record["limits"] == expected
     assert record["bbox"] == [-10.0, 35.0, 30.0, 60.0]
 
@@ -727,11 +723,7 @@ def test_capabilities_xml_escapes_every_raster_publisher_string() -> None:
     full = _minimal_full(
         tilesets={},
         styles={},
-        rasters={
-            "trimet/imagery": _raster(
-                title="<script>alert(1)</script>", description="A & B"
-            )
-        },
+        rasters={"trimet/imagery": _raster(title="<script>alert(1)</script>", description="A & B")},
     )
     records = wmts.layer_records(full, "trimet")
     xml_text = wmts.capabilities_xml(records, title="TriMet", truncated_total=None)
@@ -853,9 +845,7 @@ def test_capabilities_xml_parses_and_has_the_expected_element_counts() -> None:
     assert contents_el is not None
     matrix_sets = contents_el.findall(f"{{{NS['wmts']}}}TileMatrixSet")
     assert len(matrix_sets) == 2
-    matrix_set_ids = {
-        el.find(f"{{{NS['ows']}}}Identifier").text for el in matrix_sets
-    }
+    matrix_set_ids = {el.find(f"{{{NS['ows']}}}Identifier").text for el in matrix_sets}
     assert matrix_set_ids == set(wmts.MATRIX_SET_IDS)
 
     for matrix_set_el in matrix_sets:
@@ -878,9 +868,7 @@ def test_over_500_layers_shards_by_first_segment_and_truncates_the_catalog_docum
             tilesets[tileset_id] = _tileset(
                 catalog="many", collection_id=f"{segment}/layer-{n:03d}", styles=["default"]
             )
-            styles[f"many/{segment}/layer-{n:03d}/default"] = _style(
-                tileset_ids=[tileset_id]
-            )
+            styles[f"many/{segment}/layer-{n:03d}/default"] = _style(tileset_ids=[tileset_id])
     full = _minimal_full(
         catalogs={
             "many": {
@@ -1070,9 +1058,7 @@ def test_tilesets_outrank_rasters_in_a_truncated_document() -> None:
     tilesets = dict(full["tilesets"])
     styles = dict(full["styles"])
     tileset_id = "many/zzz-vector"
-    tilesets[tileset_id] = _tileset(
-        catalog="many", collection_id="zzz-vector", styles=["default"]
-    )
+    tilesets[tileset_id] = _tileset(catalog="many", collection_id="zzz-vector", styles=["default"])
     styles["many/zzz-vector/default"] = _style(tileset_ids=[tileset_id])
     full = {**full, "tilesets": tilesets, "styles": styles}
 
@@ -1213,3 +1199,47 @@ def test_everything_is_kept_when_the_catalog_fits() -> None:
     kept, omitted = wmts.admitted_catalog_layers(full, records)
     assert len(kept) == 350
     assert omitted == []
+
+
+def test_a_duplicated_identifier_is_still_reported_as_omitted() -> None:
+    """`omitted` is collected as the loop goes, not by subtracting kept
+    identifiers from the input.
+
+    Two records can carry the same identifier (a tileset ID colliding with
+    a raster ID). Derived as a set difference, the omitted copy looks kept,
+    `omitted` comes back empty, and `_add_catalog_documents` then emits NO
+    truncation warning at all while the XML still says the document was
+    truncated.
+    """
+    full: dict[str, object] = {"rasters": {}}
+    records: list[dict[str, str]] = [{"identifier": f"many/{i:04d}"} for i in range(499)]
+    records += [{"identifier": "many/zzzz"}, {"identifier": "many/zzzz"}]
+    kept, omitted = wmts.admitted_catalog_layers(full, records)
+
+    assert len(kept) == wmts.MAX_WMTS_LAYERS_PER_DOCUMENT
+    assert omitted == ["many/zzzz"]
+    assert len(kept) + len(omitted) == len(records)
+
+
+def test_a_future_tier_cannot_starve_the_tilesets(monkeypatch) -> None:
+    """The reserve is an allow-list with a share derived from its length.
+
+    Written as "every tier except the mosaics" with a hardcoded half, a
+    fourth tier would take 250 and leave LAYER_TIER_TILESET with nothing,
+    which is the bug the reserve exists to prevent, one tier later and
+    just as silent.
+    """
+
+    def tier_of(_full: object, identifier: str) -> int:
+        if "aa" in identifier:
+            return wmts.LAYER_TIER_TILESET
+        return wmts.LAYER_TIER_EXPLICIT_RASTER if "bb" in identifier else 3
+
+    monkeypatch.setattr(wmts, "layer_tier", tier_of)
+    records = [{"identifier": f"x/{p}{i:04d}"} for p in ("aa", "bb", "cc") for i in range(300)]
+    kept, _omitted = wmts.admitted_catalog_layers({"rasters": {}}, records)
+
+    identifiers = {record["identifier"] for record in kept}
+    assert len([i for i in identifiers if "aa" in i]) == 250
+    assert len([i for i in identifiers if "bb" in i]) == 250
+    assert len([i for i in identifiers if "cc" in i]) == 0

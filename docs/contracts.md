@@ -1508,8 +1508,15 @@ whichever sorted first take every slot. `global-data` grew to 611 tilesets, so
 tier 0 filled all 500 and *none* of its 101 explicitly-published rasters
 reached the catalog-level document -- `global-data/ftw-raster-2024` included,
 which is the layer `scripts/phase3-check.sh` asserts is advertised there. The
-reserve is capped at half so the guarantee cannot invert and starve the
-tilesets instead; auto-detected mosaics reserve nothing and still come last. Before #50
+reserve is an equal share of the document, divided among
+`wmts.RESERVING_LAYER_TIERS`, so the guarantee cannot invert and starve the
+tilesets instead, and adding a tier re-divides the shares rather than
+silently squeezing the first tier out; auto-detected mosaics reserve nothing
+and still come last. The reserve guarantees a tier REPRESENTATION, never any
+particular layer's membership: once a published tier runs past its share, the
+layers beyond it drop out of the overview again (still advertised in their own
+per-segment documents), so a check that asserts one named layer is in the
+catalog-level document will eventually fail again as that tier grows. Before #50
 truncation was purely alphabetical, which was harmless while every layer was
 something an admin had published; item-level mosaic auto-detection (#36 G2a,
 PR #46) then proposed mosaics in bulk from third-party registry metadata and

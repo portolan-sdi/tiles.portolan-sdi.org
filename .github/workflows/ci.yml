@@ -275,6 +275,41 @@ jobs:
           node build-styles.mjs "$RUNNER_TEMP/styles"
           diff -ru styles "$RUNNER_TEMP/styles"
 
+  openlayers:
+    name: openlayers (every published style rendered in OpenLayers)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # tests/openlayers/ is locked with its own pnpm-lock.yaml (same
+      # convention as basemaps/, infra/ and engines/rasterizer/). The `ol`
+      # pin is the point of the job, not an incidental detail: see this
+      # directory's README.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "12.26.0"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: tests/openlayers/pnpm-lock.yaml
+      - name: pnpm install
+        working-directory: tests/openlayers
+        run: pnpm install --frozen-lockfile
+      # Explicit, rather than a package postinstall: pnpm 10+ does not run
+      # dependency lifecycle scripts by default, so a browser download that
+      # "just happens" on npm does not happen here.
+      - name: install Chromium
+        working-directory: tests/openlayers
+        run: pnpm exec playwright install --with-deps chromium
+      - name: render every published style in OpenLayers
+        working-directory: tests/openlayers
+        run: node run.mjs
+
   rasterizer:
     name: rasterizer (node --test)
     if: github.event_name == 'pull_request' || github.event_name == 'push'
@@ -637,6 +672,7 @@ jobs:
         sync,
         infra,
         basemaps,
+        openlayers,
         rasterizer,
         rasterizer-image,
         raster-data,
@@ -658,12 +694,13 @@ jobs:
             echo "| sync | ${{ needs.sync.result }} |"
             echo "| infra | ${{ needs.infra.result }} |"
             echo "| basemaps | ${{ needs.basemaps.result }} |"
+            echo "| openlayers | ${{ needs.openlayers.result }} |"
             echo "| rasterizer | ${{ needs.rasterizer.result }} |"
             echo "| rasterizer-image | ${{ needs.rasterizer-image.result }} |"
             echo "| raster-data | ${{ needs.raster-data.result }} |"
             echo "| raster-data-package | ${{ needs.raster-data-package.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
-          for result in "${{ needs.lint-workflows.result }}" "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}" "${{ needs.basemaps.result }}" "${{ needs.rasterizer.result }}" "${{ needs.rasterizer-image.result }}" "${{ needs.raster-data.result }}" "${{ needs.raster-data-package.result }}"; do
+          for result in "${{ needs.lint-workflows.result }}" "${{ needs.edge.result }}" "${{ needs.gateway.result }}" "${{ needs.sync.result }}" "${{ needs.infra.result }}" "${{ needs.basemaps.result }}" "${{ needs.openlayers.result }}" "${{ needs.rasterizer.result }}" "${{ needs.rasterizer-image.result }}" "${{ needs.raster-data.result }}" "${{ needs.raster-data-package.result }}"; do
             if [ "$result" != "success" ]; then
               echo "At least one component job did not succeed." >&2
               exit 1

@@ -111,7 +111,7 @@ lists what data exists; this service serves tiles for it.
   records, each with a ready-to-paste URL. `{{catalog}}` is the registry's
   own `portolan_registry:id` for that catalog -- see "The registry" below.
 - [{PUBLIC_BASE}/lookup.json]({PUBLIC_BASE}/lookup.json) and
-  [{e["href_lookup_shard"]}]({e["href_lookup_shard"]}): resolve a
+  `{e["href_lookup_shard"]}`: resolve a
   publisher's own archive URL to the tileset/raster ID(s) served here.
 
 ## Routes
@@ -202,7 +202,9 @@ lists what data exists; this service serves tiles for it.
   provider's terms.
 - **Keyless, CORS-open, rate-limited.** No account or API key anywhere;
   every response carries `Access-Control-Allow-Origin: *`; a WAF rule
-  returns `429` above 3,000 requests/5 minutes from one IP.
+  returns `429` above 3,000 requests/5 minutes from one IP, with two
+  exceptions that matter if you are budgeting a crawl: `/rendered/*` is
+  five times tighter at 600, and `/raster/*` is looser at 12,000.
 
 ## What not to do
 

@@ -147,7 +147,7 @@ Known gotchas, so you don't waste a round trip rediscovering them:
   try to fetch them. Use `/index.json`, a catalog index, or
   `/lookup.json` instead.
 - `portolan-hybrid` ships no imagery; if you use its preview pattern,
-  the standard-in Sentinel-2 imagery (EOX EOxCloudless) is
+  the stand-in Sentinel-2 imagery (EOX EOxCloudless) is
   CC BY-NC-SA 4.0, non-commercial only, and you must supply your own
   imagery for anything but a non-commercial preview.
 

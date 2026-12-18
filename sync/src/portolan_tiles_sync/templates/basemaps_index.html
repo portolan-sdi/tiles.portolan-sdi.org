@@ -127,12 +127,12 @@ service's routes and gotchas.
 Every style URL above is a plain, public MapLibre style document at
 <code>https://tiles.portolan-sdi.org/basemaps/styles/{name}.json</code> &mdash;
 no server, API key or build step of your own. Each style's own page shows
-its current zoom range (0&ndash;15 for every style today, since they all
-draw from the same Protomaps/OpenStreetMap source) plus ready-to-paste
-snippets for the three clients below. Attribution for the underlying map
-data (&copy; OpenStreetMap contributors, ODbL) is carried in every style
-document already; display it per that license, same as any other tileset
-on this service.
+its current zoom range, which is the same for every style because they
+all draw from one Protomaps/OpenStreetMap source, plus ready-to-paste
+snippets for the three clients below. Attribution for the underlying
+OpenStreetMap data, which is licensed ODbL, is carried in every style
+document already; display it as you would for any other tileset on this
+service.
 </p>
 <details>
 <summary>MapLibre GL JS</summary>
@@ -145,7 +145,7 @@ on this service.
 </details>
 <details>
 <summary>QGIS</summary>
-<pre>Connection type: Vector Tiles (Generic)
+<pre>Vector Tiles &rarr; New Generic Connection
 Style URL: https://tiles.portolan-sdi.org/basemaps/styles/portolan-light.json
 Source URL: leave blank -- QGIS parses it from the style above.</pre>
 </details>
@@ -184,11 +184,15 @@ tiles underneath never change, only how you draw them.
 <strong>Keep these tiles, swap only the cartography.</strong> Every style
 above reads from the same underlying Protomaps/OpenStreetMap vector
 tiles &mdash; only the colours and layer visibility differ between them.
-Point a new style document's <code>sources</code> at this service's
-basemap tiles (the <code>tiles</code> URL inside any published style
-JSON) and write your own <code>layers</code> list against it, the same
-way the styles above are each just a different colour treatment of the
-same Protomaps source.
+Copy the <code>sources</code> block out of any published style
+document, or point your own source's <code>url</code> at
+<code>https://tiles.portolan-sdi.org/basemaps/protomaps.json</code>,
+then write your own <code>layers</code> list against it, the same way
+the styles above are each just a different colour treatment of the same
+Protomaps source. Use that TileJSON URL rather than a
+<code>/basemaps/tiles/{set}/{build}/&hellip;</code> URL: it resolves the
+current <code>{build}</code> for you, so your style keeps working after
+the next basemap rebuild.
 </li>
 <li>
 <strong>Host your own modified copy.</strong> A style document is static

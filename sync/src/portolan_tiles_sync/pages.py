@@ -644,10 +644,12 @@ def _tileset_section(
         "style_links": style_links,
         # What the preview's style picker needs, and nothing else: the
         # <option> carries this as a JSON attribute, so it stays small.
-        # Order is styles.py's, which contracts.md fixes as "the default
-        # style first, then by asset key" -- the Portolan `default: true`
-        # marker honoured, not alphabetical luck -- so entry 0 is the
-        # collection's declared default and the picker opens on it.
+        #
+        # Order comes from documents._build_tileset_style_index, which puts
+        # the collection's declared default (the Portolan `default: true`
+        # marker) first. Not from styles.py's sort, which governs only its
+        # own per-collection processing cap and never reaches this list --
+        # a misreading that shipped a picker opening on the wrong style.
         "style_options": [
             {"url": link["url"], "title": link["title"]} for link in style_links
         ],

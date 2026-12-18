@@ -683,7 +683,20 @@ def _build_tileset_style_index(
             continue
         for tileset_id in style_record.get("tileset_ids") or []:
             index[tileset_id].append(style_key)
-    return {tileset_id: sorted(keys) for tileset_id, keys in index.items()}
+    # The default style first, then by key. Plain alphabetical order put
+    # whichever key sorted first at the head, so a collection whose default
+    # is named "satellite" or "topo" had a non-default style treated as its
+    # default by every reader of this list: the catalog page's preview (it
+    # uses entry 0), its style picker, and the paginated browser path.
+    #
+    # It also matters for the MAX_STYLES_IN_INDEX_ENTRY cut below, which
+    # truncates this list: alphabetically, a tileset with more styles than
+    # the cap could lose its default altogether. This is the same reasoning
+    # styles.py already applies to its own per-collection cap.
+    def rank(style_key: str) -> tuple[bool, str]:
+        return (not styles[style_key].get("is_default"), style_key)
+
+    return {tileset_id: sorted(keys, key=rank) for tileset_id, keys in index.items()}
 
 
 def _catalog_tileset_entry(

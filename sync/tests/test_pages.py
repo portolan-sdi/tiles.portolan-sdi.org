@@ -2206,23 +2206,52 @@ def test_the_tileset_option_carries_every_style_not_just_the_default(tmp_path) -
 
 
 def test_the_declared_default_style_comes_first_in_the_option(tmp_path) -> None:
-    """contracts.md fixes the order as the default style first.
+    """Entry 0 must be the style the publisher marked default.
 
-    site.js opens the picker on entry 0, so this ordering is what makes the
-    preview show the collection's declared default (the Portolan
-    `default: true` marker, honoured in styles.py) rather than whichever
-    style happens to sort first by asset key.
+    The picker opens on entry 0, so this ordering is the whole reason the
+    preview shows the publisher's choice. The obvious test -- compare
+    entry 0 against data-style-url -- CANNOT FAIL: both are
+    style_links[0], so it only proves the template read index 0 twice.
+    That tautology is how an alphabetical order shipped while the code
+    claimed to honour the Portolan `default: true` marker.
+
+    So this uses a non-default style whose key sorts BEFORE the default.
     """
-    pages.write_pages(tmp_path, _full_with_two_styles_on_one_tileset())
+    full, _gateway = build_full_and_gateway()
+    # "aerial" sorts before "default"; is_default is False.
+    full["styles"]["trimet/roads/aerial"] = {
+        "tileset_ids": ["trimet/roads"],
+        "source_href": "https://trimet.example.org/styles/aerial.json",
+        "title": "Aerial",
+        "is_default": False,
+        "result": "ok",
+        "notes": [],
+    }
+    pages.write_pages(tmp_path, full)
     option = _roads_option(tmp_path)
 
     urls = re.findall(r'"url": "([^"]+)"', option)
-    fallback = re.search(r'data-style-url="([^"]+)"', option)
-    assert fallback is not None
-    assert urls[0] == fallback.group(1), (
-        "the picker opens on entry 0, so entry 0 must be the same style the "
-        "page used before the picker existed"
+    assert urls[0].endswith("default.json"), (
+        f"the picker opens on entry 0, and entry 0 is not the declared default; the list is {urls}"
     )
+    # The pre-picker fallback is the same value and was wrong the same way.
+    fallback = re.search(r'data-style-url="([^"]+)"', option)
+    assert fallback is not None and fallback.group(1).endswith("default.json")
+
+
+def test_a_single_style_tileset_carries_no_style_list(tmp_path) -> None:
+    """The attribute costs bytes against the inline-section budget and the
+    picker needs two styles before it shows anything, so a tileset with one
+    style must not carry it at all."""
+    full, _gateway = build_full_and_gateway()
+    for key in [k for k in full["styles"] if k.startswith("trimet/roads/")][1:]:
+        del full["styles"][key]
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    start = text.index('<option value="trimet/roads"')
+    option = text[start : text.index(">", start) + 1]
+    assert "data-style-url=" in option, "the single style is still the preview's"
+    assert "data-styles=" not in option
 
 
 def test_the_catalog_page_has_a_style_picker_the_script_can_fill(tmp_path) -> None:

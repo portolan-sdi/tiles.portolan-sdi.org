@@ -150,9 +150,7 @@ def test_is_https_url_matches_pages_py_is_https_url_on_the_same_truth_table():
 def test_parse_layers_attribute_round_trips_hostile_ids():
     ids = ["a,b", 'a"b', "a'b", "a<b"]
     encoded = json.dumps(json.dumps(ids))
-    result = _run_node(
-        f"console.log(JSON.stringify(m.parseLayersAttribute({encoded})));"
-    )
+    result = _run_node(f"console.log(JSON.stringify(m.parseLayersAttribute({encoded})));")
     assert result == ids
 
 
@@ -184,9 +182,7 @@ def test_qgis_tiles_url_keeps_real_extension_for_raster():
 def test_build_maplibre_snippet_raster_key_order_matches_python():
     # The exact parity bug caught in fix round 1: tileSize must come after
     # type/url, matching json.dumps's fixed (non-sorted) key order.
-    tileset = json.dumps(
-        {"id": "cat/col", "kind": "raster", "tilejson_url": "https://x/tj.json"}
-    )
+    tileset = json.dumps({"id": "cat/col", "kind": "raster", "tilejson_url": "https://x/tj.json"})
     result = _run_node(f"console.log(JSON.stringify(m.buildMaplibreSnippet({tileset})));")
     type_pos = result.index('"type"')
     url_pos = result.index('"url"')
@@ -365,9 +361,7 @@ def _ol_tileset(**overrides):
         # would leave it (HTML-entity-escaped), decoded by both sides the
         # same way before being JSON-encoded as a JS string literal.
         (
-            _ol_tileset(
-                attribution='&lt;/pre&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot;\\\n '
-            ),
+            _ol_tileset(attribution="&lt;/pre&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot;\\\n "),
             [],
         ),
     ],
@@ -401,9 +395,7 @@ def test_server_and_browser_rendered_snippets_are_byte_identical():
     from portolan_tiles_sync import pages
 
     vector_tileset = _ol_tileset()
-    raster_pmtiles_tileset = _ol_tileset(
-        kind="raster", tiles_url="https://x/{z}/{x}/{y}.png"
-    )
+    raster_pmtiles_tileset = _ol_tileset(kind="raster", tiles_url="https://x/{z}/{x}/{y}.png")
     style_links = [{"key": "k", "id": "default", "url": "https://x/styles/default.json"}]
 
     for tileset in (vector_tileset, raster_pmtiles_tileset):
@@ -870,9 +862,7 @@ def test_build_outline_style_for_a_raster_record_option_needs_no_layer_ids():
         ),
         "layers": [],
     }
-    result = _run_node(
-        f"console.log(JSON.stringify(m.buildOutlineStyle({json.dumps(option)})));"
-    )
+    result = _run_node(f"console.log(JSON.stringify(m.buildOutlineStyle({json.dumps(option)})));")
     assert result == {
         "version": 8,
         "sources": {"preview": {"type": "raster", "url": option["tilejsonUrl"], "tileSize": 256}},
@@ -885,9 +875,7 @@ def test_a_vector_tileset_option_with_no_layers_still_has_no_preview():
     # vector option with no known layer ids yields no style at all, so the
     # page shows "No preview available" rather than an invalid style.
     option = {"kind": "vector", "tilejsonUrl": "https://x/tj.json", "layers": []}
-    result = _run_node(
-        f"console.log(JSON.stringify(m.buildOutlineStyle({json.dumps(option)})));"
-    )
+    result = _run_node(f"console.log(JSON.stringify(m.buildOutlineStyle({json.dumps(option)})));")
     assert result is None
 
 
@@ -996,9 +984,7 @@ def test_swipe_styles_clears_even_when_a_position_is_carried_over():
     (``data-basemap-mode="side"`` in ``basemaps_index.html``), not the
     ``"side-by-side"`` of the button's label.
     """
-    result = _run_node(
-        'console.log(JSON.stringify(m.swipeStylesFor("side", 72)));'
-    )
+    result = _run_node('console.log(JSON.stringify(m.swipeStylesFor("side", 72)));')
     assert result == {"left": "", "clipPath": "", "valueNow": None}
 
 
@@ -1010,3 +996,50 @@ def test_swipe_styles_clamps_an_out_of_range_position():
     )
     assert [r["left"] for r in result] == ["100%", "0%"]
     assert [r["valueNow"] for r in result] == ["100", "0"]
+
+
+def test_parse_styles_attribute_keeps_published_order():
+    styles = [
+        {"title": "Default", "url": "https://example.org/default.json"},
+        {"title": "Aerial", "url": "https://example.org/aerial.json"},
+    ]
+    encoded = json.dumps(json.dumps(styles))
+    result = _run_node(f"console.log(JSON.stringify(m.parseStylesAttribute({encoded})));")
+    assert result == styles, "the picker opens on entry 0, so order must survive"
+
+
+def test_parse_styles_attribute_drops_entries_without_a_url():
+    styles = [
+        {"title": "Good", "url": "https://example.org/a.json"},
+        {"title": "No url"},
+        {"title": "Empty url", "url": ""},
+        {"title": "Wrong type", "url": 7},
+        None,
+    ]
+    encoded = json.dumps(json.dumps(styles))
+    result = _run_node(f"console.log(JSON.stringify(m.parseStylesAttribute({encoded})));")
+    assert result == [{"title": "Good", "url": "https://example.org/a.json"}], (
+        "an entry with no usable url would become a blank option that renders nothing when picked"
+    )
+
+
+def test_parse_styles_attribute_malformed_input_is_empty_list():
+    result = _run_node("console.log(JSON.stringify(m.parseStylesAttribute('{not json')));")
+    assert result == []
+
+
+def test_parse_styles_attribute_non_array_is_empty_list():
+    result = _run_node('console.log(JSON.stringify(m.parseStylesAttribute(\'{"url":"x"}\')));')
+    assert result == []
+
+
+def test_parse_styles_attribute_missing_attribute_is_empty_list():
+    result = _run_node("console.log(JSON.stringify(m.parseStylesAttribute(null)));")
+    assert result == []
+
+
+def test_parse_styles_attribute_round_trips_a_hostile_title():
+    styles = [{"title": "Ro'ads \" </script> & <img>", "url": "https://example.org/a.json"}]
+    encoded = json.dumps(json.dumps(styles))
+    result = _run_node(f"console.log(JSON.stringify(m.parseStylesAttribute({encoded})));")
+    assert result == styles

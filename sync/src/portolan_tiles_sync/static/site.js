@@ -366,6 +366,28 @@
     });
   }
 
+  function parseStylesAttribute(value) {
+    // data-styles is the tileset's published styles, JSON-encoded by
+    // |tojson exactly as data-layers is. Entries without a usable url are
+    // dropped rather than becoming blank options, and a malformed
+    // attribute yields no styles rather than throwing, so the preview
+    // falls back to data-style-url -- what shipped before the picker.
+    if (!value) {
+      return [];
+    }
+    try {
+      var parsed = JSON.parse(value);
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      return parsed.filter(function (style) {
+        return style && typeof style.url === "string" && style.url;
+      });
+    } catch (e) {
+      return [];
+    }
+  }
+
   function parseLayersAttribute(value) {
     // review fix round 2, item 4: data-layers is JSON-encoded (never
     // comma-joined, which would split a layer id containing a comma into
@@ -524,22 +546,9 @@
         return;
       }
       var option = selectedOption();
-      var styles = [];
-      if (option) {
-        try {
-          var raw = JSON.parse(option.getAttribute("data-styles") || "[]");
-          if (Object.prototype.toString.call(raw) === "[object Array]") {
-            styles = raw.filter(function (style) {
-              return style && typeof style.url === "string" && style.url;
-            });
-          }
-        } catch (err) {
-          // A malformed attribute must not take the whole preview down:
-          // fall through to data-style-url, which is what shipped before
-          // this picker existed.
-          styles = [];
-        }
-      }
+      var styles = option
+        ? parseStylesAttribute(option.getAttribute("data-styles"))
+        : [];
       stylePicker.innerHTML = "";
       styles.forEach(function (style) {
         var styleOption = document.createElement("option");
@@ -586,17 +595,21 @@
     option.setAttribute("data-bounds", (tileset.bounds || []).join(","));
     if (tileset._styleLinks && tileset._styleLinks.length) {
       option.setAttribute("data-style-url", tileset._styleLinks[0].url);
-      // Same shape the server renders into _tileset_option.html, so a
-      // tileset fetched from the catalog index gets the style picker too
-      // rather than silently offering only its default.
-      option.setAttribute(
-        "data-styles",
-        JSON.stringify(
-          tileset._styleLinks.map(function (link) {
-            return { url: link.url, title: link.title || link.id || link.url };
-          })
-        )
-      );
+      // Same shape and the same guard the server applies in
+      // _tileset_option.html, so a tileset fetched from the catalog index
+      // gets the style picker too rather than silently offering only its
+      // first style. Order is the index's, which documents.py puts
+      // default-first.
+      if (tileset._styleLinks.length > 1) {
+        option.setAttribute(
+          "data-styles",
+          JSON.stringify(
+            tileset._styleLinks.map(function (link) {
+              return { url: link.url, title: link.title || link.id || link.url };
+            })
+          )
+        );
+      }
     }
     // raster-preview brief: when the catalog also publishes raster records
     // (contracts.md §18), the picker's tileset options live in a
@@ -2771,6 +2784,7 @@
       BASEMAP_GRACE_PERIOD_MS: BASEMAP_GRACE_PERIOD_MS,
       STYLE_FETCH_TIMEOUT_MS: STYLE_FETCH_TIMEOUT_MS,
       parseLayersAttribute: parseLayersAttribute,
+      parseStylesAttribute: parseStylesAttribute,
       qgisTilesUrl: qgisTilesUrl,
       buildQgisSnippet: buildQgisSnippet,
       buildMaplibreSnippet: buildMaplibreSnippet,

@@ -988,7 +988,13 @@ def test_write_pages_writes_robots_txt(built_pages):
 # link to /basemaps/). The style-list tests this section used to hold
 # (route-safety skipping, hostile-set-name truncation) now live in
 # test_basemaps_pages.py, against basemaps/index.html and
-# basemaps/{name}/index.html -- the pages that actually show styles now. --
+# basemaps/{name}/index.html -- the pages that actually show styles now:
+# test_non_route_safe_style_name_gets_no_page_and_no_link (review fix
+# round 6, item 2: restored to the original seven hostile cases, not just
+# one, since a hostile name is now a real output-tree directory, not only
+# an href) and test_detail_page_truncates_a_hostile_basemap_set_name (set
+# names, unlike style names, are display text, not a route segment, so
+# they are bounded through sanitize.display_text rather than skipped). --
 
 
 def test_index_html_has_no_basemaps_style_list_and_links_basemaps(built_pages):

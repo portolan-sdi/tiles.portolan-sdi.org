@@ -209,9 +209,18 @@ def describe_style(name: str) -> StyleMeta:
     This is also what keeps this module honest about Overture's removal
     (module docstring): an ``overture-*`` style that briefly still exists
     in a manifest mid-rollout gets this same generic fallback -- family
-    ``"other"``, no claim of being experimental or usable -- rather than
-    code here special-casing a name it is no longer this table's job to
-    know about."""
+    ``"other"``, standing ``"experimental"`` -- rather than code here
+    special-casing a name it is no longer this table's job to know about.
+
+    Review fix round 6, item 5: ``standing`` used to be hard-coded
+    ``"recommended"`` here, contradicting this very docstring's claim of
+    making "no claim of being experimental or usable". ``standing`` has
+    only two values (see ``StyleMeta``), and neither one is actually "no
+    claim" -- but ``"recommended"`` is the stronger, affirmative claim
+    ("use this"), where ``"experimental"`` is the cautious one ("this
+    exists, treat it carefully"), so it is the fallback's only honest
+    choice: this table knows nothing about a name it has never described,
+    and has no basis to recommend it."""
     meta = STYLE_META.get(name)
     if meta is not None:
         return meta
@@ -219,7 +228,7 @@ def describe_style(name: str) -> StyleMeta:
         family="other",
         title=name,
         description="No description is on file yet for this style.",
-        standing="recommended",
+        standing="experimental",
     )
 
 

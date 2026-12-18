@@ -100,8 +100,11 @@ imagery and this service has none to offer. This is a stopgap: the
 imagery source is defined in one place so it can be swapped for the
 Source Cooperative Sentinel-2 quarterly mosaics once those are served as
 raster tiles. The pages that embed it get a widened
-CSP allowing `https://tiles.maps.eox.at` in `img-src` and `connect-src`;
-every other page keeps the existing strict policy. EOxCloudless is
+CSP allowing `https://tiles.maps.eox.at` in `connect-src` only -- MapLibre
+3.6.2 fetches a raster tile through `makeRequest` and `createImageBitmap`,
+never `new Image()`, so `img-src 'self' data: blob:` already covers the
+decoded bitmap and widening it too would buy nothing. Every other page
+keeps the existing strict policy. EOxCloudless is
 CC BY-NC-SA 4.0 -- non-commercial only, binding on direct endpoint use --
 so the page carries EOX's exact attribution string and says plainly that
 a reader's own use needs their own imagery and their own terms.

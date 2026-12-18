@@ -126,14 +126,26 @@ _EOX_HOST = "https://tiles.maps.eox.at"
 
 #: Widened CSP for the hybrid detail page and, conditionally, the
 #: ``/basemaps/`` landing page (design doc, "The hybrid page" bullet):
-#: identical to ``CSP_CONTENT`` except ``img-src``/``connect-src`` also
-#: allow ``_EOX_HOST``, since that is the one other origin either page
-#: ever fetches from, and only for this one raster source.
+#: identical to ``CSP_CONTENT`` except ``connect-src`` also allows
+#: ``_EOX_HOST`` -- NOT ``img-src`` (review fix round 6, item 1; do not
+#: "restore" it there). Verified against the maplibre-gl 3.6.2 bundle this
+#: service pins (``MAPLIBRE_VERSION``): ``RasterTileSource.loadTile`` calls
+#: ``ImageRequest.getImage(params, cb)`` with no third argument, so
+#: ``supportImageRefresh`` defaults ``true``, ``canUseHTMLImageElement`` is
+#: ``false``, and every raster tile -- EOX's included -- is fetched via
+#: ``makeRequest`` (``fetch``/XHR, governed by ``connect-src``) and decoded
+#: with ``createImageBitmap``; a raster source never reaches ``new
+#: Image()``, the one path that would need ``_EOX_HOST`` in ``img-src``.
+#: The decoded bitmap itself is then drawn from a ``blob:`` object URL,
+#: already covered by ``CSP_CONTENT``'s ``img-src 'self' data: blob:``. So
+#: ``_EOX_HOST`` belongs only in ``connect-src``; adding it to ``img-src``
+#: as well would be a needless widening with nothing in this bundle that
+#: uses it.
 CSP_CONTENT_WITH_EOX = (
     "default-src 'none'; "
     f"script-src 'self' {CDN_ORIGIN}; "
     f"style-src 'self' {CDN_ORIGIN}; "
-    f"img-src 'self' data: blob: {_EOX_HOST}; "
+    "img-src 'self' data: blob:; "
     f"connect-src 'self' {_EOX_HOST}; "
     "worker-src blob:; "
     "child-src blob:; "
@@ -838,18 +850,42 @@ def _catalog_detail_context(
     }
 
 
-def _basemap_style_sources(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+#: Review fix round 6, item 3: names ``BASEMAP_STYLE_NAME_RE`` admits but
+#: that still can't get a working page. ``edge/viewer-request.js``'s
+#: ``routeBasemaps`` checks these four literal prefixes (``tiles/``,
+#: ``styles/``, ``fonts/``, ``sprites/``) BEFORE it ever reaches its own
+#: page branch (correctly -- those routes must win), so a style named
+#: e.g. ``"styles"`` would be linked from ``/basemaps/`` and its own
+#: ``/basemaps/styles/`` page would 404 in production. A name ending
+#: ``.json`` is worse: the local write for its page is
+#: ``basemaps/{name}/index.html``, i.e. a directory literally named
+#: ``{name}.json`` -- which collides on this build's local output tree
+#: with the sibling file ``basemaps/{set}.json`` (the set's own TileJSON,
+#: written by ``cli.py``) whenever that file's stem matches, raising
+#: ``NotADirectory`` -- the same failure mode as the ``thumbnails/index``
+#: note in contracts.md §2.
+_RESERVED_BASEMAP_STYLE_NAMES = frozenset({"tiles", "styles", "fonts", "sprites"})
+
+
+def _basemap_style_sources(
+    full: Mapping[str, Any], warnings: list[str]
+) -> dict[str, dict[str, Any]]:
     """For every ROUTE-SAFE basemap style name in the manifest's
     ``basemaps`` section (contracts.md §6), the set name(s) it draws tiles
     from plus that set's attribution/license/zoom range -- the facts a
     style's own detail page shows beside the style URL itself, and the
     source of truth for which styles get a ``/basemaps/{name}/`` page at
-    all.
+    all. The single filter both the detail-page loop and the index context
+    read (``write_pages`` calls this once and passes the result to
+    ``_basemaps_index_context``), so a link on ``/basemaps/`` and the page
+    it points at can never disagree about which styles exist.
 
-    A style whose name is not ``BASEMAP_STYLE_NAME_RE`` is skipped outright
-    (same rule, same reasoning, as the pre-existing basemap-list code this
-    replaces: the name becomes a route segment and an ``href``, and there
-    is no safe way to show a link built from an unsafe name).
+    A style whose name is not ``BASEMAP_STYLE_NAME_RE``, or that IS one of
+    ``_RESERVED_BASEMAP_STYLE_NAMES``, or that ends ``.json``, is skipped
+    outright with a build warning (same rule, same reasoning, as the
+    pre-existing basemap-list code this replaces: the name becomes a route
+    segment, an ``href`` and a directory on disk, and there is no safe way
+    to show a link, or write a page, built from an unsafe name).
 
     A style can be named by more than one set entry (an Overture style is
     built from several theme archives, each its own ``full["basemaps"]``
@@ -864,6 +900,14 @@ def _basemap_style_sources(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]
         header = entry.get("header") or {}
         for style_name in entry.get("styles") or []:
             if not isinstance(style_name, str) or not BASEMAP_STYLE_NAME_RE.fullmatch(style_name):
+                continue
+            if style_name in _RESERVED_BASEMAP_STYLE_NAMES or style_name.endswith(".json"):
+                if style_name not in result:
+                    warnings.append(
+                        f"basemap style {style_name!r} is a reserved name or ends '.json'; "
+                        "it would 404 at the edge or collide with a TileJSON file on disk, "
+                        "so it gets no page and no link on /basemaps/"
+                    )
                 continue
             info = result.setdefault(
                 style_name,
@@ -915,13 +959,23 @@ def _basemap_card(style_name: str, info: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _basemaps_index_context(full: Mapping[str, Any]) -> dict[str, Any]:
+def _basemaps_index_context(
+    full: Mapping[str, Any], sources: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
     """Context for ``basemaps_index.html``: every published, route-safe
     style grouped into its family section, Portolan first, Protomaps
     second (design doc: "Portolan styles first... then Protomaps
     styles") -- plus the one shared switcher map's default style and
     whatever ``site.js`` needs to draw EOX imagery under
     ``portolan-hybrid`` when a reader selects it.
+
+    ``sources`` is ``_basemap_style_sources(full, warnings)``'s result,
+    computed once by ``write_pages`` and passed in here rather than
+    recomputed (review fix round 6, item 7): the detail-page loop and this
+    index context must read the identical filtered set, and a second call
+    would either duplicate every build warning
+    ``_basemap_style_sources``/``_warn_unknown_basemap_styles`` emit or
+    require threading ``warnings`` through here too for no benefit.
 
     No Overture section (coordinator note, 2026-12-17; see
     ``basemapmeta``'s module docstring): this function never assumes an
@@ -939,7 +993,6 @@ def _basemaps_index_context(full: Mapping[str, Any]) -> dict[str, Any]:
     at all -- see basemaps_index.html and site.js's initBasemapSwitcher).
     There is no longer a map per card, so no lazy IntersectionObserver
     init and no shared-view broadcast to guard against feedback loops."""
-    sources = _basemap_style_sources(full)
     cards_by_family: dict[str, list[dict[str, Any]]] = {}
     for style_name in sorted(sources, key=basemapmeta.style_order_key):
         card = _basemap_card(style_name, sources[style_name])
@@ -970,7 +1023,16 @@ def _basemaps_index_context(full: Mapping[str, Any]) -> dict[str, Any]:
         "default_card": default_card,
         "overture_note": basemapmeta.OVERTURE_NOTE,
         "overture_tracking_issue_url": basemapmeta.OVERTURE_TRACKING_ISSUE_URL,
-        "eox": EOX_IMAGERY,
+        # Review fix round 6, item 7: used to be unconditional, which
+        # contradicted site.js's own eoxSourceFromElement comment ("that
+        # absence is exactly what tells this code never to touch the
+        # map's sources") -- on this page the attributes were never
+        # absent, even with portolan-hybrid not published (needs_eox
+        # False) and the CSP correctly staying narrow. Matching that same
+        # ``needs_eox`` gate here is what makes the comment true again,
+        # and it's one fewer EOX-pointing attribute on a page that will
+        # never load EOX's imagery anyway.
+        "eox": EOX_IMAGERY if needs_eox else None,
     }
 
 
@@ -1083,9 +1145,9 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
     # page failing to render (a future bad entry) never takes the landing
     # page or any other style's page with it -- the same per-item
     # isolation the catalog-page loop below uses.
-    basemap_sources = _basemap_style_sources(full)
+    basemap_sources = _basemap_style_sources(full, warnings)
     _warn_unknown_basemap_styles(list(basemap_sources), warnings)
-    basemaps_context = _basemaps_index_context(full)
+    basemaps_context = _basemaps_index_context(full, basemap_sources)
     basemaps_index_html = env.get_template("basemaps_index.html").render(**basemaps_context)
     _write_page(
         out_dir,

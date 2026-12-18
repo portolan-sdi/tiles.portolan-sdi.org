@@ -172,8 +172,16 @@ def test_detail_page_has_dl_facts_and_three_snippets(tmp_path):
     assert "Use in MapLibre" in text
     assert "Use in QGIS" in text
     assert "Use in OpenLayers" in text
-    # The snippets themselves carry the real style URL, not a placeholder.
-    assert text.count(style_url) >= 3
+    # Review fix round 6, item 7: text.count(style_url) >= 3 is satisfied
+    # by the <dl> link's href, its text, and the map div's own
+    # data-style-url attribute, without ever looking at a snippet -- so it
+    # did not prove the claim this test's name makes. Pull each <pre>
+    # block out by its own <summary> heading and check the URL is inside
+    # THAT one, individually, instead of counting hits over the whole page.
+    for heading in ("Use in MapLibre", "Use in QGIS", "Use in OpenLayers"):
+        match = re.search(rf"{re.escape(heading)}</summary>\n<pre>(.*?)</pre>", text, re.S)
+        assert match, f"{heading!r} snippet block not found"
+        assert style_url in match.group(1), f"{heading!r} snippet does not carry the style URL"
 
 
 def test_detail_page_checker_finds_no_structural_problems(tmp_path):
@@ -186,17 +194,138 @@ def test_detail_page_checker_finds_no_structural_problems(tmp_path):
     assert checker.javascript_urls == []
 
 
-# --- route-unsafe style names: no page, no link -----------------------------
+def test_detail_page_truncates_a_hostile_basemap_set_name(tmp_path):
+    # Review fix round 6, item 2: _basemap_detail_context runs every set
+    # name through sanitize.display_text (pages.py's own "display_sets"),
+    # same as any other operator-chosen display text -- a SET name, unlike
+    # a STYLE name, is never constrained by BASEMAP_STYLE_NAME_RE (it never
+    # becomes a route segment, only a <dd> on the style's own page), so an
+    # over-long one must still be bounded on the page, not a 50,000-char
+    # blob. Nothing exercised this before this test.
+    full, _gateway = build_full_and_gateway()
+    huge_set = "S" * 50_000
+    full["basemaps"] = {
+        huge_set: {
+            "build": "2026-11-20",
+            "read_url": "https://example.org/streets.pmtiles",
+            "version": "abc123abc123",
+            "header": _header(),
+            "attribution": "Basemap Co.",
+            "license": "ODbL",
+            "styles": ["protomaps-light"],
+        }
+    }
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "protomaps-light" / "index.html").read_text()
+    checker = _parse(text)
+    assert checker.errors == []
+    # 201 chars: sanitize.MAX_TITLE_LENGTH (200) plus the trailing ellipsis
+    # display_text appends to anything it cuts.
+    display_set_match = re.search(r"<dd>(S+(?:…)?)</dd>", text)
+    assert display_set_match, "basemap set <dd> text not found"
+    assert len(display_set_match.group(1)) == 201
+    # the style URL itself is unaffected.
+    assert f"{PUBLIC_BASE}/basemaps/styles/protomaps-light.json" in text
+
+
+# --- route-unsafe style names: no page, no link, no write outside the
+# expected tree ---------------------------------------------------------
+
+#: Review fix round 6, item 2: the original coverage (test_pages.py, before
+#: this feature moved style names out of index.html's <li> list and into
+#: their own pages) exercised all seven of these; the relocation to this
+#: module kept only "dark\x00". Restored here, against the pages that
+#: actually show styles now -- the traversal case matters MORE here than
+#: it did there, since the style name is now a real directory under the
+#: output tree (basemaps/{name}/index.html), not only an href.
+_HOSTILE_STYLE_NAMES = (
+    "dark\x00",
+    "da\u202erk",
+    "dark\u0007",
+    "../../etc/passwd",
+    "a b",
+    "x" * 65,
+    "",
+)
 
 
 def test_non_route_safe_style_name_gets_no_page_and_no_link(tmp_path):
-    hostile = "dark\x00"
+    safe_control = "light-v1.0_final~2"
+    full = _basemaps_full(extra_styles=[*_HOSTILE_STYLE_NAMES, safe_control])
+    result = pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+
+    # the one additional route-safe name is paged and linked...
+    assert (tmp_path / "basemaps" / safe_control / "index.html").exists()
+    assert f'href="/basemaps/{safe_control}/"' in text
+
+    # ...and none of the hostile ones are, anywhere. "" needs its own exact
+    # check: every basemaps/ key starts with "basemaps/" + "" trivially, so
+    # startswith(f"basemaps/{hostile}") would wrongly flag the safe pages too.
+    for hostile in _HOSTILE_STYLE_NAMES:
+        if hostile == "":
+            assert "basemaps//index.html" not in result.keys
+        else:
+            assert not any(key.startswith(f"basemaps/{hostile}") for key in result.keys)
+    assert "passwd" not in text
+    assert "\x00" not in text and "\u202e" not in text and "\x07" not in text
+    assert "x" * 65 not in text
+
+    # No page was written anywhere outside the expected tree: the only
+    # entries under basemaps/ are index.html plus the route-safe style
+    # directories, and nothing escaped tmp_path itself (e.g. via
+    # "../../etc/passwd" -- BASEMAP_STYLE_NAME_RE's own "no .." rule is
+    # what should have stopped this, but the directory listing checks it
+    # independently of that rule holding).
+    expected_safe_names = {
+        safe_control,
+        *(
+            name
+            for name in full["basemaps"]["protomaps"]["styles"]
+            if name not in _HOSTILE_STYLE_NAMES and name != safe_control
+        ),
+    }
+    actual_names = {p.name for p in (tmp_path / "basemaps").iterdir()}
+    assert actual_names == {"index.html", *expected_safe_names}
+    assert not (tmp_path.parent / "etc").exists()
+
+
+# --- reserved names and ".json"-suffixed names: no page, no link, a build
+# warning (review fix round 6, item 3) ---------------------------------------
+
+
+@pytest.mark.parametrize("reserved", ["tiles", "styles", "fonts", "sprites"])
+def test_reserved_style_name_gets_no_page_no_link_and_a_warning(tmp_path, reserved):
+    # routeBasemaps (edge/viewer-request.js) checks these four prefixes
+    # before its own page branch, so a style named one of them would be
+    # linked from /basemaps/ and 404 in production -- BASEMAP_STYLE_NAME_RE
+    # alone admits all four, so _basemap_style_sources must exclude them
+    # too, with the same warning shape guard.item_guard would otherwise
+    # have produced one-level deeper (at render time) for a name route-safe
+    # enough to reach it.
+    full = _basemaps_full(extra_styles=[reserved])
+    result = pages.write_pages(tmp_path, full)
+    assert not (tmp_path / "basemaps" / reserved).exists()
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    assert f'data-style-name="{reserved}"' not in text
+    assert f'href="/basemaps/{reserved}/"' not in text
+    assert any(reserved in warning for warning in result.warnings)
+
+
+def test_json_suffixed_style_name_gets_no_page_no_link_and_a_warning(tmp_path):
+    # A name ending ".json" makes the local write basemaps/{name}/index.html
+    # a directory literally named "{name}.json", colliding with the
+    # sibling file basemaps/{set}.json (the set's own TileJSON) on the
+    # local output tree -- the same NotADirectory failure mode as the
+    # thumbnails/index note (contracts.md §2).
+    hostile = "protomaps.json"
     full = _basemaps_full(extra_styles=[hostile])
     result = pages.write_pages(tmp_path, full)
     assert not (tmp_path / "basemaps" / hostile).exists()
-    assert not any(key.startswith(f"basemaps/{hostile}") for key in result.keys)
     text = (tmp_path / "basemaps" / "index.html").read_text()
-    assert "\x00" not in text
+    assert f'data-style-name="{hostile}"' not in text
+    assert f'href="/basemaps/{hostile}/"' not in text
+    assert any(hostile in warning for warning in result.warnings)
 
 
 # --- a style in the manifest absent from basemapmeta.STYLE_META -----------

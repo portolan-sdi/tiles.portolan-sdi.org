@@ -8,6 +8,12 @@
   --border: #d9d9d9;
   --accent: #1d5fae;
   --card-bg: #f7f8fa;
+  /* Review fix round 6, item 6: the selected basemap card needs a cue
+     hover/focus do not also produce -- a background tint, not just the
+     accent border colour both states already share. Literal rgba (not a
+     color-mix() of --accent) to match how this file already hand-picks a
+     dark-mode value for a translucent token, e.g. --map-panel below. */
+  --accent-tint: rgba(29, 95, 174, 0.12);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -18,6 +24,7 @@
     --border: #33363b;
     --accent: #6ea8ff;
     --card-bg: #1d2024;
+    --accent-tint: rgba(110, 168, 255, 0.16);
   }
 }
 
@@ -872,9 +879,15 @@ code {
 }
 
 .basemap-card.is-active {
+  /* Review fix round 6, item 6: hover/focus-visible above already use
+     --accent for the border colour, so colour alone can't tell "selected"
+     apart from "the pointer happens to be over it" -- the background
+     tint and the bold .basemap-card-link below are the two cues that
+     still work with the pointer sitting on top. */
   border-color: var(--accent);
   border-width: 2px;
   padding: calc(0.75rem - 1px) calc(1rem - 1px);
+  background: var(--accent-tint);
 }
 
 .basemap-card-title {
@@ -891,5 +904,27 @@ code {
 .basemap-card-link {
   font-size: 0.85rem;
   color: var(--accent);
+}
+
+.basemap-card.is-active .basemap-card-link {
+  font-weight: 700;
+}
+
+/* Visually hidden but still announced by a screen reader -- the standard
+   clip-based idiom (not display:none, which pulls content out of the
+   accessibility tree too). Review fix round 6, item 6: backs the
+   aria-live region site.js's initBasemapSwitcher writes to on every
+   switch, so a screen-reader user is told the map's style changed even
+   though nothing on the visible page says so otherwise. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 

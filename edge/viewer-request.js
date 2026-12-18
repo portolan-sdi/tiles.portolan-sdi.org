@@ -115,18 +115,28 @@ function fontsRoute(rawStack, rawRangeExt) {
   return '/basemaps/fonts/' + encodeURIComponent(face) + '/' + m[1] + '-' + m[2] + '.pbf';
 }
 
+// The two listing prefixes that serve a directory of HTML pages map "" to
+// "{prefix}index.html" and "{name}/" to "{prefix}{name}/index.html", and
+// nothing else. Shared because routeBasemaps (2026-12-17) needs exactly
+// what routeCatalogs already did, and the generated-code byte budget
+// (infra/test/edge-code-generated.test.ts, MIN_HEADROOM_BYTES) does not
+// stretch to a second copy. Note indexOf('/') === n already proves the
+// last character is '/', so there is no separate suffix test.
+function dirPage(prefix, rest) {
+  if (rest === '') return prefix + 'index.html';
+  var n = rest.length - 1;
+  return rest.indexOf('/') === n && SEG_RE.test(rest.slice(0, n))
+    ? prefix + rest + 'index.html'
+    : null;
+}
+
 function routeCatalogs(uri) {
   var rest = uri.slice('/catalogs/'.length);
-  if (rest === '') return '/catalogs/index.html';
-  if (rest.indexOf('/') === -1) return null;
+  var page = dirPage('/catalogs/', rest);
+  if (page !== null) return page;
   var segs = rest.split('/');
-  if (segs.length === 2 && segs[1] === '') {
-    var catalog = segs[0];
-    return catalog !== '' && SEG_RE.test(catalog) ? '/catalogs/' + catalog + '/index.html' : null;
-  }
   if (segs.length === 2 && segs[1] === 'index.json') {
-    var catalog2 = segs[0];
-    return catalog2 !== '' && SEG_RE.test(catalog2) ? uri : null;
+    return SEG_RE.test(segs[0]) ? uri : null;
   }
   return null;
 }
@@ -187,9 +197,6 @@ function routeStats(uri) {
 
 function routeBasemaps(uri) {
   var rest = uri.slice('/basemaps/'.length);
-  // /basemaps/ and /basemaps/{name}/ pages (2026-12-17), same rewrite as
-  // routeCatalogs' /catalogs/ and /catalogs/{catalog}/.
-  if (rest === '') return '/basemaps/index.html';
   if (rest.indexOf('tiles/') === 0) {
     var segs = rest.slice('tiles/'.length).split('/');
     if (segs.length !== 5) return null;
@@ -213,18 +220,16 @@ function routeBasemaps(uri) {
   if (rest.indexOf('sprites/') === 0) {
     // {path} (unlike assets' {file}) may have multiple segments, e.g. a
     // per-style sprite subdirectory; each segment still gets char-checked.
-    var path = rest.slice('sprites/'.length);
-    if (path.length === 0) return null;
-    return allValid(path.split('/')) ? uri : null;
+    // allValid rejects an empty segment itself, so "sprites/" needs no
+    // separate length test.
+    return allValid(rest.slice('sprites/'.length).split('/')) ? uri : null;
   }
-  // A style's own page directory, e.g. "/basemaps/portolan-light/" --
-  // checked after the four reserved prefixes above, so those bare
-  // prefixes stay unroutable instead of matching as a style name.
-  var segs = rest.split('/');
-  if (segs.length === 2 && segs[1] === '') {
-    var name = segs[0];
-    return name !== '' && SEG_RE.test(name) ? '/basemaps/' + name + '/index.html' : null;
-  }
+  // "/basemaps/" and a style's own page directory, e.g.
+  // "/basemaps/portolan-light/" -- checked after the four reserved
+  // prefixes above, so those bare prefixes stay unroutable instead of
+  // matching as a style name.
+  var page = dirPage('/basemaps/', rest);
+  if (page !== null) return page;
   var setId = stripExt(rest, ['.json']);
   return setId !== null && setId.indexOf('/') === -1 && SEG_RE.test(setId) ? uri : null;
 }

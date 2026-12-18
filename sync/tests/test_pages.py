@@ -271,6 +271,33 @@ def test_stats_page_asks_for_a_dark_basemap_when_one_is_built(tmp_path):
     assert f'data-basemap-url="{PUBLIC_BASE}/basemaps/styles/protomaps-light.json"' in catalog_text
 
 
+def test_stats_page_prefers_portolan_dark_over_protomaps_dark(tmp_path):
+    # ``STATS_BASEMAP_STYLE_NAMES`` leads with ``portolan-dark``, which is
+    # the style built for this job: measured against each style's own
+    # ``earth`` fill its label colours sit at 5.7-9.7x contrast where
+    # ``protomaps-dark`` manages 1.5-3.8x, and it draws water darker than
+    # land rather than lighter. The test above proves an *unbuilt* first
+    # preference is skipped; this one proves the order itself, so that
+    # reordering the tuple back -- or dropping portolan-dark -- cannot pass
+    # in silence.
+    full, _gateway = build_full_and_gateway()
+    full["basemaps"] = {
+        "protomaps": {
+            "build": "2026-11-20",
+            "read_url": "https://example.org/protomaps.pmtiles",
+            "version": "abc123abc123",
+            "header": {},
+            "attribution": "OpenStreetMap contributors",
+            "license": "ODbL",
+            "styles": ["protomaps-light", "protomaps-dark", "portolan-dark"],
+        }
+    }
+    pages.write_pages(tmp_path, full)
+    stats_text = (tmp_path / "stats" / "index.html").read_text()
+    assert f'data-basemap-url="{PUBLIC_BASE}/basemaps/styles/portolan-dark.json"' in stats_text
+    assert "protomaps-dark.json" not in stats_text
+
+
 def test_stats_page_takes_no_basemap_rather_than_a_light_one(tmp_path):
     # A light basemap under the heat layer would wash it out, so the hero
     # keeps its plain dark canvas instead (stats.js draws a graticule).

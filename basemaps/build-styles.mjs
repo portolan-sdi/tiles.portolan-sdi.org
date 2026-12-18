@@ -227,7 +227,7 @@ async function main() {
   }
   if (violations.length > 0) {
     for (const { file, urls } of violations) {
-      console.error(`${file}: foreign URL(s) survived the rewrite: ${JSON.stringify(urls)}`);
+      console.error(`${file}: foreign URL(s) survived the build: ${JSON.stringify(urls)}`);
     }
     process.exitCode = 1;
     return;

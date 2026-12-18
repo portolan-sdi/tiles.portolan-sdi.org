@@ -416,7 +416,7 @@ served correctly, just without that latency win.
 | Directory | Contents |
 |---|---|
 | `.github/` | CI/CD workflows (`ci.yml`, `validate-sources.yml`, `sync.yml`, `deploy.yml`) and `CODEOWNERS` |
-| `basemaps/` | Builds and vendors the basemap styles, fonts and sprites served under `/basemaps` |
+| `basemaps/` | Builds the basemap styles, and fetches the fonts and sprites, served under `/basemaps` |
 | `docs/` | `plan.md` (design), `contracts.md` (binding interfaces) and `runbook/` (operations) |
 | `edge/` | The CloudFront Function (`viewer-request.js`) that routes every request, plus its tests |
 | `engines/pmtiles-gateway/` | The Rust Lambda that serves vector (and some raster) tiles out of remote PMTiles archives |

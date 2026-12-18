@@ -94,6 +94,11 @@ def test_basemaps_readme_documents_every_ingredients_license():
         "tangrams/icons",
         "ODbL",
         "028c18f713baecad011301ff7a69acc39bcc2ae7",
+        # The palette provenance for portolan-bright/-dark. The vendored
+        # style documents these colours were read off are deleted, so this
+        # commit is now the only pin on where they came from -- which makes
+        # it more load-bearing as a citation, not less.
+        "a512b6e249dc25de597350824643504a98764bb6",
     ):
         assert expected in readme, f"basemaps/README.md is missing {expected!r}"
 

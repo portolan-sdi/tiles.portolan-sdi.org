@@ -1062,6 +1062,30 @@
   // and friends), so the same correctness property now holds independently
   // on both sides.
 
+  // What the swipe divider and the right pane's clip should be for a
+  // given mode. Pure, and exported, so the "every mode but swipe clears
+  // them" rule is testable without a DOM. That rule is the one that was
+  // wrong: an inline clip left over from swipe survived into
+  // side-by-side and clipped away half of the right pane, which already
+  // only has half the stage -- content jammed against the right edge
+  // with white where the clip ate it. An inline CSSOM property beats the
+  // stylesheet's per-mode rules, so only an explicit clear undoes it.
+  function swipeStylesFor(mode, pct) {
+    if (mode !== "swipe") {
+      return { left: "", clipPath: "", valueNow: null };
+    }
+    var clamped = Number(pct);
+    if (!isFinite(clamped)) {
+      clamped = 50;
+    }
+    clamped = Math.max(0, Math.min(100, clamped));
+    return {
+      left: clamped + "%",
+      clipPath: "inset(0 0 0 " + clamped + "%)",
+      valueNow: String(Math.round(clamped)),
+    };
+  }
+
   function createMapController(mapEl, containerId) {
     var eoxSource = eoxSourceFromElement(mapEl);
     var defaultStyleUrl = mapEl.getAttribute("data-default-style-url");
@@ -1388,20 +1412,16 @@
       });
     }
 
+    var swipePct = 50;
+
     function setSwipePosition(pct) {
-      pct = Math.max(0, Math.min(100, pct));
-      if (dividerEl) {
-        // CSSOM property writes (el.style.foo = ...), not a style=""
-        // attribute -- CSP's style-src governs the latter only, so this
-        // needs no 'unsafe-inline' and no CSP change (verified against the
-        // CSP3 spec and maplibre-gl-compare's own equivalent code, which
-        // uses the same technique for its divider).
-        dividerEl.style.left = pct + "%";
-        dividerEl.setAttribute("aria-valuenow", String(Math.round(pct)));
-      }
-      if (rightMapEl) {
-        rightMapEl.style.clipPath = "inset(0 0 0 " + pct + "%)";
-      }
+      // CSSOM property writes (el.style.foo = ...), not a style=""
+      // attribute -- CSP's style-src governs the latter only, so this
+      // needs no 'unsafe-inline' and no CSP change (verified against the
+      // CSP3 spec and maplibre-gl-compare's own equivalent code, which
+      // uses the same technique for its divider).
+      swipePct = Math.max(0, Math.min(100, pct));
+      applySwipeStyles("swipe", swipePct);
     }
 
     function teardownRight() {
@@ -1423,15 +1443,38 @@
       unsync = syncMaps(leftController.map, rightController.map);
     }
 
+    // Apply what swipeStylesFor decides for this mode. Only swipe gets a
+    // divider offset and a clip; every other mode clears them, and
+    // clearing has to be explicit because these are CSSOM property
+    // writes and an inline property beats the per-mode rules in the
+    // stylesheet. Leaving them set was a real bug: side-by-side gives
+    // the right pane its own half of the stage, and a surviving
+    // inset(0 0 0 50%) then clips away half of that half -- the pane's
+    // content jammed against the right edge, white where the clip ate
+    // it.
+    function applySwipeStyles(mode, pct) {
+      var want = swipeStylesFor(mode, pct);
+      if (dividerEl) {
+        dividerEl.style.left = want.left;
+        if (want.valueNow === null) {
+          dividerEl.removeAttribute("aria-valuenow");
+        } else {
+          dividerEl.setAttribute("aria-valuenow", want.valueNow);
+        }
+      }
+      if (rightMapEl) {
+        rightMapEl.style.clipPath = want.clipPath;
+      }
+    }
+
     function setMode(mode) {
       stageEl.setAttribute("data-mode", mode);
       if (mode === "single") {
         teardownRight();
+        applySwipeStyles(mode, swipePct);
       } else {
         ensureRight();
-        if (mode === "swipe") {
-          setSwipePosition(50);
-        }
+        applySwipeStyles(mode, swipePct);
       }
       if (rightPickerEl) {
         rightPickerEl.hidden = mode === "single";
@@ -1599,6 +1642,7 @@
       styleCount: styleCount,
       shouldInterceptClick: shouldInterceptClick,
       eoxSourceFromElement: eoxSourceFromElement,
+      swipeStylesFor: swipeStylesFor,
       EOX_LAYER_ID: EOX_LAYER_ID,
     };
   }

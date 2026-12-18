@@ -957,3 +957,51 @@ def test_eox_source_from_element_defaults_tile_size_when_malformed():
     )
     assert result["tileSize"] == 256
     assert "maxzoom" not in result
+
+
+def test_swipe_styles_only_swipe_mode_sets_a_clip():
+    """Leaving Swipe must clear the divider offset and the right pane's
+    clip.
+
+    These are CSSOM property writes, so they sit inline on the element and
+    beat the stylesheet's per-mode rules -- nothing but an explicit clear
+    undoes them. Leaving them set was a real bug: Side-by-side already
+    gives the right pane half the stage, and a surviving
+    ``inset(0 0 0 50%)`` clipped away half of that half, so the pane's
+    content sat jammed against the right edge with white where the clip
+    had eaten it.
+    """
+    result = _run_node(
+        "console.log(JSON.stringify(["
+        '"swipe", "side-by-side", "single"'
+        "].map(function (mode) { return m.swipeStylesFor(mode, 50); })));"
+    )
+    swipe, side_by_side, single = result
+    assert swipe == {
+        "left": "50%",
+        "clipPath": "inset(0 0 0 50%)",
+        "valueNow": "50",
+    }
+    empty = {"left": "", "clipPath": "", "valueNow": None}
+    assert side_by_side == empty
+    assert single == empty
+
+
+def test_swipe_styles_clears_even_when_a_position_is_carried_over():
+    """The switcher remembers where the divider was, so that the position
+    survives a Swipe -> Side-by-side -> Swipe round trip. The clear must
+    not depend on the remembered value being a tidy 50."""
+    result = _run_node(
+        'console.log(JSON.stringify(m.swipeStylesFor("side-by-side", 72)));'
+    )
+    assert result == {"left": "", "clipPath": "", "valueNow": None}
+
+
+def test_swipe_styles_clamps_an_out_of_range_position():
+    result = _run_node(
+        "console.log(JSON.stringify(["
+        "m.swipeStylesFor('swipe', 150), m.swipeStylesFor('swipe', -20)"
+        "]));"
+    )
+    assert [r["left"] for r in result] == ["100%", "0%"]
+    assert [r["valueNow"] for r in result] == ["100", "0"]

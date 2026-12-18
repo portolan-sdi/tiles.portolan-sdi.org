@@ -40,13 +40,15 @@ async function expectStatus(method, uri, status) {
 // on the raw, human-readable source so it cannot grow to something absurd
 // by accident -- raised from 16 KiB to 17 KiB by the same C2 ruling (the
 // raster TileJSON branch's own code, even fully uncommented, does not fit
-// in 16 KiB's remaining ~127 B margin), then to 17.25 KiB (basemaps-docs
-// brief) for the one-line `/llms.txt` route addition to SIMPLE_FILES
-// (replacing a same-shaped `/AGENTS.md` entry, one byte shorter but not
-// enough to fit back under the plain 17 KiB cap on its own).
-test('source file stays under a loose 17.25 KiB sanity cap', () => {
+// in 16 KiB's remaining ~127 B margin), then to 17.25 KiB for the
+// one-line `/llms.txt` route addition to SIMPLE_FILES, and from there to
+// 18 KiB by the 2026-12 fonts change, which adds the hosted-family
+// allowlist. This cap is only a readability sanity check on the
+// committed source; the binding limit remains the generated-code test in
+// infra/, which enforces real headroom under CloudFront's 10,240 B.
+test('source file stays under a loose 18 KiB sanity cap', () => {
   const size = fs.statSync(SOURCE_PATH).size;
-  assert.ok(size < 17.25 * 1024, `viewer-request.js is ${size} bytes, must stay under 17.25 KiB`);
+  assert.ok(size < 18 * 1024, `viewer-request.js is ${size} bytes, must stay under 18 KiB`);
 });
 
 // --- Method handling --------------------------------------------------------

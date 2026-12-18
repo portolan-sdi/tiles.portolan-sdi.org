@@ -346,6 +346,62 @@ def _copy_basemap_styles(
     return written
 
 
+def _copy_basemap_tokenmaps(
+    out: Path,
+    *,
+    tokenmaps_dir: Path = pages_mod.DEFAULT_TOKENMAPS_DIR,
+    warnings: list[str] | None = None,
+    skipped: list[str] | None = None,
+) -> list[str]:
+    """Copy the committed ``basemaps/tokenmaps/*.json`` into the build output
+    as ``assets/tokenmap-{name}.json`` -- the map ``/basemaps/customize/``
+    fetches to learn where in a style document each of its ~80 colour tokens
+    actually lands (``pages.TOKENMAP_ASSET_TEMPLATE``).
+
+    FLAT, and prefixed, on purpose: ``edge/viewer-request.js``'s
+    ``routeAssets`` serves ``/assets/{file}`` for SINGLE-segment names only,
+    so an ``assets/tokenmaps/{name}.json`` would 404 in production however
+    correct it looked in the local tree.
+
+    Same contract as ``_copy_basemap_styles`` otherwise: unconditional (these
+    are static, checked-in documents, never derived from a probe), every byte
+    through ``siteio.write_site_file``, and one file's failure costs that file
+    rather than the run. A filename that is not a plain
+    ``[A-Za-z0-9._-]`` stem is skipped with a warning rather than crashing the
+    build or being rewritten into something safe-looking: it would become a
+    served path, and there is no safe way to serve a name like that.
+    """
+    if not tokenmaps_dir.is_dir():
+        return []
+    collected = warnings if warnings is not None else []
+    collected_skipped = skipped if skipped is not None else []
+    written: list[str] = []
+    counts: dict[str, int] = {}
+    for token_path in sorted(tokenmaps_dir.glob("*.json")):
+        stem = token_path.stem
+        if not pages_mod.BASEMAP_STYLE_NAME_RE.fullmatch(stem):
+            collected.append(
+                f"basemap token map {token_path.name!r} does not have a route-safe "
+                "style name as its filename stem; it is not copied, so "
+                "/basemaps/customize/ will fall back to colour editing being "
+                "unavailable for that style"
+            )
+            continue
+        key = pages_mod.TOKENMAP_ASSET_TEMPLATE.format(name=stem).lstrip("/")
+        with guard.item_guard(
+            "basemap token map file",
+            token_path.name,
+            collected,
+            skipped=collected_skipped,
+            key=key,
+            counts=counts,
+        ):
+            siteio.write_site_file(out, key, token_path.read_bytes())
+            written.append(key)
+    guard.finish_counts(counts, collected)
+    return written
+
+
 def _summarize_styles(styles: dict) -> str | None:
     """A ``Style status counts:`` block, or ``None`` when there is nothing
     to report (fix round 1: never print an empty header)."""
@@ -949,6 +1005,9 @@ async def _run_build(args: argparse.Namespace) -> int:
         # unconditionally, leaving a tripped run with a part-written tree.
         write_written.extend(
             _copy_basemap_styles(args.out, warnings=write_warnings, skipped=write_skipped)
+        )
+        write_written.extend(
+            _copy_basemap_tokenmaps(args.out, warnings=write_warnings, skipped=write_skipped)
         )
 
         # contracts.md §6, fix round 2 M2: every guard warning from the

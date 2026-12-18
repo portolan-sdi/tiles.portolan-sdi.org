@@ -8,7 +8,12 @@
 <link rel="stylesheet" href="/assets/site.css">
 {% block head_extra %}{% endblock %}
 </head>
-<body>
+{# `body_class` is empty on every page but /basemaps/customize/, which is an
+   app rather than a document: it needs the body itself to be a
+   viewport-height flex column so the map can fill what the header leaves.
+   An empty block renders byte-identically to the plain <body> that was here
+   before, so no other page is affected. #}
+<body{% block body_class %}{% endblock %}>
 <header class="site-header">
 <a class="site-title" href="/">Portolan Tiles</a>
 <nav>
@@ -21,12 +26,16 @@
 <main class="{% block main_class %}{% endblock %}">
 {% block content %}{% endblock %}
 </main>
+{# Overridden (to nothing) only by the full-viewport customizer, which has no
+   document flow below the map to put a footer in. #}
+{% block footer %}
 <footer class="site-footer">
 <p>Every tileset, style and document here is also readable directly from
 its publisher's own public files &mdash; this service is a convenience
 layer, not a requirement. <a href="/index.json">index.json</a> records
 when this page's data was last generated.</p>
 </footer>
+{% endblock %}
 <script src="/assets/site.js"></script>
 {% block scripts_extra %}{% endblock %}
 </body>

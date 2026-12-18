@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ol-mapbox-style harness</title>
+<!-- Deliberately NOT the built /basemaps/openlayers/ page: that page carries
+     absolute https://tiles.portolan-sdi.org style URLs and a strict
+     Content-Security-Policy with connect-src 'self', so from localhost every
+     style fetch it makes is blocked (handoff spec, Part 4). This harness is
+     the smallest page that exercises the same two libraries at the same
+     pinned versions against a local copy of the styles, with no CSP of its
+     own. Never widen the real templates' CSP to make a local check pass. -->
+<link rel="stylesheet" href="/vendor/ol.css">
+<style>
+  html, body { margin: 0; padding: 0; background: #1c1c1e; }
+  /* portolan-hybrid is overlay-only (no background, no land fill), so the
+     page itself supplies the dark backdrop its labels and lines sit on --
+     the same thing the published /basemaps/openlayers/ page does. */
+  #map { width: 900px; height: 600px; background: #1c1c1e; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<script src="/vendor/ol.js"></script>
+<script src="/vendor/olms.js"></script>
+<script src="/harness.js"></script>
+</body>
+</html>

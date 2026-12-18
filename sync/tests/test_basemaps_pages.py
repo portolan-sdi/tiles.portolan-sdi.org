@@ -290,7 +290,10 @@ def test_non_route_safe_style_name_gets_no_page_and_no_link(tmp_path):
         ),
     }
     actual_names = {p.name for p in (tmp_path / "basemaps").iterdir()}
-    assert actual_names == {"index.html", *expected_safe_names}
+    # "openlayers" and "customize" are this module's own always-written
+    # pages, not style directories -- see the OpenLayers section at the end
+    # of this file, and test_basemaps_customize.py for the other.
+    assert actual_names == {"index.html", "openlayers", "customize", *expected_safe_names}
     assert not (tmp_path.parent / "etc").exists()
 
 
@@ -298,21 +301,38 @@ def test_non_route_safe_style_name_gets_no_page_and_no_link(tmp_path):
 # warning (review fix round 6, item 3) ---------------------------------------
 
 
-@pytest.mark.parametrize("reserved", ["tiles", "styles", "fonts", "sprites"])
+@pytest.mark.parametrize(
+    "reserved", ["tiles", "styles", "fonts", "sprites", "openlayers", "customize"]
+)
 def test_reserved_style_name_gets_no_page_no_link_and_a_warning(tmp_path, reserved):
-    # routeBasemaps (edge/viewer-request.js) checks these four prefixes
+    # routeBasemaps (edge/viewer-request.js) checks the first four prefixes
     # before its own page branch, so a style named one of them would be
-    # linked from /basemaps/ and 404 in production -- BASEMAP_STYLE_NAME_RE
-    # alone admits all four, so _basemap_style_sources must exclude them
-    # too, with the same warning shape guard.item_guard would otherwise
-    # have produced one-level deeper (at render time) for a name route-safe
-    # enough to reach it.
+    # linked from /basemaps/ and 404 in production. "openlayers" is reserved
+    # for a different reason: this module writes its own page there, and a
+    # style of that name would have its detail page silently overwritten.
+    # BASEMAP_STYLE_NAME_RE alone admits every one of these, so
+    # _basemap_style_sources must exclude them too, with the same warning
+    # shape guard.item_guard would otherwise have produced one level deeper
+    # (at render time) for a name route-safe enough to reach it.
     full = _basemaps_full(extra_styles=[reserved])
     result = pages.write_pages(tmp_path, full)
-    assert not (tmp_path / "basemaps" / reserved).exists()
+    own_pages = {"openlayers": "data-ol-switcher", "customize": "data-customizer"}
+    if reserved in own_pages:
+        # The directory exists, but as this module's own page -- the point is
+        # that it is NOT a style detail page for the style of that name,
+        # which is what an unguarded name would have written here.
+        assert own_pages[reserved] in (tmp_path / "basemaps" / reserved / "index.html").read_text()
+    else:
+        assert not (tmp_path / "basemaps" / reserved).exists()
     text = (tmp_path / "basemaps" / "index.html").read_text()
+    # No card for it, under any family. (The href is checked separately for
+    # every name but the two this module owns pages for, whose URLs the
+    # landing page's own intro paragraph links on purpose -- those links are
+    # those pages, not style cards, and `data-style-name` above is what
+    # distinguishes them.)
     assert f'data-style-name="{reserved}"' not in text
-    assert f'href="/basemaps/{reserved}/"' not in text
+    if reserved not in own_pages:
+        assert f'href="/basemaps/{reserved}/"' not in text
     assert any(reserved in warning for warning in result.warnings)
 
 
@@ -432,7 +452,7 @@ def test_non_hybrid_detail_map_div_carries_no_eox_attributes(tmp_path):
 # --- only known hosts, across every basemaps page ---------------------------
 
 
-def test_basemaps_pages_only_use_known_hosts(tmp_path):
+def test_basemaps_pages_only_use_known_hosts_including_openlayers(tmp_path):
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
     publisher_hosts = _publisher_hosts(full)
@@ -576,6 +596,147 @@ def test_index_structural_checker_finds_no_problems(tmp_path):
     assert checker.javascript_urls == []
 
 
+# --- /basemaps/openlayers/: the same styles in a second renderer -----------
+#
+# The page exists because "these styles are plain MapLibre style documents,
+# not MapLibre-only" is a claim this service makes, and a reader should be
+# able to check it rather than take it. Its own browser-level check -- that
+# the styles really do draw in headless Chromium through ol-mapbox-style --
+# lives in tests/openlayers/; what is asserted here is only what Python can
+# know: the page is written, it is written for every style, it carries the
+# pinned CDN assets with their SRI hashes, and it widens nothing.
+
+
+def _openlayers_page(tmp_path) -> str:
+    return (tmp_path / "basemaps" / "openlayers" / "index.html").read_text()
+
+
+def test_openlayers_page_is_always_written(built_pages):
+    # Same rule as the landing page: written even by a build that publishes
+    # no basemaps at all, so the link to it from /basemaps/ is never dead.
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "basemaps" / "openlayers" / "index.html").read_text()
+    assert "No basemap styles are published yet" in text
+
+
+def test_openlayers_page_lists_every_published_style_as_a_switch(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = _openlayers_page(tmp_path)
+    for style_name in full["basemaps"]["protomaps"]["styles"]:
+        assert f'data-style-name="{style_name}"' in text
+        assert f'{PUBLIC_BASE}/basemaps/styles/{style_name}.json' in text
+        # Every switch is a real link to that style's own page first, so the
+        # page is usable with no JavaScript at all.
+        assert f'href="/basemaps/{style_name}/"' in text
+    # One switch per style and no more (the map div's own `data-ol-switcher`
+    # attribute is a different name, deliberately -- site.js selects the
+    # switches by `[data-ol-switch]` and would otherwise pick up the map).
+    assert text.count('data-style-name="') == len(full["basemaps"]["protomaps"]["styles"])
+
+
+def test_openlayers_page_defaults_to_the_recommended_style(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = _openlayers_page(tmp_path)
+    assert pages.OPENLAYERS_DEFAULT_STYLE_NAME in basemapmeta.STYLE_META
+    assert f'data-default-style-name="{pages.OPENLAYERS_DEFAULT_STYLE_NAME}"' in text
+    assert (
+        'data-default-style-url="'
+        f"{PUBLIC_BASE}/basemaps/styles/{pages.OPENLAYERS_DEFAULT_STYLE_NAME}.json\"" in text
+    )
+
+
+def test_openlayers_page_falls_back_when_the_recommended_style_is_unpublished(tmp_path):
+    full = _basemaps_full()
+    full["basemaps"]["protomaps"]["styles"] = [
+        name
+        for name in full["basemaps"]["protomaps"]["styles"]
+        if name != pages.OPENLAYERS_DEFAULT_STYLE_NAME
+    ]
+    pages.write_pages(tmp_path, full)
+    text = _openlayers_page(tmp_path)
+    assert f'data-default-style-name="{pages.OPENLAYERS_DEFAULT_STYLE_NAME}"' not in text
+    # The first style in the same family order /basemaps/ itself uses.
+    assert 'data-default-style-name="portolan-positron"' in text
+
+
+def test_openlayers_page_carries_the_pinned_cdn_assets_with_sri(tmp_path):
+    # The whole reason this page can exist under a no-inline-script CSP: two
+    # pinned, integrity-checked classic scripts from the one allowed CDN
+    # origin, plus ol's stylesheet. A floating version here would be worse
+    # than useless -- ol <= 10.4.x renders these styles blank.
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = _openlayers_page(tmp_path)
+    for url, integrity in (
+        (pages.OL_JS_URL, pages.OL_JS_INTEGRITY),
+        (pages.OL_CSS_URL, pages.OL_CSS_INTEGRITY),
+        (pages.OLMS_JS_URL, pages.OLMS_JS_INTEGRITY),
+    ):
+        assert f'"{url}"' in text
+        assert f'integrity="{integrity}"' in text
+        assert url.startswith(f"{pages.CDN_ORIGIN}/")
+        assert integrity.startswith("sha384-")
+    # An exact pin, not a range or a major-version alias.
+    assert f"ol@{pages.OL_VERSION}/" in pages.OL_JS_URL
+    assert f"ol-mapbox-style@{pages.OLMS_VERSION}/" in pages.OLMS_JS_URL
+    assert tuple(int(part) for part in pages.OL_VERSION.split(".")[:2]) >= (10, 5)
+
+
+def test_openlayers_page_keeps_the_strict_csp_and_loads_no_third_party_host(tmp_path):
+    # Unlike the landing and hybrid detail pages, this one shows
+    # portolan-hybrid over a plain dark panel rather than EOX imagery, so it
+    # needs no widening at all: default-src 'none', connect-src 'self'.
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    csp = _csp_of(_openlayers_page(tmp_path))
+    assert csp == pages.CSP_CONTENT
+    assert "tiles.maps.eox.at" not in csp
+    assert "connect-src 'self';" in csp
+    assert pages.CDN_ORIGIN in csp
+
+
+def test_openlayers_page_passes_the_city_view_as_data_attributes(tmp_path):
+    # Zoom has to stay >= 12 or the page shows a reader nothing about the
+    # one thing it exists for: symbol-placement:line labels, which is where
+    # OpenLayers used to break (roads_labels_major is minzoom 11).
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = _openlayers_page(tmp_path)
+    assert pages.OPENLAYERS_VIEW["zoom"] >= 12
+    for key in ("lon", "lat", "zoom"):
+        assert f'data-view-{key}="{pages.OPENLAYERS_VIEW[key]}"' in text
+
+
+def test_openlayers_page_marks_the_hybrid_style_overlay_only_and_says_so(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = _openlayers_page(tmp_path)
+    hybrid_card = re.search(r"<a [^>]*data-style-name=\"portolan-hybrid\"[^>]*>", text)
+    assert hybrid_card, "no portolan-hybrid switch on the page"
+    assert 'data-overlay-only="true"' in hybrid_card.group(0)
+    # Only the hybrid style is overlay-only; nothing else gets the backdrop.
+    assert text.count('data-overlay-only="true"') == 1
+    assert "no background, no land fill" in text
+
+
+def test_openlayers_page_has_no_inline_script_and_no_structural_problems(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = _openlayers_page(tmp_path)
+    checker = _parse(text)
+    assert checker.errors == []
+    assert checker.on_attrs == []
+    assert checker.javascript_urls == []
+    # Every <script> on the page is a src= script (CSP has no
+    # 'unsafe-inline' and no nonce, so an inline one would simply not run).
+    assert checker.scripts
+    for script in checker.scripts:
+        assert script.get("src"), script
+    assert "data-ol-switcher" in text
+
+
 # --- llms.txt: real basemap style names and zoom range ----------------------
 
 
@@ -617,3 +778,11 @@ def test_llms_txt_names_no_published_basemaps_when_none_are_built(built_pages):
     out_dir, _full, _gateway = built_pages
     text = (out_dir / "llms.txt").read_text()
     assert "(none published yet" in text
+
+
+
+def test_basemaps_index_links_the_openlayers_page(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    assert 'href="/basemaps/openlayers/"' in text

@@ -10,8 +10,12 @@ which version/commit is pinned, and its licence.
 | `@protomaps/basemaps` (npm) | `github.com/protomaps/basemaps` | `5.7.2` (`basemaps/package.json`) | **BSD-3-Clause** (the installed package's own `package.json` `"license"` field) |
 | Fonts (`fonts/`) | `github.com/protomaps/basemaps-assets` | commit `028c18f713baecad011301ff7a69acc39bcc2ae7` (2025-10-31), fetched by `fetch-assets.sh` | **SIL Open Font License 1.1** (full text at `build/basemaps-licenses/OFL.txt`, outside the site tree -- see "What's generated vs. vendored vs. fetched" below; Copyright 2022 The Noto Project Authors, `github.com/notofonts`) |
 | Sprites (`sprites/v4/`) | `github.com/protomaps/basemaps-assets` | same commit as fonts | Derived from **MIT**-licensed `tangrams/icons` (`github.com/tangrams/icons/blob/master/LICENSE.md`), per that repository's own README |
+| Fonts: `Red Hat Text {Regular,Medium,Italic}` glyphs | `github.com/RedHatOfficial/RedHatFont` TTFs, rendered to SDF PBFs by `build-fonts.mjs` (fontnik) and composited over the Noto stacks above for non-Latin fallback | commit `6bb1048a6402b0076ea04f42951ec66263cd1437` (sha256-pinned per file in `build-fonts.mjs`) | **SIL Open Font License 1.1** (Reserved Font Name "Red Hat"; the repository's LICENSE text is written to `build/basemaps-licenses/RedHatFont-LICENSE.txt`, outside the site tree) |
+| Fonts: `Nunito {Regular,Medium,Italic}` glyphs | `github.com/google/fonts` `ofl/nunito` variable TTFs, instanced to static cuts by pinned `fonttools varLib.instancer` (Regular/Italic at wght 400; `Nunito Medium` holds SemiBold 600 as the emphasis cut), rendered to SDF PBFs by `build-fonts.mjs` (fontnik) and composited over the Noto stacks above for non-Latin fallback | commit `f8656d9819bfc7754f09a597410c58825a5efcfc` (sha256-pinned per file in `build-fonts.mjs`) | **SIL Open Font License 1.1** (no Reserved Font Name, so instanced statics may carry the Nunito name; `OFL.txt` is written to `build/basemaps-licenses/Nunito-OFL.txt`) |
+| Fonts: `Inter`, `Fira Sans`, `PT Sans`, `Montserrat` `{Regular,Medium,Italic}` glyphs | `github.com/google/fonts` TTFs (Inter and Montserrat instanced from variable fonts by pinned `fonttools`, Inter at `opsz=14`; Fira Sans and PT Sans served from upstream statics unmodified; emphasis cuts: Inter 500, Fira Sans Medium, PT Sans Bold 700, Montserrat 600), rendered and composited over Noto like the rows above | commit `f8656d9819bfc7754f09a597410c58825a5efcfc` (sha256-pinned per file in `build-fonts.mjs`) | **SIL Open Font License 1.1** (PT Sans carries Reserved Font Names "PT Sans"/"ParaType" and is served unmodified, the same posture as Noto and Red Hat Text; the others declare no RFN; each family's `OFL.txt` lands in `build/basemaps-licenses/`) |
 | Map data: Protomaps/OpenStreetMap | `data.source.coop/protomaps/openstreetmap/v4.pmtiles` | n/a (read live; `sources/basemaps.yaml`) | **ODbL** (© OpenStreetMap contributors) |
-| Colour palettes: `portolan-bright`, `portolan-dark` | Overture Maps Explorer styles via `overture-pmtiles-styles` (`github.com/cholmes/overture-pmtiles-styles`, `style.json` and `style-dark.json`) | commit `a512b6e249dc25de597350824643504a98764bb6` (2026-05-06) | Style definitions derived from the Overture Maps Explorer; no separate licence stated for the style JSON itself beyond that attribution. **Colour values only** — not a layer list, not a style document; see `portolan-flavors.mjs` |
+| Colour palette: `portolan-bright` | Overture Maps Explorer styles via `overture-pmtiles-styles` (`github.com/cholmes/overture-pmtiles-styles`, `style.json`) | commit `a512b6e249dc25de597350824643504a98764bb6` (2026-05-06) | Style definitions derived from the Overture Maps Explorer; no separate licence stated for the style JSON itself beyond that attribution. **Colour values only** — not a layer list, not a style document; see `portolan-flavors.mjs` |
+| Colour palette: `portolan-dark` | Hand-authored here (2026-12), informed by a study of CARTO Dark Matter, Esri Dark Gray Canvas and the Protomaps dark/black flavors; no values copied from any of them. (It began as an Overture Explorer "dark" port — see git history.) | n/a | This repository's licence; see `portolan-flavors.mjs` |
 
 ## What's generated vs. vendored vs. fetched
 
@@ -68,10 +72,11 @@ Nothing was removed that #63 would have to rebuild: the generic
 `sync/src/portolan_tiles_sync/basemaps.py` is kept and still tested (against
 fixtures -- no set in `sources/basemaps.yaml` is of that kind today).
 
-The two palettes live on: `portolan-bright` and `portolan-dark` are ports of
-the Overture Explorer default and dark flavors onto the Protomaps schema, so
-the cartography survived the tiles. See the provenance comments in
-`basemaps/portolan-flavors.mjs`.
+One palette lives on: `portolan-bright` is a port of the Overture Explorer
+default flavor onto the Protomaps schema, so that cartography survived the
+tiles. `portolan-dark` also began as an Overture port, but was redesigned
+in 2026-12 as a purpose-built dark visualization backdrop; see the
+provenance comments in `basemaps/portolan-flavors.mjs`.
 
 ## Verifying the URL backstop
 

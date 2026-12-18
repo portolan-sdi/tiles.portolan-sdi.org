@@ -9,11 +9,12 @@
 // release that adds or re-tunes a layer carries these two along with it,
 // instead of leaving a hand-copied layer list to rot.
 //
-// Font note: the service serves exactly three glyph families (Noto Sans
-// Regular/Medium/Italic) and `edge/viewer-request.js`'s `fontFace()` aliases
-// every requested stack onto one of them, so these flavors deliberately do
-// not set `regular`/`bold`/`italic` -- a different typeface is an edge-code
-// and glyph-asset change, not a style change.
+// Font note: the service hosts the Noto Sans, Red Hat Text and Nunito
+// families (Regular/Medium/Italic each; see basemaps/build-fonts.mjs), and
+// `edge/viewer-request.js`'s `fontFace()` resolves every requested stack to
+// one of them, falling back to Noto. The portolan flavors set
+// `regular`/`bold`/`italic` to Nunito; adding a NEW typeface is still an
+// edge-code and glyph-asset change, not just a style change.
 
 // `portolan-positron`: a close port of the CARTO/Stamen "Positron" basemap
 // (2014) onto the Protomaps schema. Positron's signatures, which the
@@ -23,6 +24,14 @@
 // blue-grey labels with a white halo. Hex values are taken from CARTO's
 // published positron-gl-style.
 export const PORTOLAN_POSITRON = {
+  // Typeface (2026-12-18, user decision): Nunito for every portolan style.
+  // Glyph stacks are built by basemaps/build-fonts.mjs (Nunito over served
+  // Noto, so script coverage never regresses) and the edge's fontFace()
+  // passes the family through. "Nunito Medium" holds SemiBold 600 - the
+  // emphasis cut rule in docs/contracts.md §5.
+  regular: "Nunito Regular",
+  bold: "Nunito Medium",
+  italic: "Nunito Italic",
   background: "#fafaf8",
   earth: "#fafaf8",
 
@@ -145,6 +154,14 @@ export const PORTOLAN_POSITRON = {
 // overlays are themselves colourful, so every hue here is held well below
 // the saturation an overlay would use.
 export const PORTOLAN_LIGHT = {
+  // Typeface (2026-12-18, user decision): Nunito for every portolan style.
+  // Glyph stacks are built by basemaps/build-fonts.mjs (Nunito over served
+  // Noto, so script coverage never regresses) and the edge's fontFace()
+  // passes the family through. "Nunito Medium" holds SemiBold 600 - the
+  // emphasis cut rule in docs/contracts.md §5.
+  regular: "Nunito Regular",
+  bold: "Nunito Medium",
+  italic: "Nunito Italic",
   background: "#f7f5f0",
   earth: "#f8f6f1",
 
@@ -276,6 +293,14 @@ export const PORTOLAN_LIGHT = {
 // are called out below; so are the three places where following Overture
 // exactly would read badly here.
 export const PORTOLAN_BRIGHT = {
+  // Typeface (2026-12-18, user decision): Nunito for every portolan style.
+  // Glyph stacks are built by basemaps/build-fonts.mjs (Nunito over served
+  // Noto, so script coverage never regresses) and the edge's fontFace()
+  // passes the family through. "Nunito Medium" holds SemiBold 600 - the
+  // emphasis cut rule in docs/contracts.md §5.
+  regular: "Nunito Regular",
+  bold: "Nunito Medium",
+  italic: "Nunito Italic",
   // Overture's `background` (the cream behind everything) and its
   // `base-land-fill` (a warm near-white) map straight onto Protomaps'
   // `background`/`earth` pair, which play the same two roles.
@@ -440,152 +465,164 @@ export const PORTOLAN_BRIGHT = {
   },
 };
 
-// `portolan-dark`: a port of the Overture Maps Explorer's "Dark" flavor onto
-// the Protomaps schema, converted from the HSL in `style-dark.json` of the
-// same repository and commit cited on `PORTOLAN_BRIGHT` above.
+// `portolan-dark`: a dark backdrop for data visualization -- neutral
+// charcoal land, desaturated steel water one step lighter, roads as faint
+// texture over sub-land casings, and a quiet gray label ramp.
 //
-// Worth having next to `protomaps-dark` because the two make opposite calls
-// about water. Protomaps Dark puts water *lighter* than land (#31353f over
-// #1f1f1f), so the sea is the bright part of the frame. Overture's dark
-// flavor puts water darker than land and tints the whole thing blue, which
-// makes coastline read as a hole rather than a highlight and leaves the
-// land as the surface an overlay is drawn on. This keeps that direction.
+// Redesigned 2026-12 from a study of the dark basemaps built for exactly
+// this job (CARTO Dark Matter, Esri Dark Gray Canvas, Protomaps dark and
+// black). The calls those styles agree on, all kept here: land very dark
+// (L around 11%) and near-neutral, so overlay colours keep the dynamic
+// range; no hue anywhere but water and its label, so the basemap never
+// competes with a data palette (the first casualty of a tinted base is a
+// choropleth bin in the same hue); water slightly LIGHTER than land, so
+// coastline reads as context rather than the land reading as the bright
+// figure; road casings darker than land, fills a few points lighter, so
+// the network is texture rather than figure; and every halo the colour of
+// the land it sits on. The generator halos country labels with `earth` and
+// water labels with `water`, so those two tokens double as halo colours.
+//
+// The first portolan-dark was a port of the Overture Maps Explorer dark
+// flavor, which tinted everything blue and put water darker than land; see
+// git history and basemaps/README.md for that provenance.
 export const PORTOLAN_DARK = {
-  background: "#181d25",
-  earth: "#23272f",
+  // Typeface (2026-12-18, user decision): Nunito for every portolan style.
+  // Glyph stacks are built by basemaps/build-fonts.mjs (Nunito over served
+  // Noto, so script coverage never regresses) and the edge's fontFace()
+  // passes the family through. "Nunito Medium" holds SemiBold 600 - the
+  // emphasis cut rule in docs/contracts.md §5.
+  regular: "Nunito Regular",
+  bold: "Nunito Medium",
+  italic: "Nunito Italic",
+  // Background matches `water`, so tile edges and the ocean beyond the
+  // data meet seamlessly.
+  background: "#262c35",
+  earth: "#1c1c1e",
 
-  // Same `park`/`recreation` to `_b`/`_a` mapping as Bright.
-  park_a: "#27302a",
-  park_b: "#27352c",
-  // No Overture equivalent (folded into `park`); a half-step deeper.
-  wood_a: "#26322a",
-  wood_b: "#28382d",
-  // No Overture equivalent; from the hue of its `shrub` land cover.
-  scrub_a: "#272c24",
-  scrub_b: "#2a3026",
+  // Parks and greens: whisper tints within ~3 L points of land. Green
+  // fills are the classic hue-pollution offender on a backdrop -- green
+  // data vanishes into them -- so these only just register.
+  park_a: "#1e221f",
+  park_b: "#1f241f",
+  wood_a: "#1d211e",
+  wood_b: "#1e231f",
+  scrub_a: "#1f211c",
+  scrub_b: "#20231d",
 
-  hospital: "#2a2d32", // Overture `medical`
-  industrial: "#22252a", // no Overture equivalent; its `military` family
-  school: "#282c33", // Overture `college-university`
-  pedestrian: "#262a30", // no Overture equivalent
-  glacier: "#292c32", // Overture land cover `snow`
-  sand: "#272522", // no Overture equivalent; its `barren` hue
-  beach: "#2b2822",
-  aerodrome: "#292e38", // Overture `infrastructure-airport`
-  // Overture's aerialway line (#2a2f38) is indistinguishable from the
-  // airport fill it sits on. Runways are the one thing an airport polygon
-  // is read for, so this is lifted until the line is actually a line.
-  runway: "#333845",
-  zoo: "#263029", // no Overture equivalent
-  military: "#22252a",
+  // Other landuse: near-invisible temperature nudges off the land gray.
+  hospital: "#211f1f",
+  industrial: "#1e1e20",
+  school: "#201f1d",
+  pedestrian: "#1f1f21",
+  glacier: "#212225",
+  sand: "#201f1b",
+  beach: "#22211c",
+  aerodrome: "#1f2023",
+  // The one airport mark worth seeing at a glance.
+  runway: "#2e2f33",
+  zoo: "#1e221f",
+  military: "#1e1e1d",
 
-  // Overture's ocean (hsl(220, 25%, 8%)) against its lakes and rivers
-  // (hsl(210, 20%, 14%)); one token covers both here, plus the river and
-  // stream lines, so this leans to the lake end far enough that a river is
-  // still visible against `earth`.
-  water: "#19202a",
+  // Water: about 7 L points above land, desaturated steel (the only hue on
+  // the map). Lighter-than-land is the consensus of every reference style
+  // (Dark Matter's gap is 14 L points, Protomaps black's 12); it keeps the
+  // coastline legible without making the sea a bright hole or the land the
+  // figure. One token covers ocean, lakes and river lines.
+  water: "#262c35",
 
-  tunnel_other_casing: "#2c3038",
-  tunnel_minor_casing: "#2c3038",
-  tunnel_link_casing: "#2c3038",
-  tunnel_major_casing: "#2f333b",
-  tunnel_highway_casing: "#34373e",
-  tunnel_other: "#383c45",
-  tunnel_minor: "#383c45",
-  tunnel_link: "#383c45",
-  tunnel_major: "#3c414a",
-  tunnel_highway: "#43474f",
+  // Tunnels: fills below their surface equivalents, casings below land.
+  tunnel_other_casing: "#151517",
+  tunnel_minor_casing: "#151517",
+  tunnel_link_casing: "#151517",
+  tunnel_major_casing: "#151517",
+  tunnel_highway_casing: "#151517",
+  tunnel_other: "#202023",
+  tunnel_minor: "#202023",
+  tunnel_link: "#202023",
+  tunnel_major: "#222225",
+  tunnel_highway: "#242428",
 
-  pier: "#282c33", // Overture `infrastructure-pier`
-  buildings: "#2b2f36",
+  pier: "#27272a",
+  // Buildings: +2 L urban texture, never figure.
+  buildings: "#222225",
 
-  // Roads: Overture's dark flavor drops the hue hierarchy Bright uses and
-  // carries everything on lightness instead -- one road fill for every
-  // class, one casing, and a slightly lighter pair for motorways.
-  minor_service_casing: "#32363e",
-  minor_casing: "#32363e",
-  link_casing: "#32363e",
-  major_casing_late: "#32363e",
-  highway_casing_late: "#3b3e45",
-  other: "#40454f",
-  minor_service: "#40454f",
-  minor_a: "#40454f",
-  minor_b: "#40454f",
-  link: "#40454f",
-  major_casing_early: "#32363e",
-  major: "#40454f",
-  highway_casing_early: "#3b3e45",
-  highway: "#4b4f58",
-  // Overture draws rail at 50% opacity; the generator applies its own 50%
-  // to `roads_rail`, so this is lifted to land near Overture's result
-  // rather than at a quarter of it.
-  railway: "#4a4f59",
+  // Roads: a neutral gray ladder. Fills run from +3 L (service) to +13 L
+  // (motorway) over land; casings sit BELOW land, so a thin line stays
+  // crisp without the pair outshining an overlay.
+  minor_service_casing: "#161618",
+  minor_casing: "#161618",
+  link_casing: "#141416",
+  major_casing_late: "#141416",
+  highway_casing_late: "#121214",
+  other: "#242427",
+  minor_service: "#242427",
+  minor_a: "#29292c",
+  minor_b: "#26262a",
+  link: "#2c2c2f",
+  major_casing_early: "#141416",
+  major: "#303034",
+  highway_casing_early: "#121214",
+  highway: "#3a3a3e",
+  // The generator draws rail at 50% opacity itself, so this sits high.
+  railway: "#404045",
 
-  // Overture's boundary hue (hsl(220, 15%, 30%)) at its 28-44% opacity
-  // blends to roughly #2e343e against this land -- invisible on the
-  // generator's 0.7px dashed line. Brightened until the line reads, which
-  // is the same correction Bright's boundaries needed in the other
-  // direction.
-  boundaries: "#4e576a",
+  // Boundaries: mid-gray with a hint of cool; reads at continental zoom
+  // on the generator's thin dashed line without gridding the map.
+  boundaries: "#585862",
 
-  bridges_other_casing: "#32363e",
-  bridges_minor_casing: "#32363e",
-  bridges_link_casing: "#32363e",
-  bridges_major_casing: "#32363e",
-  bridges_highway_casing: "#3b3e45",
-  bridges_other: "#40454f",
-  bridges_minor: "#40454f",
-  bridges_link: "#40454f",
-  bridges_major: "#40454f",
-  bridges_highway: "#4b4f58",
+  bridges_other_casing: "#1a1a1c",
+  bridges_minor_casing: "#161618",
+  bridges_link_casing: "#141416",
+  bridges_major_casing: "#141416",
+  bridges_highway_casing: "#121214",
+  bridges_other: "#242427",
+  bridges_minor: "#26262a",
+  bridges_link: "#2c2c2f",
+  bridges_major: "#303034",
+  bridges_highway: "#3a3a3e",
 
-  // Labels: Overture sets road labels flat at hsl(0, 0%, 62%) and halos
-  // everything with the background colour. Road labels get a two-step
-  // split here, as the generator expects, around that value.
-  roads_label_minor: "#8f8f8f",
-  roads_label_minor_halo: "#181d25",
-  roads_label_major: "#adadad",
-  roads_label_major_halo: "#181d25",
-  ocean_label: "#4d90b2", // Overture `base-water-lake-river-label`
-  // Overture's division ramp runs hsl(0, 0%, 65%) to hsl(0, 0%, 55%) -- a
-  // ten-point span, much tighter than the light flavor's. Spread wider
-  // here, because the Protomaps generator has no size ramp to lean on and
-  // the ranking has to come from colour, as in the other Portolan flavors.
-  subplace_label: "#949494",
-  subplace_label_halo: "#181d25",
-  city_label: "#c4c4c4",
-  city_label_halo: "#181d25",
-  state_label: "#a0a0a0",
-  state_label_halo: "#181d25",
-  country_label: "#d0d0d0",
-  address_label: "#828282",
-  address_label_halo: "#181d25",
+  // Labels: one quiet gray ramp, country brightest, address dimmest, and
+  // nothing near white -- the hierarchy is carried by the ramp, the
+  // legibility by halos the colour of the land underneath.
+  roads_label_minor: "#616165",
+  roads_label_minor_halo: "#1c1c1e",
+  roads_label_major: "#76767b",
+  roads_label_major_halo: "#1c1c1e",
+  // The only hued label, muted steel to match the water it names.
+  ocean_label: "#5c6b7a",
+  subplace_label: "#6e6e73",
+  subplace_label_halo: "#1c1c1e",
+  city_label: "#a3a3a8",
+  city_label_halo: "#17171a",
+  state_label: "#7c7c82",
+  state_label_halo: "#1c1c1e",
+  country_label: "#b4b4b9",
+  address_label: "#58585c",
+  address_label_halo: "#1c1c1e",
 
-  // No Overture equivalent; bright enough to read against the land fill,
-  // in the same hue order as the other flavors.
+  // Desaturated well below the other flavors: a POI dot is wayfinding,
+  // and must not out-pop the data drawn over it.
   pois: {
-    blue: "#7cbede",
-    green: "#8cc98f",
-    lapis: "#8fa3d8",
-    pink: "#d891b4",
-    red: "#d8908f",
-    slategray: "#a8a6b4",
-    tangerine: "#d8a874",
-    turquoise: "#7cc3c6",
+    blue: "#6f9db8",
+    green: "#79a985",
+    lapis: "#8294c4",
+    pink: "#bb8aa6",
+    red: "#bb8a8a",
+    slategray: "#96959f",
+    tangerine: "#bd9d7a",
+    turquoise: "#74adb0",
   },
 
-  // Overture's dark land cover sits within two or three points of its land
-  // fill, i.e. deliberately suppressed. Kept suppressed, but nudged apart
-  // enough that the continental view -- the only zooms where the Protomaps
-  // generator draws land cover at all -- is not perfectly flat.
+  // Land cover draws at continental zooms only; kept within ~3 L points of
+  // land so the world view has grain without pattern.
   landcover: {
-    grassland: "#283026", // Overture `grass`
-    barren: "#2a2724",
-    urban_area: "#2b2f36", // no Overture equivalent; the building family
-    farmland: "#2a2d24", // Overture `crop`
-    glacier: "#2b2f35", // Overture `snow`
-    scrub: "#282d25", // Overture `shrub`
-    forest: "#27332a",
+    grassland: "#1e221d",
+    barren: "#211f1c",
+    urban_area: "#212124",
+    farmland: "#20221c",
+    glacier: "#222327",
+    scrub: "#1f211c",
+    forest: "#1d231f",
   },
 };
 
@@ -613,6 +650,14 @@ export const PORTOLAN_DARK = {
 const HALO = "rgba(0, 0, 0, 0.72)";
 
 export const PORTOLAN_HYBRID = {
+  // Typeface (2026-12-18, user decision): Nunito for every portolan style.
+  // Glyph stacks are built by basemaps/build-fonts.mjs (Nunito over served
+  // Noto, so script coverage never regresses) and the edge's fontFace()
+  // passes the family through. "Nunito Medium" holds SemiBold 600 - the
+  // emphasis cut rule in docs/contracts.md §5.
+  regular: "Nunito Regular",
+  bold: "Nunito Medium",
+  italic: "Nunito Italic",
   // Transparent: the imagery below is the background. These fills are
   // filtered out of the generated layer list and are listed only because
   // the Flavor shape requires every key. Three tokens that look like they
@@ -698,10 +743,13 @@ export const PORTOLAN_HYBRID = {
   highway: "rgba(228, 209, 161, 0.95)",
   railway: "rgba(255, 255, 255, 0.42)",
 
-  // Boundaries in the brand's yellow-green: the one hue here that no
-  // satellite imagery produces naturally, so an administrative line is
-  // never mistaken for something on the ground.
-  boundaries: "rgba(192, 216, 91, 0.85)",
+  // Boundaries as a clean white overlay line, the Google/Esri hybrid
+  // convention (user call, 2026-12-18, replacing an earlier yellow-green).
+  // It stays legible over forest and desert alike, and it cannot be
+  // mistaken for a road: the road ladder is warm (cream/amber fills over
+  // black casings) while this is pure cool white, drawn dashed at the
+  // admin levels the generator dashes.
+  boundaries: "rgba(255, 255, 255, 0.8)",
 
   bridges_other_casing: "rgba(0, 0, 0, 0.4)",
   bridges_minor_casing: "rgba(0, 0, 0, 0.45)",

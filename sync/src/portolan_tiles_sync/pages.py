@@ -58,6 +58,47 @@ MAPLIBRE_CSS_INTEGRITY = (
     "sha384-p5cy4wHtKSqjnLUNjQ+8ffCwUp0vlLS+6lg1lc3qqXax2E1EmVCMCAimU+R0MOZH"
 )
 
+#: Pinned OpenLayers + ol-mapbox-style releases for ``/basemaps/openlayers/``,
+#: the one page that renders these styles in a renderer other than MapLibre.
+#: Same rule as ``MAPLIBRE_VERSION`` above: exact version, exact file, and the
+#: Subresource Integrity hash of the bytes that URL serves at that version
+#: (recomputed, not copied, whenever a version here changes --
+#: ``curl -sL <url> | openssl dgst -sha384 -binary | openssl base64 -A``).
+#:
+#: ``ol`` is pinned EXPLICITLY and deliberately, not left to float:
+#: ``ol-mapbox-style`` declares ``peerDependencies: {"ol": "*"}`` and pins
+#: nothing, and ``ol <= 10.4.x`` throws ``e.split is not a function`` on a
+#: ``symbol-placement: line`` layer whose ``text-field`` is a multi-section
+#: ``format`` expression -- which ``roads_labels_major``,
+#: ``roads_labels_minor`` and ``water_waterway_label`` all are in every style
+#: this service publishes. ``ol >= 10.5.0`` fixed that upstream
+#: (``render/canvas/Executor.js`` reduces a rich-text array to plain text
+#: instead of crashing), so a reader following this page must be told which
+#: version to be on; ``tests/openlayers/`` pins the same two versions and
+#: reproduces both halves of that (blank at 10.4.0, drawn at this pin).
+#:
+#: ``ol``'s npm package is ES modules, but it DOES ship the browser build at
+#: ``dist/ol.js`` (a classic script defining the global ``ol``), and
+#: ``ol-mapbox-style`` ships the UMD bundle ``dist/olms.js`` (global
+#: ``olms``), which does not bundle ``ol`` -- it reads it off that same
+#: global. Both files were confirmed to exist at these exact versions before
+#: being written down here; neither library needs a module script, so this
+#: page stays a plain pinned-CDN page exactly like the MapLibre ones.
+OL_VERSION = "10.11.0"
+OLMS_VERSION = "13.11.0"
+OL_JS_URL = f"{CDN_ORIGIN}/ol@{OL_VERSION}/dist/ol.js"
+OL_CSS_URL = f"{CDN_ORIGIN}/ol@{OL_VERSION}/ol.css"
+OLMS_JS_URL = f"{CDN_ORIGIN}/ol-mapbox-style@{OLMS_VERSION}/dist/olms.js"
+OL_JS_INTEGRITY = (
+    "sha384-rwbCGPbgxLkcQaFvIra1Vz3KBT1yBeF2/1VgLs/gCCNCJ61GHJGimHpkufVKcqap"
+)
+OL_CSS_INTEGRITY = (
+    "sha384-Jpg1uvTciFJuHq+90Ly0/2SKRT9yS5OhbIN5FuFoFWji9fc44ok8xxO88CJi8Z5W"
+)
+OLMS_JS_INTEGRITY = (
+    "sha384-LDwYsAggpIwI/KwFY71bLXYTc9ZYIOkDoPyjGCnfYLijFzlMYqcxwCEDpBZf08h1"
+)
+
 #: contracts.md §8 / task-6 brief part C: default-src 'none'; scripts and
 #: styles only from 'self' and the one pinned CDN origin; img-src 'self'
 #: data: blob: (MapLibre draws tiles to a canvas via blob/data URIs);
@@ -865,7 +906,18 @@ def _catalog_detail_context(
 #: written by ``cli.py``) whenever that file's stem matches, raising
 #: ``NotADirectory`` -- the same failure mode as the ``thumbnails/index``
 #: note in contracts.md §2.
-_RESERVED_BASEMAP_STYLE_NAMES = frozenset({"tiles", "styles", "fonts", "sprites"})
+#:
+#: ``openlayers`` and ``customize`` are reserved for a different reason, and
+#: not at the edge: this module writes its own always-published pages at
+#: ``basemaps/openlayers/index.html`` (``_basemaps_openlayers_context``) and
+#: ``basemaps/customize/index.html`` (``_basemaps_customize_context``). A
+#: style of either name would have its detail page silently overwritten by
+#: whichever of the two was written second, so it gets the same treatment --
+#: no page, no link, one build warning -- rather than a page that is not the
+#: page its link promises.
+_RESERVED_BASEMAP_STYLE_NAMES = frozenset(
+    {"tiles", "styles", "fonts", "sprites", "openlayers", "customize"}
+)
 
 
 def _basemap_style_sources(
@@ -906,7 +958,8 @@ def _basemap_style_sources(
                 if style_name not in result:
                     warnings.append(
                         f"basemap style {style_name!r} is a reserved name or ends '.json'; "
-                        "it would 404 at the edge or collide with a TileJSON file on disk, "
+                        "it would 404 at the edge, collide with a page this build writes, "
+                        "or collide with a TileJSON file on disk, "
                         "so it gets no page and no link on /basemaps/"
                     )
                 continue
@@ -1075,6 +1128,348 @@ def _basemaps_index_context(
         # and it's one fewer EOX-pointing attribute on a page that will
         # never load EOX's imagery anyway.
         "eox": EOX_IMAGERY if needs_eox else None,
+        # The customizing section names the hosted typefaces. Taken from
+        # the same list the edge and the customizer use, so adding a
+        # family cannot leave this page telling readers it is unsupported.
+        "font_families": HOSTED_FONT_FAMILIES,
+    }
+
+
+#: The style ``/basemaps/openlayers/`` opens on when the build published it.
+#: A light style is the better first impression for "does the cartography
+#: survive a second renderer" -- labels, halos, shields and casing are all
+#: easier to judge on it than on a dark backdrop. When it is not published,
+#: the page falls back to the first style in the same family order
+#: ``/basemaps/`` itself uses, so the page is never empty while any style
+#: exists, and never carries a hard-coded name that the build does not have.
+OPENLAYERS_DEFAULT_STYLE_NAME = "portolan-light"
+
+#: Where ``/basemaps/openlayers/`` opens: a city view, not the world. Every
+#: layer that OpenLayers used to choke on is ``symbol-placement: line``
+#: (``roads_labels_major`` is minzoom 11), so a world view would show a
+#: reader nothing about the one thing this page exists to demonstrate.
+#: Central London at zoom 13 puts road labels, a waterway label, water,
+#: buildings and place labels on screen at once -- the same view
+#: ``tests/openlayers/run.mjs`` checks every style at.
+OPENLAYERS_VIEW = {"lon": -0.1246, "lat": 51.5007, "zoom": 13}
+
+
+def _basemaps_openlayers_context(
+    sources: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Context for ``basemaps_openlayers.html``: the same published,
+    route-safe styles ``/basemaps/`` lists, switched in ONE OpenLayers map
+    built by ``ol-mapbox-style``'s ``apply()``.
+
+    Reads the identical ``sources`` mapping ``_basemaps_index_context``
+    does (computed once per run by ``write_pages``) rather than its own
+    list, so the three basemap page kinds -- landing, per style, and this
+    one -- can never disagree about which styles exist.
+
+    No EOX imagery here, unlike the landing and detail pages:
+    ``portolan-hybrid`` is shown over a plain dark CSS background instead
+    (``.ol-map.is-overlay-only`` in site.css), the page says so in as many
+    words, and the CSP therefore stays ``CSP_CONTENT`` untouched -- this
+    page talks to no host but this one plus the pinned CDN. Showing a
+    reader that the overlay's lines and labels draw in OpenLayers is the
+    whole job; imagery under them would add a second licence note and a
+    third-party connect-src for nothing.
+
+    ``OPENLAYERS_VIEW`` is passed as plain data attributes, not baked into
+    the script, for the same reason every other datum on these pages is:
+    the CSP forbids inline script, and ``assets/site.js`` is one shared,
+    cacheable file that no page may specialise by generation."""
+    cards = [
+        _basemap_card(style_name, sources[style_name])
+        for style_name in sorted(sources, key=basemapmeta.style_order_key)
+    ]
+    default_card = next(
+        (card for card in cards if card["name"] == OPENLAYERS_DEFAULT_STYLE_NAME),
+        cards[0] if cards else None,
+    )
+    return {
+        "csp": CSP_CONTENT,
+        "ol_js_url": OL_JS_URL,
+        "ol_css_url": OL_CSS_URL,
+        "ol_js_integrity": OL_JS_INTEGRITY,
+        "ol_css_integrity": OL_CSS_INTEGRITY,
+        "olms_js_url": OLMS_JS_URL,
+        "olms_js_integrity": OLMS_JS_INTEGRITY,
+        "ol_version": OL_VERSION,
+        "olms_version": OLMS_VERSION,
+        "styles": cards,
+        "default_card": default_card,
+        # The URL in the page's paste-me snippet: a style the build actually
+        # published, so a reader who copies it gets a map rather than a 404.
+        # With nothing published it falls back to the name this page prefers,
+        # which is what that URL will be once a build publishes anything.
+        "example_style_url": (
+            default_card["style_url"]
+            if default_card
+            else f"{PUBLIC_BASE}/basemaps/styles/{OPENLAYERS_DEFAULT_STYLE_NAME}.json"
+        ),
+        "view": OPENLAYERS_VIEW,
+    }
+
+
+#: The glyph families this service actually serves, by family name (no
+#: ``Regular``/``Medium``/``Italic`` cut suffix) -- the list
+#: ``/basemaps/customize/``'s font picker offers, and the ONE place in this
+#: package to extend when a typeface is added.
+#:
+#: This mirrors, and must stay in lockstep with, two files outside this
+#: package: ``edge/viewer-request.js``'s ``FONT_FAMILIES`` (plus its implicit
+#: ``Noto Sans`` fallback in ``fontFace()``) and ``basemaps/check-fonts.mjs``'s
+#: ``KNOWN_FAMILIES`` (which spells out all three cuts per family). A family
+#: belongs here only once its glyph PBFs are really fetched/built and
+#: published -- a style naming a fontstack that is not served validates
+#: perfectly against the MapLibre style spec and then renders no text at all.
+#: ``tests/test_basemaps_customize.py`` parses ``check-fonts.mjs`` and asserts
+#: the two agree, so a one-sided edit fails the suite rather than the browser.
+#: Extending this list is the whole job of adding a family to the picker --
+#: nothing else in this package, the templates or ``site.js`` names a family.
+HOSTED_FONT_FAMILIES = [
+    "Noto Sans",
+    "Red Hat Text",
+    "Nunito",
+    "Inter",
+    "Fira Sans",
+    "PT Sans",
+    "Montserrat",
+]
+
+#: The cuts each family is served in. A style's default stack is spelled
+#: ``<Family> <Cut>``, which is what makes a family swap on
+#: ``/basemaps/customize/`` a one-word substitution on the *font tokens* a
+#: style's token map already records (``CUSTOMIZE_FONT_TOKENS``) rather than
+#: a blind search-and-replace over the whole document.
+#:
+#: That distinction is load-bearing: a generated style also carries per-script
+#: arms (``Noto Sans Devanagari Regular v1`` and the like) which the token map
+#: does NOT list, because they are not the flavor's font tokens. Swapping
+#: through the token map therefore leaves every per-script fallback pointing
+#: at the Noto script faces that are the only faces able to draw those
+#: scripts. Required behaviour, not an accident;
+#: ``tests/test_basemaps_customize.py`` pins it.
+CUSTOMIZE_FONT_CUTS = ["Regular", "Medium", "Italic"]
+
+#: The token-map entries holding a ``text-font`` name rather than a colour
+#: (``basemaps/build-styles.mjs`` emits these beside the colour tokens).
+#: ``/basemaps/customize/`` reads them for two things: which family the style
+#: is actually published in -- so the picker opens on the truth rather than a
+#: hard-coded guess -- and where to write the family a reader picks.
+CUSTOMIZE_FONT_TOKENS = ["regular", "bold", "italic"]
+
+#: The style ``/basemaps/customize/`` opens on. The dark style is the one a
+#: reader is most likely to be adapting (it is the backdrop style for data
+#: visualisation), and its land/water coupling -- ``background`` equal to
+#: ``water`` rather than to ``earth`` -- is the interesting case the page's
+#: grouping has to get right. Falls back to the first style in
+#: ``/basemaps/``'s own family order when it is not published.
+CUSTOMIZE_DEFAULT_STYLE_NAME = "portolan-dark"
+
+#: Where ``/basemaps/customize/`` opens: close enough in that every group the
+#: panel offers is actually on screen (land, water, parks, roads with casing,
+#: buildings, labels and POIs all draw at z13), so a colour change is visible
+#: the moment it is made.
+CUSTOMIZE_VIEW = {"lon": -0.1246, "lat": 51.5007, "zoom": 13}
+
+#: Where ``assets/tokenmap-{name}.json`` is served from. ``cli.py``'s
+#: ``_copy_basemap_tokenmaps`` writes the file; this template is what the
+#: page and the agent prompt point at, so the writer and the readers cannot
+#: drift. One flat ``assets/`` file per style on purpose:
+#: ``edge/viewer-request.js``'s ``routeAssets`` serves ``/assets/{file}`` for
+#: SINGLE-segment names only, so ``assets/tokenmaps/{name}.json`` would 404 in
+#: production however correct it looked locally.
+TOKENMAP_ASSET_TEMPLATE = "/assets/tokenmap-{name}.json"
+
+#: Where the committed token maps live (``basemaps/build-styles.mjs`` writes
+#: them beside the styles ``basemaps.DEFAULT_STYLES_DIR`` points at; spelled
+#: out the same way rather than imported, so page rendering does not pull in
+#: that module's HTTP stack). This module reads the directory listing only to
+#: decide which styles ``/basemaps/customize/`` offers
+#: (``_customizable_style_names``); ``cli._copy_basemap_tokenmaps`` is what
+#: copies the files themselves.
+#: ``sync/src/portolan_tiles_sync/pages.py`` -> repo root is 3 parents up.
+DEFAULT_TOKENMAPS_DIR = Path(__file__).resolve().parents[3] / "basemaps" / "tokenmaps"
+
+
+def _customizable_style_names(tokenmaps_dir: Path = DEFAULT_TOKENMAPS_DIR) -> set[str] | None:
+    """The style names that have a committed token map, or ``None`` when the
+    directory is absent.
+
+    Only these can be customised: without a token map there is nowhere to
+    write a colour or a font. Today that is the five ``portolan-*`` styles;
+    the upstream ``protomaps-*`` flavors are published as-is and have none,
+    so offering them would be offering eight controls that do nothing.
+
+    ``None`` (no directory at all -- a build from a tree without
+    ``basemaps/tokenmaps/``) means "do not filter": the page still lists
+    every published style and says, per style, that its colour map could not
+    be loaded. Never an empty page, and never a silent claim that a style is
+    unpublished."""
+    if not tokenmaps_dir.is_dir():
+        return None
+    return {path.stem for path in tokenmaps_dir.glob("*.json")}
+
+#: The upstream generator a reader needs to name if they want to regenerate a
+#: style properly rather than patch a downloaded copy -- kept beside the
+#: prompt text it appears in, and pinned to what ``basemaps/package.json``
+#: actually depends on.
+BASEMAPS_GENERATOR_PACKAGE = "@protomaps/basemaps"
+BASEMAPS_GENERATOR_VERSION = "5.7.2"
+BASEMAPS_REPO_URL = "https://github.com/portolan-sdi/tiles.portolan-sdi.org"
+
+#: The guided colour groups ``/basemaps/customize/`` shows, in order, each
+#: with the token whose colour the group's single input edits directly (its
+#: "anchor") and the one-line explanation of what moves with it.
+#:
+#: Only the group's identity, label, anchor and blurb live here; WHICH tokens
+#: each group covers is decided in ``static/site.js``'s ``COLOR_GROUPS``,
+#: because membership is a set of name patterns evaluated against whichever
+#: tokens the selected style's token map actually carries (``portolan-hybrid``
+#: has no ``background``, no ``park_b`` and no ``buildings`` at all, so its
+#: groups differ from every other style's). The server renders one row per
+#: group id and ``site.js`` fills in the values, hiding a row whose anchor the
+#: current style does not have -- so the page degrades to a visible, honest
+#: list rather than to nothing, and the two halves are joined by the group id
+#: alone.
+CUSTOMIZE_COLOR_GROUPS = [
+    {
+        "id": "land",
+        "label": "Land",
+        "anchor": "earth",
+        "blurb": (
+            "The land fill and every surface drawn as a tint of it: hospital, "
+            "school, industrial, pedestrian, sand, glacier, aerodrome and the "
+            "landcover washes."
+        ),
+    },
+    {
+        "id": "greens",
+        "label": "Parks and vegetation",
+        "anchor": "park_b",
+        "blurb": "Parks, woods, scrub, farmland, grassland and the zoo tint.",
+    },
+    {
+        "id": "water",
+        "label": "Water",
+        "anchor": "water",
+        "blurb": "Rivers, lakes, the sea, and the ocean label drawn in it.",
+    },
+    {
+        "id": "roads",
+        "label": "Roads and rail",
+        "anchor": "highway",
+        "blurb": (
+            "Every road class with its casing, plus tunnels, bridges, rail, "
+            "runways and the text on route shields -- the casing/fill offset "
+            "that keeps a road readable is preserved."
+        ),
+    },
+    {
+        "id": "buildings",
+        "label": "Buildings",
+        "anchor": "buildings",
+        "blurb": "Building footprints and piers.",
+    },
+    {
+        "id": "boundaries",
+        "label": "Boundaries",
+        "anchor": "boundaries",
+        "blurb": "Country, state and other administrative lines.",
+    },
+    {
+        "id": "labels",
+        "label": "Labels",
+        "anchor": "city_label",
+        "blurb": (
+            "Place, road and address label text. Their halos are not here: a "
+            "halo is the land colour by design in every one of these styles, "
+            "so halos move with Land."
+        ),
+    },
+    {
+        "id": "pois",
+        "label": "Points of interest",
+        "anchor": "pois.blue",
+        "blurb": "The six POI icon colours, as one family.",
+    },
+]
+
+
+def _basemaps_customize_context(
+    sources: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Context for ``basemaps_customize.html``: ONE MapLibre map plus a side
+    panel that rewrites the selected style's colour tokens and font family in
+    the browser and hands the reader the result as a downloadable
+    ``style.json``.
+
+    Reads the same ``sources`` mapping ``/basemaps/`` and
+    ``/basemaps/openlayers/`` do (computed once per run by ``write_pages``),
+    so the four basemap page kinds can never disagree about which styles
+    exist.
+
+    Nothing here is server-side rendering of a *customised* style: the page
+    fetches the committed ``/basemaps/styles/{name}.json`` and its token map
+    (``TOKENMAP_ASSET_TEMPLATE``) from this same origin and does all the work
+    client-side. ``connect-src 'self'`` covers both fetches, so the CSP is
+    ``CSP_CONTENT`` -- except when ``portolan-hybrid`` is among the offered
+    styles, which (exactly as on ``/basemaps/`` and the hybrid detail page)
+    widens it to ``CSP_CONTENT_WITH_EOX`` and passes ``EOX_IMAGERY`` through,
+    so the customizer can draw the same imagery under hybrid that every
+    other page showing it does.
+
+    Only styles with a committed token map are offered
+    (``_customizable_style_names``): without one there is nowhere to write a
+    colour or a font, so an upstream ``protomaps-*`` flavor would be eight
+    controls that do nothing. They keep their own detail pages and their place
+    on ``/basemaps/``; they are simply not customisable here.
+
+    Every datum the panel needs is a ``data-`` attribute, for the reason
+    every other datum on these pages is: the CSP forbids inline script, and
+    ``assets/site.js`` is one shared, cacheable file that no page may
+    specialise by generation."""
+    # Passed explicitly, not left to the parameter default: the default is
+    # bound once at import, so a test that points DEFAULT_TOKENMAPS_DIR
+    # somewhere else would otherwise not be honoured here.
+    customizable = _customizable_style_names(DEFAULT_TOKENMAPS_DIR)
+    cards = [
+        _basemap_card(style_name, sources[style_name])
+        for style_name in sorted(sources, key=basemapmeta.style_order_key)
+        if customizable is None or style_name in customizable
+    ]
+    for card in cards:
+        card["tokenmap_url"] = TOKENMAP_ASSET_TEMPLATE.format(name=card["name"])
+    default_card = next(
+        (card for card in cards if card["name"] == CUSTOMIZE_DEFAULT_STYLE_NAME),
+        cards[0] if cards else None,
+    )
+    # Hybrid among the offered styles is what turns the imagery machinery
+    # on, mirroring _basemaps_index_context's needs_eox: the CSP widening
+    # and the data-eox-* attributes always travel together, so the page can
+    # never hold imagery config its CSP would then block.
+    needs_eox = any(card["name"] == "portolan-hybrid" for card in cards)
+    return {
+        "csp": CSP_CONTENT_WITH_EOX if needs_eox else CSP_CONTENT,
+        "eox": EOX_IMAGERY if needs_eox else None,
+        "maplibre_js_url": MAPLIBRE_JS_URL,
+        "maplibre_css_url": MAPLIBRE_CSS_URL,
+        "maplibre_js_integrity": MAPLIBRE_JS_INTEGRITY,
+        "maplibre_css_integrity": MAPLIBRE_CSS_INTEGRITY,
+        "styles": cards,
+        "default_card": default_card,
+        "font_families": HOSTED_FONT_FAMILIES,
+        "font_cuts": CUSTOMIZE_FONT_CUTS,
+        "font_tokens": CUSTOMIZE_FONT_TOKENS,
+        "color_groups": CUSTOMIZE_COLOR_GROUPS,
+        "view": CUSTOMIZE_VIEW,
+        "fonts_url_template": f"{PUBLIC_BASE}/basemaps/fonts/{{fontstack}}/{{range}}.pbf",
+        "generator_package": BASEMAPS_GENERATOR_PACKAGE,
+        "generator_version": BASEMAPS_GENERATOR_VERSION,
+        "repo_url": BASEMAPS_REPO_URL,
+        "public_base": PUBLIC_BASE,
     }
 
 
@@ -1202,6 +1597,51 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
         warnings=warnings,
     )
 
+    # /basemaps/openlayers/ -- the same styles in OpenLayers via
+    # ol-mapbox-style, so a reader can see for themselves that these styles
+    # are not MapLibre-only. Always written, exactly like the landing page
+    # above: with zero styles published it says so, rather than vanishing
+    # and leaving the link from /basemaps/ dead. Needs no edge change --
+    # "openlayers" is not one of routeBasemaps's reserved prefixes, so
+    # /basemaps/openlayers/ falls to the default behaviour like every other
+    # /basemaps/{name}/ page (contracts.md §2).
+    openlayers_html = env.get_template("basemaps_openlayers.html").render(
+        **_basemaps_openlayers_context(basemap_sources)
+    )
+    _write_page(
+        out_dir,
+        "basemaps/openlayers/index.html",
+        openlayers_html,
+        env=env,
+        heading="Basemaps in OpenLayers",
+        json_url="/index.json",
+        keys=written,
+        warnings=warnings,
+    )
+
+    # /basemaps/customize/ -- the guided customizer: pick a style, pick a
+    # hosted font family, move eight colour groups, download the result.
+    # Always written, exactly like the two pages above: with zero styles
+    # published it says so rather than leaving the link from /basemaps/ dead.
+    # Needs no edge change for the page itself ("customize" is not one of
+    # routeBasemaps's reserved prefixes, so it falls to the default behaviour
+    # like every /basemaps/{name}/ page); the token maps it fetches are
+    # copied to assets/tokenmap-{name}.json by cli.py, single-segment,
+    # because routeAssets serves single-segment /assets/{file} only.
+    customize_html = env.get_template("basemaps_customize.html").render(
+        **_basemaps_customize_context(basemap_sources)
+    )
+    _write_page(
+        out_dir,
+        "basemaps/customize/index.html",
+        customize_html,
+        env=env,
+        heading="Customize a basemap",
+        json_url="/index.json",
+        keys=written,
+        warnings=warnings,
+    )
+
     basemap_detail_template = env.get_template("basemap_detail.html")
     for style_name in sorted(basemap_sources, key=basemapmeta.style_order_key):
         page_key = f"basemaps/{style_name}/index.html"
@@ -1277,7 +1717,11 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
     siteio.write_site_file(out_dir, "robots.txt", ROBOTS_TXT)
     written.append("robots.txt")
 
-    llms_txt = llmstxt.build_llms_txt(basemap_sources, eox_imagery=EOX_IMAGERY)
+    llms_txt = llmstxt.build_llms_txt(
+        basemap_sources,
+        eox_imagery=EOX_IMAGERY,
+        font_families=HOSTED_FONT_FAMILIES,
+    )
     siteio.write_site_file(out_dir, "llms.txt", llms_txt)
     written.append("llms.txt")
 
@@ -1285,11 +1729,21 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
 
 
 __all__ = [
+    "BASEMAPS_GENERATOR_PACKAGE",
+    "BASEMAPS_GENERATOR_VERSION",
+    "BASEMAPS_REPO_URL",
     "CDN_ORIGIN",
     "CSP_CONTENT",
     "CSP_CONTENT_WITH_EOX",
+    "CUSTOMIZE_COLOR_GROUPS",
+    "CUSTOMIZE_DEFAULT_STYLE_NAME",
+    "CUSTOMIZE_FONT_CUTS",
+    "CUSTOMIZE_FONT_TOKENS",
+    "CUSTOMIZE_VIEW",
     "DEFAULT_BASEMAP_STYLE_NAME",
+    "DEFAULT_TOKENMAPS_DIR",
     "EOX_IMAGERY",
+    "HOSTED_FONT_FAMILIES",
     "MAPLIBRE_CSS_INTEGRITY",
     "MAPLIBRE_CSS_URL",
     "MAPLIBRE_JS_INTEGRITY",
@@ -1300,8 +1754,19 @@ __all__ = [
     "MAX_INLINE_SECTION_BYTES",
     "MAX_INLINE_TILESETS",
     "MAX_PAGE_BYTES",
+    "OLMS_JS_INTEGRITY",
+    "OLMS_JS_URL",
+    "OLMS_VERSION",
+    "OL_CSS_INTEGRITY",
+    "OL_CSS_URL",
+    "OL_JS_INTEGRITY",
+    "OL_JS_URL",
+    "OL_VERSION",
+    "OPENLAYERS_DEFAULT_STYLE_NAME",
+    "OPENLAYERS_VIEW",
     "PUBLIC_BASE",
     "STATS_BASEMAP_STYLE_NAMES",
+    "TOKENMAP_ASSET_TEMPLATE",
     "is_https_url",
     "write_pages",
 ]

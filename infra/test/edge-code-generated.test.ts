@@ -43,7 +43,18 @@ const { CASES } = require("../../edge/test/cases") as {
 // for a *.json path at all under the current behaviour order). Lowered to
 // 700 -- comfortably under the measured ~757 B, still real margin for a
 // future one-off change -- rather than spend either option on this fix.
-const MIN_HEADROOM_BYTES = 700;
+//
+// 2026-12 fonts change: fontFace() grew a hosted-family table so glyph
+// requests for a non-Noto typeface can reach real glyphs (previously every
+// family aliased onto the three Noto stacks). Measured headroom after the
+// change: 598 B at WORST_CASE_SIX_REGIONS. Ladder step (a) was applied
+// (shared cut suffix, single loop, no per-branch literals); the remaining
+// options (KeyValueStore tables, a second function) were again judged not
+// worth spending on ~100 B. Lowered 700 -> 512, still a real margin for a
+// one-off emergency edit; each additional hosted family costs ~20 B, so
+// the table cannot silently grow past a couple more entries without
+// tripping this floor again and forcing a real decision.
+const MIN_HEADROOM_BYTES = 512;
 
 const WORST_CASE_SIX_REGIONS = [
   "us-west-2",

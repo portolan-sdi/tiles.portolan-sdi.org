@@ -276,6 +276,20 @@ jobs:
       - name: Fetch basemap assets
         run: bash basemaps/fetch-assets.sh
 
+      # Hosted non-Noto glyph stacks (contracts.md §5 family+cut rule),
+      # built over the Noto PBFs the previous step just fetched; checksum-
+      # pinned inputs, see basemaps/build-fonts.mjs.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "12.26.0"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Build hosted font glyphs
+        run: |
+          pnpm --dir basemaps install --frozen-lockfile
+          node basemaps/build-fonts.mjs
+
       - name: Publish
         env:
           # Multi-region gateway plan, Task 10 (contracts.md §11/§12): the

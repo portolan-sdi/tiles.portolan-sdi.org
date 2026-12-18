@@ -149,9 +149,11 @@ STYLE_META: dict[str, StyleMeta] = {
         family="portolan",
         title="Portolan Dark",
         description=(
-            "Portolan's dark flavor. Its colour palette is ported from "
-            'the Overture Explorer "dark" style onto the same '
-            "Protomaps/OSM tiles that the other Portolan styles use."
+            "Portolan's dark flavor, a near-neutral charcoal backdrop "
+            "built for data visualization. Water is desaturated steel, "
+            "roads read as faint texture, and labels use a quiet grey "
+            "ramp. Use this style in place of CARTO Dark Matter or Esri "
+            "Dark Gray Canvas."
         ),
         standing="recommended",
     ),

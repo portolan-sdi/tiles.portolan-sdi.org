@@ -29,7 +29,7 @@ actually serves or the licence text the hybrid pages show. Counts
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from . import basemapmeta, documents
@@ -66,6 +66,7 @@ def build_llms_txt(
     basemap_sources: Mapping[str, Mapping[str, Any]],
     *,
     eox_imagery: Mapping[str, Any],
+    font_families: Sequence[str],
 ) -> str:
     """A terse, link-led ``llms.txt`` (llmstxt.org shape: an H1, a one-line
     blockquote summary, then H2 sections of markdown links, each
@@ -75,9 +76,12 @@ def build_llms_txt(
     ``basemap_sources`` is ``pages._basemap_style_sources(full,
     warnings)``'s result -- the same data ``/basemaps/`` itself is built
     from, so the style list here can never name a style that has no page.
-    ``eox_imagery`` is ``pages.EOX_IMAGERY``, passed in rather than
-    imported, so this module never imports ``pages`` (which imports this
-    one) and the two never need to agree on an import order."""
+    ``eox_imagery`` is ``pages.EOX_IMAGERY`` and ``font_families`` is
+    ``pages.HOSTED_FONT_FAMILIES``, both passed in rather than imported,
+    so this module never imports ``pages`` (which imports this one) and
+    the two never need to agree on an import order. Taking the font list
+    rather than spelling it out keeps the fonts gotcha below from going
+    stale the next time a family is added to the build."""
     names = sorted(basemap_sources, key=basemapmeta.style_order_key)
     e = documents.ENDPOINTS
     style_lines = "\n".join(
@@ -88,6 +92,15 @@ def build_llms_txt(
         for name in names
     ) or "- (none published yet -- see /index.json)"
     eox = eox_imagery
+    # "A, B and C" from the live list, so adding a family to the build
+    # updates this file rather than leaving it to be noticed later.
+    fams = list(font_families)
+    font_families_prose = (
+        " and ".join(fams)
+        if len(fams) < 3
+        else ", ".join(fams[:-1]) + " and " + fams[-1]
+    )
+    customize_url = f"{PUBLIC_BASE}/basemaps/customize/"
     return f"""# tiles.portolan-sdi.org
 
 > A public, keyless CDN serving cached vector tiles, TileJSON, MapLibre
@@ -167,13 +180,17 @@ lists what data exists; this service serves tiles for it.
 
 ## Gotchas that will cost you time if you skip them
 
-- **Fonts are not configurable.** Every `/basemaps/fonts/{{fontstack}}/{{range}}.pbf`
-  request is aliased, by weight keyword only, onto one of three bundled
-  faces (Noto Sans Regular/Medium/Italic) -- the family name you ask for
-  is discarded, and a style's `text-font` is therefore cosmetic only. A
-  `200` from this route proves nothing about whether the typeface you
-  named exists; an invented family name still returns real Noto Sans
-  bytes.
+- **Only a fixed set of typefaces is hosted.** `/basemaps/fonts/{{fontstack}}/{{range}}.pbf`
+  serves {font_families_prose}, each in three cuts (Regular, Medium,
+  Italic), where Medium is the family's emphasis cut whatever its real
+  weight. The stack's first face decides: the family is matched by
+  prefix and the cut by weight keyword. **Any family outside that list
+  falls back to Noto Sans**, so a style's `text-font` naming anything
+  else is silently ignored rather than failing. A `200` from this route
+  therefore proves nothing about whether the typeface you named exists:
+  an invented family name returns real Noto Sans bytes. To change a
+  style's typeface, use one of the hosted families, or the customizer
+  at {customize_url}.
 - **The Overture-palette basemap styles were withdrawn, not deprecated.**
   `overture-*` style names 404. The two colour palettes survive as
   `portolan-bright`/`portolan-dark`, ported onto the Protomaps data; the

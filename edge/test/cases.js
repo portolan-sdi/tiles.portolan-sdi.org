@@ -266,6 +266,24 @@ const CASES = [
     '/basemaps/fonts/Noto%20Sans%20Regular,Red%20Hat%20Text%20Regular/0-255.pbf',
     '/basemaps/fonts/Noto%20Sans%20Regular/0-255.pbf'
   ],
+  [
+    'fonts: second hosted family (Nunito) passes through',
+    '/basemaps/fonts/Nunito%20Regular/0-255.pbf',
+    '/basemaps/fonts/Nunito%20Regular/0-255.pbf'
+  ],
+  [
+    'fonts: Nunito weight keyword maps to its Medium',
+    '/basemaps/fonts/Nunito%20SemiBold/256-511.pbf',
+    '/basemaps/fonts/Nunito%20Medium/256-511.pbf'
+  ],
+  [
+    // Documented quirk of the prefix rule: a different family sharing the
+    // prefix (Google's separate "Nunito Sans") lands on our Nunito, not
+    // Noto. Acceptable: closest hosted relative, never a 404.
+    'fonts: prefix rule folds Nunito Sans onto hosted Nunito',
+    '/basemaps/fonts/Nunito%20Sans%20Regular/0-255.pbf',
+    '/basemaps/fonts/Nunito%20Regular/0-255.pbf'
+  ],
   ['fonts: bad range, start not a multiple of 256 -> 404', '/basemaps/fonts/Noto%20Sans%20Regular/1-255.pbf', 404],
   ['fonts: bad range, end does not equal start + 255 -> 404', '/basemaps/fonts/Noto%20Sans%20Regular/0-254.pbf', 404],
   ['fonts: range exceeding 65535 -> 404', '/basemaps/fonts/Noto%20Sans%20Regular/65536-65791.pbf', 404],

@@ -30,8 +30,10 @@
 // checksum-pinned by fetch-assets.sh — so CI can rebuild and diff.
 
 import fontnik from 'fontnik';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -71,13 +73,91 @@ const STACKS = [
   },
 ];
 
+// Pinned commit of https://github.com/google/fonts (main, 2026-12-18).
+// Nunito is SIL OFL 1.1 with NO Reserved Font Name (its OFL.txt copyright
+// line declares none), so instancing static weights from the variable font
+// and serving glyphs under the Nunito name is permitted. Upstream
+// (googlefonts/nunito) ships variable fonts only; the exact static cuts are
+// produced below by varLib.instancer, version-pinned for reproducibility.
+const GOOGLE_FONTS_COMMIT = 'f8656d9819bfc7754f09a597410c58825a5efcfc';
+const NUNITO_BASE = `https://raw.githubusercontent.com/google/fonts/${GOOGLE_FONTS_COMMIT}/ofl/nunito`;
+const NUNITO_VF = {
+  url: `${NUNITO_BASE}/Nunito%5Bwght%5D.ttf`,
+  sha256: 'bb55a5ca5c2042335b3991af27c4d0705d0ef41cac6164ac737fd8f2a1e85207',
+};
+const NUNITO_ITALIC_VF = {
+  url: `${NUNITO_BASE}/Nunito-Italic%5Bwght%5D.ttf`,
+  sha256: 'b520cc871868b0acfca1beda875df7f4a44ebce914f8a89f83977fc9c09529c8',
+};
+
+// varLib.instancer version used for the Nunito static cuts. The TTF bytes
+// it writes are an intermediate (never shipped); the shipped PBFs depend
+// only on the glyph OUTLINES at the pinned axis location, so a fonttools
+// patch bump cannot silently change served glyphs - but pin anyway so a CI
+// rebuild-and-diff stays byte-stable.
+const FONTTOOLS_VERSION = '4.69.1';
+
+STACKS.push(
+  {
+    dir: 'Nunito Regular',
+    noto: 'Noto Sans Regular',
+    ...NUNITO_VF,
+    instance: 'wght=400',
+  },
+  {
+    // The emphasis cut. Nunito's rounded, low-contrast strokes make its
+    // true Medium (500) nearly indistinguishable from Regular at SDF label
+    // sizes, so the hosted 'Medium' holds SemiBold (600) - contracts.md §5:
+    // 'Medium' is the family's emphasis cut, whatever its real weight.
+    dir: 'Nunito Medium',
+    noto: 'Noto Sans Medium',
+    ...NUNITO_VF,
+    instance: 'wght=600',
+  },
+  {
+    dir: 'Nunito Italic',
+    noto: 'Noto Sans Italic',
+    ...NUNITO_ITALIC_VF,
+    instance: 'wght=400',
+  },
+);
+
 const LICENSES = [
   {
     file: 'RedHatFont-LICENSE.txt',
     url: `${RED_HAT_BASE}/LICENSE`,
     sha256: '67414d7bd2dee0381d21f9dea43c2653972967a64402e7579f9a0f6c3a47c938',
   },
+  {
+    file: 'Nunito-OFL.txt',
+    url: `${NUNITO_BASE}/OFL.txt`,
+    sha256: '580df76c95a1ec5ab878ceb25bb3d85c6a076804e9c970c8c6972aea775fdf65',
+  },
 ];
+
+// Instance a variable font at one axis location with the pinned fonttools,
+// via temp files (varLib.instancer is file-in/file-out). Requires `uvx` on
+// PATH - true locally (uv is this repo's Python runner) and in sync.yml's
+// job, which sets up uv before this script runs.
+function instanceStatic(vfBytes, axis) {
+  const work = mkdtempSync(join(tmpdir(), 'portolan-instancer-'));
+  try {
+    const vfPath = join(work, 'vf.ttf');
+    const outPath = join(work, 'static.ttf');
+    writeFileSync(vfPath, vfBytes);
+    const run = spawnSync(
+      'uvx',
+      ['--from', `fonttools==${FONTTOOLS_VERSION}`, 'fonttools', 'varLib.instancer', vfPath, axis, '-o', outPath],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+    if (run.status !== 0) {
+      throw new Error(`varLib.instancer ${axis} failed:\n${run.stderr}`);
+    }
+    return readFileSync(outPath);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
 
 function sha256(buf) {
   return createHash('sha256').update(buf).digest('hex');
@@ -114,7 +194,8 @@ async function main() {
     writeFileSync(join(licensesDir, lic.file), await fetchPinned(lic.url, lic.sha256));
   }
   for (const stack of STACKS) {
-    const ttf = await fetchPinned(stack.url, stack.sha256);
+    let ttf = await fetchPinned(stack.url, stack.sha256);
+    if (stack.instance) ttf = instanceStatic(ttf, stack.instance);
     const dir = join(outputDir, 'fonts', stack.dir);
     mkdirSync(dir, { recursive: true });
     let bytes = 0;

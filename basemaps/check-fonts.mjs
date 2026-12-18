@@ -44,6 +44,9 @@ export const KNOWN_FAMILIES = [
   "Red Hat Text Regular",
   "Red Hat Text Medium",
   "Red Hat Text Italic",
+  "Nunito Regular",
+  "Nunito Medium",
+  "Nunito Italic",
 ];
 
 // Replica of `FONT_FAMILIES` + `fontFace()` in edge/viewer-request.js.
@@ -52,7 +55,7 @@ export const KNOWN_FAMILIES = [
 // budget -- infra/test/edge-code-generated.test.ts -- that a build-time
 // import would disturb). If you change edge/viewer-request.js's
 // FONT_FAMILIES or fontFace, change these too, in the same commit.
-export const FONT_FAMILIES = ["Red Hat Text"];
+export const FONT_FAMILIES = ["Red Hat Text", "Nunito"];
 
 export function fontFace(decodedStack) {
   const first = decodedStack.split(",")[0].trim().toLowerCase();

@@ -9,11 +9,12 @@
 // release that adds or re-tunes a layer carries these two along with it,
 // instead of leaving a hand-copied layer list to rot.
 //
-// Font note: the service serves exactly three glyph families (Noto Sans
-// Regular/Medium/Italic) and `edge/viewer-request.js`'s `fontFace()` aliases
-// every requested stack onto one of them, so these flavors deliberately do
-// not set `regular`/`bold`/`italic` -- a different typeface is an edge-code
-// and glyph-asset change, not a style change.
+// Font note: the service hosts the Noto Sans, Red Hat Text and Nunito
+// families (Regular/Medium/Italic each; see basemaps/build-fonts.mjs), and
+// `edge/viewer-request.js`'s `fontFace()` resolves every requested stack to
+// one of them, falling back to Noto. The portolan flavors set
+// `regular`/`bold`/`italic` to Nunito; adding a NEW typeface is still an
+// edge-code and glyph-asset change, not just a style change.
 
 // `portolan-positron`: a close port of the CARTO/Stamen "Positron" basemap
 // (2014) onto the Protomaps schema. Positron's signatures, which the
@@ -23,6 +24,14 @@
 // blue-grey labels with a white halo. Hex values are taken from CARTO's
 // published positron-gl-style.
 export const PORTOLAN_POSITRON = {
+  // Typeface (2026-12-18, user decision): Nunito for every portolan style.
+  // Glyph stacks are built by basemaps/build-fonts.mjs (Nunito over served
+  // Noto, so script coverage never regresses) and the edge's fontFace()
+  // passes the family through. "Nunito Medium" holds SemiBold 600 - the
+  // emphasis cut rule in docs/contracts.md §5.
+  regular: "Nunito Regular",
+  bold: "Nunito Medium",
+  italic: "Nunito Italic",
   background: "#fafaf8",
   earth: "#fafaf8",
 
@@ -145,6 +154,14 @@ export const PORTOLAN_POSITRON = {
 // overlays are themselves colourful, so every hue here is held well below
 // the saturation an overlay would use.
 export const PORTOLAN_LIGHT = {
+  // Typeface (2026-12-18, user decision): Nunito for every portolan style.
+  // Glyph stacks are built by basemaps/build-fonts.mjs (Nunito over served
+  // Noto, so script coverage never regresses) and the edge's fontFace()
+  // passes the family through. "Nunito Medium" holds SemiBold 600 - the
+  // emphasis cut rule in docs/contracts.md §5.
+  regular: "Nunito Regular",
+  bold: "Nunito Medium",
+  italic: "Nunito Italic",
   background: "#f7f5f0",
   earth: "#f8f6f1",
 
@@ -276,6 +293,14 @@ export const PORTOLAN_LIGHT = {
 // are called out below; so are the three places where following Overture
 // exactly would read badly here.
 export const PORTOLAN_BRIGHT = {
+  // Typeface (2026-12-18, user decision): Nunito for every portolan style.
+  // Glyph stacks are built by basemaps/build-fonts.mjs (Nunito over served
+  // Noto, so script coverage never regresses) and the edge's fontFace()
+  // passes the family through. "Nunito Medium" holds SemiBold 600 - the
+  // emphasis cut rule in docs/contracts.md §5.
+  regular: "Nunito Regular",
+  bold: "Nunito Medium",
+  italic: "Nunito Italic",
   // Overture's `background` (the cream behind everything) and its
   // `base-land-fill` (a warm near-white) map straight onto Protomaps'
   // `background`/`earth` pair, which play the same two roles.
@@ -461,6 +486,14 @@ export const PORTOLAN_BRIGHT = {
 // flavor, which tinted everything blue and put water darker than land; see
 // git history and basemaps/README.md for that provenance.
 export const PORTOLAN_DARK = {
+  // Typeface (2026-12-18, user decision): Nunito for every portolan style.
+  // Glyph stacks are built by basemaps/build-fonts.mjs (Nunito over served
+  // Noto, so script coverage never regresses) and the edge's fontFace()
+  // passes the family through. "Nunito Medium" holds SemiBold 600 - the
+  // emphasis cut rule in docs/contracts.md §5.
+  regular: "Nunito Regular",
+  bold: "Nunito Medium",
+  italic: "Nunito Italic",
   // Background matches `water`, so tile edges and the ocean beyond the
   // data meet seamlessly.
   background: "#262c35",
@@ -617,6 +650,14 @@ export const PORTOLAN_DARK = {
 const HALO = "rgba(0, 0, 0, 0.72)";
 
 export const PORTOLAN_HYBRID = {
+  // Typeface (2026-12-18, user decision): Nunito for every portolan style.
+  // Glyph stacks are built by basemaps/build-fonts.mjs (Nunito over served
+  // Noto, so script coverage never regresses) and the edge's fontFace()
+  // passes the family through. "Nunito Medium" holds SemiBold 600 - the
+  // emphasis cut rule in docs/contracts.md §5.
+  regular: "Nunito Regular",
+  bold: "Nunito Medium",
+  italic: "Nunito Italic",
   // Transparent: the imagery below is the background. These fills are
   // filtered out of the generated layer list and are listed only because
   // the Flavor shape requires every key. Three tokens that look like they

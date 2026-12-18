@@ -1871,7 +1871,7 @@
       "layout": {
         "symbol-placement": "point",
         "text-font": [
-          "Noto Sans Italic"
+          "Nunito Italic"
         ],
         "text-field": [
           "get",
@@ -1900,7 +1900,7 @@
       "layout": {
         "symbol-placement": "line",
         "text-font": [
-          "Noto Sans Italic"
+          "Nunito Italic"
         ],
         "text-field": [
           "case",
@@ -2040,7 +2040,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -2163,7 +2163,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -2201,7 +2201,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -2264,7 +2264,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -2321,7 +2321,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -2386,7 +2386,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -2424,7 +2424,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -2462,7 +2462,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -2528,7 +2528,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -2566,7 +2566,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -2630,7 +2630,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -2668,7 +2668,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -2725,7 +2725,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -2763,7 +2763,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -2822,7 +2822,7 @@
         ],
         "symbol-placement": "line",
         "text-font": [
-          "Noto Sans Regular"
+          "Nunito Regular"
         ],
         "text-field": [
           "case",
@@ -2962,7 +2962,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -3085,7 +3085,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -3123,7 +3123,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -3186,7 +3186,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -3243,7 +3243,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -3308,7 +3308,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -3346,7 +3346,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -3384,7 +3384,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -3450,7 +3450,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -3488,7 +3488,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -3552,7 +3552,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -3590,7 +3590,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -3647,7 +3647,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -3685,7 +3685,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -3718,7 +3718,7 @@
       ],
       "layout": {
         "text-font": [
-          "Noto Sans Italic"
+          "Nunito Italic"
         ],
         "text-field": [
           "case",
@@ -3858,7 +3858,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -3981,7 +3981,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -4019,7 +4019,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -4082,7 +4082,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -4139,7 +4139,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -4204,7 +4204,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -4242,7 +4242,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -4280,7 +4280,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -4346,7 +4346,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -4384,7 +4384,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -4448,7 +4448,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -4486,7 +4486,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -4543,7 +4543,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -4581,7 +4581,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -4624,7 +4624,7 @@
       ],
       "layout": {
         "text-font": [
-          "Noto Sans Italic"
+          "Nunito Italic"
         ],
         "text-field": [
           "case",
@@ -4764,7 +4764,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -4887,7 +4887,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -4925,7 +4925,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -4988,7 +4988,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -5045,7 +5045,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -5110,7 +5110,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -5148,7 +5148,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -5186,7 +5186,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -5252,7 +5252,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -5290,7 +5290,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -5354,7 +5354,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -5392,7 +5392,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -5449,7 +5449,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -5487,7 +5487,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -5519,7 +5519,7 @@
       ],
       "layout": {
         "text-font": [
-          "Noto Sans Italic"
+          "Nunito Italic"
         ],
         "text-field": [
           "case",
@@ -5659,7 +5659,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -5782,7 +5782,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -5820,7 +5820,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -5883,7 +5883,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -5940,7 +5940,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -6005,7 +6005,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -6043,7 +6043,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -6081,7 +6081,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -6147,7 +6147,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -6185,7 +6185,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -6249,7 +6249,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -6287,7 +6287,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -6344,7 +6344,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -6382,7 +6382,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -6503,7 +6503,7 @@
           "shield_text"
         ],
         "text-font": [
-          "Noto Sans Medium"
+          "Nunito Medium"
         ],
         "text-size": 8,
         "icon-size": 0.8,
@@ -6534,7 +6534,7 @@
         ],
         "symbol-placement": "line",
         "text-font": [
-          "Noto Sans Regular"
+          "Nunito Regular"
         ],
         "text-field": [
           "case",
@@ -6674,7 +6674,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -6797,7 +6797,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -6835,7 +6835,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -6898,7 +6898,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -6955,7 +6955,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -7020,7 +7020,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -7058,7 +7058,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -7096,7 +7096,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -7162,7 +7162,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -7200,7 +7200,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -7264,7 +7264,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -7302,7 +7302,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -7359,7 +7359,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -7397,7 +7397,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -7499,7 +7499,7 @@
           ]
         ],
         "text-font": [
-          "Noto Sans Regular"
+          "Nunito Regular"
         ],
         "text-justify": "auto",
         "text-field": [
@@ -7640,7 +7640,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -7763,7 +7763,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -7801,7 +7801,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -7864,7 +7864,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -7921,7 +7921,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -7986,7 +7986,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -8024,7 +8024,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -8062,7 +8062,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -8128,7 +8128,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -8166,7 +8166,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -8230,7 +8230,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -8268,7 +8268,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -8325,7 +8325,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -8363,7 +8363,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -8683,7 +8683,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -8806,7 +8806,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -8844,7 +8844,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -8907,7 +8907,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -8964,7 +8964,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -9029,7 +9029,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -9067,7 +9067,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -9105,7 +9105,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -9171,7 +9171,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -9209,7 +9209,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -9273,7 +9273,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -9311,7 +9311,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -9368,7 +9368,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -9406,7 +9406,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -9416,7 +9416,7 @@
           ]
         ],
         "text-font": [
-          "Noto Sans Regular"
+          "Nunito Regular"
         ],
         "text-max-width": 7,
         "text-letter-spacing": 0.1,
@@ -9630,7 +9630,7 @@
                       [
                         "literal",
                         [
-                          "Noto Sans Regular"
+                          "Nunito Regular"
                         ]
                       ]
                     ]
@@ -9753,7 +9753,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -9791,7 +9791,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -9854,7 +9854,7 @@
                       [
                         "literal",
                         [
-                          "Noto Sans Regular"
+                          "Nunito Regular"
                         ]
                       ]
                     ]
@@ -9911,7 +9911,7 @@
                       [
                         "literal",
                         [
-                          "Noto Sans Regular"
+                          "Nunito Regular"
                         ]
                       ]
                     ]
@@ -9976,7 +9976,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -10014,7 +10014,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -10052,7 +10052,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -10118,7 +10118,7 @@
                       [
                         "literal",
                         [
-                          "Noto Sans Regular"
+                          "Nunito Regular"
                         ]
                       ]
                     ]
@@ -10156,7 +10156,7 @@
                       [
                         "literal",
                         [
-                          "Noto Sans Regular"
+                          "Nunito Regular"
                         ]
                       ]
                     ]
@@ -10220,7 +10220,7 @@
                       [
                         "literal",
                         [
-                          "Noto Sans Regular"
+                          "Nunito Regular"
                         ]
                       ]
                     ]
@@ -10258,7 +10258,7 @@
                       [
                         "literal",
                         [
-                          "Noto Sans Regular"
+                          "Nunito Regular"
                         ]
                       ]
                     ]
@@ -10315,7 +10315,7 @@
                       [
                         "literal",
                         [
-                          "Noto Sans Regular"
+                          "Nunito Regular"
                         ]
                       ]
                     ]
@@ -10353,7 +10353,7 @@
                       [
                         "literal",
                         [
-                          "Noto Sans Regular"
+                          "Nunito Regular"
                         ]
                       ]
                     ]
@@ -10364,7 +10364,7 @@
           ]
         ],
         "text-font": [
-          "Noto Sans Medium"
+          "Nunito Medium"
         ],
         "text-size": [
           "interpolate",
@@ -10559,7 +10559,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -10682,7 +10682,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -10720,7 +10720,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -10783,7 +10783,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -10840,7 +10840,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -10905,7 +10905,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -10943,7 +10943,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -10981,7 +10981,7 @@
                   [
                     "literal",
                     [
-                      "Noto Sans Regular"
+                      "Nunito Regular"
                     ]
                   ]
                 ]
@@ -11047,7 +11047,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -11085,7 +11085,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -11149,7 +11149,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -11187,7 +11187,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -11244,7 +11244,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -11282,7 +11282,7 @@
                     [
                       "literal",
                       [
-                        "Noto Sans Regular"
+                        "Nunito Regular"
                       ]
                     ]
                   ]
@@ -11304,13 +11304,13 @@
           [
             "literal",
             [
-              "Noto Sans Medium"
+              "Nunito Medium"
             ]
           ],
           [
             "literal",
             [
-              "Noto Sans Regular"
+              "Nunito Regular"
             ]
           ]
         ],
@@ -11583,7 +11583,7 @@
           {}
         ],
         "text-font": [
-          "Noto Sans Medium"
+          "Nunito Medium"
         ],
         "text-size": [
           "interpolate",

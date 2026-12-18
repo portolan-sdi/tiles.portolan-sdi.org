@@ -22,8 +22,20 @@ from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, build_full_and_gateway
 from portolan_tiles_sync import documents, pages, sanitize
 
 VOID_ELEMENTS = {
-    "area", "base", "br", "col", "embed", "hr", "img", "input",
-    "link", "meta", "param", "source", "track", "wbr",
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
 }
 
 
@@ -200,9 +212,7 @@ def test_catalog_page_shows_a_raster_tile_url_and_the_preset_list(tmp_path):
     }
     pages.write_pages(tmp_path, full)
     html = (tmp_path / "catalogs" / "unosat" / "index.html").read_text()
-    assert (
-        f"{PUBLIC_BASE}/raster/unosat/cog-asset/{{preset}}/{{z}}/{{x}}/{{y}}.png" in html
-    )
+    assert f"{PUBLIC_BASE}/raster/unosat/cog-asset/{{preset}}/{{z}}/{{x}}/{{y}}.png" in html
     assert f"{PUBLIC_BASE}/raster/unosat/cog-asset/{{preset}}/tilejson.json" in html
     assert "natural" in html
 
@@ -248,7 +258,7 @@ def test_stats_page_structural_hooks_present(built_pages):
         "stats-legend-max",
     ):
         assert f'id="{hook_id}"' in html_text
-    assert '/assets/stats.js' in html_text
+    assert "/assets/stats.js" in html_text
     # Plainly worded privacy/operator-testing note (usage-stats spec).
     assert "operator testing" in html_text.lower() or "no per-user" in html_text.lower()
 
@@ -350,9 +360,7 @@ def test_every_page_has_strict_csp_meta_tag(built_pages):
     out_dir, _full, _gateway = built_pages
     for path in _all_html_files(out_dir):
         text = path.read_text()
-        match = re.search(
-            r'<meta http-equiv="Content-Security-Policy" content="([^"]*)"', text
-        )
+        match = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)"', text)
         assert match, f"{path}: missing CSP meta tag"
         # The HTML source may entity-escape "'" (e.g. &#39;); browsers
         # decode attribute values before evaluating the policy, so the
@@ -550,7 +558,7 @@ def test_catalog_detail_page_layers_differ_from_default_layers_when_they_do(tmp_
     # review fix round 2, item 3: layer ids are JSON-encoded in the
     # attribute, not comma-joined (a comma inside an id would otherwise
     # split into bogus source-layer values).
-    assert "data-layers='[\"roads\", \"bridges\"]'" in text
+    assert 'data-layers=\'["roads", "bridges"]\'' in text
 
 
 def test_data_layers_json_encoding_survives_commas_quotes_and_newlines(tmp_path):
@@ -560,7 +568,7 @@ def test_data_layers_json_encoding_survives_commas_quotes_and_newlines(tmp_path)
     # carries any id through intact, including one with a comma, a
     # double quote, a single quote, "<", and a newline.
     full, gateway = build_full_and_gateway()
-    hostile_ids = ['a,b', 'a"b', "a'b", "a<b", "a\nb"]
+    hostile_ids = ["a,b", 'a"b', "a'b", "a<b", "a\nb"]
     full["tilesets"]["trimet/roads"]["vector_layers"] = [
         {"id": lid, "fields": {}, "minzoom": 0, "maxzoom": 12} for lid in hostile_ids
     ]
@@ -607,7 +615,9 @@ def test_catalog_detail_page_publisher_link_has_safe_rel(built_pages):
     out_dir, _full, _gateway = built_pages
     checker = _parse((out_dir / "catalogs" / "trimet" / "index.html").read_text())
     publisher_links = [
-        a for a in checker.anchors if a.get("href") == "https://trimet.example.org/data/roads.pmtiles"
+        a
+        for a in checker.anchors
+        if a.get("href") == "https://trimet.example.org/data/roads.pmtiles"
     ]
     assert publisher_links, "publisher source URL not rendered as a link"
     for link in publisher_links:
@@ -786,7 +796,7 @@ def test_catalog_with_over_200_tilesets_paginates_at_50(tmp_path):
     full, gateway = _full_with_many_tilesets(205)
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
-    assert text.count('data-tileset-section') == 50
+    assert text.count("data-tileset-section") == 50
     assert "load-more-tilesets" in text
     assert "trimet/generated-0" in text
     assert "trimet/generated-204" not in text
@@ -947,9 +957,7 @@ def test_reviewers_exact_hostile_collection_stays_within_concrete_ceilings(tmp_p
     full["tilesets"]["trimet/roads"]["href"] = worst_case_url
     full["tilesets"]["trimet/roads"]["vector_layers"] = bounded_layers
     full["tilesets"]["trimet/roads"]["title"] = worst_case_title
-    full["tilesets"]["trimet/roads"]["attribution"] = (
-        "safe‮unsafe⁦ & <b>text</b>"
-    )
+    full["tilesets"]["trimet/roads"]["attribution"] = "safe‮unsafe⁦ & <b>text</b>"
     gateway["vector"]["trimet/roads"]["u"] = worst_case_url
 
     documents.write_documents(tmp_path, full, gateway)
@@ -1098,7 +1106,7 @@ TEXT_HOSTILE = (
     "{{1337*1337}}{% if true %}pwn{% endif %}"
 )
 # No "/" -- used as a dict key that becomes a single path segment.
-ID_HOSTILE = '<img src=x onerror=alert(1)>"\'{{1337*1337}}'
+ID_HOSTILE = "<img src=x onerror=alert(1)>\"'{{1337*1337}}"
 JAVASCRIPT_URL = "javascript:alert(document.domain)"
 #: review fix round 2, item 4: a product that cannot occur in this
 #: fixture's own numbers by chance (unlike "49" from "7*7", which is
@@ -1417,9 +1425,7 @@ def test_catalog_page_renders_every_section_of_a_small_catalog(tmp_path):
 # --- the page and the index it links to agree (ruling 5) ------------------
 
 
-def test_catalog_page_shows_the_truncation_notice_from_the_written_index(
-    tmp_path, monkeypatch
-):
+def test_catalog_page_shows_the_truncation_notice_from_the_written_index(tmp_path, monkeypatch):
     full, gateway = _full_with_many_tilesets(60)
     monkeypatch.setattr(documents, "MAX_DOCUMENT_BYTES", 20_000)
     doc_result = documents.write_documents(tmp_path, full, gateway)
@@ -1458,11 +1464,10 @@ def test_an_oversized_page_is_replaced_by_a_minimal_valid_page(tmp_path, monkeyp
     checker = _parse(text)
     assert checker.errors == []
     assert "too large" in text
-    assert '/catalogs/trimet/index.json' in text
+    assert "/catalogs/trimet/index.json" in text
     assert "data-tileset-section" not in text
     assert any(
-        "catalogs/trimet/index.html" in warning and "4000" in warning
-        for warning in result.warnings
+        "catalogs/trimet/index.html" in warning and "4000" in warning for warning in result.warnings
     ), result.warnings
     # the other pages are still written normally.
     assert (tmp_path / "index.html").exists()
@@ -1664,7 +1669,7 @@ def test_openlayers_snippet_never_breaks_out_of_the_js_string_literal():
 def test_catalog_detail_page_openlayers_script_never_breaks_the_page(tmp_path):
     full, _gateway = build_full_and_gateway()
     full["tilesets"]["trimet/roads"]["attribution"] = (
-        '</pre><script>alert(1)</script>"\'\\' + "\n" + " "
+        "</pre><script>alert(1)</script>\"'\\" + "\n" + " "
     )
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
@@ -1833,9 +1838,12 @@ def test_a_raster_only_catalog_gets_a_preview_picker_instead_of_the_empty_state(
     # Rasters section shows for pasting.
     expected = documents.raster_tilejson_url("gwl-fcs30d/gwl-fcs30d/mosaic/data", "classes")
     assert f'data-tilejson-url="{expected}"' in text
-    assert 'data-tilejson-url="{}"'.format(
-        documents.raster_tilejson_url_template("gwl-fcs30d/gwl-fcs30d/mosaic/data")
-    ) not in text
+    assert (
+        'data-tilejson-url="{}"'.format(
+            documents.raster_tilejson_url_template("gwl-fcs30d/gwl-fcs30d/mosaic/data")
+        )
+        not in text
+    )
     # ...drawn as a MapLibre raster source, framed on the record's own
     # bounds (the same ones its TileJSON carries).
     assert 'data-kind="raster"' in text
@@ -1900,9 +1908,7 @@ def test_a_catalog_with_both_tilesets_and_rasters_groups_the_picker(tmp_path):
     assert '<optgroup label="Rasters">' in text
     assert 'value="unosat/imagery"' in text
     assert 'value="unosat/fwi"' in text
-    assert (
-        f'data-tilejson-url="{PUBLIC_BASE}/raster/unosat/fwi/classes/tilejson.json"' in text
-    )
+    assert f'data-tilejson-url="{PUBLIC_BASE}/raster/unosat/fwi/classes/tilejson.json"' in text
 
 
 def test_a_tileset_only_catalog_keeps_the_ungrouped_picker_it_always_had(tmp_path):
@@ -2027,3 +2033,71 @@ def test_one_oversized_raster_entry_is_still_previewable(tmp_path, monkeypatch):
     assert text.count('data-kind="raster"') == 1
     assert "1 more raster" in text
     assert "No published tilesets" not in text
+
+
+# site.css has to PARSE, not merely exist (2026-12-18)
+
+
+def _css_source() -> str:
+    return (Path(pages.__file__).parent / "static" / "site.css").read_text(encoding="utf-8")
+
+
+def _css_without_comments(css: str) -> str:
+    """``css`` with comments blanked, keeping line numbers intact."""
+    return re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), css, flags=re.S)
+
+
+def test_site_css_braces_balance() -> None:
+    """A stray brace makes every browser silently drop the rest of the file.
+
+    `test_site_css_and_site_js_are_copied_verbatim` only proves the bytes
+    arrive; it cannot tell a stylesheet from a sentence.
+    """
+    depth = 0
+    for char in _css_without_comments(_css_source()):
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            assert depth >= 0, "a closing brace with no rule open"
+    assert depth == 0, f"{depth} rule(s) are never closed"
+
+
+def test_every_unindented_rule_in_site_css_starts_at_the_top_level() -> None:
+    """The shape an unclosed rule actually takes.
+
+    Shipped on 2026-12-18: a conflict resolution dropped the closing brace
+    of `.basemap-map-stage .basemap-switcher-map`, so the whole
+    `/basemaps/customize/` block that followed was parsed as part of that
+    rule's body. Chrome kept 127 rules and dropped the rest, and the
+    customizer rendered as an unstyled document in production.
+
+    Braces still balanced locally for a while, so this checks the
+    structure rather than the count: this file indents nested rules inside
+    `@media`, so a rule starting in column 0 must open at depth 0.
+    """
+    depth = 0
+    offenders = []
+    for number, line in enumerate(_css_without_comments(_css_source()).split("\n"), 1):
+        if line[:1].strip() and "{" in line and depth != 0:
+            offenders.append(f"line {number}: {line.strip()[:60]}")
+        depth += line.count("{") - line.count("}")
+    assert offenders == [], "rule(s) swallowed by an unclosed rule above: " + "; ".join(offenders)
+
+
+def test_the_customize_page_rules_survive_parsing() -> None:
+    """The rules the app layout needs, read the way a browser reads them.
+
+    Grepping the file would have passed all through the outage: the text
+    was present, just unreachable.
+    """
+    css = _css_without_comments(_css_source())
+    depth = 0
+    top_level = []
+    for line in css.split("\n"):
+        if line[:1].strip() and "{" in line and depth == 0:
+            top_level.append(line.split("{")[0].strip())
+        depth += line.count("{") - line.count("}")
+    joined = " ".join(top_level)
+    for selector in ("body.app-shell", ".customize-layout", ".customize-panel"):
+        assert selector in joined, f"{selector} is not a top-level rule"

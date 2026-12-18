@@ -567,12 +567,12 @@ def test_mode_switch_and_map_stage_markup_present(tmp_path):
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "basemaps" / "index.html").read_text()
-    assert 'data-basemap-mode-switch' in text
+    assert "data-basemap-mode-switch" in text
     for mode in ("single", "swipe", "side"):
         assert f'data-basemap-mode="{mode}"' in text
-    assert 'data-basemap-stage' in text
+    assert "data-basemap-stage" in text
     assert 'id="basemap-switcher-map-right"' in text
-    assert 'data-basemap-swipe-divider' in text
+    assert "data-basemap-swipe-divider" in text
     assert 'role="slider"' in text
 
 
@@ -625,7 +625,7 @@ def test_openlayers_page_lists_every_published_style_as_a_switch(tmp_path):
     text = _openlayers_page(tmp_path)
     for style_name in full["basemaps"]["protomaps"]["styles"]:
         assert f'data-style-name="{style_name}"' in text
-        assert f'{PUBLIC_BASE}/basemaps/styles/{style_name}.json' in text
+        assert f"{PUBLIC_BASE}/basemaps/styles/{style_name}.json" in text
         # Every switch is a real link to that style's own page first, so the
         # page is usable with no JavaScript at all.
         assert f'href="/basemaps/{style_name}/"' in text
@@ -643,7 +643,7 @@ def test_openlayers_page_defaults_to_the_recommended_style(tmp_path):
     assert f'data-default-style-name="{pages.OPENLAYERS_DEFAULT_STYLE_NAME}"' in text
     assert (
         'data-default-style-url="'
-        f"{PUBLIC_BASE}/basemaps/styles/{pages.OPENLAYERS_DEFAULT_STYLE_NAME}.json\"" in text
+        f'{PUBLIC_BASE}/basemaps/styles/{pages.OPENLAYERS_DEFAULT_STYLE_NAME}.json"' in text
     )
 
 
@@ -780,9 +780,41 @@ def test_llms_txt_names_no_published_basemaps_when_none_are_built(built_pages):
     assert "(none published yet" in text
 
 
-
 def test_basemaps_index_links_the_openlayers_page(tmp_path):
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "basemaps" / "index.html").read_text()
     assert 'href="/basemaps/openlayers/"' in text
+
+
+# /basemaps/ gives the customizer a visible entry point (2026-12-18)
+
+
+def test_the_basemaps_index_links_the_customizer_outside_a_paragraph(
+    built_pages,
+) -> None:
+    """Before this the customizer was reachable only from two inline links
+    buried in body paragraphs, so a reader scanning the page never learned
+    the styles were editable at all.
+    """
+    out_dir, _full, _gateway = built_pages
+    basemaps_index_html = (out_dir / "basemaps" / "index.html").read_text()
+    assert 'class="basemap-cta-row"' in basemaps_index_html
+    assert (
+        '<a class="basemap-cta basemap-cta-primary" href="/basemaps/customize/">'
+        in basemaps_index_html
+    )
+    assert '<a class="basemap-cta" href="/basemaps/openlayers/">' in basemaps_index_html
+
+
+def test_the_customize_font_picker_opts_out_of_form_restoration(tmp_path) -> None:
+    """site.js sets this control from the loaded style's own font token.
+
+    Without `autocomplete="off"` Chrome restores the previously chosen
+    value on a reload or back-navigation, so the picker can name a family
+    the map is not drawing -- seen in production on 2026-12-18 reading
+    Inter over a Nunito map.
+    """
+    pages.write_pages(tmp_path, _basemaps_full())
+    html = (tmp_path / "basemaps" / "customize" / "index.html").read_text()
+    assert 'data-font-select autocomplete="off"' in html

@@ -79,6 +79,17 @@ LAYER_TIER_EXPLICIT_RASTER = 1
 #: proposes these in bulk from third-party registry metadata.
 LAYER_TIER_AUTO_MOSAIC = 2
 
+#: The tiers that reserve slots in a truncated catalog-level document:
+#: everything an admin published. Each reserves what it needs up to an equal
+#: share, so no published tier can shut another out (2026-12-18).
+#:
+#: An allow-list, and a share derived from its length, on purpose. Written as
+#: "every tier but ``LAYER_TIER_AUTO_MOSAIC``" with a hardcoded half, adding a
+#: fourth tier would silently give the new tier and tier 1 half the document
+#: each and leave ``LAYER_TIER_TILESET`` with NOTHING -- reintroducing exactly
+#: the bug the reserve exists to fix, one tier later and just as quietly.
+RESERVING_LAYER_TIERS = (LAYER_TIER_TILESET, LAYER_TIER_EXPLICIT_RASTER)
+
 #: How many omitted layers a truncation warning names before it stops
 #: listing them and reports a remainder instead (``global-data`` omits
 #: 660, and one warning must not become a wall of text).
@@ -801,8 +812,9 @@ def capabilities_xml(
     ``truncated_total`` is the true number of eligible layers when
     ``records`` is a truncated prefix of them (contracts.md §15: a catalog
     over ``MAX_WMTS_LAYERS_PER_DOCUMENT`` gets a catalog-level document
-    truncated to the first 500 by tileset ID); it adds an XML comment
-    saying so. ``None`` means ``records`` is the complete list.
+    truncated to 500 -- by tier, with each published tier's reserve, NOT
+    by raw tileset ID; see ``admitted_catalog_layers``); it adds an XML
+    comment saying so. ``None`` means ``records`` is the complete list.
 
     A KVP ``GetCapabilities``/``GetTile`` rewrite is explicitly deferred
     (contracts.md §15); this document carries no ``OperationsMetadata``.
@@ -818,8 +830,10 @@ def capabilities_xml(
     if truncated_total is not None:
         contents.append(
             ET.Comment(
-                f" truncated to the first {len(records)} of {truncated_total} "
-                "layers by tileset ID (contracts.md §15) "
+                f" truncated to {len(records)} of {truncated_total} layers, "
+                "selected by tier with each published tier's reserve "
+                "(contracts.md §15), NOT by raw tileset ID; every layer left "
+                "out is advertised in its own per-segment document "
             )
         )
     for record in records:
@@ -892,12 +906,55 @@ def admitted_catalog_layers(
     order layers appear in. A caller holding ``MAX_WMTS_LAYERS_PER_DOCUMENT``
     or fewer records should not call this at all -- there is nothing to
     choose between.
+
+    Strict tier order is not enough on its own, which is what #50 missed
+    and growth then exposed. Both ``LAYER_TIER_TILESET`` and
+    ``LAYER_TIER_EXPLICIT_RASTER`` are things an admin published, so
+    neither should be able to shut the other out entirely -- but taking
+    them in tier order alone lets the first swallow every slot. Measured
+    live on 2026-12-18: ``global-data`` had grown to 611 tilesets, so
+    tier 0 filled all 500 slots on its own and **none** of its 101
+    explicitly-published rasters appeared in the catalog-level document,
+    ``global-data/ftw-raster-2024`` included. #50's own note put that
+    layer at "322 of 622", which was true when the catalog held about 500
+    tilesets and silently stopped being true as it grew.
+
+    So each admin-published tier reserves what it needs, up to half the
+    document, before the other fills the rest. Half, rather than
+    unbounded, so the guarantee cannot invert and let rasters starve
+    tilesets either. Auto-detected mosaics reserve nothing and still come
+    last: #50's rule that bulk third-party proposals never displace
+    published layers is unchanged.
     """
-    by_priority = sorted(
-        records, key=lambda record: (layer_tier(full, record["identifier"]), record["identifier"])
-    )
-    kept = by_priority[:MAX_WMTS_LAYERS_PER_DOCUMENT]
-    omitted = sorted(record["identifier"] for record in by_priority[MAX_WMTS_LAYERS_PER_DOCUMENT:])
+    by_tier: dict[int, list[Mapping[str, Any]]] = {}
+    for record in records:
+        by_tier.setdefault(layer_tier(full, record["identifier"]), []).append(record)
+    for tier_records in by_tier.values():
+        tier_records.sort(key=lambda record: record["identifier"])
+
+    reserved_cap = MAX_WMTS_LAYERS_PER_DOCUMENT // len(RESERVING_LAYER_TIERS)
+    kept: list[Mapping[str, Any]] = []
+    dropped: list[Mapping[str, Any]] = []
+    remaining = MAX_WMTS_LAYERS_PER_DOCUMENT
+    for tier in sorted(by_tier):
+        tier_records = by_tier[tier]
+        # What the reserving tiers after this one are owed, so this tier
+        # cannot take slots they are entitled to.
+        held_back = sum(
+            min(len(by_tier[later]), reserved_cap)
+            for later in by_tier
+            if later > tier and later in RESERVING_LAYER_TIERS
+        )
+        take = max(0, min(len(tier_records), remaining - held_back))
+        kept.extend(tier_records[:take])
+        dropped.extend(tier_records[take:])
+        remaining -= take
+
+    # Collected as the loop goes rather than by subtracting identifiers
+    # afterwards: two records can carry the SAME identifier (a tileset ID
+    # colliding with a raster ID), and a set difference then reports the
+    # omitted copy as kept, losing the warning entirely.
+    omitted = sorted(record["identifier"] for record in dropped)
     kept.sort(key=lambda record: record["identifier"])
     return kept, omitted
 
@@ -917,8 +974,9 @@ def _truncation_warning(catalog: str, total: int, omitted: Sequence[str]) -> str
     tail = f", and {rest} more" if rest > 0 else ""
     return (
         f"wmts/{catalog}/1.0.0/WMTSCapabilities.xml is truncated to "
-        f"{MAX_WMTS_LAYERS_PER_DOCUMENT} of {total} layers (auto-detected mosaics last, "
-        f"then by tileset ID); these are advertised only in their per-segment documents: "
+        f"{MAX_WMTS_LAYERS_PER_DOCUMENT} of {total} layers (each published tier "
+        f"reserves an equal share, auto-detected mosaics last, then by tileset ID); "
+        f"these are advertised only in their per-segment documents: "
         f"{', '.join(named)}{tail}"
     )
 

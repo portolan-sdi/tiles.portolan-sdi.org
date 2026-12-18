@@ -1501,14 +1501,31 @@ it costs no advertisement. **Which 500 it keeps is decided by tier, not by raw
 alphabet** (`wmts.LAYER_TIER_*`, issue #50): a PMTiles tileset first
 (`LAYER_TIER_TILESET`), then a raster record that is not an auto-detected mosaic
 (`LAYER_TIER_EXPLICIT_RASTER`), then a `kind: "cog-mosaic"` record
-(`LAYER_TIER_AUTO_MOSAIC`), with the tileset ID breaking every tie. Before #50
+(`LAYER_TIER_AUTO_MOSAIC`), with the tileset ID breaking every tie.
+**The two admin-published tiers each reserve what they need, up to half the
+document, before the other fills the rest** (2026-12-18): tier order alone let
+whichever sorted first take every slot. `global-data` grew to 611 tilesets, so
+tier 0 filled all 500 and *none* of its 101 explicitly-published rasters
+reached the catalog-level document -- `global-data/ftw-raster-2024` included,
+which is the layer `scripts/phase3-check.sh` asserts is advertised there. The
+reserve is an equal share of the document, divided among
+`wmts.RESERVING_LAYER_TIERS`, so the guarantee cannot invert and starve the
+tilesets instead, and adding a tier re-divides the shares rather than
+silently squeezing the first tier out; auto-detected mosaics reserve nothing
+and still come last. The reserve guarantees a tier REPRESENTATION, never any
+particular layer's membership: once a published tier runs past its share, the
+layers beyond it drop out of the overview again (still advertised in their own
+per-segment documents), so a check that asserts one named layer is in the
+catalog-level document will eventually fail again as that tier grows. Before #50
 truncation was purely alphabetical, which was harmless while every layer was
 something an admin had published; item-level mosaic auto-detection (#36 G2a,
 PR #46) then proposed mosaics in bulk from third-party registry metadata and
 they displaced layers an admin HAD published -- measured live on 2026-12-14,
 `global-data`'s catalog-level document held 369 `.../mosaic/...` layers of its
 500 and `global-data/ftw-raster-2024` (rank 869 of 1169 overall, but 322 of 622
-once mosaics are tiered last) had dropped out of it entirely. The tier decides
+once mosaics are tiered last) had dropped out of it entirely. That "322 of 622"
+held while the catalog had roughly 500 tilesets and stopped holding as it grew
+past the cap, which is what the reservation above now covers. The tier decides
 MEMBERSHIP only: every document still lists its layers in tileset-ID order. A
 document over
 `documents.MAX_DOCUMENT_BYTES` (8 MiB) is not written and the run warns. A KVP

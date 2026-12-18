@@ -76,13 +76,16 @@ function toOverlayLayers(generated) {
 // at a glance and far kinder to long names and non-Latin scripts. Regions
 // step up to Medium to keep some presence once the caps are gone;
 // countries already use it.
-function withMixedCaseLabels(generated) {
+function withMixedCaseLabels(generated, boldFont) {
   return generated.map((layer) => {
     if (!layer.layout || layer.layout["text-transform"] !== "uppercase") {
       return layer;
     }
     const { "text-transform": _dropped, ...layout } = layer.layout;
-    if (layer.id === "places_region") layout["text-font"] = ["Noto Sans Medium"];
+    // Regions step up to the flavor's emphasis cut (the generator's own
+    // "bold" role), not a hardcoded Noto name, so a flavor that sets a
+    // typeface carries this layer with it (handoff §2.4's one extra fix).
+    if (layer.id === "places_region") layout["text-font"] = [boldFont];
     return { ...layer, layout };
   });
 }
@@ -118,7 +121,7 @@ function buildPortolanStyle({
   sprite = "light",
 }) {
   let generated = layers("protomaps", flavor, { lang: PROTOMAPS_LANGUAGE });
-  generated = withMixedCaseLabels(generated);
+  generated = withMixedCaseLabels(generated, flavor.bold || "Noto Sans Medium");
   if (overlayOnly) generated = toOverlayLayers(generated);
   if (shieldTextColor) generated = withShieldTextColor(generated, shieldTextColor);
   if (waterLabelHaloColor) {

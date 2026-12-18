@@ -3,23 +3,80 @@
 {% block head_extra %}
 <link rel="stylesheet" href="{{ maplibre_css_url }}" integrity="{{ maplibre_css_integrity }}" crossorigin="anonymous">
 {% endblock %}
+
+{% macro basemap_picker(side, families, default_style, hidden=False) %}
+{# One side (left or right) of the compare view: a family switch (which
+   family's chips are showing), the chips themselves -- name only, one
+   line per family -- and a fixed description/"own page" line below them
+   that does not reflow as the selection changes. All server-rendered and
+   all real <a href> elements first (2026-12-18 compare-mode brief, item 1:
+   "Each chip must still reach that style's own page" / "do not make the
+   selected chip a dead link"); site.js's initBasemapCompare only upgrades
+   this into a live, filtered, map-driving control -- see its own comment
+   for why every family's chips stay reachable even with JS disabled. #}
+{# The family whose chip row should be the one visible initially: the
+   one this side's default style actually belongs to -- NOT always the
+   first family -- so the right picker's default (deliberately a
+   different family from the left's, see pages.py's
+   _pick_contrasting_card) starts with its own family's row open and its
+   own chip visibly marked active, rather than opening on Portolan with
+   no visible active chip at all. #}
+{% set active_family_id = default_style.family if default_style else (families[0].id if families else None) %}
+<div class="basemap-picker" data-basemap-picker="{{ side }}" {% if hidden %}hidden{% endif %}>
+<p class="basemap-picker-heading" id="basemap-picker-{{ side }}-heading">{{ "Style" if side == "left" else "Compare against" }}</p>
+<div class="basemap-family-switch" role="group" aria-label="Style family ({{ 'left' if side == 'left' else 'right' }})" data-basemap-family-switch="{{ side }}">
+{% for family in families %}
+<button type="button" class="basemap-family-button{% if family.id == active_family_id %} is-active{% endif %}"
+        data-basemap-family="{{ family.id }}"
+        aria-pressed="{{ 'true' if family.id == active_family_id else 'false' }}">{{ family.title }}</button>
+{% endfor %}
+</div>
+{% for family in families %}
+<ul class="basemap-chip-row" data-family="{{ family.id }}" aria-label="{{ family.title }}">
+{% for style in family.styles %}
+<li>
+<a class="basemap-chip{% if default_style and style.name == default_style.name %} is-active{% endif %}"
+   href="{{ style.detail_url }}"
+   data-basemap-switch="{{ side }}"
+   data-style-url="{{ style.style_url }}"
+   data-style-name="{{ style.name }}"
+   data-description="{{ style.description }}"
+   {% if default_style and style.name == default_style.name %}aria-current="true"{% endif %}>{{ style.title }}</a>
+</li>
+{% endfor %}
+</ul>
+{% endfor %}
+<p class="basemap-picker-description">
+<span data-basemap-description-text="{{ side }}">{{ default_style.description if default_style else "" }}</span>
+<a data-basemap-description-link="{{ side }}" href="{{ default_style.detail_url if default_style else '#' }}">View this style's page</a>
+</p>
+</div>
+{% endmacro %}
+
 {% block content %}
 <h1>Basemaps</h1>
 <p>
-Alongside the catalogs this service mirrors, it also publishes a set of
-basemap styles: ready-made cartography for a client's own data to sit on
-top of, with no server of its own required (every style URL below is a
-plain, public MapLibre style document). Click a name below to preview it
-on the map; each one also has its own page with the style's URL,
-attribution and licence, and snippets for using it in MapLibre, QGIS and
-OpenLayers.
+Ready-made cartography to display beneath your own data. Every style
+URL on this page is a plain, public MapLibre style document that needs
+no server of its own. To preview a style, select it. To view two styles
+at once, use the compare controls.
 </p>
 
 <section class="basemap-compare" aria-labelledby="basemap-compare-heading">
 <h2 id="basemap-compare-heading">Compare styles</h2>
+
+{% if families %}
+<div class="basemap-mode-switch" role="group" aria-label="Compare mode" data-basemap-mode-switch>
+<button type="button" class="basemap-mode-button is-active" data-basemap-mode="single" aria-pressed="true">Single</button>
+<button type="button" class="basemap-mode-button" data-basemap-mode="swipe" aria-pressed="false">Swipe</button>
+<button type="button" class="basemap-mode-button" data-basemap-mode="side" aria-pressed="false">Side-by-side</button>
+</div>
+{% endif %}
+
+<div class="basemap-map-stage" data-basemap-stage data-mode="single">
 <div id="basemap-switcher-map" class="basemap-switcher-map" role="region"
      aria-label="Preview map. Use the style names below to switch which basemap it shows; the view (centre and zoom) stays the same across styles so they are easy to compare."
-     data-basemap-switcher
+     data-basemap-switcher="left"
      {% if default_card %}data-default-style-url="{{ default_card.style_url }}" data-default-style-name="{{ default_card.name }}"{% endif %}
      {% if eox %}
      data-eox-tile-url="{{ eox.tile_url }}"
@@ -27,40 +84,35 @@ OpenLayers.
      data-eox-max-zoom="{{ eox.max_zoom }}"
      data-eox-attribution="{{ eox.attribution }}"
      {% endif %}></div>
-<noscript><p class="notice">Enable JavaScript to see the live preview map. Every style name below still links to its own page with a map of its own.</p></noscript>
+<div id="basemap-switcher-map-right" class="basemap-switcher-map basemap-switcher-map-right" role="region"
+     aria-label="Second preview map, shown in Swipe and Side-by-side mode."
+     data-basemap-switcher="right"
+     {% if default_right_card %}data-default-style-url="{{ default_right_card.style_url }}" data-default-style-name="{{ default_right_card.name }}"{% endif %}
+     {% if eox %}
+     data-eox-tile-url="{{ eox.tile_url }}"
+     data-eox-tile-size="{{ eox.tile_size }}"
+     data-eox-max-zoom="{{ eox.max_zoom }}"
+     data-eox-attribution="{{ eox.attribution }}"
+     {% endif %}></div>
+<div class="basemap-swipe-divider" data-basemap-swipe-divider tabindex="0" role="slider"
+     aria-orientation="vertical" aria-label="Swipe position between the left and right styles"
+     aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"></div>
+</div>
+<noscript><p class="notice">To use the live preview map and to compare styles, enable JavaScript. Without it, each style name still links to that style's own page, which includes a map.</p></noscript>
 {# Review fix round 6, item 6: nothing else on this page tells a
-   screen-reader user that clicking a card actually changed the map -- the
-   visible change is only on the map canvas and the clicked card's own
-   look. site.js's initBasemapSwitcher writes the new style's title here
-   on every switch. #}
+   screen-reader user that clicking a chip actually changed the map -- the
+   visible change is only on the map canvas and the clicked chip's own
+   look. site.js's initBasemapCompare writes the new style's title here
+   on every switch, on either side. #}
 <p id="basemap-switch-status" class="visually-hidden" role="status" aria-live="polite"></p>
-</section>
 
 {% if not families %}
 <p class="notice">No basemap styles are published yet.</p>
+{% else %}
+{{ basemap_picker("left", families, default_card) }}
+{{ basemap_picker("right", families, default_right_card, hidden=True) }}
 {% endif %}
-
-{% for family in families %}
-<section aria-labelledby="basemap-family-{{ family.id }}-heading">
-<h2 id="basemap-family-{{ family.id }}-heading">{{ family.title }}</h2>
-<ul class="basemap-cards">
-{% for style in family.styles %}
-<li>
-<a class="basemap-card{% if default_card and style.name == default_card.name %} is-active{% endif %}"
-   href="{{ style.detail_url }}"
-   data-basemap-switch
-   data-style-url="{{ style.style_url }}"
-   data-style-name="{{ style.name }}"
-   {% if default_card and style.name == default_card.name %}aria-current="true"{% endif %}>
-<span class="basemap-card-title">{{ style.title }}</span>
-<span class="basemap-card-desc">{{ style.description }}</span>
-<span class="basemap-card-link">See this style's own page &rarr;</span>
-</a>
-</li>
-{% endfor %}
-</ul>
 </section>
-{% endfor %}
 
 <p class="notice">
 {{ overture_note }}

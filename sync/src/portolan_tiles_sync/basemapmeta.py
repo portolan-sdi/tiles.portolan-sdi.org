@@ -79,7 +79,7 @@ FAMILY_TITLES: dict[str, str] = {
 #: section at all any more) -- a status note, not a description of a style
 #: this table does not carry and a page must never claim is usable.
 OVERTURE_TRACKING_ISSUE_URL = "https://github.com/portolan-sdi/tiles.portolan-sdi.org/issues/63"
-OVERTURE_NOTE = "An Overture Maps-sourced basemap is being considered and worked on."
+OVERTURE_NOTE = "An Overture Maps-sourced basemap is in development."
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,10 +116,10 @@ STYLE_META: dict[str, StyleMeta] = {
         family="portolan",
         title="Portolan Positron",
         description=(
-            "A port of the CARTO/Stamen Positron basemap: warm off-white "
-            "land, blue-grey water, white roads, dusty-rose boundaries -- "
-            "use it where you would otherwise reach for CARTO Positron or "
-            "Esri Light Gray Canvas."
+            "A port of the CARTO/Stamen Positron basemap. Land is warm "
+            "off-white, water is blue-grey, roads are white, and "
+            "boundaries are dusty rose. Use this style in place of CARTO "
+            "Positron or Esri Light Gray Canvas."
         ),
         standing="recommended",
     ),
@@ -127,9 +127,10 @@ STYLE_META: dict[str, StyleMeta] = {
         family="portolan",
         title="Portolan Light",
         description=(
-            "Portolan's own light flavor: still a backdrop, but on a warm "
-            "paper base with land cover differentiated enough to read as "
-            "landscape -- sage woodland, warmer farmland, muted teal water."
+            "Portolan's own light flavor, on a warm paper base. It works "
+            "as a backdrop, and it distinguishes land cover clearly "
+            "enough to read as landscape: sage woodland, warmer farmland, "
+            "and muted teal water."
         ),
         standing="recommended",
     ),
@@ -137,10 +138,10 @@ STYLE_META: dict[str, StyleMeta] = {
         family="portolan",
         title="Portolan Bright",
         description=(
-            "A brighter, higher-contrast Portolan flavor, with a colour "
-            'palette ported from the Overture Explorer "default" style '
-            "onto the same Protomaps/OSM tiles the other Portolan styles "
-            "use."
+            "A brighter, higher-contrast Portolan flavor. Its colour "
+            'palette is ported from the Overture Explorer "default" '
+            "style onto the same Protomaps/OSM tiles that the other "
+            "Portolan styles use."
         ),
         standing="recommended",
     ),
@@ -148,9 +149,9 @@ STYLE_META: dict[str, StyleMeta] = {
         family="portolan",
         title="Portolan Dark",
         description=(
-            "Portolan's dark flavor, with a colour palette ported from "
+            "Portolan's dark flavor. Its colour palette is ported from "
             'the Overture Explorer "dark" style onto the same '
-            "Protomaps/OSM tiles the other Portolan styles use."
+            "Protomaps/OSM tiles that the other Portolan styles use."
         ),
         standing="recommended",
     ),
@@ -158,22 +159,23 @@ STYLE_META: dict[str, StyleMeta] = {
         family="portolan",
         title="Portolan Hybrid",
         description=(
-            "Roads, boundaries and labels over transparency, for drawing "
-            "on top of satellite or aerial imagery. Ships no imagery and "
-            "no background of its own -- add a raster source beneath it."
+            "Roads, boundaries, and labels over a transparent "
+            "background, for drawing on top of satellite or aerial "
+            "imagery. This style includes no imagery and no background "
+            "of its own. Add a raster source beneath it."
         ),
         standing="recommended",
     ),
     "protomaps-light": StyleMeta(
         family="protomaps",
         title="Protomaps Light",
-        description="The upstream Protomaps basemap, in its light-grey flavor, unmodified.",
+        description="The upstream Protomaps basemap, unmodified, in its light-grey flavor.",
         standing="recommended",
     ),
     "protomaps-dark": StyleMeta(
         family="protomaps",
         title="Protomaps Dark",
-        description="The upstream Protomaps basemap, in its dark-grey flavor, unmodified.",
+        description="The upstream Protomaps basemap, unmodified, in its dark-grey flavor.",
         standing="recommended",
     ),
     "protomaps-white": StyleMeta(

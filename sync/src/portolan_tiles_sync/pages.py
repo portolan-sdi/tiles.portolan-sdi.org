@@ -81,8 +81,9 @@ CSP_CONTENT = (
 
 #: ``portolan-hybrid`` is overlayOnly (lines and symbols, no background, no
 #: fill: basemaps/portolan-flavors.mjs's comment on ``PORTOLAN_HYBRID``) --
-#: a map of it alone is nearly blank, so its own card on ``/basemaps/`` and
-#: its detail page draw EOX's EOxCloudless Sentinel-2 imagery underneath.
+#: a map of it alone is nearly blank, so selecting it on ``/basemaps/`` (on
+#: either side of a compare mode) and its own detail page both draw EOX's
+#: EOxCloudless Sentinel-2 imagery underneath.
 #:
 #: This is a stopgap, not a recommendation (basemaps-pages design doc
 #: override, 2026-12-17): once the Source Cooperative Sentinel-2 quarterly
@@ -508,7 +509,7 @@ def _basemap_qgis_snippet(style_url: str, *, is_hybrid: bool) -> str:
     lines = [
         "Connection type: Vector Tiles (Generic)",
         f"Style URL: {style_url}",
-        "Source URL: leave blank -- QGIS parses it from the style above.",
+        "Source URL: leave blank. QGIS parses it from the style above.",
     ]
     if is_hybrid:
         lines += [
@@ -959,15 +960,51 @@ def _basemap_card(style_name: str, info: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _pick_contrasting_card(
+    default_card: Mapping[str, Any] | None, families: Sequence[Mapping[str, Any]]
+) -> dict[str, Any] | None:
+    """The compare view's default RIGHT-hand style (2026-12-18 compare-mode
+    brief: "Default the right-hand style to something visibly different
+    from the left so the feature demonstrates itself on first use").
+
+    Prefers a style from a family other than ``default_card``'s own (a
+    Portolan vs. Protomaps split reads as different at a glance no matter
+    which two styles are picked); within that pool, prefers a dark-sounding
+    name (``dark``/``black`` in the style name) for the strongest light/dark
+    contrast against a typically pale default left style. Falls back to any
+    other published style, then to ``default_card`` itself when it is the
+    only style published at all -- never ``None`` while at least one style
+    exists, so the right picker's initial render always has something to
+    show once a reader enters a compare mode."""
+    if default_card is None:
+        for family in families:
+            if family["styles"]:
+                return family["styles"][0]
+        return None
+    candidates = [
+        style
+        for family in families
+        for style in family["styles"]
+        if style["name"] != default_card["name"]
+    ]
+    if not candidates:
+        return default_card
+    other_family = [c for c in candidates if c["family"] != default_card["family"]]
+    pool = other_family or candidates
+    dark = next((c for c in pool if "dark" in c["name"] or "black" in c["name"]), None)
+    return dark or pool[0]
+
+
 def _basemaps_index_context(
     full: Mapping[str, Any], sources: Mapping[str, Mapping[str, Any]]
 ) -> dict[str, Any]:
     """Context for ``basemaps_index.html``: every published, route-safe
     style grouped into its family section, Portolan first, Protomaps
     second (design doc: "Portolan styles first... then Protomaps
-    styles") -- plus the one shared switcher map's default style and
+    styles") -- plus the shared compare map's default style(s) and
     whatever ``site.js`` needs to draw EOX imagery under
-    ``portolan-hybrid`` when a reader selects it.
+    ``portolan-hybrid`` when a reader selects it, on either side of a
+    compare mode.
 
     ``sources`` is ``_basemap_style_sources(full, warnings)``'s result,
     computed once by ``write_pages`` and passed in here rather than
@@ -987,12 +1024,15 @@ def _basemaps_index_context(
     Overture-sourced basemap is being worked on, regardless of what the
     manifest currently publishes.
 
-    Per the 2026-12-17 design override: ONE MapLibre map backs this whole
-    page, switched between styles by clicking a card (each card is a real
-    ``<a href="/basemaps/{name}/">`` first, so the page works with no JS
-    at all -- see basemaps_index.html and site.js's initBasemapSwitcher).
-    There is no longer a map per card, so no lazy IntersectionObserver
-    init and no shared-view broadcast to guard against feedback loops."""
+    Per the 2026-12-17 design doc, as revised 2026-12-18 (compare-mode
+    brief): one or two MapLibre maps back this page -- one in Single mode,
+    two (left/right) in Swipe or Side-by-side -- switched between styles by
+    clicking a name chip (each chip is a real ``<a href="/basemaps/{name}/">``
+    first, so the page works with no JS at all -- see basemaps_index.html
+    and site.js's initBasemapCompare). The second map is created and torn
+    down by site.js as a reader enters/leaves a compare mode; this context
+    only supplies the two default styles (``default_card``/
+    ``default_right_card``) it would start from."""
     cards_by_family: dict[str, list[dict[str, Any]]] = {}
     for style_name in sorted(sources, key=basemapmeta.style_order_key):
         card = _basemap_card(style_name, sources[style_name])
@@ -1009,6 +1049,7 @@ def _basemaps_index_context(
     ]
 
     default_card = families[0]["styles"][0] if families and families[0]["styles"] else None
+    default_right_card = _pick_contrasting_card(default_card, families)
     needs_eox = any(
         card["is_hybrid"] for family in families for card in family["styles"]
     )
@@ -1021,6 +1062,7 @@ def _basemaps_index_context(
         "maplibre_css_integrity": MAPLIBRE_CSS_INTEGRITY,
         "families": families,
         "default_card": default_card,
+        "default_right_card": default_right_card,
         "overture_note": basemapmeta.OVERTURE_NOTE,
         "overture_tracking_issue_url": basemapmeta.OVERTURE_TRACKING_ISSUE_URL,
         # Review fix round 6, item 7: used to be unconditional, which

@@ -1036,13 +1036,13 @@
   }
 
   // Whether a click on a basemap-switch link should be hijacked to switch
-  // the shared map in place, instead of navigating. A plain left click
-  // (no modifier) is the only case this code ever intercepts: a
-  // middle-click, a ctrl/cmd/shift/alt-click, or any button but the
-  // primary one are every browser's own "open in a new tab/window" or
-  // "open in background" gestures, and the anchor's href -- a real link
-  // to /basemaps/{name}/ in every case, switcher or not -- must keep
-  // working for them exactly as if this script did not exist.
+  // its map in place, instead of navigating. A plain left click (no
+  // modifier) is the only case this code ever intercepts: a middle-click,
+  // a ctrl/cmd/shift/alt-click, or any button but the primary one are
+  // every browser's own "open in a new tab/window" or "open in background"
+  // gestures, and the anchor's href -- a real link to /basemaps/{name}/ in
+  // every case, switcher or not -- must keep working for them exactly as
+  // if this script did not exist.
   function shouldInterceptClick(event) {
     if (event.button !== 0) {
       return false;
@@ -1050,130 +1050,547 @@
     return !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
   }
 
-  function initBasemapSwitcher() {
-    var mapEl = document.getElementById("basemap-switcher-map");
-    if (!mapEl || typeof maplibregl === "undefined") {
-      return;
-    }
-    var links = Array.prototype.slice.call(
-      document.querySelectorAll("[data-basemap-switch]")
-    );
-    if (!links.length) {
-      return;
-    }
+  // --- compare-mode brief (2026-12-18): Single/Swipe/Side-by-side ---------
+  //
+  // One controller object per map (left always exists; right is created
+  // only on entering Swipe/Side-by-side and torn down -- map.remove() --
+  // on returning to Single, per the brief's resource-cost note: two WebGL
+  // contexts are never held open on Single, which is the common case).
+  //
+  // Each controller owns exactly the per-map state the old single-map
+  // initBasemapSwitcher used to keep in closure variables (currentStyleName
+  // and friends), so the same correctness property now holds independently
+  // on both sides.
 
+  // What the swipe divider and the right pane's clip should be for a
+  // given mode. Pure, and exported, so the "every mode but swipe clears
+  // them" rule is testable without a DOM. That rule is the one that was
+  // wrong: an inline clip left over from swipe survived into
+  // side-by-side and clipped away half of the right pane, which already
+  // only has half the stage -- content jammed against the right edge
+  // with white where the clip ate it. An inline CSSOM property beats the
+  // stylesheet's per-mode rules, so only an explicit clear undoes it.
+  function swipeStylesFor(mode, pct) {
+    if (mode !== "swipe") {
+      return { left: "", clipPath: "", valueNow: null };
+    }
+    var clamped = Number(pct);
+    if (!isFinite(clamped)) {
+      clamped = 50;
+    }
+    clamped = Math.max(0, Math.min(100, clamped));
+    return {
+      left: clamped + "%",
+      clipPath: "inset(0 0 0 " + clamped + "%)",
+      valueNow: String(Math.round(clamped)),
+    };
+  }
+
+  // `initial` ({name, url}) overrides the element's data-default-style-*.
+  // The right map is destroyed on returning to Single and rebuilt on
+  // re-entering a compare mode, so without this it reopened on the
+  // element's fixed default while the right picker still showed, and
+  // still linked to, whatever the reader had chosen. Opening on the
+  // remembered style keeps the two in step, and doing it here rather
+  // than with a setStyle after construction avoids painting the default
+  // style first. controller.name is set from the same value below, so
+  // the styledata handler's hybrid check is right from the first event.
+  function createMapController(mapEl, containerId, initial) {
     var eoxSource = eoxSourceFromElement(mapEl);
-    var defaultStyleUrl = mapEl.getAttribute("data-default-style-url");
-    var currentStyleName = mapEl.getAttribute("data-default-style-name") || "";
-    var statusEl = document.getElementById("basemap-switch-status");
+    var defaultStyleUrl =
+      (initial && initial.url) || mapEl.getAttribute("data-default-style-url");
+    var name =
+      (initial && initial.name) ||
+      mapEl.getAttribute("data-default-style-name") ||
+      "";
 
     var map = new maplibregl.Map({
-      container: "basemap-switcher-map",
+      container: containerId,
       style: defaultStyleUrl || { version: 8, sources: {}, layers: [] },
       center: [0, 20],
       zoom: 1,
     });
     map.addControl(new maplibregl.NavigationControl());
 
-    // Review fix round 6, item 7: a style.load event is not reliably
-    // attributable to the LATEST setStyle() call by reading currentStyleName
-    // live -- maplibre-gl's own Style.loadURL() (3.6.2 source) only guards
-    // clearing _loadStyleRequest against a stale response, not the _load()
-    // call that follows it and fires style.load, so a request superseded by
-    // a later switch can still complete and fire late. A fast
-    // light -> hybrid click could then have light's own late style.load see
-    // currentStyleName already reassigned to "portolan-hybrid" and add the
-    // EOX raster under the still-displayed light style for a frame. Each
-    // switch (including the map's own construction above) queues the name
-    // it expects in the order it was requested; the one persistent listener
-    // below always consumes the oldest queued name, so it acts on the style
-    // that actually just finished loading, not whatever name is live by the
-    // time the event arrives. Still one listener, not a fresh one-shot per
-    // switch (fix-round-1-F2's reasoning, noted here before this comment
-    // was rewritten, still holds against THAT pattern).
-    var pendingStyleNames = [currentStyleName];
+    var controller = { map: map, name: name, eoxSource: eoxSource };
 
-    map.on("style.load", function () {
-      var name = pendingStyleNames.length ? pendingStyleNames.shift() : currentStyleName;
-      if (name === "portolan-hybrid") {
+    // 2026-12-18 finding (verified against maplibre-gl 3.6.2 source via
+    // Context7, not assumed -- this is the bug behind the original user
+    // report that selecting portolan-hybrid on /basemaps/ showed no
+    // imagery): Map#setStyle() diffs against the current style whenever
+    // one is already loaded and options.diff !== false (ui/map.ts,
+    // setStyle() -- true for EVERY switch here, since diff is never
+    // turned off and a style is always already loaded after the first
+    // one). The diff path calls Style#setState() directly and NEVER
+    // calls Style#_load() again -- and 'style.load' is fired ONLY from
+    // _load(), once, the very first time a style is ever loaded onto a
+    // map. The single-map switcher this replaced listened for
+    // 'style.load' on every switch (with an elaborate queue to attribute
+    // a late event to the right name) -- but that event was firing
+    // exactly ONCE per map's lifetime regardless, so the EOX add/remove
+    // below it silently never ran again after the first style. It never
+    // showed up as a bug before because removeEoxImagery() on every
+    // non-hybrid style is a harmless no-op either way; portolan-hybrid is
+    // the one style where the missing call is visible at all.
+    //
+    // The fix is 'styledata', not 'style.load': Style#update() (reached
+    // from both _load() and the diff path's setState()) fires a style
+    // 'data' event once its queued mutations are applied, which the map
+    // re-fires as 'styledata' -- on the FIRST load and on every later
+    // diffed switch alike, always after sources/layers already reflect
+    // the new style (confirmed: ensureEoxImagery's map.getStyle().layers
+    // read never saw an empty/stale list in testing). ensureEoxImagery
+    // and removeEoxImagery are both already idempotent (each starts with
+    // a map.getSource()/getLayer() presence check), which is what makes
+    // listening to an event that can fire more than once per switch safe
+    // with no "is this the switch I asked for" bookkeeping at all -- no
+    // queue needed, unlike the 'style.load' approach this replaces.
+    //
+    // This keeps diffed setStyle (never turning it off): the alternative
+    // the brief raised, { diff: false } plus a manual camera restore,
+    // would make 'style.load' fire reliably again, but at the cost of a
+    // full Style teardown/rebuild -- a fresh ImageManager, and sprite/
+    // glyph sources refetched -- on every switch, for a problem that was
+    // really just this code listening for the wrong event.
+    map.on("styledata", function () {
+      if (controller.name === "portolan-hybrid") {
+        // Item 3 of the brief ("if hybrid is selected in a compare mode,
+        // the imagery must sit under the hybrid side only"): ensure/remove
+        // is called on THIS controller's own map only, with THIS
+        // controller's own eoxSource, so the left and right maps never
+        // affect each other's imagery.
         ensureEoxImagery(map, eoxSource);
       } else {
         removeEoxImagery(map);
       }
     });
+    return controller;
+  }
 
-    function cardTitle(link) {
-      var titleEl = link.querySelector(".basemap-card-title");
-      return titleEl ? titleEl.textContent : link.getAttribute("data-style-name");
+  function chipTitle(link) {
+    return link.textContent || link.getAttribute("data-style-name");
+  }
+
+  function announceCompare(statusEl, text) {
+    // Review fix round 6, item 6 (preserved): the only visible evidence a
+    // switch happened is the map canvas repainting and the clicked chip's
+    // own look -- nothing tells a screen-reader user anything changed.
+    // role="status"/aria-live="polite" (basemaps_index.html) means this is
+    // read out without moving focus off the chip just clicked.
+    if (statusEl) {
+      statusEl.textContent = text;
     }
+  }
 
-    function announce(text) {
-      // Review fix round 6, item 6: the only visible evidence a switch
-      // happened is the map canvas repainting and the clicked card's own
-      // look -- nothing tells a screen-reader user anything changed.
-      // role="status"/aria-live="polite" (basemaps_index.html) means this
-      // is read out without moving focus off the card just clicked.
-      if (statusEl) {
-        statusEl.textContent = text;
+  // Updates the one fixed description/"own page" line for this side so it
+  // never reflows the page as the selection changes (item 1 of the brief).
+  function updateDescription(side, link) {
+    var textEl = document.querySelector('[data-basemap-description-text="' + side + '"]');
+    var linkEl = document.querySelector('[data-basemap-description-link="' + side + '"]');
+    if (textEl) {
+      textEl.textContent = link.getAttribute("data-description") || "";
+    }
+    if (linkEl) {
+      linkEl.setAttribute("href", link.getAttribute("href"));
+    }
+  }
+
+  // Sets which chip (on this side only -- left and right are independent)
+  // carries .is-active/aria-current, across every family's row, not just
+  // the currently visible one.
+  function setActiveChip(side, name) {
+    var links = document.querySelectorAll('[data-basemap-switch="' + side + '"]');
+    links.forEach(function (link) {
+      var isActive = link.getAttribute("data-style-name") === name;
+      link.classList.toggle("is-active", isActive);
+      if (isActive) {
+        link.setAttribute("aria-current", "true");
+      } else {
+        link.removeAttribute("aria-current");
       }
-    }
+    });
+  }
 
-    function setActiveLink(name) {
-      links.forEach(function (link) {
-        var isActive = link.getAttribute("data-style-name") === name;
-        link.classList.toggle("is-active", isActive);
-        if (isActive) {
-          link.setAttribute("aria-current", "true");
-        } else {
-          link.removeAttribute("aria-current");
-        }
-      });
-    }
-
+  // Wires one side's chips to switch getController()'s live map -- a
+  // function, not a captured controller, because the right controller is
+  // destroyed and recreated as a reader enters/leaves Swipe/Side-by-side
+  // (brief: "only create the second map when a compare mode is entered,
+  // and tear it down... when returning to Single"); wiring the chip click
+  // listeners once, here, and always reading the CURRENT controller through
+  // this function, is what keeps a mode toggle from accumulating a fresh
+  // set of listeners on the same anchors every time the right map comes
+  // back.
+  function wireChipPicker(pickerEl, getController, side, statusEl, onChoose) {
+    var links = Array.prototype.slice.call(
+      pickerEl.querySelectorAll('[data-basemap-switch="' + side + '"]')
+    );
     links.forEach(function (link) {
       link.addEventListener("click", function (event) {
         if (!shouldInterceptClick(event)) {
           return;
         }
+        var controller = getController();
+        // No live map for this side (Single mode, or maplibre never
+        // loaded): nothing to switch in place, so let the click navigate
+        // to the style's own page -- exactly the no-JS behaviour.
+        if (!controller) {
+          return;
+        }
         var name = link.getAttribute("data-style-name");
         var url = link.getAttribute("data-style-url");
         // Nothing to switch to, or it is already showing: let the click
-        // navigate. Every card is a real link to that style's own page,
-        // and says so ("See this style's own page"), so swallowing the
-        // click here would make the selected card -- which is one of them
-        // from first paint -- a dead link, keyboard included.
-        if (!url || name === currentStyleName) {
+        // navigate. Every chip is a real link to that style's own page, so
+        // swallowing the click here would make the selected chip -- which
+        // is one of them from first paint -- a dead link, keyboard
+        // included (the bug this must never reintroduce).
+        if (!url || name === controller.name) {
           return;
         }
         event.preventDefault();
-        var previous = currentStyleName;
-        currentStyleName = name;
-        setActiveLink(name);
-        pendingStyleNames.push(name);
-        announce("Now showing " + cardTitle(link) + ".");
+        var previous = controller.name;
+        controller.name = name;
+        if (onChoose) {
+          onChoose(name, url);
+        }
+        var rememberedRight = function (revertName) {
+          if (!onChoose) return;
+          var prevLink = pickerEl.querySelector(
+            '[data-style-name="' + revertName + '"]'
+          );
+          onChoose(revertName, prevLink && prevLink.getAttribute("data-style-url"));
+        };
+        setActiveChip(side, name);
+        announceCompare(statusEl, (side === "right" ? "Right: now showing " : "Now showing ") + chipTitle(link) + ".");
+        updateDescription(side, link);
         // A style URL that fails to load leaves the map showing the old
-        // style; without this the card would keep claiming the new one.
-        map.once("error", function () {
-          // This request never reaches Style._load() (loadURL's own catch
-          // swallows the failure first), so it will never shift off the
-          // queue above on its own -- drop it here, or every later switch's
-          // style.load would be matched against this dead entry instead.
-          var idx = pendingStyleNames.indexOf(name);
-          if (idx !== -1) {
-            pendingStyleNames.splice(idx, 1);
+        // style; without this the chip would keep claiming the new one.
+        //
+        // The handler is removed as soon as the switch succeeds, because
+        // MapLibre fires map-level 'error' for ordinary runtime failures
+        // too -- a tile or a glyph range that 404s, long after the style
+        // itself loaded fine. A surviving once() handler would take the
+        // next such error as proof this switch had failed and revert the
+        // chip and the announcement to the previous style while the map
+        // went on showing the new one correctly.
+        var onSwitchError = function () {
+          if (controller.name !== name) return;
+          controller.name = previous;
+          setActiveChip(side, previous);
+          if (side === "right") {
+            rememberedRight(previous);
           }
-          if (currentStyleName !== name) return;
-          currentStyleName = previous;
-          setActiveLink(previous);
-          announce("Could not load " + cardTitle(link) + "; still showing the previous style.");
+          announceCompare(
+            statusEl,
+            (side === "right" ? "Right: could not load " : "Could not load ") +
+              chipTitle(link) +
+              "; still showing the previous style."
+          );
+        };
+        controller.map.once("error", onSwitchError);
+        controller.map.once("idle", function () {
+          controller.map.off("error", onSwitchError);
         });
         // Diffed setStyle (MapLibre's default) never moves the camera --
         // style.ts's diff skips every setCenter/setZoom/setBearing/
-        // setPitch command -- so the centre/zoom every card is compared
-        // at is preserved for free; no manual jumpTo needed.
-        map.setStyle(url);
+        // setPitch command -- so the centre/zoom every chip is compared at
+        // is preserved for free; no manual jumpTo needed.
+        //
+        // 2026-12-18 investigation (verified, not assumed): a suspicion
+        // that diffed setStyle leaves stale paint properties behind after
+        // a switch (raised against portolan-positron -> protomaps-light,
+        // "grey labels rendering pink") was checked directly against a
+        // live map -- map.getPaintProperty('places_country', 'text-color')
+        // read back immediately after a real chip-driven switch to
+        // protomaps-dark returned "#5c5c5c" (background-color
+        // "#34373d"), byte-identical to both protomaps-dark.json's own
+        // raw paint value AND a second, independently-constructed
+        // maplibregl.Map loading that same style fresh (no diff at all).
+        // Diffed setStyle is clean: nothing here was changed as a result.
+        controller.map.setStyle(url);
       });
     });
+  }
+
+  // Wires one side's family-switch buttons: clicking one shows that
+  // family's chip row and hides the others, on this side only. Pure DOM,
+  // independent of maplibre, so it works even if the MapLibre script
+  // itself failed to load (SRI mismatch, CDN down) -- only the chip click
+  // handling above actually needs a map.
+  function wireFamilySwitch(pickerEl, side) {
+    var switchEl = pickerEl.querySelector('[data-basemap-family-switch="' + side + '"]');
+    var rows = Array.prototype.slice.call(pickerEl.querySelectorAll(".basemap-chip-row"));
+    if (!switchEl || !rows.length) {
+      return;
+    }
+    var buttons = Array.prototype.slice.call(
+      switchEl.querySelectorAll("[data-basemap-family]")
+    );
+
+    function showFamily(familyId) {
+      rows.forEach(function (row) {
+        row.hidden = row.getAttribute("data-family") !== familyId;
+      });
+      buttons.forEach(function (button) {
+        var isActive = button.getAttribute("data-basemap-family") === familyId;
+        button.classList.toggle("is-active", isActive);
+        button.setAttribute("aria-pressed", isActive ? "true" : "false");
+      });
+    }
+
+    buttons.forEach(function (button) {
+      button.addEventListener("click", function () {
+        showFamily(button.getAttribute("data-basemap-family"));
+      });
+    });
+
+    // Server-rendered state shows every family's row (so every chip stays
+    // a reachable link with JS disabled -- see basemaps_index.html's own
+    // comment on this macro); once JS is running, collapse down to
+    // whichever family the template already marked .is-active -- the one
+    // this side's default style actually belongs to.
+    var initiallyActive = switchEl.querySelector(".basemap-family-button.is-active");
+    if (initiallyActive) {
+      showFamily(initiallyActive.getAttribute("data-basemap-family"));
+    }
+  }
+
+  // Binds two maps' cameras together: panning/zooming either one moves
+  // both (needed in both Swipe and Side-by-side -- the brief's "both
+  // swipe and side by side view" compare the same place, not just the
+  // same style pair). The naive version of this -- both maps' "move"
+  // handlers calling the other's jumpTo() -- echoes forever, since
+  // jumpTo() fires "move" synchronously; the guard here (verified against
+  // @mapbox/mapbox-gl-sync-move's own technique, which maplibre-gl-compare
+  // itself relies on for exactly this) is to turn the OTHER map's listener
+  // off before copying into it, and back on immediately after, rather than
+  // a boolean flag -- the off() happens before the synchronous jumpTo()
+  // re-enters that same listener, so the re-entrant call is a no-op by
+  // construction, not by a flag it has to remember to check.
+  function syncMaps(mapA, mapB) {
+    function copyCamera(from, to) {
+      to.jumpTo({
+        center: from.getCenter(),
+        zoom: from.getZoom(),
+        bearing: from.getBearing(),
+        pitch: from.getPitch(),
+      });
+    }
+    function onAMove() {
+      mapB.off("move", onBMove);
+      copyCamera(mapA, mapB);
+      mapB.on("move", onBMove);
+    }
+    function onBMove() {
+      mapA.off("move", onAMove);
+      copyCamera(mapB, mapA);
+      mapA.on("move", onAMove);
+    }
+    // Align B to A's current view the moment they are bound, so Swipe/
+    // Side-by-side never opens on two different places.
+    copyCamera(mapA, mapB);
+    mapA.on("move", onAMove);
+    mapB.on("move", onBMove);
+    return function unsync() {
+      mapA.off("move", onAMove);
+      mapB.off("move", onBMove);
+    };
+  }
+
+  function initBasemapCompare() {
+    var stageEl = document.querySelector("[data-basemap-stage]");
+    var leftMapEl = document.getElementById("basemap-switcher-map");
+    if (!stageEl || !leftMapEl) {
+      return;
+    }
+    var statusEl = document.getElementById("basemap-switch-status");
+    var leftPickerEl = document.querySelector('[data-basemap-picker="left"]');
+    var rightPickerEl = document.querySelector('[data-basemap-picker="right"]');
+
+    // The family switch is pure DOM and works with no map at all -- wire
+    // it unconditionally, left and right, before any maplibre check.
+    if (leftPickerEl) wireFamilySwitch(leftPickerEl, "left");
+    if (rightPickerEl) wireFamilySwitch(rightPickerEl, "right");
+
+    if (typeof maplibregl === "undefined") {
+      // No live map: every chip and the mode buttons simply do nothing
+      // beyond what the family switch above already does, and every chip
+      // is still a real link to its own page.
+      return;
+    }
+
+    var rightMapEl = document.getElementById("basemap-switcher-map-right");
+    var dividerEl = document.querySelector("[data-basemap-swipe-divider]");
+    var modeSwitchEl = document.querySelector("[data-basemap-mode-switch]");
+
+    var leftController = createMapController(leftMapEl, "basemap-switcher-map");
+    var rightController = null;
+    // The right side's last chosen style, so a Single round trip does not
+    // silently reset the right map to its default while the right picker
+    // still shows the old choice. Seeded null: until the reader picks
+    // something, the element's own default is correct.
+    var rightChoice = null;
+    var unsync = null;
+
+    function getLeftController() {
+      return leftController;
+    }
+    function getRightController() {
+      return rightController;
+    }
+
+    if (leftPickerEl) wireChipPicker(leftPickerEl, getLeftController, "left", statusEl);
+    if (rightPickerEl)
+      wireChipPicker(rightPickerEl, getRightController, "right", statusEl, function (
+        name,
+        url
+      ) {
+        rightChoice = { name: name, url: url };
+      });
+
+    function resizeMaps() {
+      // The stage's CSS layout (width/clip-path) only settles after the
+      // data-mode attribute change is painted; resize() on the next frame
+      // is what keeps MapLibre's own canvas size in step with it (MapLibre
+      // only auto-resizes on a window "resize" event, never on a plain CSS
+      // layout change with no such event).
+      requestAnimationFrame(function () {
+        leftController.map.resize();
+        if (rightController) {
+          rightController.map.resize();
+        }
+      });
+    }
+
+    var swipePct = 50;
+
+    function setSwipePosition(pct) {
+      // CSSOM property writes (el.style.foo = ...), not a style=""
+      // attribute -- CSP's style-src governs the latter only, so this
+      // needs no 'unsafe-inline' and no CSP change (verified against the
+      // CSP3 spec and maplibre-gl-compare's own equivalent code, which
+      // uses the same technique for its divider).
+      swipePct = Math.max(0, Math.min(100, pct));
+      applySwipeStyles("swipe", swipePct);
+    }
+
+    function teardownRight() {
+      if (unsync) {
+        unsync();
+        unsync = null;
+      }
+      if (rightController) {
+        rightController.map.remove();
+        rightController = null;
+      }
+    }
+
+    function ensureRight() {
+      if (rightController) {
+        return;
+      }
+      rightController = createMapController(
+        rightMapEl,
+        "basemap-switcher-map-right",
+        rightChoice
+      );
+      unsync = syncMaps(leftController.map, rightController.map);
+    }
+
+    // Apply what swipeStylesFor decides for this mode. Only swipe gets a
+    // divider offset and a clip; every other mode clears them, and
+    // clearing has to be explicit because these are CSSOM property
+    // writes and an inline property beats the per-mode rules in the
+    // stylesheet. Leaving them set was a real bug: side-by-side gives
+    // the right pane its own half of the stage, and a surviving
+    // inset(0 0 0 50%) then clips away half of that half -- the pane's
+    // content jammed against the right edge, white where the clip ate
+    // it.
+    function applySwipeStyles(mode, pct) {
+      var want = swipeStylesFor(mode, pct);
+      if (dividerEl) {
+        dividerEl.style.left = want.left;
+        if (want.valueNow === null) {
+          dividerEl.removeAttribute("aria-valuenow");
+        } else {
+          dividerEl.setAttribute("aria-valuenow", want.valueNow);
+        }
+      }
+      if (rightMapEl) {
+        rightMapEl.style.clipPath = want.clipPath;
+      }
+    }
+
+    function setMode(mode) {
+      stageEl.setAttribute("data-mode", mode);
+      if (mode === "single") {
+        teardownRight();
+        applySwipeStyles(mode, swipePct);
+      } else {
+        ensureRight();
+        applySwipeStyles(mode, swipePct);
+      }
+      if (rightPickerEl) {
+        rightPickerEl.hidden = mode === "single";
+      }
+      resizeMaps();
+    }
+
+    if (modeSwitchEl) {
+      var modeButtons = Array.prototype.slice.call(
+        modeSwitchEl.querySelectorAll("[data-basemap-mode]")
+      );
+      modeButtons.forEach(function (button) {
+        button.addEventListener("click", function () {
+          var mode = button.getAttribute("data-basemap-mode");
+          modeButtons.forEach(function (b) {
+            var isActive = b === button;
+            b.classList.toggle("is-active", isActive);
+            b.setAttribute("aria-pressed", isActive ? "true" : "false");
+          });
+          setMode(mode);
+        });
+      });
+    }
+
+    if (dividerEl) {
+      var dragging = false;
+
+      function pctFromClientX(clientX) {
+        var rect = stageEl.getBoundingClientRect();
+        if (!rect.width) return 50;
+        return ((clientX - rect.left) / rect.width) * 100;
+      }
+
+      dividerEl.addEventListener("pointerdown", function (event) {
+        dragging = true;
+        dividerEl.setPointerCapture(event.pointerId);
+        setSwipePosition(pctFromClientX(event.clientX));
+      });
+      dividerEl.addEventListener("pointermove", function (event) {
+        if (!dragging) return;
+        setSwipePosition(pctFromClientX(event.clientX));
+      });
+      ["pointerup", "pointercancel"].forEach(function (type) {
+        dividerEl.addEventListener(type, function () {
+          dragging = false;
+        });
+      });
+      dividerEl.addEventListener("keydown", function (event) {
+        var current = parseFloat(dividerEl.getAttribute("aria-valuenow")) || 50;
+        if (event.key === "ArrowLeft") {
+          setSwipePosition(current - 2);
+        } else if (event.key === "ArrowRight") {
+          setSwipePosition(current + 2);
+        } else if (event.key === "Home") {
+          setSwipePosition(0);
+        } else if (event.key === "End") {
+          setSwipePosition(100);
+        } else {
+          return;
+        }
+        event.preventDefault();
+      });
+    }
   }
 
   function initBasemapDetailMap() {
@@ -1247,7 +1664,7 @@
       initSearch("tileset-search", "tileset-sections", "[data-tileset-section]");
       initMapPreview();
       initPagination();
-      initBasemapSwitcher();
+      initBasemapCompare();
       initBasemapDetailMap();
     });
   }
@@ -1278,6 +1695,7 @@
       styleCount: styleCount,
       shouldInterceptClick: shouldInterceptClick,
       eoxSourceFromElement: eoxSourceFromElement,
+      swipeStylesFor: swipeStylesFor,
       EOX_LAYER_ID: EOX_LAYER_ID,
     };
   }

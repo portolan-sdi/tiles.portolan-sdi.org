@@ -838,11 +838,11 @@ code {
   }
 }
 
-/* /basemaps/ and /basemaps/{name}/ (basemaps-pages design doc). Reuses the
-   existing tokens (--card-bg/--border/--accent) and the .preview-map /
-   .tileset sizing conventions rather than inventing a parallel scale. */
+/* /basemaps/ and /basemaps/{name}/ (basemaps-pages design doc, reworked
+   2026-12-18 for the compact chip picker + Single/Swipe/Side-by-side
+   compare modes). Reuses the existing tokens (--card-bg/--border/--accent)
+   rather than inventing a parallel scale. */
 
-.basemap-switcher-map,
 .basemap-detail-map {
   width: 100%;
   height: 480px;
@@ -851,69 +851,222 @@ code {
   margin: 0.75rem 0;
 }
 
-.basemap-cards {
-  list-style: none;
-  padding: 0;
-  margin: 0.75rem 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
-  gap: 0.75rem;
-}
+/* --- compare-mode segmented control (also used for the family switch) --- */
 
-.basemap-card {
+.basemap-mode-switch,
+.basemap-family-switch {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
   gap: 0.35rem;
-  height: 100%;
-  border: 1px solid var(--border);
-  border-radius: 0.5rem;
-  padding: 0.75rem 1rem;
-  background: var(--card-bg);
-  text-decoration: none;
-  color: inherit;
+  margin: 0.5rem 0;
 }
 
-.basemap-card:hover,
-.basemap-card:focus-visible {
+.basemap-mode-button,
+.basemap-family-button {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card-bg);
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.85rem;
+  padding: 0.3rem 0.85rem;
+  cursor: pointer;
+}
+
+.basemap-mode-button:hover,
+.basemap-family-button:hover,
+.basemap-mode-button:focus-visible,
+.basemap-family-button:focus-visible {
   border-color: var(--accent);
 }
 
-.basemap-card.is-active {
-  /* Review fix round 6, item 6: hover/focus-visible above already use
-     --accent for the border colour, so colour alone can't tell "selected"
-     apart from "the pointer happens to be over it" -- the background
-     tint and the bold .basemap-card-link below are the two cues that
-     still work with the pointer sitting on top. */
+.basemap-mode-button.is-active,
+.basemap-family-button.is-active {
   border-color: var(--accent);
   border-width: 2px;
-  padding: calc(0.75rem - 1px) calc(1rem - 1px);
+  padding: calc(0.3rem - 1px) calc(0.85rem - 1px);
   background: var(--accent-tint);
-}
-
-.basemap-card-title {
-  font-weight: 700;
   color: var(--fg);
+  font-weight: 700;
 }
 
-.basemap-card-desc {
+/* --- the map stage: one map in Single, two (layered or side by side) in
+   Swipe/Side-by-side, plus the draggable Swipe divider --------------------
+   site.js sets data-mode on .basemap-map-stage and, in Swipe, each
+   pointermove's clip-path/left offset via the CSSOM style IDL (never a
+   style="" attribute), which CSP's style-src governs only the latter --
+   see initBasemapCompare's own comment on this. */
+
+.basemap-map-stage {
+  position: relative;
+  width: 100%;
+  height: 480px;
+  margin: 0.75rem 0;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  overflow: hidden;
+}
+
+.basemap-map-stage .basemap-switcher-map {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.basemap-map-stage[data-mode="single"] .basemap-switcher-map-right,
+.basemap-map-stage[data-mode="single"] .basemap-swipe-divider,
+.basemap-map-stage[data-mode="side"] .basemap-swipe-divider {
+  display: none;
+}
+
+/* Swipe: the right map covers the whole stage and is clipped to its own
+   right-hand share by site.js (clip-path, updated on drag); the divider
+   sits on top of both maps at the clip boundary. */
+.basemap-map-stage[data-mode="swipe"] .basemap-switcher-map-right {
+  clip-path: inset(0 0 0 50%);
+}
+
+/* Swipe puts both maps over the whole stage, so each one's controls land
+   in the same corner. The right map's attribution stays inside its own
+   share because the clip cuts the rest away, but the left map's bar is
+   unclipped and runs the full width underneath it, so the two strings
+   collide. That bar is the one carrying the EOX attribution the hybrid
+   style's CC BY-NC-SA licence requires, so it has to stay readable:
+   move it to the stage's other corner, where it sits over the left map
+   it belongs to. The right map's zoom control lands exactly on the left
+   map's, leaving one of the two unusable; hide the duplicate, since the
+   maps' cameras are synced and either control drives both. */
+.basemap-map-stage[data-mode="swipe"]
+  #basemap-switcher-map
+  .maplibregl-ctrl-bottom-right {
+  right: auto;
+  left: 0;
+}
+
+.basemap-map-stage[data-mode="swipe"]
+  .basemap-switcher-map-right
+  .maplibregl-ctrl-top-right {
+  display: none;
+}
+
+.basemap-map-stage[data-mode="swipe"] .basemap-swipe-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 3px;
+  margin-left: -1.5px;
+  background: var(--bg);
+  box-shadow: 0 0 0 1px var(--accent);
+  cursor: ew-resize;
+  z-index: 2;
+  touch-action: none;
+}
+
+.basemap-map-stage[data-mode="swipe"] .basemap-swipe-divider::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 1.75rem;
+  height: 1.75rem;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+/* Side-by-side: two half-width panes with a plain static seam between
+   them -- no clip-path, no divider (there is nothing to drag: panning
+   either map moves both, via site.js's camera sync). */
+.basemap-map-stage[data-mode="side"] .basemap-switcher-map {
+  width: 50%;
+  border-right: 1px solid var(--border);
+}
+
+.basemap-map-stage[data-mode="side"] .basemap-switcher-map-right {
+  left: 50%;
+  width: 50%;
+  clip-path: none;
+}
+
+/* --- the picker: a family switch, one chip row per family, and a fixed
+   description/"own page" line that never reflows as the selection
+   changes --------------------------------------------------------------- */
+
+.basemap-picker {
+  margin: 0.75rem 0;
+}
+
+.basemap-picker-heading {
+  margin: 0 0 0.3rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.basemap-chip-row {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 0.35rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+/* An author rule and the UA's own [hidden] { display: none } rule have
+   equal specificity, and an author rule wins that tie -- so without this,
+   site.js's initFamilySwitch setting .hidden on a non-selected row (or the
+   right picker's own [hidden] attribute while in Single mode) would be
+   silently overridden by the display: flex above, showing every family's
+   chips at once even with JS running. This one rule is what keeps the
+   hidden family's row (and the hidden right picker) actually hidden. */
+.basemap-chip-row[hidden] {
+  display: none;
+}
+
+.basemap-chip {
+  display: inline-block;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.3rem 0.85rem;
+  background: var(--card-bg);
+  color: var(--fg);
+  text-decoration: none;
+  font-size: 0.9rem;
+  white-space: nowrap;
+}
+
+.basemap-chip:hover,
+.basemap-chip:focus-visible {
+  border-color: var(--accent);
+}
+
+.basemap-chip.is-active {
+  border-color: var(--accent);
+  border-width: 2px;
+  padding: calc(0.3rem - 1px) calc(0.85rem - 1px);
+  background: var(--accent-tint);
+  font-weight: 700;
+}
+
+.basemap-picker-description {
+  margin: 0.35rem 0 0;
+  min-height: 1.4em;
   color: var(--muted);
   font-size: 0.9rem;
-  flex-grow: 1;
 }
 
-.basemap-card-link {
-  font-size: 0.85rem;
-  color: var(--accent);
-}
-
-.basemap-card.is-active .basemap-card-link {
-  font-weight: 700;
+.basemap-picker-description a {
+  white-space: nowrap;
 }
 
 /* Visually hidden but still announced by a screen reader -- the standard
    clip-based idiom (not display:none, which pulls content out of the
    accessibility tree too). Review fix round 6, item 6: backs the
-   aria-live region site.js's initBasemapSwitcher writes to on every
+   aria-live region site.js's initBasemapCompare writes to on every
    switch, so a screen-reader user is told the map's style changed even
    though nothing on the visible page says so otherwise. */
 .visually-hidden {

@@ -2162,3 +2162,106 @@ def test_the_selected_basemap_chip_is_not_just_a_hovered_one() -> None:
     body = css[start : css.index("}", start)]
     assert "background: var(--accent-tint)" in body
     assert "font-weight: 700" in body
+
+
+def _full_with_two_styles_on_one_tileset():
+    """trimet/roads with an extra non-default style beside the fixture's own.
+
+    The base fixture already publishes "default" and "muted" for this
+    tileset, so this adds a third.
+    """
+    full, _gateway = build_full_and_gateway()
+    full["styles"]["trimet/roads/style-by-type"] = {
+        "tileset_ids": ["trimet/roads"],
+        "source_href": "https://trimet.example.org/styles/roads-by-type.json",
+        "title": "TriMet Roads by type",
+        "is_default": False,
+        "result": "ok",
+        "notes": [],
+    }
+    return full
+
+
+def _roads_option(tmp_path) -> str:
+    """The rendered <option> for trimet/roads, tag only."""
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    start = text.index('<option value="trimet/roads"')
+    return text[start : text.index(">", text.index("data-styles", start)) + 1]
+
+
+def test_the_tileset_option_carries_every_style_not_just_the_default(tmp_path) -> None:
+    """The preview used style_links[0] alone and offered no way to the rest."""
+    pages.write_pages(tmp_path, _full_with_two_styles_on_one_tileset())
+    option = _roads_option(tmp_path)
+
+    urls = re.findall(r'"url": "([^"]+)"', option)
+    assert len(urls) == 3, f"expected all three published styles, got {urls}"
+    assert any(url.endswith("style-by-type.json") for url in urls), (
+        "the extra style is published but the <option> does not carry it, so "
+        "the style picker cannot offer it"
+    )
+    # The publisher's own titles, shown verbatim rather than derived from
+    # the asset key, which would be us inventing names for their work.
+    assert "TriMet Roads by type" in option
+
+
+def test_the_declared_default_style_comes_first_in_the_option(tmp_path) -> None:
+    """Entry 0 must be the style the publisher marked default.
+
+    The picker opens on entry 0, so this ordering is the whole reason the
+    preview shows the publisher's choice. The obvious test -- compare
+    entry 0 against data-style-url -- CANNOT FAIL: both are
+    style_links[0], so it only proves the template read index 0 twice.
+    That tautology is how an alphabetical order shipped while the code
+    claimed to honour the Portolan `default: true` marker.
+
+    So this uses a non-default style whose key sorts BEFORE the default.
+    """
+    full, _gateway = build_full_and_gateway()
+    # "aerial" sorts before "default"; is_default is False.
+    full["styles"]["trimet/roads/aerial"] = {
+        "tileset_ids": ["trimet/roads"],
+        "source_href": "https://trimet.example.org/styles/aerial.json",
+        "title": "Aerial",
+        "is_default": False,
+        "result": "ok",
+        "notes": [],
+    }
+    pages.write_pages(tmp_path, full)
+    option = _roads_option(tmp_path)
+
+    urls = re.findall(r'"url": "([^"]+)"', option)
+    assert urls[0].endswith("default.json"), (
+        f"the picker opens on entry 0, and entry 0 is not the declared default; the list is {urls}"
+    )
+    # The pre-picker fallback is the same value and was wrong the same way.
+    fallback = re.search(r'data-style-url="([^"]+)"', option)
+    assert fallback is not None and fallback.group(1).endswith("default.json")
+
+
+def test_a_single_style_tileset_carries_no_style_list(tmp_path) -> None:
+    """The attribute costs bytes against the inline-section budget and the
+    picker needs two styles before it shows anything, so a tileset with one
+    style must not carry it at all."""
+    full, _gateway = build_full_and_gateway()
+    for key in [k for k in full["styles"] if k.startswith("trimet/roads/")][1:]:
+        del full["styles"][key]
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    start = text.index('<option value="trimet/roads"')
+    option = text[start : text.index(">", start) + 1]
+    assert "data-style-url=" in option, "the single style is still the preview's"
+    assert "data-styles=" not in option
+
+
+def test_the_catalog_page_has_a_style_picker_the_script_can_fill(tmp_path) -> None:
+    pages.write_pages(tmp_path, _full_with_two_styles_on_one_tileset())
+    text = (tmp_path / "catalogs" / "trimet" / "index.html").read_text()
+    assert 'id="style-picker"' in text
+    # Hidden until site.js finds a tileset with more than one style, so a
+    # catalog publishing one style per tileset looks exactly as it did.
+    assert 'id="style-picker-row" hidden' in text
+
+    js = (tmp_path / "assets" / "site.js").read_text()
+    assert "syncStylePicker" in js
+    assert 'getElementById("style-picker")' in js

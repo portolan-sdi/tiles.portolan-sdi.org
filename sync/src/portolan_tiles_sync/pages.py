@@ -600,6 +600,12 @@ def _tileset_section(
             "key": style_key,
             "id": styles_by_key[style_key]["id"],
             "url": styles_by_key[style_key]["url"],
+            # The publisher's own title for the style. The preview's style
+            # picker shows it verbatim rather than deriving a label from the
+            # asset key, which would be us inventing names for their work.
+            # Falls back to the style id so an option is never blank.
+            "title": styles_by_key[style_key].get("title")
+            or styles_by_key[style_key]["id"],
             # already capped by sanitize.display_notes in documents.py.
             "notes": styles_by_key[style_key].get("notes") or [],
         }
@@ -636,6 +642,17 @@ def _tileset_section(
     return {
         **tileset,
         "style_links": style_links,
+        # What the preview's style picker needs, and nothing else: the
+        # <option> carries this as a JSON attribute, so it stays small.
+        #
+        # Order comes from documents._build_tileset_style_index, which puts
+        # the collection's declared default (the Portolan `default: true`
+        # marker) first. Not from styles.py's sort, which governs only its
+        # own per-collection processing cap and never reaches this list --
+        # a misreading that shipped a picker opening on the wrong style.
+        "style_options": [
+            {"url": link["url"], "title": link["title"]} for link in style_links
+        ],
         "rendered_tile_url": rendered_tile_url,
         "styles_remaining": style_count - len(style_links),
         "layers_shown": layers_shown,

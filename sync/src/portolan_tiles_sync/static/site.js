@@ -366,6 +366,28 @@
     });
   }
 
+  function parseStylesAttribute(value) {
+    // data-styles is the tileset's published styles, JSON-encoded by
+    // |tojson exactly as data-layers is. Entries without a usable url are
+    // dropped rather than becoming blank options, and a malformed
+    // attribute yields no styles rather than throwing, so the preview
+    // falls back to data-style-url -- what shipped before the picker.
+    if (!value) {
+      return [];
+    }
+    try {
+      var parsed = JSON.parse(value);
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      return parsed.filter(function (style) {
+        return style && typeof style.url === "string" && style.url;
+      });
+    } catch (e) {
+      return [];
+    }
+  }
+
   function parseLayersAttribute(value) {
     // review fix round 2, item 4: data-layers is JSON-encoded (never
     // comma-joined, which would split a layer id containing a comma into
@@ -450,7 +472,13 @@
     // fetch of any kind (fix round 1, F1), wrapped in a resolved promise
     // so both branches join runPreviewLoad() the same way.
     function overlayStyleForOption(option) {
-      var styleUrl = option.getAttribute("data-style-url");
+      // The style picker wins when it holds a choice for THIS tileset;
+      // syncStylePicker repopulates it before every load, so a stale URL
+      // from the previously selected tileset can never be read here.
+      var stylePicker = document.getElementById("style-picker");
+      var styleUrl =
+        (stylePicker && !stylePicker.disabled && stylePicker.value) ||
+        option.getAttribute("data-style-url");
       if (styleUrl) {
         return fetchStyleJson(styleUrl);
       }
@@ -502,8 +530,55 @@
       });
     }
 
-    picker.addEventListener("change", load);
-    map.on("load", load);
+    // Refill the style picker for the selected tileset, and report whether
+    // it ended up with anything worth showing.
+    //
+    // Kept deliberately dumb: it rebuilds the options every time rather
+    // than diffing, so there is no path where the picker's value belongs
+    // to a tileset other than the one selected. Option 0 is the
+    // collection's declared default (contracts.md orders styles "the
+    // default style first"), so reopening on it is the documented
+    // behaviour, not a guess.
+    function syncStylePicker() {
+      var row = document.getElementById("style-picker-row");
+      var stylePicker = document.getElementById("style-picker");
+      if (!row || !stylePicker) {
+        return;
+      }
+      var option = selectedOption();
+      var styles = option
+        ? parseStylesAttribute(option.getAttribute("data-styles"))
+        : [];
+      stylePicker.innerHTML = "";
+      styles.forEach(function (style) {
+        var styleOption = document.createElement("option");
+        styleOption.value = style.url;
+        styleOption.textContent = style.title || style.url;
+        stylePicker.appendChild(styleOption);
+      });
+      // One style is not a choice, so the row stays hidden and the picker
+      // is disabled -- disabled, so overlayStyleForOption ignores its
+      // value rather than racing the data-style-url it duplicates.
+      var offerChoice = styles.length > 1;
+      row.hidden = !offerChoice;
+      stylePicker.disabled = !offerChoice;
+      if (offerChoice) {
+        stylePicker.selectedIndex = 0;
+      }
+    }
+
+    picker.addEventListener("change", function () {
+      syncStylePicker();
+      load();
+    });
+    var stylePickerEl = document.getElementById("style-picker");
+    if (stylePickerEl) {
+      stylePickerEl.addEventListener("change", load);
+    }
+    map.on("load", function () {
+      syncStylePicker();
+      load();
+    });
   }
 
   function addPickerOption(tileset) {
@@ -520,6 +595,21 @@
     option.setAttribute("data-bounds", (tileset.bounds || []).join(","));
     if (tileset._styleLinks && tileset._styleLinks.length) {
       option.setAttribute("data-style-url", tileset._styleLinks[0].url);
+      // Same shape and the same guard the server applies in
+      // _tileset_option.html, so a tileset fetched from the catalog index
+      // gets the style picker too rather than silently offering only its
+      // first style. Order is the index's, which documents.py puts
+      // default-first.
+      if (tileset._styleLinks.length > 1) {
+        option.setAttribute(
+          "data-styles",
+          JSON.stringify(
+            tileset._styleLinks.map(function (link) {
+              return { url: link.url, title: link.title || link.id || link.url };
+            })
+          )
+        );
+      }
     }
     // raster-preview brief: when the catalog also publishes raster records
     // (contracts.md §18), the picker's tileset options live in a
@@ -2694,6 +2784,7 @@
       BASEMAP_GRACE_PERIOD_MS: BASEMAP_GRACE_PERIOD_MS,
       STYLE_FETCH_TIMEOUT_MS: STYLE_FETCH_TIMEOUT_MS,
       parseLayersAttribute: parseLayersAttribute,
+      parseStylesAttribute: parseStylesAttribute,
       qgisTilesUrl: qgisTilesUrl,
       buildQgisSnippet: buildQgisSnippet,
       buildMaplibreSnippet: buildMaplibreSnippet,

@@ -1,0 +1,186 @@
+{% extends "base.html" %}
+{% block title %}Customize a basemap &middot; Portolan Tiles{% endblock %}
+{% block head_extra %}
+<link rel="stylesheet" href="{{ maplibre_css_url }}" integrity="{{ maplibre_css_integrity }}" crossorigin="anonymous">
+{% endblock %}
+{# An app, not a document: the body becomes a viewport-height flex column and
+   <main> fills what the site header leaves, so the map is on screen the
+   whole time a reader is moving colours against it. #}
+{% block body_class %} class="app-shell"{% endblock %}
+{% block main_class %}customize-shell{% endblock %}
+{% block footer %}{% endblock %}
+{% block content %}
+{% if default_card %}
+<div class="customize-layout" data-customizer
+     data-default-style-name="{{ default_card.name }}"
+     data-default-style-url="{{ default_card.style_url }}"
+     data-default-tokenmap-url="{{ default_card.tokenmap_url }}"
+     data-view-lon="{{ view.lon }}"
+     data-view-lat="{{ view.lat }}"
+     data-view-zoom="{{ view.zoom }}">
+
+<aside class="customize-panel" aria-label="Customizer controls">
+
+<div class="customize-panel-head">
+<h1>Customize a basemap</h1>
+<p class="customize-note">
+Each group below is one colour picker that moves every colour in that group
+together, at every zoom, keeping the offsets the cartography depends on.
+Changes show on the map as you make them; nothing is uploaded or saved.
+</p>
+<details class="customize-details">
+<summary>How this works</summary>
+<p class="customize-note">
+These styles are generated from about 80 named colour tokens, and one token
+is usually written into several places in the style document &mdash; a fill
+here, a stop inside a zoom ramp there, a label halo somewhere else. This page
+reads the map of where each token landed and rewrites all of them at once,
+which is what a general style editor cannot do: there, changing one swatch
+leaves the other fourteen places that colour appears untouched.
+</p>
+<p class="customize-note">
+Within a group the relationships are preserved rather than flattened: a
+road's casing stays a step darker than its fill, a park stays a whisper
+against the land, a label's halo stays the land colour. The arithmetic is
+done in OKLCH, so lightness and saturation move the way an eye expects.
+</p>
+<p class="customize-note">
+<strong>Download style.json</strong> hands you the result. It still points at
+this service's tiles, glyphs and sprites, which is allowed and free &mdash;
+you host the one JSON file and nothing else.
+</p>
+</details>
+</div>
+
+<section class="customize-section" aria-labelledby="customize-style-heading">
+<h2 id="customize-style-heading">Start from</h2>
+<ul class="customize-style-list">
+{% for style in styles %}
+<li>
+<a class="customize-style{% if style.name == default_card.name %} is-active{% endif %}"
+   href="{{ style.detail_url }}"
+   data-customize-switch
+   data-style-name="{{ style.name }}"
+   data-style-url="{{ style.style_url }}"
+   data-tokenmap-url="{{ style.tokenmap_url }}"
+   {% if style.name == default_card.name %}aria-current="true"{% endif %}>{{ style.title }}</a>
+</li>
+{% endfor %}
+</ul>
+</section>
+
+<section class="customize-section" aria-labelledby="customize-font-heading">
+<h2 id="customize-font-heading">Typeface</h2>
+<label class="customize-field" for="customize-font">Label font
+<select id="customize-font" data-font-select>
+{# No `selected` here: site.js sets the picker to whichever family the
+   loaded style's own font token names, so it opens on the truth rather
+   than on whichever family happens to be listed first. #}
+{% for family in font_families %}
+<option value="{{ family }}">{{ family }}</option>
+{% endfor %}
+</select>
+</label>
+<p class="customize-note">
+Every family here is served as glyphs by this service, so a style using one
+needs nothing from Google Fonts or any other host. Labels in scripts these
+families do not cover (Devanagari, Arabic, CJK and the rest) keep their own
+Noto faces &mdash; those are the only faces that can draw them.
+</p>
+</section>
+
+<section class="customize-section" aria-labelledby="customize-colors-heading">
+<h2 id="customize-colors-heading">Colours</h2>
+<p class="customize-note">
+Label halos are not a group of their own: a halo is the land colour in every
+one of these styles, so halos move with <strong>Land</strong>.
+</p>
+{% for group in color_groups %}
+<div class="customize-group" data-group="{{ group.id }}" data-anchor-token="{{ group.anchor }}">
+<div class="customize-group-row">
+<label class="customize-swatch" for="customize-color-{{ group.id }}">
+<input type="color" id="customize-color-{{ group.id }}" data-group-input="{{ group.id }}" value="#000000">
+<span class="customize-group-label">{{ group.label }}</span>
+</label>
+<button type="button" class="customize-reset" data-group-reset="{{ group.id }}"
+        aria-label="Reset {{ group.label }} to this style's own colours">Reset</button>
+</div>
+<p class="customize-group-blurb">{{ group.blurb }} <span class="customize-group-count" data-group-count="{{ group.id }}"></span></p>
+</div>
+{% endfor %}
+<button type="button" class="customize-reset customize-reset-all" data-reset-all>Reset everything</button>
+</section>
+
+<section class="customize-section" aria-labelledby="customize-export-heading">
+<h2 id="customize-export-heading">Take it with you</h2>
+<p class="customize-actions">
+<button type="button" class="customize-action" data-download-style>Download style.json</button>
+<button type="button" class="customize-action" data-copy-style>Copy JSON</button>
+</p>
+<p class="customize-note" data-export-note></p>
+</section>
+
+<details class="customize-section customize-details">
+<summary>Customize further with an agent</summary>
+<p class="customize-note">
+This page is deliberately high level. For anything below it &mdash; moving a
+colour at one zoom but not another, turning layers off, changing what is
+labelled at which zoom &mdash; paste this into Claude Code or any other
+coding agent. It names the files to download, explains how these styles are
+generated, and says which changes belong in a copy you host. It updates as
+you pick a different style above.
+</p>
+<p class="customize-actions">
+<button type="button" class="customize-action" data-copy-prompt>Copy prompt</button>
+</p>
+<label class="visually-hidden" for="customize-agent-prompt">Prompt for a coding agent</label>
+<textarea id="customize-agent-prompt" class="customize-prompt" rows="12" readonly
+          data-agent-prompt>I want to customize a MapLibre basemap style published by Portolan Tiles.
+
+Style name: {STYLE_NAME}
+Style document: {STYLE_URL}
+Colour token map: {TOKENMAP_URL}
+
+Please download both files first, then read the notes below before changing anything.
+
+How these styles are built, so you edit the right things:
+
+- The style document is generated, not hand-written. Its colours come from about 80 named colour tokens (earth, water, park_b, highway, highway_casing_early, city_label, city_label_halo, pois.blue, and so on). One token is usually written into several places: a fill-color in one layer, a stop inside an interpolate or step expression in another, a text-halo-color in a third.
+- The token map records, for every token, its current value and the exact list of paths where that value landed in the style document. A path is an array of object keys and array indexes into the style JSON, for example ["layers", 12, "paint", "fill-color"], or ["layers", 3, "paint", "fill-color", 13] where the last element indexes into an interpolate expression's array. Changing a colour properly means writing the new value at EVERY path listed for that token, not just the first place you find it: that is what keeps a colour consistent across a zoom ramp.
+- Related tokens form deliberate ladders. A road's casing sits a fixed step from its fill; a park's tint sits a whisper above the land; a label's halo IS the land colour. If you move one member of a ladder, move the others by the same amount, and do that arithmetic in OKLCH (shift lightness by a delta, scale chroma by a ratio, rotate hue by a delta) rather than in sRGB or HSL, or the contrast relationships that make the map readable will drift apart.
+- Fonts are glyph stacks served by this service at {{ fonts_url_template }}. The families actually served are {% for family in font_families %}{% if not loop.first %}{% if loop.last %} and {% else %}, {% endif %}{% endif %}"{{ family }}"{% endfor %}, each in {{ font_cuts | join(', ') }}, so a valid text-font entry looks like "{{ font_families[-1] }} Medium". Any other name validates perfectly against the MapLibre style spec and then renders no text at all, so do not invent one. The token map lists the style's font tokens ({{ font_tokens | join(', ') }}) alongside its colour tokens, with the same kind of paths, so a family swap is the same mechanical operation as a colour change. Leave per-script arms such as "Noto Sans Devanagari Regular v1" exactly as they are -- they are deliberately NOT font tokens, because those faces are the only ones that can draw those scripts.
+- A style you edit keeps pointing at this service's tiles, glyphs and sprites. That is allowed and costs nothing; you host the style document and nothing else.
+
+What to do for which kind of change:
+
+- Colours, fonts and opacities: edit the downloaded style document, using the token map to find every landing spot for each token you touch.
+- Zoom ramps (at which zoom a colour or width changes), layer visibility, filters, label density, or which layers exist at all: edit the downloaded copy directly. These are not expressible as token changes and the token map will not help you find them. Host the result yourself on any static host or object store and point your map at your copy.
+- If you would rather regenerate a style cleanly than patch one: these styles are built by {{ generator_package }} {{ generator_version }}, fed flavor token objects defined in basemaps/portolan-flavors.mjs in {{ repo_url }}. Editing a flavor's tokens and rebuilding gives you a generated style rather than a patched one.
+
+When you are done, check that the style still validates (the validate function in @maplibre/maplibre-gl-style-spec), that every text-font name is one of the served faces listed above, and that no token was left updated in some of its paths but not others.</textarea>
+</details>
+
+</aside>
+
+<div class="customize-map-column">
+<div id="basemap-customize-map" class="customize-map" role="region"
+     aria-label="Live preview of the style you are customizing. Changes in the panel beside it are applied here as you make them."></div>
+<noscript><p class="notice">This page needs JavaScript: the whole customizer runs in your browser. Every style it offers is linked in the panel and has a page of its own.</p></noscript>
+<p id="customize-status" class="visually-hidden" role="status" aria-live="polite"></p>
+</div>
+
+</div>
+{% else %}
+<div class="customize-empty">
+<h1>Customize a basemap</h1>
+<p class="notice">
+None of the published basemap styles carries a colour token map, so there is
+nothing to customize here yet. Every published style is listed on
+<a href="/basemaps/">the basemaps page</a>.
+</p>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts_extra %}
+<script src="{{ maplibre_js_url }}" integrity="{{ maplibre_js_integrity }}" crossorigin="anonymous"></script>
+{% endblock %}

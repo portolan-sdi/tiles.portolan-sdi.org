@@ -290,9 +290,10 @@ def test_non_route_safe_style_name_gets_no_page_and_no_link(tmp_path):
         ),
     }
     actual_names = {p.name for p in (tmp_path / "basemaps").iterdir()}
-    # "openlayers" is this module's own always-written page, not a style
-    # directory -- see the OpenLayers section at the end of this file.
-    assert actual_names == {"index.html", "openlayers", *expected_safe_names}
+    # "openlayers" and "customize" are this module's own always-written
+    # pages, not style directories -- see the OpenLayers section at the end
+    # of this file, and test_basemaps_customize.py for the other.
+    assert actual_names == {"index.html", "openlayers", "customize", *expected_safe_names}
     assert not (tmp_path.parent / "etc").exists()
 
 
@@ -301,7 +302,7 @@ def test_non_route_safe_style_name_gets_no_page_and_no_link(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "reserved", ["tiles", "styles", "fonts", "sprites", "openlayers"]
+    "reserved", ["tiles", "styles", "fonts", "sprites", "openlayers", "customize"]
 )
 def test_reserved_style_name_gets_no_page_no_link_and_a_warning(tmp_path, reserved):
     # routeBasemaps (edge/viewer-request.js) checks the first four prefixes
@@ -315,20 +316,22 @@ def test_reserved_style_name_gets_no_page_no_link_and_a_warning(tmp_path, reserv
     # (at render time) for a name route-safe enough to reach it.
     full = _basemaps_full(extra_styles=[reserved])
     result = pages.write_pages(tmp_path, full)
-    if reserved == "openlayers":
-        # The directory exists, but as this module's own OpenLayers page --
-        # the point is that it is NOT a style detail page for the style of
-        # that name, which is what an unguarded name would have written here.
-        assert "data-ol-switcher" in (tmp_path / "basemaps" / reserved / "index.html").read_text()
+    own_pages = {"openlayers": "data-ol-switcher", "customize": "data-customizer"}
+    if reserved in own_pages:
+        # The directory exists, but as this module's own page -- the point is
+        # that it is NOT a style detail page for the style of that name,
+        # which is what an unguarded name would have written here.
+        assert own_pages[reserved] in (tmp_path / "basemaps" / reserved / "index.html").read_text()
     else:
         assert not (tmp_path / "basemaps" / reserved).exists()
     text = (tmp_path / "basemaps" / "index.html").read_text()
     # No card for it, under any family. (The href is checked separately for
-    # every name but "openlayers", whose URL the landing page's own intro
-    # paragraph links on purpose -- that link is the OpenLayers page, not a
-    # style card, and `data-style-name` above is what distinguishes them.)
+    # every name but the two this module owns pages for, whose URLs the
+    # landing page's own intro paragraph links on purpose -- those links are
+    # those pages, not style cards, and `data-style-name` above is what
+    # distinguishes them.)
     assert f'data-style-name="{reserved}"' not in text
-    if reserved != "openlayers":
+    if reserved not in own_pages:
         assert f'href="/basemaps/{reserved}/"' not in text
     assert any(reserved in warning for warning in result.warnings)
 

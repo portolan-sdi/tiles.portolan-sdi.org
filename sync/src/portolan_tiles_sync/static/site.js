@@ -1741,6 +1741,867 @@
     });
   }
 
+  // --- /basemaps/customize/: guided recolouring and font swapping ---------
+  //
+  // The page fetches two documents from this same origin: the committed
+  // style (/basemaps/styles/{name}.json) and its colour token map
+  // (/assets/tokenmap-{name}.json, written by cli.py's
+  // _copy_basemap_tokenmaps). The token map says, for each of ~80 named
+  // colour tokens, its value in that style and EVERY path in the style
+  // document where that value landed -- a fill-color here, a stop inside an
+  // interpolate expression there, a text-halo-color somewhere else.
+  //
+  // What makes this a "guided" editor rather than a swatch grid: a reader
+  // moves one colour per GROUP, and every other token in that group moves
+  // with it by the same OKLCH transform. That preserves each group's
+  // internal ladder -- a road casing's fixed offset from its fill, a park's
+  // whisper tint against the land, a halo that is the land colour -- which
+  // is exactly what a naive "replace #aabbcc with #ddeeff" recolouring
+  // destroys, and why those editors leave a map looking broken after two
+  // changes.
+
+  //: sRGB <-> OKLab, CSS Color 4's matrices, dependency-free. Written out
+  //: rather than pulled from a library because this file is the whole
+  //: client-side payload of a static site and ships on every page.
+  function srgbToLinear(c) {
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+
+  function linearToSrgb(c) {
+    return c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+  }
+
+  function clamp01(value) {
+    return value < 0 ? 0 : value > 1 ? 1 : value;
+  }
+
+  // {r, g, b} in 0..1 sRGB -> {L, C, H} with L in 0..1, C in 0..~0.4,
+  // H in degrees.
+  function rgbToOklch(rgb) {
+    var r = srgbToLinear(rgb.r);
+    var g = srgbToLinear(rgb.g);
+    var b = srgbToLinear(rgb.b);
+    var l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    var m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    var s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    var okL = 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s;
+    var okA = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s;
+    var okB = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
+    var hue = (Math.atan2(okB, okA) * 180) / Math.PI;
+    return {
+      L: okL,
+      C: Math.sqrt(okA * okA + okB * okB),
+      H: hue < 0 ? hue + 360 : hue,
+    };
+  }
+
+  // The inverse, with gamut handling by plain per-channel clipping: a style
+  // colour that lands outside sRGB after a big hue rotation is clipped to
+  // the cube rather than chroma-reduced. Clipping can shift a hue slightly
+  // at the extremes; it never produces an invalid colour, and every output
+  // here goes straight into a style document that must be renderable.
+  function oklchToRgb(lch) {
+    var hRad = (lch.H * Math.PI) / 180;
+    var okA = Math.cos(hRad) * lch.C;
+    var okB = Math.sin(hRad) * lch.C;
+    var l = Math.pow(lch.L + 0.3963377774 * okA + 0.2158037573 * okB, 3);
+    var m = Math.pow(lch.L - 0.1055613458 * okA - 0.0638541728 * okB, 3);
+    var s = Math.pow(lch.L - 0.0894841775 * okA - 1.291485548 * okB, 3);
+    return {
+      r: clamp01(linearToSrgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s)),
+      g: clamp01(linearToSrgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s)),
+      b: clamp01(linearToSrgb(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s)),
+    };
+  }
+
+  // Every colour form the generated styles actually use: #rgb, #rrggbb,
+  // #rrggbbaa, rgb(...) and rgba(...) (portolan-hybrid's tokens are rgba,
+  // since an overlay style leans on transparency). Returns null for
+  // anything else -- a named colour, an hsl(), a MapLibre expression that
+  // somehow reached here -- and every caller treats null as "leave this
+  // token exactly as it is" rather than guessing.
+  function parseCssColor(value) {
+    if (typeof value !== "string") {
+      return null;
+    }
+    var text = value.trim();
+    var hex = /^#([0-9a-fA-F]{3,8})$/.exec(text);
+    if (hex) {
+      var digits = hex[1];
+      if (digits.length === 3 || digits.length === 4) {
+        digits = digits
+          .split("")
+          .map(function (d) {
+            return d + d;
+          })
+          .join("");
+      }
+      if (digits.length !== 6 && digits.length !== 8) {
+        return null;
+      }
+      return {
+        r: parseInt(digits.slice(0, 2), 16) / 255,
+        g: parseInt(digits.slice(2, 4), 16) / 255,
+        b: parseInt(digits.slice(4, 6), 16) / 255,
+        a: digits.length === 8 ? parseInt(digits.slice(6, 8), 16) / 255 : 1,
+      };
+    }
+    var fn = /^rgba?\(([^)]+)\)$/.exec(text);
+    if (!fn) {
+      return null;
+    }
+    var parts = fn[1].split(/[,/]/).map(function (part) {
+      return part.trim();
+    });
+    if (parts.length < 3 || parts.length > 4) {
+      return null;
+    }
+    var channel = function (part) {
+      if (part.slice(-1) === "%") {
+        return clamp01(parseFloat(part) / 100);
+      }
+      return clamp01(parseFloat(part) / 255);
+    };
+    var rgb = { r: channel(parts[0]), g: channel(parts[1]), b: channel(parts[2]), a: 1 };
+    if (parts.length === 4) {
+      rgb.a = parts[3].slice(-1) === "%" ? clamp01(parseFloat(parts[3]) / 100) : clamp01(parseFloat(parts[3]));
+    }
+    if (isNaN(rgb.r) || isNaN(rgb.g) || isNaN(rgb.b) || isNaN(rgb.a)) {
+      return null;
+    }
+    return rgb;
+  }
+
+  function hexByte(value) {
+    var byte = Math.round(clamp01(value) * 255).toString(16);
+    return byte.length === 1 ? "0" + byte : byte;
+  }
+
+  // Opaque colours come back as #rrggbb (what a style document and a
+  // <input type="color"> both speak); a colour that carried alpha comes
+  // back as rgba(), because dropping a hybrid style's transparency would
+  // turn its overlay into a solid slab.
+  function formatCssColor(rgb) {
+    if (rgb.a === undefined || rgb.a >= 0.999) {
+      return "#" + hexByte(rgb.r) + hexByte(rgb.g) + hexByte(rgb.b);
+    }
+    return (
+      "rgba(" +
+      Math.round(clamp01(rgb.r) * 255) +
+      ", " +
+      Math.round(clamp01(rgb.g) * 255) +
+      ", " +
+      Math.round(clamp01(rgb.b) * 255) +
+      ", " +
+      Math.round(rgb.a * 1000) / 1000 +
+      ")"
+    );
+  }
+
+  //: Chroma is clamped here after scaling. 0.4 is past the chroma of any
+  //: colour sRGB can hold at most lightnesses, so this bounds the ratio
+  //: term without ever clipping a reachable colour.
+  var MAX_OKLCH_CHROMA = 0.4;
+
+  //: Below this OKLCH chroma a colour reads as neutral and its hue carries
+  //: no design intent -- it is whatever rounding the generator's own
+  //: arithmetic left behind (portolan-dark's land is #1c1c1e, C = 0.0038;
+  //: positron's is #fafaf8, C = 0.002). Two consequences, both deliberate:
+  //:
+  //: - A near-neutral TOKEN takes the picked colour's hue outright instead
+  //:   of rotating its own by the group's delta, which would be rotating
+  //:   noise and would fan one family of greys out into several hues. The
+  //:   price is that a sub-perceptual warm offset (portolan-dark's beach is
+  //:   C = 0.0066 against its land's 0.0038) is unified onto the picked hue
+  //:   rather than preserved; at that chroma the difference is below what
+  //:   an eye resolves, and a coherent family is worth more than it.
+  //: - A near-neutral ANCHOR makes the chroma RATIO meaningless (dividing a
+  //:   token's chroma by 0.003 multiplies it by hundreds), so chroma shifts
+  //:   additively for that group instead. The ratio is kept for anchors that
+  //:   really are coloured -- a bright style's water, say -- which is where
+  //:   preserving relative saturation across a group actually matters.
+  //:
+  //: 0.02 is the usual "this is grey, not a colour" line in OKLCH; every
+  //: land and road anchor in these five styles sits well under it, and every
+  //: genuinely coloured anchor (water, parks, POIs in the light styles)
+  //: sits well over it.
+  var NEUTRAL_CHROMA = 0.02;
+
+  // The whole guided transform, for ONE token. ``oldAnchor`` is the colour
+  // the group's anchor token had in the committed style, ``newAnchor`` is
+  // what the reader picked, ``value`` is this token's own committed colour.
+  //
+  // Lightness moves by the anchor's delta (so a ladder's rungs keep their
+  // spacing), chroma scales by the anchor's ratio (so a whisper tint stays
+  // a whisper when the anchor is desaturated, and saturates with it when it
+  // is not), and hue rotates by the anchor's delta. Alpha is this token's
+  // own, untouched: the picker cannot express alpha, and a hybrid style's
+  // transparency is load-bearing.
+  function transformTokenColor(value, oldAnchor, newAnchor) {
+    var token = parseCssColor(value);
+    var from = parseCssColor(oldAnchor);
+    var to = parseCssColor(newAnchor);
+    if (!token || !from || !to) {
+      return null;
+    }
+    var tokenLch = rgbToOklch(token);
+    var fromLch = rgbToOklch(from);
+    var toLch = rgbToOklch(to);
+    // See NEUTRAL_CHROMA: ratio for a genuinely coloured anchor, additive
+    // for a near-neutral one.
+    var chroma =
+      fromLch.C < NEUTRAL_CHROMA
+        ? tokenLch.C + (toLch.C - fromLch.C)
+        : tokenLch.C * (toLch.C / fromLch.C);
+    if (chroma < 0) {
+      chroma = 0;
+    } else if (chroma > MAX_OKLCH_CHROMA) {
+      chroma = MAX_OKLCH_CHROMA;
+    }
+    var hue;
+    if (tokenLch.C < NEUTRAL_CHROMA) {
+      hue = toLch.H;
+    } else {
+      hue = (tokenLch.H + (toLch.H - fromLch.H)) % 360;
+      if (hue < 0) {
+        hue += 360;
+      }
+    }
+    var out = oklchToRgb({
+      L: clamp01(tokenLch.L + (toLch.L - fromLch.L)),
+      C: chroma,
+      H: hue,
+    });
+    out.a = token.a;
+    return formatCssColor(out);
+  }
+
+  //: Which tokens each group on /basemaps/customize/ covers. The group ids,
+  //: labels, anchors and blurbs are server-rendered from
+  //: pages.CUSTOMIZE_COLOR_GROUPS; this is the other half -- the membership
+  //: rules -- and the two are joined by the id alone.
+  //:
+  //: ORDER MATTERS: a token joins the FIRST group that claims it. Land comes
+  //: first because it claims every halo (a halo is the land colour by design
+  //: in these styles, so halos follow Land and are not a group of their own);
+  //: Water comes before Labels so ocean_label is water, not label text.
+  var CUSTOMIZE_LAND_TOKENS = [
+    "earth",
+    "hospital",
+    "industrial",
+    "school",
+    "pedestrian",
+    "glacier",
+    "sand",
+    "beach",
+    "aerodrome",
+    "military",
+    "landcover.barren",
+    "landcover.glacier",
+    "landcover.urban_area",
+  ];
+
+  var CUSTOMIZE_GREEN_TOKENS = [
+    "park_a",
+    "park_b",
+    "wood_a",
+    "wood_b",
+    "scrub_a",
+    "scrub_b",
+    "zoo",
+    "landcover.grassland",
+    "landcover.scrub",
+    "landcover.forest",
+    "landcover.farmland",
+  ];
+
+  function isHaloToken(token) {
+    return /_halo$/.test(token) || token === "waterLabelHaloColor";
+  }
+
+  var COLOR_GROUPS = [
+    {
+      id: "land",
+      anchor: "earth",
+      claims: function (token) {
+        return CUSTOMIZE_LAND_TOKENS.indexOf(token) !== -1 || isHaloToken(token);
+      },
+    },
+    {
+      id: "greens",
+      anchor: "park_b",
+      claims: function (token) {
+        return CUSTOMIZE_GREEN_TOKENS.indexOf(token) !== -1;
+      },
+    },
+    {
+      id: "water",
+      anchor: "water",
+      claims: function (token) {
+        return token === "water" || token === "ocean_label";
+      },
+    },
+    {
+      id: "roads",
+      anchor: "highway",
+      claims: function (token) {
+        return (
+          /^(other$|minor|major|link|highway|tunnel_|bridges_|railway$|runway$)/.test(token) ||
+          token === "shieldTextColor"
+        );
+      },
+    },
+    {
+      id: "buildings",
+      anchor: "buildings",
+      claims: function (token) {
+        return token === "buildings" || token === "pier";
+      },
+    },
+    {
+      id: "boundaries",
+      anchor: "boundaries",
+      claims: function (token) {
+        return token === "boundaries";
+      },
+    },
+    {
+      id: "labels",
+      anchor: "city_label",
+      claims: function (token) {
+        return /_label/.test(token) && !isHaloToken(token) && token !== "ocean_label";
+      },
+    },
+    {
+      id: "pois",
+      anchor: "pois.blue",
+      claims: function (token) {
+        return token.indexOf("pois.") === 0;
+      },
+    },
+  ];
+
+  // The groups for ONE style's token map: id, anchor token, anchor colour
+  // and the tokens that move with it, dropping any group whose anchor this
+  // style does not have (portolan-hybrid has no background, no park_b and
+  // no buildings at all, so three of the eight simply do not apply to it).
+  //
+  // ``background`` is placed by VALUE, not by name: portolan-dark couples
+  // the page background to water (both #262c35), while every light style
+  // couples it to the land. Reading the committed values is the only way to
+  // get that right for a style this code has never seen, and getting it
+  // wrong is loud -- a dark style's backdrop would stay blue while its
+  // water moved, or vice versa.
+  function buildCustomizeGroups(tokenMap) {
+    var tokens = (tokenMap && tokenMap.tokens) || {};
+    // Colour tokens only: the same map also carries the style's font tokens
+    // (FONT_TOKENS), which the typeface picker owns, and a token map may
+    // gain other non-colour entries later. Filtering by "does this value
+    // parse as a colour" rather than by an exclusion list means a new kind
+    // of token can never be swept into a colour group by accident.
+    var names = Object.keys(tokens).filter(function (name) {
+      return parseCssColor(tokens[name] && tokens[name].value) !== null;
+    });
+    var valueOf = function (name) {
+      return tokens[name] ? tokens[name].value : undefined;
+    };
+    var backgroundGroupId = null;
+    if (tokens.background) {
+      backgroundGroupId =
+        tokens.water && valueOf("background") === valueOf("water") ? "water" : "land";
+    }
+    var claimed = {};
+    var groups = [];
+    COLOR_GROUPS.forEach(function (group) {
+      if (!tokens[group.anchor]) {
+        return;
+      }
+      var members = names.filter(function (name) {
+        if (claimed[name] || name === "background") {
+          return false;
+        }
+        return group.claims(name);
+      });
+      members.forEach(function (name) {
+        claimed[name] = true;
+      });
+      if (backgroundGroupId === group.id) {
+        members.push("background");
+        claimed.background = true;
+      }
+      if (!members.length) {
+        return;
+      }
+      groups.push({
+        id: group.id,
+        anchor: group.anchor,
+        anchorValue: valueOf(group.anchor),
+        members: members.sort(),
+      });
+    });
+    return groups;
+  }
+
+  // Writes ``value`` at one token-map path (an array of object keys and
+  // array indexes) inside ``root``. A path that does not resolve is
+  // skipped silently rather than throwing: the token map is generated from
+  // the same style document this is applied to, so a miss means the two are
+  // out of step, and a half-recoloured map is a far better outcome than a
+  // page that stops working.
+  function setAtPath(root, path, value) {
+    if (!Array.isArray(path) || !path.length) {
+      return false;
+    }
+    var node = root;
+    for (var i = 0; i < path.length - 1; i += 1) {
+      if (node === null || typeof node !== "object") {
+        return false;
+      }
+      node = node[path[i]];
+    }
+    if (node === null || typeof node !== "object") {
+      return false;
+    }
+    node[path[path.length - 1]] = value;
+    return true;
+  }
+
+  //: The token-map entries that hold a text-font name rather than a colour
+  //: (pages.CUSTOMIZE_FONT_TOKENS). Their values are spelled
+  //: "<Family> <Cut>" -- note `bold` resolves to the Medium cut in these
+  //: flavors, which is why the cut is read off the value rather than
+  //: inferred from the token's name.
+  var FONT_TOKENS = ["regular", "bold", "italic"];
+
+  // The family a style is published in: the one word before the cut in its
+  // first font token. Returns null when the style's token map carries no
+  // font token at all, which is the honest answer for a token map generated
+  // before font tokens existed.
+  function publishedFontFamily(tokenMap) {
+    var tokens = (tokenMap && tokenMap.tokens) || {};
+    for (var i = 0; i < FONT_TOKENS.length; i += 1) {
+      var entry = tokens[FONT_TOKENS[i]];
+      if (entry && typeof entry.value === "string") {
+        var cut = entry.value.lastIndexOf(" ");
+        if (cut > 0) {
+          return entry.value.slice(0, cut);
+        }
+      }
+    }
+    return null;
+  }
+
+  // Rewrites the style's default font stack to ``family``, through the token
+  // map's font tokens -- the same mechanism, and the same paths-based
+  // precision, as a colour change.
+  //
+  // Going through the token map rather than replacing strings across the
+  // document is what protects the per-script arms. A generated style spells
+  // its default stack "<Family> Regular"/"Medium"/"Italic" AND carries arms
+  // like "Noto Sans Devanagari Regular v1"; only the former are font tokens,
+  // so only the former are touched. Those Noto script faces are the only
+  // faces that can draw those scripts, and no hosted family covers them.
+  //
+  // The cut is taken from each token's own current value ("Nunito Medium" ->
+  // "Medium"), not from the token's name: `bold` resolves to the Medium cut
+  // in these flavors, since Medium is the heaviest cut this service serves.
+  function applyFontFamily(style, tokenMap, family) {
+    if (!family) {
+      return style;
+    }
+    var tokens = (tokenMap && tokenMap.tokens) || {};
+    FONT_TOKENS.forEach(function (name) {
+      var entry = tokens[name];
+      if (!entry || typeof entry.value !== "string") {
+        return;
+      }
+      var split = entry.value.lastIndexOf(" ");
+      if (split <= 0) {
+        return;
+      }
+      var next = family + entry.value.slice(split);
+      (entry.paths || []).forEach(function (path) {
+        setAtPath(style, path, next);
+      });
+    });
+    return style;
+  }
+
+  // One patched style document: a deep copy of the committed style with
+  // every overridden group's transform written at every path its token map
+  // records, and the font family swapped. Pure -- ``style`` is never
+  // mutated -- so the committed document stays the baseline every later
+  // change is computed from, rather than drifting as changes accumulate.
+  function patchCustomizedStyle(style, tokenMap, groups, overrides, family) {
+    var patched = JSON.parse(JSON.stringify(style));
+    var tokens = (tokenMap && tokenMap.tokens) || {};
+    groups.forEach(function (group) {
+      var picked = overrides[group.id];
+      if (!picked || picked === group.anchorValue) {
+        return;
+      }
+      group.members.forEach(function (name) {
+        var entry = tokens[name];
+        if (!entry) {
+          return;
+        }
+        var next = transformTokenColor(entry.value, group.anchorValue, picked);
+        if (next === null) {
+          return;
+        }
+        (entry.paths || []).forEach(function (path) {
+          setAtPath(patched, path, next);
+        });
+      });
+    });
+    return applyFontFamily(patched, tokenMap, family);
+  }
+
+  //: A colour input fires on every pointer move while a picker is open.
+  //: Rebuilding ~80 tokens over hundreds of paths and calling setStyle on
+  //: each of those would make the map useless to drag the picker against;
+  //: a sixth of a second is short enough to feel live and long enough to
+  //: coalesce a drag.
+  var CUSTOMIZE_DEBOUNCE_MS = 150;
+
+  function initBasemapCustomizer() {
+    var root = document.querySelector("[data-customizer]");
+    var mapEl = document.getElementById("basemap-customize-map");
+    if (!root || !mapEl || typeof maplibregl === "undefined") {
+      return;
+    }
+
+    var statusEl = document.getElementById("customize-status");
+    var promptEl = root.ownerDocument.querySelector("[data-agent-prompt]");
+    var promptTemplate = promptEl ? promptEl.value : "";
+    var exportNoteEl = root.ownerDocument.querySelector("[data-export-note]");
+    var switches = Array.prototype.slice.call(
+      root.querySelectorAll("[data-customize-switch]")
+    );
+    var fontSelect = root.querySelector("[data-font-select]");
+    var groupRows = Array.prototype.slice.call(root.querySelectorAll("[data-group]"));
+
+    var lon = parseFloat(root.getAttribute("data-view-lon"));
+    var lat = parseFloat(root.getAttribute("data-view-lat"));
+    var zoom = parseFloat(root.getAttribute("data-view-zoom"));
+
+    // Everything about the style currently being edited. ``baseStyle`` and
+    // ``tokenMap`` are the committed documents, fetched once per style and
+    // never mutated; ``overrides`` is the reader's edits, cleared on every
+    // style switch (a colour picked against the dark style's ladders means
+    // nothing against the bright style's).
+    var state = {
+      name: root.getAttribute("data-default-style-name") || "",
+      styleUrl: root.getAttribute("data-default-style-url") || "",
+      tokenmapUrl: root.getAttribute("data-default-tokenmap-url") || "",
+      baseStyle: null,
+      tokenMap: null,
+      groups: [],
+      overrides: {},
+      // Set from the loaded style's own font token, not from a constant:
+      // the picker must open on the family the style is really published in.
+      family: "",
+      loadToken: 0,
+    };
+
+    var map = new maplibregl.Map({
+      container: "basemap-customize-map",
+      style: { version: 8, sources: {}, layers: [] },
+      center: [isFinite(lon) ? lon : 0, isFinite(lat) ? lat : 20],
+      zoom: isFinite(zoom) ? zoom : 2,
+    });
+    map.addControl(new maplibregl.NavigationControl());
+
+    function announce(text) {
+      if (statusEl) {
+        statusEl.textContent = text;
+      }
+    }
+
+    function note(text) {
+      if (exportNoteEl) {
+        exportNoteEl.textContent = text;
+      }
+    }
+
+    function updatePrompt() {
+      if (!promptEl || !promptTemplate) {
+        return;
+      }
+      promptEl.value = promptTemplate
+        .split("{STYLE_NAME}")
+        .join(state.name)
+        .split("{STYLE_URL}")
+        .join(new URL(state.styleUrl, window.location.href).href)
+        .split("{TOKENMAP_URL}")
+        .join(new URL(state.tokenmapUrl, window.location.href).href);
+    }
+
+    // Shows each group row the current style actually has, with the picker
+    // sitting on that style's own anchor colour. A group whose anchor this
+    // style does not carry is hidden rather than left showing a control
+    // that would do nothing.
+    function syncControls() {
+      var byId = {};
+      state.groups.forEach(function (group) {
+        byId[group.id] = group;
+      });
+      groupRows.forEach(function (row) {
+        var id = row.getAttribute("data-group");
+        var group = byId[id];
+        var input = row.querySelector("[data-group-input]");
+        var countEl = row.querySelector("[data-group-count]");
+        if (!group) {
+          row.hidden = true;
+          return;
+        }
+        row.hidden = false;
+        if (input) {
+          var shown = state.overrides[id] || group.anchorValue;
+          var parsed = parseCssColor(shown);
+          // <input type="color"> speaks #rrggbb only; a token that carries
+          // alpha (every portolan-hybrid token does) is shown opaque here
+          // while its own alpha is preserved through the transform.
+          input.value = parsed
+            ? "#" + hexByte(parsed.r) + hexByte(parsed.g) + hexByte(parsed.b)
+            : "#000000";
+          input.disabled = false;
+        }
+        if (countEl) {
+          countEl.textContent =
+            "Moves " + group.members.length + (group.members.length === 1 ? " colour." : " colours.");
+        }
+      });
+    }
+
+    function currentStyleDocument() {
+      if (!state.baseStyle) {
+        return null;
+      }
+      return patchCustomizedStyle(
+        state.baseStyle,
+        state.tokenMap,
+        state.groups,
+        state.overrides,
+        state.family
+      );
+    }
+
+    function render() {
+      var doc = currentStyleDocument();
+      if (!doc) {
+        return;
+      }
+      // Diffed setStyle (MapLibre's default) skips every camera command, so
+      // the reader's pan and zoom survive each change -- which matters more
+      // here than on the switcher pages, since a reader is changing colours
+      // against one particular view on purpose.
+      map.setStyle(doc);
+    }
+
+    var renderTimer = null;
+    function renderSoon() {
+      if (renderTimer !== null) {
+        clearTimeout(renderTimer);
+      }
+      renderTimer = setTimeout(function () {
+        renderTimer = null;
+        render();
+      }, CUSTOMIZE_DEBOUNCE_MS);
+    }
+
+    function loadStyle(name, styleUrl, tokenmapUrl, title) {
+      state.loadToken += 1;
+      var ticket = state.loadToken;
+      state.name = name;
+      state.styleUrl = styleUrl;
+      state.tokenmapUrl = tokenmapUrl;
+      state.overrides = {};
+      updatePrompt();
+      note("");
+      Promise.all([fetchStyleJson(styleUrl), fetchStyleJson(tokenmapUrl)]).then(function (results) {
+        // A switch made while these were in flight wins: a late arrival
+        // must never overwrite the style the reader is now editing.
+        if (ticket !== state.loadToken) {
+          return;
+        }
+        var style = results[0];
+        var tokenMap = results[1];
+        if (!style) {
+          announce("Could not load " + title + ".");
+          note("That style document could not be loaded, so nothing is being shown.");
+          return;
+        }
+        state.baseStyle = style;
+        state.tokenMap = tokenMap;
+        state.groups = tokenMap ? buildCustomizeGroups(tokenMap) : [];
+        // The picker opens on the family this style is really published in,
+        // read off its own font token -- so switching styles never silently
+        // restyles one in another's typeface.
+        state.family = publishedFontFamily(tokenMap) || "";
+        if (fontSelect && state.family) {
+          fontSelect.value = state.family;
+        }
+        syncControls();
+        render();
+        if (!tokenMap) {
+          // Without a token map nothing can be patched at all -- neither
+          // colours nor fonts, since both are written through its paths --
+          // so the page says so rather than showing controls that do
+          // nothing. The style itself still renders.
+          announce("Now editing " + title + "; its colour map could not be loaded.");
+          note(
+            "This style's colour map could not be loaded, so it can be previewed " +
+              "and downloaded but not changed here."
+          );
+        } else {
+          announce("Now editing " + title + ".");
+        }
+      });
+    }
+
+    function setActiveSwitch(name) {
+      switches.forEach(function (link) {
+        var isActive = link.getAttribute("data-style-name") === name;
+        link.classList.toggle("is-active", isActive);
+        if (isActive) {
+          link.setAttribute("aria-current", "true");
+        } else {
+          link.removeAttribute("aria-current");
+        }
+      });
+    }
+
+    switches.forEach(function (link) {
+      link.addEventListener("click", function (event) {
+        if (!shouldInterceptClick(event)) {
+          return;
+        }
+        var name = link.getAttribute("data-style-name");
+        var styleUrl = link.getAttribute("data-style-url");
+        var tokenmapUrl = link.getAttribute("data-tokenmap-url");
+        // Every entry is a real link to that style's own page, so a click
+        // on the one already loaded is left to navigate rather than
+        // swallowed -- the same rule the two switcher pages follow.
+        if (!styleUrl || name === state.name) {
+          return;
+        }
+        event.preventDefault();
+        setActiveSwitch(name);
+        loadStyle(name, styleUrl, tokenmapUrl, link.textContent);
+      });
+    });
+
+    if (fontSelect) {
+      fontSelect.addEventListener("change", function () {
+        state.family = fontSelect.value;
+        render();
+        announce("Labels now set in " + state.family + ".");
+      });
+    }
+
+    groupRows.forEach(function (row) {
+      var id = row.getAttribute("data-group");
+      var input = row.querySelector("[data-group-input]");
+      var reset = row.querySelector("[data-group-reset]");
+      if (input) {
+        input.addEventListener("input", function () {
+          state.overrides[id] = input.value;
+          renderSoon();
+        });
+      }
+      if (reset) {
+        reset.addEventListener("click", function () {
+          delete state.overrides[id];
+          syncControls();
+          render();
+        });
+      }
+    });
+
+    var resetAll = root.querySelector("[data-reset-all]");
+    if (resetAll) {
+      resetAll.addEventListener("click", function () {
+        state.overrides = {};
+        if (fontSelect) {
+          state.family = publishedFontFamily(state.tokenMap) || fontSelect.value;
+          fontSelect.value = state.family;
+        }
+        syncControls();
+        render();
+        announce("Back to " + state.name + " as published.");
+      });
+    }
+
+    function exportFileName() {
+      return state.name ? state.name + "-custom.json" : "style.json";
+    }
+
+    var download = root.querySelector("[data-download-style]");
+    if (download) {
+      download.addEventListener("click", function () {
+        var doc = currentStyleDocument();
+        if (!doc) {
+          note("Nothing to download yet.");
+          return;
+        }
+        var blob = new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" });
+        var url = URL.createObjectURL(blob);
+        var link = document.createElement("a");
+        link.href = url;
+        link.download = exportFileName();
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        // Revoked on the next turn of the event loop, not immediately:
+        // Safari has historically cancelled the download if the object URL
+        // is revoked in the same task as the click.
+        setTimeout(function () {
+          URL.revokeObjectURL(url);
+        }, 0);
+        note("Saved as " + exportFileName() + ". It still points at this service's tiles, glyphs and sprites.");
+      });
+    }
+
+    function copyText(text, okMessage) {
+      if (!navigator.clipboard || !navigator.clipboard.writeText) {
+        note("This browser will not let a page write to the clipboard; select the text and copy it.");
+        return;
+      }
+      navigator.clipboard.writeText(text).then(
+        function () {
+          note(okMessage);
+        },
+        function () {
+          note("Could not copy; select the text and copy it instead.");
+        }
+      );
+    }
+
+    var copyStyle = root.querySelector("[data-copy-style]");
+    if (copyStyle) {
+      copyStyle.addEventListener("click", function () {
+        var doc = currentStyleDocument();
+        if (!doc) {
+          note("Nothing to copy yet.");
+          return;
+        }
+        copyText(JSON.stringify(doc, null, 2), "Style JSON copied.");
+      });
+    }
+
+    var copyPrompt = root.ownerDocument.querySelector("[data-copy-prompt]");
+    if (copyPrompt && promptEl) {
+      copyPrompt.addEventListener("click", function () {
+        copyText(promptEl.value, "Prompt copied.");
+      });
+    }
+
+    setActiveSwitch(state.name);
+    updatePrompt();
+    loadStyle(state.name, state.styleUrl, state.tokenmapUrl, state.name);
+  }
+
   function initPagination() {
     var button = document.getElementById("load-more-tilesets");
     if (!button) {
@@ -1792,6 +2653,7 @@
       initBasemapCompare();
       initBasemapDetailMap();
       initOpenLayersSwitcher();
+      initBasemapCustomizer();
     });
   }
 
@@ -1823,6 +2685,19 @@
       eoxSourceFromElement: eoxSourceFromElement,
       swipeStylesFor: swipeStylesFor,
       EOX_LAYER_ID: EOX_LAYER_ID,
+      parseCssColor: parseCssColor,
+      formatCssColor: formatCssColor,
+      rgbToOklch: rgbToOklch,
+      oklchToRgb: oklchToRgb,
+      transformTokenColor: transformTokenColor,
+      buildCustomizeGroups: buildCustomizeGroups,
+      patchCustomizedStyle: patchCustomizedStyle,
+      applyFontFamily: applyFontFamily,
+      publishedFontFamily: publishedFontFamily,
+      setAtPath: setAtPath,
+      COLOR_GROUPS: COLOR_GROUPS,
+      FONT_TOKENS: FONT_TOKENS,
+      CUSTOMIZE_DEBOUNCE_MS: CUSTOMIZE_DEBOUNCE_MS,
     };
   }
 })();

@@ -818,3 +818,78 @@ def test_the_customize_font_picker_opts_out_of_form_restoration(tmp_path) -> Non
     pages.write_pages(tmp_path, _basemaps_full())
     html = (tmp_path / "basemaps" / "customize" / "index.html").read_text()
     assert 'data-font-select autocomplete="off"' in html
+
+
+def test_the_openlayers_map_has_a_class_that_gives_it_a_height(tmp_path) -> None:
+    """The OpenLayers page shipped with a 0x0 map div.
+
+    It carried `basemap-switcher-map`, which site.css sizes only through
+    `.basemap-map-stage .basemap-switcher-map`. That stage wrapper is the
+    index page's compare machinery; this page has one map and no compare,
+    so the rule never matched and the div collapsed. OpenLayers rendered
+    into a box with no height, so the page showed cards and no map.
+    """
+    pages.write_pages(tmp_path, _basemaps_full())
+    html = (tmp_path / "basemaps" / "openlayers" / "index.html").read_text()
+    css = (tmp_path / "assets" / "site.css").read_text()
+
+    assert 'id="basemaps-openlayers-map" class="basemap-detail-map"' in html
+    # The class must be one that sizes itself, with no ancestor required.
+    assert "\n.basemap-detail-map {" in css
+    # And the page must NOT rely on the stage-scoped rule it cannot satisfy.
+    assert 'id="basemaps-openlayers-map" class="basemap-switcher-map"' not in html
+
+
+def test_the_overlay_only_background_still_reaches_the_openlayers_map(
+    tmp_path,
+) -> None:
+    """The dark panel portolan-hybrid is drawn against must actually apply.
+
+    CSS fails silently. This rule was `.basemap-switcher-map.is-overlay-only`
+    and the map element's layout class changed, so the selector matched
+    nothing: no error, it simply stopped applying. portolan-hybrid publishes
+    no background layer of its own, so in light mode its white roads and
+    labels would have been drawn on the page's white background.
+
+    Checked against the element site.js actually toggles the class on,
+    rather than "does any page carry this class" -- the looser form passes
+    while the rule is dead here, because the index page still carries the
+    old layout class.
+    """
+    pages.write_pages(tmp_path, _basemaps_full())
+    css = re.sub(r"/\*.*?\*/", " ", (tmp_path / "assets" / "site.css").read_text(), flags=re.S)
+    js = (tmp_path / "assets" / "site.js").read_text()
+    html = (tmp_path / "basemaps" / "openlayers" / "index.html").read_text()
+
+    # site.js toggles the state class on this element and no other.
+    assert 'classList.toggle("is-overlay-only"' in js
+    match = re.search(r'<div id="basemaps-openlayers-map"[^>]*class="([^"]*)"', html) or re.search(
+        r'<div id="basemaps-openlayers-map" class="([^"]*)"', html
+    )
+    assert match is not None, "the OpenLayers map element moved or lost its class"
+    classes = set(match.group(1).split())
+
+    # Every selector that sets the overlay background, as written in the CSS.
+    selectors = re.findall(r"([^{}]*)\{[^{}]*background:\s*#1c1c1e", css)
+    assert selectors, "the overlay-only background rule is gone entirely"
+
+    def reaches(selector: str) -> bool:
+        """Can this selector match the map element carrying is-overlay-only?"""
+        for part in selector.split(","):
+            part = part.strip().split("/*")[0].strip()
+            if not part.endswith(".is-overlay-only"):
+                continue
+            prefix = part[: -len(".is-overlay-only")].strip()
+            if prefix == "":
+                return True  # state-only: always reaches it
+            if prefix.startswith(".") and prefix[1:] in classes:
+                return True
+            if prefix == "#basemaps-openlayers-map":
+                return True
+        return False
+
+    assert any(reaches(selector) for selector in selectors), (
+        "no overlay-only rule can match the OpenLayers map element "
+        f"(its classes are {sorted(classes)}); portolan-hybrid would draw "
+        "white-on-white in light mode"
+    )

@@ -35,7 +35,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // typeface extends this constant (and, in the same change, actually fetches
 // its glyph PBFs and updates `fontFace()` to resolve to it) -- that's the
 // single place to extend, by design.
-export const KNOWN_FAMILIES = ["Noto Sans Regular", "Noto Sans Medium", "Noto Sans Italic"];
+export const KNOWN_FAMILIES = [
+  "Noto Sans Regular",
+  "Noto Sans Medium",
+  "Noto Sans Italic",
+  // Built and published by basemaps/build-fonts.mjs (sync.yml's "Build
+  // hosted font glyphs" step), composited over the served Noto stacks.
+  "Red Hat Text Regular",
+  "Red Hat Text Medium",
+  "Red Hat Text Italic",
+];
 
 // Replica of `FONT_FAMILIES` + `fontFace()` in edge/viewer-request.js.
 // Kept as a deliberate copy, not an import: that file is a CloudFront

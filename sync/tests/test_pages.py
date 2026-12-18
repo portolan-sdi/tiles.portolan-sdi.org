@@ -2043,8 +2043,42 @@ def _css_source() -> str:
 
 
 def _css_without_comments(css: str) -> str:
-    """``css`` with comments blanked, keeping line numbers intact."""
-    return re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), css, flags=re.S)
+    """``css`` with comments AND string bodies blanked, line numbers kept.
+
+    String-aware on purpose. A brace inside a CSS string is not a brace,
+    so ``content: "{"`` would otherwise fail the balance check on
+    perfectly valid CSS, and a regex that strips comments without knowing
+    about strings would mangle ``content: "/* x */"``. This file already
+    carries ``content: ""``, so neither is hypothetical.
+    """
+    out: list[str] = []
+    index = 0
+    quote: str | None = None
+    while index < len(css):
+        char = css[index]
+        if quote is not None:
+            if char == "\\" and index + 1 < len(css):
+                out.append("  ")
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+                out.append(char)
+            else:
+                out.append("\n" if char == "\n" else " ")
+            index += 1
+            continue
+        if css.startswith("/*", index):
+            end = css.find("*/", index + 2)
+            end = len(css) if end == -1 else end + 2
+            out.append("\n" * css.count("\n", index, end))
+            index = end
+            continue
+        if char in "\"'":
+            quote = char
+        out.append(char)
+        index += 1
+    return "".join(out)
 
 
 def test_site_css_braces_balance() -> None:
@@ -2101,3 +2135,30 @@ def test_the_customize_page_rules_survive_parsing() -> None:
     joined = " ".join(top_level)
     for selector in ("body.app-shell", ".customize-layout", ".customize-panel"):
         assert selector in joined, f"{selector} is not a top-level rule"
+
+
+def test_the_css_reader_is_not_confused_by_braces_in_strings() -> None:
+    """Guards the guard: these checks must not fire on valid CSS."""
+    assert _css_without_comments('a { content: "{"; }').count("{") == 1
+    assert _css_without_comments('a { content: "}"; }').count("}") == 1
+    assert _css_without_comments('a { content: "/* x */"; }').count("{") == 1
+
+
+def test_the_selected_basemap_chip_is_not_just_a_hovered_one() -> None:
+    """``.basemap-chip.is-active`` must differ from hover by more than a
+    border width.
+
+    Both states already share ``border-color: var(--accent)``, so the tint
+    and the heavier weight are the whole cue that a chip is SELECTED
+    rather than merely under the pointer. ``--accent-tint`` exists for
+    exactly this, as its own definition comment says.
+
+    Lost on 2026-12-18 when a brace was restored one declaration too
+    early. The brace checks above cannot see this: the file parsed
+    perfectly, the rule had simply gone quiet.
+    """
+    css = _css_without_comments(_css_source())
+    start = css.index(".basemap-chip.is-active {")
+    body = css[start : css.index("}", start)]
+    assert "background: var(--accent-tint)" in body
+    assert "font-weight: 700" in body

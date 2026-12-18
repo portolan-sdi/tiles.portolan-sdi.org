@@ -99,8 +99,12 @@ def test_basemaps_index_lists_every_published_style_portolan_first(tmp_path):
         assert f'data-style-name="{style_name}"' in text
         assert f'href="/basemaps/{style_name}/"' in text
 
-    headings = _headings(text)
-    assert headings.index("Portolan styles") < headings.index("Protomaps styles")
+    # No per-family <h2> any more (2026-12-18 compare-mode rework: the fat
+    # card grid under separate family headings was replaced by a compact
+    # picker whose family-switch buttons carry the same family.title text,
+    # in the same order) -- check that ordering directly on the family
+    # switch buttons instead of on now-nonexistent headings.
+    assert text.index(">Portolan styles<") < text.index(">Protomaps styles<")
 
 
 def test_portolan_family_orders_positron_light_bright_dark_hybrid(tmp_path):
@@ -435,3 +439,132 @@ def test_basemaps_pages_only_use_known_hosts(tmp_path):
     for path in sorted((tmp_path / "basemaps").rglob("*.html")):
         checker = _parse(path.read_text())
         _assert_only_known_hosts(checker.srcs, extra_hosts=publisher_hosts)
+
+
+# --- the compact chip picker + compare mode (2026-12-18 rework) ------------
+#
+# The fat 3-up card grid (one <h2> per family, one multi-line <a> card per
+# style) is gone; these tests pin what replaced it: single-line name-only
+# chips grouped by a family switch, a left AND a right picker (the right
+# one for Swipe/Side-by-side), a fixed description line per side, and the
+# map stage/mode-switch/swipe-divider markup site.js's initBasemapCompare
+# drives. See docs/superpowers/specs/2026-12-17-basemaps-pages-design.md
+# and the coordinator's 2026-12-18 compare-mode brief.
+
+
+def test_index_has_no_per_family_heading_or_old_card_markup(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    # Only the one <h2> heading now ("Compare styles") -- no per-family
+    # <h2> any more.
+    assert _headings(text) == ["Compare styles"]
+    # The old per-style card and its three-part contents are gone outright.
+    assert "basemap-card" not in text
+    assert "See this style's own page" not in text
+    # Replaced by name-only chips.
+    assert "basemap-chip" in text
+    assert text.count("basemap-chip-row") >= 2  # left picker: at least Portolan + Protomaps.
+
+
+def test_index_has_both_a_left_and_a_right_picker_right_hidden_by_default(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    left = re.search(r'<div class="basemap-picker" data-basemap-picker="left"[^>]*>', text)
+    right = re.search(r'<div class="basemap-picker" data-basemap-picker="right"[^>]*>', text)
+    assert left and right
+    assert "hidden" not in left.group(0)
+    assert "hidden" in right.group(0)
+
+
+def test_every_chip_is_a_real_link_to_its_own_detail_page_on_both_sides(tmp_path):
+    # The bug this must never reintroduce (brief item 1): the selected
+    # chip must still be a real, working <a href>, on both the left and
+    # the right picker, not just the unselected ones.
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    for side in ("left", "right"):
+        for style_name in full["basemaps"]["protomaps"]["styles"]:
+            match = re.search(
+                rf'<a class="basemap-chip[^"]*"\s+href="(/basemaps/{re.escape(style_name)}/)"'
+                rf'\s+data-basemap-switch="{side}"',
+                text,
+            )
+            assert match, f"{side} picker: no working link chip for {style_name!r}"
+
+
+def test_each_side_has_exactly_one_active_chip_with_aria_current(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    for side in ('"left"', '"right"'):
+        chips_for_side = re.findall(
+            r'<a class="basemap-chip([^"]*)"[^>]*data-basemap-switch=' + side, text
+        )
+        active = [c for c in chips_for_side if "is-active" in c]
+        assert len(active) == 1, f"{side}: expected exactly one active chip, got {active}"
+    assert text.count('aria-current="true"') == 2  # one per side.
+
+
+def test_right_pickers_default_style_differs_from_the_lefts(tmp_path):
+    # Brief: "Default the right-hand style to something visibly different
+    # from the left so the feature demonstrates itself on first use."
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    left_match = re.search(
+        r'<a class="basemap-chip is-active"[^>]*data-basemap-switch="left"[^>]*'
+        r'data-style-name="([^"]+)"',
+        text,
+    )
+    right_match = re.search(
+        r'<a class="basemap-chip is-active"[^>]*data-basemap-switch="right"[^>]*'
+        r'data-style-name="([^"]+)"',
+        text,
+    )
+    assert left_match and right_match
+    assert left_match.group(1) != right_match.group(1)
+
+
+def test_description_line_is_fixed_and_present_once_per_side(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    for side in ("left", "right"):
+        assert f'data-basemap-description-text="{side}"' in text
+        assert f'data-basemap-description-link="{side}"' in text
+
+
+def test_mode_switch_and_map_stage_markup_present(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    assert 'data-basemap-mode-switch' in text
+    for mode in ("single", "swipe", "side"):
+        assert f'data-basemap-mode="{mode}"' in text
+    assert 'data-basemap-stage' in text
+    assert 'id="basemap-switcher-map-right"' in text
+    assert 'data-basemap-swipe-divider' in text
+    assert 'role="slider"' in text
+
+
+def test_both_maps_carry_eox_attributes_when_hybrid_is_published(tmp_path):
+    # Item 3 of the brief: the index's right-hand map must be able to show
+    # EOX imagery under portolan-hybrid exactly like the left one and the
+    # detail page already do.
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    assert text.count(f'data-eox-tile-url="{pages.EOX_IMAGERY["tile_url"]}"') == 2
+
+
+def test_index_structural_checker_finds_no_problems(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    checker = _parse(text)
+    assert checker.errors == []
+    assert checker.on_attrs == []
+    assert checker.javascript_urls == []

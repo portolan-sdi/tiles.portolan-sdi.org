@@ -463,7 +463,7 @@ export const PORTOLAN_BRIGHT = {
 export const PORTOLAN_DARK = {
   // Background matches `water`, so tile edges and the ocean beyond the
   // data meet seamlessly.
-  background: "#20242a",
+  background: "#262c35",
   earth: "#1c1c1e",
 
   // Parks and greens: whisper tints within ~3 L points of land. Green
@@ -490,11 +490,12 @@ export const PORTOLAN_DARK = {
   zoo: "#1e221f",
   military: "#1e1e1d",
 
-  // Water: about 5 L points above land, desaturated steel (the only hue on
-  // the map). Lighter-than-land is the consensus of every reference style;
-  // it keeps the coastline legible without making the sea a bright hole or
-  // the land the figure. One token covers ocean, lakes and river lines.
-  water: "#20242a",
+  // Water: about 7 L points above land, desaturated steel (the only hue on
+  // the map). Lighter-than-land is the consensus of every reference style
+  // (Dark Matter's gap is 14 L points, Protomaps black's 12); it keeps the
+  // coastline legible without making the sea a bright hole or the land the
+  // figure. One token covers ocean, lakes and river lines.
+  water: "#262c35",
 
   // Tunnels: fills below their surface equivalents, casings below land.
   tunnel_other_casing: "#151517",

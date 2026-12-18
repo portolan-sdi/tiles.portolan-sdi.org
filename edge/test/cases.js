@@ -14,6 +14,7 @@ const CASES = [
   ['/lookup.json forwarded unchanged', '/lookup.json', '/lookup.json'],
   ['/robots.txt forwarded unchanged', '/robots.txt', '/robots.txt'],
   ['/favicon.ico forwarded unchanged', '/favicon.ico', '/favicon.ico'],
+  ['/AGENTS.md forwarded unchanged', '/AGENTS.md', '/AGENTS.md'],
 
   // /assets/{file}
   ['asset file forwarded unchanged', '/assets/app.css', '/assets/app.css'],

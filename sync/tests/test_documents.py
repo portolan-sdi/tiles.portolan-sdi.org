@@ -273,6 +273,19 @@ def test_build_index_endpoints_includes_href_lookup_shard_template():
     assert doc["endpoints"]["href_lookup_shard"] == f"{PUBLIC_BASE}/lookup/{{prefix}}.json"
 
 
+def test_build_index_endpoints_names_the_two_index_pages_and_the_agents_guide():
+    # basemaps-docs brief: an agent landing on /index.json alone (never
+    # having read README.md or /AGENTS.md first) should still be able to
+    # find the human catalogs/basemaps indexes and this service's own
+    # agent guide, the same way it already finds catalog_page/style/etc.
+    full, _gateway = build_full_and_gateway()
+    doc = documents.build_index(full, NOW_ISO)
+    assert doc["endpoints"]["catalogs_index"] == f"{PUBLIC_BASE}/catalogs/"
+    assert doc["endpoints"]["basemaps_index"] == f"{PUBLIC_BASE}/basemaps/"
+    assert doc["endpoints"]["basemap_page"] == f"{PUBLIC_BASE}/basemaps/{{name}}/"
+    assert doc["endpoints"]["agents_guide"] == f"{PUBLIC_BASE}/AGENTS.md"
+
+
 def test_build_index_truncates_a_long_catalog_title():
     # review fix round 2, item 1: display caps weren't applied to catalog
     # titles in index.json ("documents.py:164" in the reviewer's finding).

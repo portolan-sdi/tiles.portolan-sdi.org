@@ -1009,6 +1009,35 @@ def test_write_pages_writes_robots_txt(built_pages):
     assert "Allow: /" in text
 
 
+# --- AGENTS.md (basemaps-docs brief: a site-root agent entry point) -----------
+
+
+def test_write_pages_writes_agents_md(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "AGENTS.md").read_text()
+    # Route families and gotchas are static facts, present regardless of
+    # what this build's manifest publishes (the default fixture has no
+    # basemaps at all -- see test_basemaps_pages.py for the dynamic,
+    # basemap-name-listing content).
+    assert text.startswith("# Agent guide: tiles.portolan-sdi.org")
+    assert "/index.json" in text
+    assert documents.ENDPOINTS["catalog_index"] in text
+    assert "manifest/full.json" in text and "never served" in text
+    assert "overture-*" in text and "404" in text
+    assert "Noto Sans" in text
+    assert "429" in text
+    assert "(none published yet" in text  # no basemaps in this fixture
+
+
+def test_agents_md_is_markdown_not_html(built_pages):
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "AGENTS.md").read_text()
+    # Plain markdown, not run through the HTML page machinery: no <html>,
+    # no CSP meta tag, no Jinja template artifacts.
+    assert "<html" not in text
+    assert "<!DOCTYPE" not in text
+
+
 # --- index.html basemaps paragraph (basemaps-pages design doc, 2026-12-17:
 # the old per-style list is gone; the root page now carries one paragraph,
 # in every build regardless of what the manifest publishes, ending in a

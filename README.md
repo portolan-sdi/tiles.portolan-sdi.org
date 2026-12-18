@@ -65,6 +65,63 @@ this service.
   overall traffic trends. No per-user or per-session data exists
   anywhere in this pipeline; see `docs/contracts.md` §13.
 
+### For agents
+
+[`/AGENTS.md`](https://tiles.portolan-sdi.org/AGENTS.md) is a generated,
+terse entry point for an agent arriving with no other context: the route
+families, and the gotchas below (fontstack aliasing, the 4 MiB tile cap,
+`/raster`'s preset requirement, `manifest/*` being private, the Overture
+withdrawal, and `portolan-hybrid`'s imagery license). This is the
+Portolan ecosystem's own `AGENTS.md` convention — the same filename and
+purpose a Portolan catalog's own `AGENTS.md` serves (`reading-portolan`
+skill) — not the repository-root `AGENTS.md` a coding agent would read
+before changing this codebase (see that file for the hard constraints on
+the edge function's byte budget, page CSP and Jinja autoescaping). There
+is deliberately no `llms.txt`: that proposal exists
+([llmstxt.org](https://llmstxt.org/)) but Portolan does not use it, and
+this service follows Portolan's own convention rather than inventing a
+second one.
+
+A prompt to hand an agent that needs to use this service, with no other
+context:
+
+```
+You can use https://tiles.portolan-sdi.org, a public, keyless tile
+service for Portolan geospatial catalogs. Start by fetching
+https://tiles.portolan-sdi.org/AGENTS.md — it lists every route family
+and the gotchas below. Then, for machine-readable discovery, fetch
+https://tiles.portolan-sdi.org/index.json for live counts and the
+`endpoints` URL-template object, and
+https://tiles.portolan-sdi.org/catalogs/{catalog}/index.json for one
+catalog's tilesets, styles and raster records with ready-to-paste URLs.
+
+Known gotchas, so you don't waste a round trip rediscovering them:
+- Every basemap/style URL is a plain, public MapLibre style JSON — load
+  it directly, no server or API key needed.
+- `/basemaps/fonts/{fontstack}/{range}.pbf` aliases EVERY requested
+  fontstack onto one of three bundled Noto Sans faces by weight keyword
+  only; a 200 response proves nothing about whether the font you asked
+  for exists.
+- `overture-*` basemap style names are withdrawn (404), not merely
+  deprecated; use `portolan-bright`/`portolan-dark` for the same colour
+  palette over Protomaps data.
+- A decompressed tile over 4 MiB answers 502.
+- `/raster/{raster_id}/{preset}/...` only exists for a record with at
+  least one published preset — check a catalog's index.json first; there
+  is no query-string way to render a raster dataset that has none.
+- `manifest/full.json` and `manifest/gateway.json` are private; don't
+  try to fetch them. Use `/index.json`, a catalog index, or
+  `/lookup.json` instead.
+- `portolan-hybrid` ships no imagery; if you use its preview pattern,
+  the standard-in Sentinel-2 imagery (EOX EOxCloudless) is
+  CC BY-NC-SA 4.0, non-commercial only, and you must supply your own
+  imagery for anything but a non-commercial preview.
+
+Do not invent endpoints outside what /index.json and /AGENTS.md
+advertise, and do not assume a URL works just because it matches the
+shape of one that does — fetch and check.
+```
+
 ### MapLibre GL JS
 
 A map with one of the basemap styles plus a vector tileset on top
@@ -139,6 +196,19 @@ like this one.
   Current basemap style names: `protomaps-{light,dark,white,grayscale,black}`
   and `portolan-{positron,light,bright,dark,hybrid}`.
 
+  Every basemap style URL above is, like the per-tileset ones, a plain,
+  public MapLibre style document: open it directly in MapLibre, or point
+  QGIS's Vector Tiles connection's "Style(s)" field at it, same as the
+  QGIS block above — no account, server or build step of its own. Each
+  style's own page at `/basemaps/{name}/` (e.g.
+  [`/basemaps/portolan-light/`](https://tiles.portolan-sdi.org/basemaps/portolan-light/))
+  shows its current zoom range (0–15 for every style today, since they
+  all draw from the same Protomaps/OpenStreetMap source — check that page
+  for the live value rather than assuming it never changes) plus
+  ready-to-paste MapLibre/QGIS/OpenLayers snippets. The underlying tiles
+  are cached and rate-limited the same way as any other tile on this
+  service (see "Usage terms" below).
+
   The five `portolan-*` styles are this service's own cartography over the
   same Protomaps/OpenStreetMap tiles:
   - **`portolan-positron`** — a port of the CARTO/Stamen "Positron" basemap
@@ -172,6 +242,18 @@ like this one.
     map.addSource("imagery", { type: "raster", tiles: ["https://…/{z}/{x}/{y}.jpg"], tileSize: 256 });
     map.addLayer({ id: "imagery", type: "raster", source: "imagery" }, map.getStyle().layers[0].id);
     ```
+
+    This page's own preview, and `portolan-hybrid`'s detail page, stand
+    that imagery in with EOX's EOxCloudless Sentinel-2 mosaic so the style
+    is visible at all. **That imagery is licensed CC BY-NC-SA 4.0
+    ([creativecommons.org/licenses/by-nc-sa/4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/))
+    — non-commercial use only** — and EOX states this binds direct use of
+    its service endpoints. Required attribution for it: *EOxCloudless
+    https://cloudless.eox.at by EOX IT Services GmbH (Contains modified
+    Copernicus Sentinel data 2025)*. This is not this service's license —
+    it governs only that specific stand-in imagery; if you use the
+    `portolan-hybrid` style yourself, you supply your own imagery under
+    your own provider's terms, not EOX's.
 
 ### Rendered tiles, WMTS and OGC API - Tiles
 
@@ -441,6 +523,7 @@ assigned and kept stable across runs.
 |---|---|---|
 | `/` | site bucket `index.html` | |
 | `/index.json`, `/lookup.json`, `/robots.txt`, `/favicon.ico` | site bucket | |
+| `/AGENTS.md` | site bucket | the agent-facing entry point -- a generated, terse map of this service's routes and known gotchas; see "For agents" below |
 | `/assets/{file}` | site bucket | CSS/JS/images for the pages |
 | `/catalogs/`, `/catalogs/{catalog}/` | site bucket `…/index.html` | |
 | `/catalogs/{catalog}/index.json` | site bucket | |

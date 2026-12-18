@@ -40,10 +40,12 @@ async function expectStatus(method, uri, status) {
 // on the raw, human-readable source so it cannot grow to something absurd
 // by accident -- raised from 16 KiB to 17 KiB by the same C2 ruling (the
 // raster TileJSON branch's own code, even fully uncommented, does not fit
-// in 16 KiB's remaining ~127 B margin).
-test('source file stays under a loose 17 KiB sanity cap', () => {
+// in 16 KiB's remaining ~127 B margin), then to 17.25 KiB (basemaps-docs
+// brief) for the one-line `/AGENTS.md` route addition to SIMPLE_FILES,
+// which the pre-existing ~13 B of margin under 17 KiB could not absorb.
+test('source file stays under a loose 17.25 KiB sanity cap', () => {
   const size = fs.statSync(SOURCE_PATH).size;
-  assert.ok(size < 17 * 1024, `viewer-request.js is ${size} bytes, must stay under 17 KiB`);
+  assert.ok(size < 17.25 * 1024, `viewer-request.js is ${size} bytes, must stay under 17.25 KiB`);
 });
 
 // --- Method handling --------------------------------------------------------

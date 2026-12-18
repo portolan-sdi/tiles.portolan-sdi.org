@@ -1,0 +1,12 @@
+# fontnik is a native module: its binding is built by an install script,
+# and pnpm refuses to run one unless the package is named here, failing
+# the install with ERR_PNPM_IGNORED_BUILDS rather than leaving it to
+# surface later.
+#
+# This lives in pnpm-workspace.yaml, not under a `pnpm` key in
+# package.json, because pnpm 11 stopped reading that field; and it is
+# `allowBuilds`, not `onlyBuiltDependencies`, because v11 removed the
+# older setting (it was introduced in v10.26, so this form also works on
+# pnpm 10). CI runs pnpm 12.
+allowBuilds:
+  fontnik: true

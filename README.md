@@ -67,20 +67,40 @@ this service.
 
 ### For agents
 
-[`/AGENTS.md`](https://tiles.portolan-sdi.org/AGENTS.md) is a generated,
+[`/llms.txt`](https://tiles.portolan-sdi.org/llms.txt) is a generated,
 terse entry point for an agent arriving with no other context: the route
-families, and the gotchas below (fontstack aliasing, the 4 MiB tile cap,
+families, the published basemap styles, the registry relationship (see
+below), and the gotchas below (fontstack aliasing, the 4 MiB tile cap,
 `/raster`'s preset requirement, `manifest/*` being private, the Overture
-withdrawal, and `portolan-hybrid`'s imagery license). This is the
-Portolan ecosystem's own `AGENTS.md` convention — the same filename and
-purpose a Portolan catalog's own `AGENTS.md` serves (`reading-portolan`
-skill) — not the repository-root `AGENTS.md` a coding agent would read
-before changing this codebase (see that file for the hard constraints on
-the edge function's byte budget, page CSP and Jinja autoescaping). There
-is deliberately no `llms.txt`: that proposal exists
-([llmstxt.org](https://llmstxt.org/)) but Portolan does not use it, and
-this service follows Portolan's own convention rather than inventing a
-second one.
+withdrawal, and `portolan-hybrid`'s imagery license) — in the
+[llms.txt](https://llmstxt.org/) shape (an H1, a one-line summary, then
+link lists under headings). This is **not** the repository-root
+`AGENTS.md` a coding agent would read before changing this codebase (see
+that file for the hard constraints on the edge function's byte budget,
+page CSP and Jinja autoescaping), and it is also not a Portolan catalog's
+own `AGENTS.md`: a Portolan catalog serves `AGENTS.md` because an agent
+reading it is pointed at *data* (PMTiles, GeoParquet, COGs) and needs join
+keys and format quirks — that's what the `reading-portolan` skill's own
+`AGENTS.md` guidance is for. This service is not a catalog; it's a website
+that happens to be useful to agents, which is exactly the case `llms.txt`
+is for, so that's the convention it follows here instead.
+
+This service serves tiles *for* catalogs; it doesn't list what catalogs
+exist. For that, see the [Portolan registry](https://registry.portolan-sdi.org/):
+[`/v0.1/catalogs.json`](https://registry.portolan-sdi.org/v0.1/catalogs.json)
+is a STAC Catalog whose `rel: child` links are every registered catalog,
+each carrying a `portolan_registry:id` — that id is the `{catalog}`
+segment in every route this service serves (e.g. registry id
+`agea-it-aerial-ortho` is this service's
+[`/catalogs/agea-it-aerial-ortho/index.json`](https://tiles.portolan-sdi.org/catalogs/agea-it-aerial-ortho/index.json)).
+[`/v0.1/collections.parquet`](https://registry.portolan-sdi.org/v0.1/collections.parquet)
+is the same registry one level down (per collection), queryable directly
+with DuckDB. For deeper, interactive work with a Portolan catalog's own
+data (GeoParquet, DuckDB, COGs, PMTiles) or with the registry itself, see
+the Portolan skills at
+[`github.com/portolan-sdi/portolan-skills`](https://github.com/portolan-sdi/portolan-skills)
+— particularly `reading-portolan`, `portolan-cli`, `portolan-bootstrap`,
+`catalog-grader` and `register-catalog`.
 
 A prompt to hand an agent that needs to use this service, with no other
 context:
@@ -88,20 +108,34 @@ context:
 ```
 You can use https://tiles.portolan-sdi.org, a public, keyless tile
 service for Portolan geospatial catalogs. Start by fetching
-https://tiles.portolan-sdi.org/AGENTS.md — it lists every route family
+https://tiles.portolan-sdi.org/llms.txt — it lists every route family
 and the gotchas below. Then, for machine-readable discovery, fetch
 https://tiles.portolan-sdi.org/index.json for live counts and the
 `endpoints` URL-template object, and
 https://tiles.portolan-sdi.org/catalogs/{catalog}/index.json for one
 catalog's tilesets, styles and raster records with ready-to-paste URLs.
 
+This service serves tiles for Portolan catalogs; it does not list what
+catalogs exist. For that, use the Portolan registry
+(https://registry.portolan-sdi.org/, or
+https://registry.portolan-sdi.org/v0.1/catalogs.json for a machine-
+readable STAC Catalog of every registered one) — a registry catalog's
+`portolan_registry:id` is the `{catalog}` segment in every URL above. For
+deeper work with a catalog's own data, or with the registry itself, use
+the Portolan skills (github.com/portolan-sdi/portolan-skills):
+reading-portolan, portolan-cli, portolan-bootstrap, catalog-grader,
+register-catalog.
+
 Known gotchas, so you don't waste a round trip rediscovering them:
 - Every basemap/style URL is a plain, public MapLibre style JSON — load
-  it directly, no server or API key needed.
+  it directly, no server or API key needed. To customize one, fetch its
+  style URL, edit colours/paint properties, and host or load your own
+  copy — but changing `text-font` does nothing: see the fontstack gotcha
+  below. See https://tiles.portolan-sdi.org/basemaps/ for details.
 - `/basemaps/fonts/{fontstack}/{range}.pbf` aliases EVERY requested
   fontstack onto one of three bundled Noto Sans faces by weight keyword
   only; a 200 response proves nothing about whether the font you asked
-  for exists.
+  for exists, and editing a style's `text-font` has no visible effect.
 - `overture-*` basemap style names are withdrawn (404), not merely
   deprecated; use `portolan-bright`/`portolan-dark` for the same colour
   palette over Protomaps data.
@@ -117,7 +151,7 @@ Known gotchas, so you don't waste a round trip rediscovering them:
   CC BY-NC-SA 4.0, non-commercial only, and you must supply your own
   imagery for anything but a non-commercial preview.
 
-Do not invent endpoints outside what /index.json and /AGENTS.md
+Do not invent endpoints outside what /index.json and /llms.txt
 advertise, and do not assume a URL works just because it matches the
 shape of one that does — fetch and check.
 ```
@@ -523,7 +557,7 @@ assigned and kept stable across runs.
 |---|---|---|
 | `/` | site bucket `index.html` | |
 | `/index.json`, `/lookup.json`, `/robots.txt`, `/favicon.ico` | site bucket | |
-| `/AGENTS.md` | site bucket | the agent-facing entry point -- a generated, terse map of this service's routes and known gotchas; see "For agents" below |
+| `/llms.txt` | site bucket | the agent-facing entry point -- a generated, terse map of this service's routes and known gotchas, in the llms.txt shape; see "For agents" below |
 | `/assets/{file}` | site bucket | CSS/JS/images for the pages |
 | `/catalogs/`, `/catalogs/{catalog}/` | site bucket `…/index.html` | |
 | `/catalogs/{catalog}/index.json` | site bucket | |

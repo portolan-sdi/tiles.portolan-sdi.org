@@ -1009,17 +1009,20 @@ def test_write_pages_writes_robots_txt(built_pages):
     assert "Allow: /" in text
 
 
-# --- AGENTS.md (basemaps-docs brief: a site-root agent entry point) -----------
+# --- llms.txt (basemaps-docs brief: a site-root agent entry point) -----------
 
 
-def test_write_pages_writes_agents_md(built_pages):
+def test_write_pages_writes_llms_txt(built_pages):
     out_dir, _full, _gateway = built_pages
-    text = (out_dir / "AGENTS.md").read_text()
+    text = (out_dir / "llms.txt").read_text()
     # Route families and gotchas are static facts, present regardless of
     # what this build's manifest publishes (the default fixture has no
     # basemaps at all -- see test_basemaps_pages.py for the dynamic,
     # basemap-name-listing content).
-    assert text.startswith("# Agent guide: tiles.portolan-sdi.org")
+    assert text.startswith("# tiles.portolan-sdi.org")
+    lines = text.splitlines()
+    assert lines[1] == ""  # llms.txt shape: H1, a blank line, then a blockquote
+    assert lines[2].startswith(">")
     assert "/index.json" in text
     assert documents.ENDPOINTS["catalog_index"] in text
     assert "manifest/full.json" in text and "never served" in text
@@ -1027,11 +1030,17 @@ def test_write_pages_writes_agents_md(built_pages):
     assert "Noto Sans" in text
     assert "429" in text
     assert "(none published yet" in text  # no basemaps in this fixture
+    # Root-level agent guidance: the registry relationship and the
+    # Portolan skills, per the basemaps-docs brief's "root guidance" ask.
+    assert "registry.portolan-sdi.org" in text
+    assert "portolan_registry:id" in text
+    assert "github.com/portolan-sdi/portolan-skills" in text
+    assert "reading-portolan" in text
 
 
-def test_agents_md_is_markdown_not_html(built_pages):
+def test_llms_txt_is_not_html(built_pages):
     out_dir, _full, _gateway = built_pages
-    text = (out_dir / "AGENTS.md").read_text()
+    text = (out_dir / "llms.txt").read_text()
     # Plain markdown, not run through the HTML page machinery: no <html>,
     # no CSP meta tag, no Jinja template artifacts.
     assert "<html" not in text

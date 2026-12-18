@@ -36,6 +36,10 @@ from portolan_tiles_sync import publish
         ("assets/app.js", "text/javascript", publish.DAY_CACHE_CONTROL),
         ("sitemap.xml", "application/xml", publish.JSON_CACHE_CONTROL),
         ("robots.txt", "text/plain; charset=utf-8", publish.JSON_CACHE_CONTROL),
+        # the site-root agent entry point (contracts.md §2/§9): the same
+        # ordinary `.txt` row robots.txt uses, not an exact-key special
+        # case (basemaps-docs brief, correction 1).
+        ("llms.txt", "text/plain; charset=utf-8", publish.JSON_CACHE_CONTROL),
         ("favicon.ico", "image/x-icon", publish.JSON_CACHE_CONTROL),
         ("assets/logo.svg", "image/svg+xml", publish.JSON_CACHE_CONTROL),
         ("basemaps/sprites/v4/light@2x.webp", "image/webp", publish.JSON_CACHE_CONTROL),
@@ -604,6 +608,7 @@ def test_never_delete_keeps_the_documents_a_client_cannot_do_without():
         "index.json",
         "errors/404.json",
         "robots.txt",
+        "llms.txt",
         "vector/cat/col/tilejson.json",
     ]
     deletions = publish.plan_deletions(local_keys=[], previous_keys=published)

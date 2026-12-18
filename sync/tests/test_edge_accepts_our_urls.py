@@ -220,7 +220,7 @@ def test_every_endpoint_template_in_index_json_is_routable(tmp_path):
         documents.ENDPOINTS["basemap_page"].format(name="light"),
         documents.ENDPOINTS["catalogs_index"],
         documents.ENDPOINTS["basemaps_index"],
-        documents.ENDPOINTS["agents_guide"],
+        documents.ENDPOINTS["llms_txt"],
         documents.ENDPOINTS["href_lookup_shard"].format(prefix="ab"),
     ]
     base = "https://tiles.portolan-sdi.org"

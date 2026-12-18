@@ -75,7 +75,7 @@ NEVER_DELETE_KEYS = frozenset(
         "robots.txt",
         # the agent-facing entry point (contracts.md §2/§9): always written
         # by write_pages, same "route fixture" reasoning as robots.txt above.
-        "AGENTS.md",
+        "llms.txt",
     }
 )
 #: issue #3: every lookup/{prefix}.json shard is always written, just like
@@ -147,6 +147,12 @@ _CONTENT_TYPES: dict[str, tuple[str, str]] = {
     ".css": ("text/css", DAY_CACHE_CONTROL),
     ".js": ("text/javascript", DAY_CACHE_CONTROL),
     ".xml": ("application/xml", JSON_CACHE_CONTROL),
+    # Also covers the site-root `llms.txt` agent guide (contracts.md §2/§9) --
+    # an ordinary suffix row, not an exact-key special case, since `.txt` is
+    # never consulted by `partition_uploads_for_unknown_basemap_assets` for
+    # anything under `basemaps/fonts/`/`basemaps/sprites/` the way `.md`
+    # would have been (review I3); see `robots.txt`, which already used
+    # this same row before `llms.txt` existed.
     ".txt": ("text/plain; charset=utf-8", JSON_CACHE_CONTROL),
     ".ico": ("image/x-icon", JSON_CACHE_CONTROL),
     ".svg": ("image/svg+xml", JSON_CACHE_CONTROL),
@@ -169,19 +175,6 @@ def headers_for_key(key: str) -> tuple[str, str]:
         # has no /thumbnails route, while this key is served by the
         # function-less /thumbnails* behaviour straight from the bucket.
         return ("application/json", JSON_CACHE_CONTROL)
-    if key == "AGENTS.md":
-        # The site-root agent entry point (contracts.md §2/§9;
-        # `agentsdoc.build_agents_md`, called from `pages.write_pages`): an
-        # exact-key special case, deliberately NOT a `.md` entry in
-        # `_CONTENT_TYPES` -- that table also decides
-        # which third-party files under `basemaps/fonts/`/`basemaps/sprites/`
-        # are "known" (`partition_uploads_for_unknown_basemap_assets`), and
-        # a global `.md` entry would make a stray upstream README under
-        # `basemaps/fonts/` suddenly uploadable, exactly the failure mode
-        # review I3 exists to prevent (basemaps/README.md, "Only the shapes
-        # the routes actually serve are written"). Same cache-control as
-        # any other generated document: no version token to go stale.
-        return ("text/markdown; charset=utf-8", JSON_CACHE_CONTROL)
     suffix = Path(key).suffix
     try:
         content_type, cache_control = _CONTENT_TYPES[suffix]

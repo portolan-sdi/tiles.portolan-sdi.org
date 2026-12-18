@@ -26,7 +26,7 @@ var COORD_RE = /^(0|[1-9][0-9]*)$/;
 var RANGE_RE = /^(\d+)-(\d+)\.pbf$/;
 // Version-token shape (contracts §2/§3): used only to derive a routing key.
 var VERSION_SHAPE_RE = /^[0-9a-f]{12}$/;
-var SIMPLE_FILES = ['/index.json', '/lookup.json', '/robots.txt', '/favicon.ico', '/AGENTS.md'];
+var SIMPLE_FILES = ['/index.json', '/lookup.json', '/robots.txt', '/favicon.ico', '/llms.txt'];
 
 function isMalformed(uri) {
   if (typeof uri !== 'string' || uri.length === 0 || uri.length > 1024) return true;

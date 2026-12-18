@@ -48,7 +48,7 @@
 {% endfor %}
 <p class="basemap-picker-description">
 <span data-basemap-description-text="{{ side }}">{{ default_style.description if default_style else "" }}</span>
-<a data-basemap-description-link="{{ side }}" href="{{ default_style.detail_url if default_style else '#' }}">This style's own page &rarr;</a>
+<a data-basemap-description-link="{{ side }}" href="{{ default_style.detail_url if default_style else '#' }}">View this style's page</a>
 </p>
 </div>
 {% endmacro %}
@@ -56,10 +56,10 @@
 {% block content %}
 <h1>Basemaps</h1>
 <p>
-Ready-made cartography for a client's own data to sit on top of &mdash;
-no server of its own required; every style URL below is a plain, public
-MapLibre style document. Pick a style to preview it, or compare two side
-by side.
+Ready-made cartography to display beneath your own data. Every style
+URL on this page is a plain, public MapLibre style document that needs
+no server of its own. To preview a style, select it. To view two styles
+at once, use the compare controls.
 </p>
 
 <section class="basemap-compare" aria-labelledby="basemap-compare-heading">
@@ -98,7 +98,7 @@ by side.
      aria-orientation="vertical" aria-label="Swipe position between the left and right styles"
      aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"></div>
 </div>
-<noscript><p class="notice">Enable JavaScript to see the live preview map and to compare styles. Every style name below still links to its own page with a map of its own.</p></noscript>
+<noscript><p class="notice">To use the live preview map and to compare styles, enable JavaScript. Without it, each style name still links to that style's own page, which includes a map.</p></noscript>
 {# Review fix round 6, item 6: nothing else on this page tells a
    screen-reader user that clicking a chip actually changed the map -- the
    visible change is only on the map canvas and the clicked chip's own

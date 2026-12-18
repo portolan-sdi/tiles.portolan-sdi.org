@@ -509,7 +509,7 @@ def _basemap_qgis_snippet(style_url: str, *, is_hybrid: bool) -> str:
     lines = [
         "Connection type: Vector Tiles (Generic)",
         f"Style URL: {style_url}",
-        "Source URL: leave blank -- QGIS parses it from the style above.",
+        "Source URL: leave blank. QGIS parses it from the style above.",
     ]
     if is_hybrid:
         lines += [

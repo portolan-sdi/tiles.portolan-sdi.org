@@ -167,7 +167,7 @@ tileset on this service.
 <summary>QGIS</summary>
 <pre>Vector Tiles &rarr; New Generic Connection
 Style URL: https://tiles.portolan-sdi.org/basemaps/styles/portolan-light.json
-Source URL: leave blank -- QGIS parses it from the style above.</pre>
+Source URL: leave blank. QGIS parses it from the style above.</pre>
 </details>
 <details>
 <summary>OpenLayers</summary>
@@ -209,7 +209,7 @@ your own source's <code>url</code> at
 write your own <code>layers</code> list against it. Every style above
 reads from the same Protomaps/OpenStreetMap vector tiles and differs only
 in colour and layer visibility, so each one is already an example of this.
-Use the TileJSON URL rather than a
+Use that TileJSON URL rather than a
 <code>/basemaps/tiles/{set}/{build}/&hellip;</code> URL: it resolves the
 current <code>{build}</code> for you, so your style keeps working after
 the next basemap rebuild.
@@ -253,7 +253,7 @@ These style documents are generated.
 defines the five <code>portolan-*</code> colour flavors as plain colour-
 token objects, fed to the same layer generator the five <code>protomaps-*</code>
 flavors use, so a future upstream release carries both along with it. To
-add a flavor of your own, edit that file rather than hand-editing a
+add a flavor of your own, start from that file rather than hand-editing a
 generated style document layer by layer.
 </p>
 </section>

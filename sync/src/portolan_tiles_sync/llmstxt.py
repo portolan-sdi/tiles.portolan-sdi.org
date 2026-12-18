@@ -90,7 +90,7 @@ def build_llms_txt(
         f"\u2013{_zoom(basemap_sources[name].get('maxzoom'))}, "
         f"[its own page]({e['basemap_page'].format(name=name)})"
         for name in names
-    ) or "- (none published yet -- see /index.json)"
+    ) or "- (none published yet; see /index.json)"
     eox = eox_imagery
     # "A, B and C" from the live list, so adding a family to the build
     # updates this file rather than leaving it to be noticed later.
@@ -108,7 +108,7 @@ def build_llms_txt(
 > (COG/Zarr) tiles, and a set of ready-made basemap styles, for the
 > [Portolan](https://www.portolan-sdi.org/) geospatial data infrastructure.
 
-Everything served here comes from a Portolan publisher's own files. This
+Every dataset served here comes from a Portolan publisher's own files. This
 service adds only convenience: a cache, a TileJSON document and a
 ready-made style, for a client that does not want to make PMTiles range
 requests or run its own server. The [Portolan registry]({REGISTRY_BASE}/)

@@ -927,6 +927,29 @@ code {
   clip-path: inset(0 0 0 50%);
 }
 
+/* Swipe puts both maps over the whole stage, so each one's controls land
+   in the same corner. The right map's attribution stays inside its own
+   share because the clip cuts the rest away, but the left map's bar is
+   unclipped and runs the full width underneath it, so the two strings
+   collide. That bar is the one carrying the EOX attribution the hybrid
+   style's CC BY-NC-SA licence requires, so it has to stay readable:
+   move it to the stage's other corner, where it sits over the left map
+   it belongs to. The right map's zoom control lands exactly on the left
+   map's, leaving one of the two unusable; hide the duplicate, since the
+   maps' cameras are synced and either control drives both. */
+.basemap-map-stage[data-mode="swipe"]
+  #basemap-switcher-map
+  .maplibregl-ctrl-bottom-right {
+  right: auto;
+  left: 0;
+}
+
+.basemap-map-stage[data-mode="swipe"]
+  .basemap-switcher-map-right
+  .maplibregl-ctrl-top-right {
+  display: none;
+}
+
 .basemap-map-stage[data-mode="swipe"] .basemap-swipe-divider {
   position: absolute;
   top: 0;

@@ -1086,10 +1086,23 @@
     };
   }
 
-  function createMapController(mapEl, containerId) {
+  // `initial` ({name, url}) overrides the element's data-default-style-*.
+  // The right map is destroyed on returning to Single and rebuilt on
+  // re-entering a compare mode, so without this it reopened on the
+  // element's fixed default while the right picker still showed, and
+  // still linked to, whatever the reader had chosen. Opening on the
+  // remembered style keeps the two in step, and doing it here rather
+  // than with a setStyle after construction avoids painting the default
+  // style first. controller.name is set from the same value below, so
+  // the styledata handler's hybrid check is right from the first event.
+  function createMapController(mapEl, containerId, initial) {
     var eoxSource = eoxSourceFromElement(mapEl);
-    var defaultStyleUrl = mapEl.getAttribute("data-default-style-url");
-    var name = mapEl.getAttribute("data-default-style-name") || "";
+    var defaultStyleUrl =
+      (initial && initial.url) || mapEl.getAttribute("data-default-style-url");
+    var name =
+      (initial && initial.name) ||
+      mapEl.getAttribute("data-default-style-name") ||
+      "";
 
     var map = new maplibregl.Map({
       container: containerId,
@@ -1207,7 +1220,7 @@
   // this function, is what keeps a mode toggle from accumulating a fresh
   // set of listeners on the same anchors every time the right map comes
   // back.
-  function wireChipPicker(pickerEl, getController, side, statusEl) {
+  function wireChipPicker(pickerEl, getController, side, statusEl, onChoose) {
     var links = Array.prototype.slice.call(
       pickerEl.querySelectorAll('[data-basemap-switch="' + side + '"]')
     );
@@ -1236,21 +1249,46 @@
         event.preventDefault();
         var previous = controller.name;
         controller.name = name;
+        if (onChoose) {
+          onChoose(name, url);
+        }
+        var rememberedRight = function (revertName) {
+          if (!onChoose) return;
+          var prevLink = pickerEl.querySelector(
+            '[data-style-name="' + revertName + '"]'
+          );
+          onChoose(revertName, prevLink && prevLink.getAttribute("data-style-url"));
+        };
         setActiveChip(side, name);
         announceCompare(statusEl, (side === "right" ? "Right: now showing " : "Now showing ") + chipTitle(link) + ".");
         updateDescription(side, link);
         // A style URL that fails to load leaves the map showing the old
         // style; without this the chip would keep claiming the new one.
-        controller.map.once("error", function () {
+        //
+        // The handler is removed as soon as the switch succeeds, because
+        // MapLibre fires map-level 'error' for ordinary runtime failures
+        // too -- a tile or a glyph range that 404s, long after the style
+        // itself loaded fine. A surviving once() handler would take the
+        // next such error as proof this switch had failed and revert the
+        // chip and the announcement to the previous style while the map
+        // went on showing the new one correctly.
+        var onSwitchError = function () {
           if (controller.name !== name) return;
           controller.name = previous;
           setActiveChip(side, previous);
+          if (side === "right") {
+            rememberedRight(previous);
+          }
           announceCompare(
             statusEl,
             (side === "right" ? "Right: could not load " : "Could not load ") +
               chipTitle(link) +
               "; still showing the previous style."
           );
+        };
+        controller.map.once("error", onSwitchError);
+        controller.map.once("idle", function () {
+          controller.map.off("error", onSwitchError);
         });
         // Diffed setStyle (MapLibre's default) never moves the camera --
         // style.ts's diff skips every setCenter/setZoom/setBearing/
@@ -1386,6 +1424,11 @@
 
     var leftController = createMapController(leftMapEl, "basemap-switcher-map");
     var rightController = null;
+    // The right side's last chosen style, so a Single round trip does not
+    // silently reset the right map to its default while the right picker
+    // still shows the old choice. Seeded null: until the reader picks
+    // something, the element's own default is correct.
+    var rightChoice = null;
     var unsync = null;
 
     function getLeftController() {
@@ -1396,7 +1439,13 @@
     }
 
     if (leftPickerEl) wireChipPicker(leftPickerEl, getLeftController, "left", statusEl);
-    if (rightPickerEl) wireChipPicker(rightPickerEl, getRightController, "right", statusEl);
+    if (rightPickerEl)
+      wireChipPicker(rightPickerEl, getRightController, "right", statusEl, function (
+        name,
+        url
+      ) {
+        rightChoice = { name: name, url: url };
+      });
 
     function resizeMaps() {
       // The stage's CSS layout (width/clip-path) only settles after the
@@ -1439,7 +1488,11 @@
       if (rightController) {
         return;
       }
-      rightController = createMapController(rightMapEl, "basemap-switcher-map-right");
+      rightController = createMapController(
+        rightMapEl,
+        "basemap-switcher-map-right",
+        rightChoice
+      );
       unsync = syncMaps(leftController.map, rightController.map);
     }
 

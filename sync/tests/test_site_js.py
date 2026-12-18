@@ -973,7 +973,7 @@ def test_swipe_styles_only_swipe_mode_sets_a_clip():
     """
     result = _run_node(
         "console.log(JSON.stringify(["
-        '"swipe", "side-by-side", "single"'
+        '"swipe", "side", "single"'
         "].map(function (mode) { return m.swipeStylesFor(mode, 50); })));"
     )
     swipe, side_by_side, single = result
@@ -990,9 +990,14 @@ def test_swipe_styles_only_swipe_mode_sets_a_clip():
 def test_swipe_styles_clears_even_when_a_position_is_carried_over():
     """The switcher remembers where the divider was, so that the position
     survives a Swipe -> Side-by-side -> Swipe round trip. The clear must
-    not depend on the remembered value being a tidy 50."""
+    not depend on the remembered value being a tidy 50.
+
+    ``"side"`` is the mode string the page actually uses
+    (``data-basemap-mode="side"`` in ``basemaps_index.html``), not the
+    ``"side-by-side"`` of the button's label.
+    """
     result = _run_node(
-        'console.log(JSON.stringify(m.swipeStylesFor("side-by-side", 72)));'
+        'console.log(JSON.stringify(m.swipeStylesFor("side", 72)));'
     )
     assert result == {"left": "", "clipPath": "", "valueNow": None}
 

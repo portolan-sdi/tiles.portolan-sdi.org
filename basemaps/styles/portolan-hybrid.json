@@ -1341,7 +1341,7 @@
         2
       ],
       "paint": {
-        "line-color": "rgba(192, 216, 91, 0.85)",
+        "line-color": "rgba(255, 255, 255, 0.8)",
         "line-width": 0.7,
         "line-dasharray": [
           "step",
@@ -1377,7 +1377,7 @@
         2
       ],
       "paint": {
-        "line-color": "rgba(192, 216, 91, 0.85)",
+        "line-color": "rgba(255, 255, 255, 0.8)",
         "line-width": 0.4,
         "line-dasharray": [
           "step",

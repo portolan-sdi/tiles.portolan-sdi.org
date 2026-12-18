@@ -743,10 +743,13 @@ export const PORTOLAN_HYBRID = {
   highway: "rgba(228, 209, 161, 0.95)",
   railway: "rgba(255, 255, 255, 0.42)",
 
-  // Boundaries in the brand's yellow-green: the one hue here that no
-  // satellite imagery produces naturally, so an administrative line is
-  // never mistaken for something on the ground.
-  boundaries: "rgba(192, 216, 91, 0.85)",
+  // Boundaries as a clean white overlay line, the Google/Esri hybrid
+  // convention (user call, 2026-12-18, replacing an earlier yellow-green).
+  // It stays legible over forest and desert alike, and it cannot be
+  // mistaken for a road: the road ladder is warm (cream/amber fills over
+  // black casings) while this is pure cool white, drawn dashed at the
+  // admin levels the generator dashes.
+  boundaries: "rgba(255, 255, 255, 0.8)",
 
   bridges_other_casing: "rgba(0, 0, 0, 0.4)",
   bridges_minor_casing: "rgba(0, 0, 0, 0.45)",

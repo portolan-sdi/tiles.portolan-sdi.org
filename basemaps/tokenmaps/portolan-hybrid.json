@@ -2380,7 +2380,7 @@
       ]
     },
     "boundaries": {
-      "value": "rgba(192, 216, 91, 0.85)",
+      "value": "rgba(255, 255, 255, 0.8)",
       "paths": [
         [
           "layers",

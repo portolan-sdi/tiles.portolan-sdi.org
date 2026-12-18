@@ -58,6 +58,47 @@ MAPLIBRE_CSS_INTEGRITY = (
     "sha384-p5cy4wHtKSqjnLUNjQ+8ffCwUp0vlLS+6lg1lc3qqXax2E1EmVCMCAimU+R0MOZH"
 )
 
+#: Pinned OpenLayers + ol-mapbox-style releases for ``/basemaps/openlayers/``,
+#: the one page that renders these styles in a renderer other than MapLibre.
+#: Same rule as ``MAPLIBRE_VERSION`` above: exact version, exact file, and the
+#: Subresource Integrity hash of the bytes that URL serves at that version
+#: (recomputed, not copied, whenever a version here changes --
+#: ``curl -sL <url> | openssl dgst -sha384 -binary | openssl base64 -A``).
+#:
+#: ``ol`` is pinned EXPLICITLY and deliberately, not left to float:
+#: ``ol-mapbox-style`` declares ``peerDependencies: {"ol": "*"}`` and pins
+#: nothing, and ``ol <= 10.4.x`` throws ``e.split is not a function`` on a
+#: ``symbol-placement: line`` layer whose ``text-field`` is a multi-section
+#: ``format`` expression -- which ``roads_labels_major``,
+#: ``roads_labels_minor`` and ``water_waterway_label`` all are in every style
+#: this service publishes. ``ol >= 10.5.0`` fixed that upstream
+#: (``render/canvas/Executor.js`` reduces a rich-text array to plain text
+#: instead of crashing), so a reader following this page must be told which
+#: version to be on; ``tests/openlayers/`` pins the same two versions and
+#: reproduces both halves of that (blank at 10.4.0, drawn at this pin).
+#:
+#: ``ol``'s npm package is ES modules, but it DOES ship the browser build at
+#: ``dist/ol.js`` (a classic script defining the global ``ol``), and
+#: ``ol-mapbox-style`` ships the UMD bundle ``dist/olms.js`` (global
+#: ``olms``), which does not bundle ``ol`` -- it reads it off that same
+#: global. Both files were confirmed to exist at these exact versions before
+#: being written down here; neither library needs a module script, so this
+#: page stays a plain pinned-CDN page exactly like the MapLibre ones.
+OL_VERSION = "10.11.0"
+OLMS_VERSION = "13.11.0"
+OL_JS_URL = f"{CDN_ORIGIN}/ol@{OL_VERSION}/dist/ol.js"
+OL_CSS_URL = f"{CDN_ORIGIN}/ol@{OL_VERSION}/ol.css"
+OLMS_JS_URL = f"{CDN_ORIGIN}/ol-mapbox-style@{OLMS_VERSION}/dist/olms.js"
+OL_JS_INTEGRITY = (
+    "sha384-rwbCGPbgxLkcQaFvIra1Vz3KBT1yBeF2/1VgLs/gCCNCJ61GHJGimHpkufVKcqap"
+)
+OL_CSS_INTEGRITY = (
+    "sha384-Jpg1uvTciFJuHq+90Ly0/2SKRT9yS5OhbIN5FuFoFWji9fc44ok8xxO88CJi8Z5W"
+)
+OLMS_JS_INTEGRITY = (
+    "sha384-LDwYsAggpIwI/KwFY71bLXYTc9ZYIOkDoPyjGCnfYLijFzlMYqcxwCEDpBZf08h1"
+)
+
 #: contracts.md §8 / task-6 brief part C: default-src 'none'; scripts and
 #: styles only from 'self' and the one pinned CDN origin; img-src 'self'
 #: data: blob: (MapLibre draws tiles to a canvas via blob/data URIs);
@@ -865,7 +906,17 @@ def _catalog_detail_context(
 #: written by ``cli.py``) whenever that file's stem matches, raising
 #: ``NotADirectory`` -- the same failure mode as the ``thumbnails/index``
 #: note in contracts.md §2.
-_RESERVED_BASEMAP_STYLE_NAMES = frozenset({"tiles", "styles", "fonts", "sprites"})
+#:
+#: ``openlayers`` is reserved for a different reason, and not at the edge:
+#: this module writes its own always-published page at
+#: ``basemaps/openlayers/index.html`` (``_basemaps_openlayers_context``). A
+#: style of that name would have its detail page silently overwritten by
+#: whichever of the two was written second, so it gets the same treatment --
+#: no page, no link, one build warning -- rather than a page that is not the
+#: page its link promises.
+_RESERVED_BASEMAP_STYLE_NAMES = frozenset(
+    {"tiles", "styles", "fonts", "sprites", "openlayers"}
+)
 
 
 def _basemap_style_sources(
@@ -906,7 +957,8 @@ def _basemap_style_sources(
                 if style_name not in result:
                     warnings.append(
                         f"basemap style {style_name!r} is a reserved name or ends '.json'; "
-                        "it would 404 at the edge or collide with a TileJSON file on disk, "
+                        "it would 404 at the edge, collide with a page this build writes, "
+                        "or collide with a TileJSON file on disk, "
                         "so it gets no page and no link on /basemaps/"
                     )
                 continue
@@ -1078,6 +1130,83 @@ def _basemaps_index_context(
     }
 
 
+#: The style ``/basemaps/openlayers/`` opens on when the build published it.
+#: A light style is the better first impression for "does the cartography
+#: survive a second renderer" -- labels, halos, shields and casing are all
+#: easier to judge on it than on a dark backdrop. When it is not published,
+#: the page falls back to the first style in the same family order
+#: ``/basemaps/`` itself uses, so the page is never empty while any style
+#: exists, and never carries a hard-coded name that the build does not have.
+OPENLAYERS_DEFAULT_STYLE_NAME = "portolan-light"
+
+#: Where ``/basemaps/openlayers/`` opens: a city view, not the world. Every
+#: layer that OpenLayers used to choke on is ``symbol-placement: line``
+#: (``roads_labels_major`` is minzoom 11), so a world view would show a
+#: reader nothing about the one thing this page exists to demonstrate.
+#: Central London at zoom 13 puts road labels, a waterway label, water,
+#: buildings and place labels on screen at once -- the same view
+#: ``tests/openlayers/run.mjs`` checks every style at.
+OPENLAYERS_VIEW = {"lon": -0.1246, "lat": 51.5007, "zoom": 13}
+
+
+def _basemaps_openlayers_context(
+    sources: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Context for ``basemaps_openlayers.html``: the same published,
+    route-safe styles ``/basemaps/`` lists, switched in ONE OpenLayers map
+    built by ``ol-mapbox-style``'s ``apply()``.
+
+    Reads the identical ``sources`` mapping ``_basemaps_index_context``
+    does (computed once per run by ``write_pages``) rather than its own
+    list, so the three basemap page kinds -- landing, per style, and this
+    one -- can never disagree about which styles exist.
+
+    No EOX imagery here, unlike the landing and detail pages:
+    ``portolan-hybrid`` is shown over a plain dark CSS background instead
+    (``.ol-map.is-overlay-only`` in site.css), the page says so in as many
+    words, and the CSP therefore stays ``CSP_CONTENT`` untouched -- this
+    page talks to no host but this one plus the pinned CDN. Showing a
+    reader that the overlay's lines and labels draw in OpenLayers is the
+    whole job; imagery under them would add a second licence note and a
+    third-party connect-src for nothing.
+
+    ``OPENLAYERS_VIEW`` is passed as plain data attributes, not baked into
+    the script, for the same reason every other datum on these pages is:
+    the CSP forbids inline script, and ``assets/site.js`` is one shared,
+    cacheable file that no page may specialise by generation."""
+    cards = [
+        _basemap_card(style_name, sources[style_name])
+        for style_name in sorted(sources, key=basemapmeta.style_order_key)
+    ]
+    default_card = next(
+        (card for card in cards if card["name"] == OPENLAYERS_DEFAULT_STYLE_NAME),
+        cards[0] if cards else None,
+    )
+    return {
+        "csp": CSP_CONTENT,
+        "ol_js_url": OL_JS_URL,
+        "ol_css_url": OL_CSS_URL,
+        "ol_js_integrity": OL_JS_INTEGRITY,
+        "ol_css_integrity": OL_CSS_INTEGRITY,
+        "olms_js_url": OLMS_JS_URL,
+        "olms_js_integrity": OLMS_JS_INTEGRITY,
+        "ol_version": OL_VERSION,
+        "olms_version": OLMS_VERSION,
+        "styles": cards,
+        "default_card": default_card,
+        # The URL in the page's paste-me snippet: a style the build actually
+        # published, so a reader who copies it gets a map rather than a 404.
+        # With nothing published it falls back to the name this page prefers,
+        # which is what that URL will be once a build publishes anything.
+        "example_style_url": (
+            default_card["style_url"]
+            if default_card
+            else f"{PUBLIC_BASE}/basemaps/styles/{OPENLAYERS_DEFAULT_STYLE_NAME}.json"
+        ),
+        "view": OPENLAYERS_VIEW,
+    }
+
+
 def _basemap_detail_context(style_name: str, info: Mapping[str, Any]) -> dict[str, Any]:
     """Context for one ``basemaps/{name}/index.html`` (``basemap_detail.html``):
     a full-width live map of this style alone, its facts, and
@@ -1202,6 +1331,28 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
         warnings=warnings,
     )
 
+    # /basemaps/openlayers/ -- the same styles in OpenLayers via
+    # ol-mapbox-style, so a reader can see for themselves that these styles
+    # are not MapLibre-only. Always written, exactly like the landing page
+    # above: with zero styles published it says so, rather than vanishing
+    # and leaving the link from /basemaps/ dead. Needs no edge change --
+    # "openlayers" is not one of routeBasemaps's reserved prefixes, so
+    # /basemaps/openlayers/ falls to the default behaviour like every other
+    # /basemaps/{name}/ page (contracts.md §2).
+    openlayers_html = env.get_template("basemaps_openlayers.html").render(
+        **_basemaps_openlayers_context(basemap_sources)
+    )
+    _write_page(
+        out_dir,
+        "basemaps/openlayers/index.html",
+        openlayers_html,
+        env=env,
+        heading="Basemaps in OpenLayers",
+        json_url="/index.json",
+        keys=written,
+        warnings=warnings,
+    )
+
     basemap_detail_template = env.get_template("basemap_detail.html")
     for style_name in sorted(basemap_sources, key=basemapmeta.style_order_key):
         page_key = f"basemaps/{style_name}/index.html"
@@ -1300,6 +1451,16 @@ __all__ = [
     "MAX_INLINE_SECTION_BYTES",
     "MAX_INLINE_TILESETS",
     "MAX_PAGE_BYTES",
+    "OLMS_JS_INTEGRITY",
+    "OLMS_JS_URL",
+    "OLMS_VERSION",
+    "OL_CSS_INTEGRITY",
+    "OL_CSS_URL",
+    "OL_JS_INTEGRITY",
+    "OL_JS_URL",
+    "OL_VERSION",
+    "OPENLAYERS_DEFAULT_STYLE_NAME",
+    "OPENLAYERS_VIEW",
     "PUBLIC_BASE",
     "STATS_BASEMAP_STYLE_NAMES",
     "is_https_url",

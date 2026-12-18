@@ -1,0 +1,15 @@
+{
+  "name": "portolan-tiles-openlayers-tests",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Headless browser check that this service's basemap styles render through ol-mapbox-style in OpenLayers.",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "ol": "10.11.0",
+    "ol-mapbox-style": "13.11.0",
+    "playwright": "1.66.0"
+  }
+}

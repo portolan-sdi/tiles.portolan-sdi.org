@@ -1616,6 +1616,131 @@
     });
   }
 
+  // --- /basemaps/openlayers/: the same styles, rendered by OpenLayers ----
+  //
+  // ol-mapbox-style's apply() takes a style URL and a target, so this is a
+  // short function; the three things worth knowing are:
+  //
+  // 1. The ol Map and its View are built HERE, not by apply(). apply() only
+  //    sets a view when the Map it is given has none (its processStyle()
+  //    guards on view.isDef()), so handing it a Map that already has the
+  //    city view this page opens at is what stops the map flashing the whole
+  //    world at zoom 0 on every switch -- and what keeps the view pinned
+  //    across switches, which is the whole point of a comparison page.
+  // 2. apply() ADDS the style's layers; it never removes what is already
+  //    there. So each style gets its own ol.layer.Group, and a switch drops
+  //    the old group rather than clearing the map. That is not tidiness:
+  //    apply() populates its target part-way through, after the style
+  //    document has been fetched, so a style still in flight when the
+  //    reader clicks another one would otherwise add its layers on top of
+  //    the style now showing. A superseded group is off the map by then, so
+  //    its late arrival changes nothing. The background layer is an
+  //    ordinary ol layer too (apply() builds one from the style's
+  //    `background` paint) and goes in the group with the rest, so dropping
+  //    the group leaves the element's own CSS background showing -- which
+  //    is exactly what portolan-hybrid wants and nothing else does.
+  // 3. The browser builds are classic scripts: `ol` and `olms` are globals,
+  //    and this file is loaded on every page, so both are guarded for.
+
+  function initOpenLayersSwitcher() {
+    var mapEl = document.getElementById("basemaps-openlayers-map");
+    if (!mapEl || typeof ol === "undefined" || typeof olms === "undefined") {
+      return;
+    }
+    var links = Array.prototype.slice.call(document.querySelectorAll("[data-ol-switch]"));
+    var defaultStyleUrl = mapEl.getAttribute("data-default-style-url");
+    if (!links.length || !defaultStyleUrl) {
+      return;
+    }
+
+    var lon = parseFloat(mapEl.getAttribute("data-view-lon"));
+    var lat = parseFloat(mapEl.getAttribute("data-view-lat"));
+    var zoom = parseFloat(mapEl.getAttribute("data-view-zoom"));
+    var currentStyleName = mapEl.getAttribute("data-default-style-name") || "";
+    var statusEl = document.getElementById("ol-switch-status");
+
+    var map = new ol.Map({
+      target: mapEl,
+      view: new ol.View({
+        center: ol.proj.fromLonLat([isFinite(lon) ? lon : 0, isFinite(lat) ? lat : 0]),
+        zoom: isFinite(zoom) ? zoom : 2,
+      }),
+    });
+
+    function announce(text) {
+      if (statusEl) {
+        statusEl.textContent = text;
+      }
+    }
+
+    function linkTitle(link) {
+      var titleEl = link.querySelector(".basemap-card-title");
+      return titleEl ? titleEl.textContent : link.getAttribute("data-style-name");
+    }
+
+    function setActiveLink(name) {
+      links.forEach(function (link) {
+        var isActive = link.getAttribute("data-style-name") === name;
+        link.classList.toggle("is-active", isActive);
+        if (isActive) {
+          link.setAttribute("aria-current", "true");
+        } else {
+          link.removeAttribute("aria-current");
+        }
+      });
+    }
+
+    // The group currently on the map (see note 2 above). Also what tells a
+    // rejected apply() whether it is still the one the reader is waiting on
+    // -- a superseded style's failure is not worth announcing.
+    var currentGroup = null;
+
+    function show(url, overlayOnly) {
+      if (currentGroup) {
+        map.removeLayer(currentGroup);
+      }
+      var group = new ol.layer.Group();
+      currentGroup = group;
+      map.addLayer(group);
+      mapEl.classList.toggle("is-overlay-only", !!overlayOnly);
+      olms.apply(group, url).catch(function (error) {
+        if (currentGroup !== group) {
+          return;
+        }
+        announce("Could not load this style in OpenLayers.");
+        if (typeof console !== "undefined" && console.error) {
+          console.error("ol-mapbox-style could not apply " + url, error);
+        }
+      });
+    }
+
+    var defaultLink = links.filter(function (link) {
+      return link.getAttribute("data-style-name") === currentStyleName;
+    })[0];
+    show(defaultStyleUrl, defaultLink ? defaultLink.hasAttribute("data-overlay-only") : false);
+
+    links.forEach(function (link) {
+      link.addEventListener("click", function (event) {
+        if (!shouldInterceptClick(event)) {
+          return;
+        }
+        var name = link.getAttribute("data-style-name");
+        var url = link.getAttribute("data-style-url");
+        // Same rule as the MapLibre switcher: every card is a real link to
+        // that style's own page, so a click on the card already showing is
+        // left alone rather than swallowed.
+        if (!url || name === currentStyleName) {
+          return;
+        }
+        event.preventDefault();
+        currentStyleName = name;
+        setActiveLink(name);
+        announce("Now showing " + linkTitle(link) + " in OpenLayers.");
+        show(url, link.hasAttribute("data-overlay-only"));
+      });
+    });
+  }
+
   function initPagination() {
     var button = document.getElementById("load-more-tilesets");
     if (!button) {
@@ -1666,6 +1791,7 @@
       initPagination();
       initBasemapCompare();
       initBasemapDetailMap();
+      initOpenLayersSwitcher();
     });
   }
 

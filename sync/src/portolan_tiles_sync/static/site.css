@@ -851,6 +851,85 @@ code {
   margin: 0.75rem 0;
 }
 
+/* portolan-hybrid draws labels and lines only -- no background layer, no
+   land fill -- so on /basemaps/openlayers/ the map element itself supplies
+   the dark panel its white labels are legible against. site.js adds and
+   removes this class as the style is switched; the landing and detail pages
+   solve the same problem with EOX imagery instead, which this page
+   deliberately does not pull in (see pages.py's
+   _basemaps_openlayers_context). The colour is portolan-dark's own earth
+   fill, so the overlay sits on the same value the Portolan dark style was
+   drawn against (verified against basemaps/styles/portolan-dark.json's own
+   ``earth`` paint, not guessed). */
+.basemap-switcher-map.is-overlay-only {
+  background: #1c1c1e;
+}
+
+.basemap-cards {
+  list-style: none;
+  padding: 0;
+  margin: 0.75rem 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  gap: 0.75rem;
+}
+
+/* The landing page replaced its per-style cards with the chip picker,
+   but /basemaps/openlayers/ still renders cards, so these rules are
+   still live -- they are what keeps that page from shipping unstyled
+   markup. Recovered from before the chip change (df8ae7f^) during the
+   cartography rebase, not rewritten. */
+.basemap-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  height: 100%;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  padding: 0.75rem 1rem;
+  background: var(--card-bg);
+  text-decoration: none;
+  color: inherit;
+}
+
+.basemap-card:hover,
+.basemap-card:focus-visible {
+  border-color: var(--accent);
+}
+
+.basemap-card.is-active {
+  /* Review fix round 6, item 6: hover/focus-visible above already use
+     --accent for the border colour, so colour alone can't tell "selected"
+     apart from "the pointer happens to be over it" -- the background
+     tint and the bold .basemap-card-link below are the two cues that
+     still work with the pointer sitting on top. */
+  border-color: var(--accent);
+  border-width: 2px;
+  padding: calc(0.75rem - 1px) calc(1rem - 1px);
+  background: var(--accent-tint);
+}
+
+.basemap-card-title {
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.basemap-card-desc {
+  color: var(--muted);
+  font-size: 0.9rem;
+  flex-grow: 1;
+}
+
+.basemap-card-link {
+  font-size: 0.85rem;
+  color: var(--accent);
+}
+
+.basemap-card.is-active .basemap-card-link {
+  font-weight: 700;
+}
+
+
 /* --- compare-mode segmented control (also used for the family switch) --- */
 
 .basemap-mode-switch,

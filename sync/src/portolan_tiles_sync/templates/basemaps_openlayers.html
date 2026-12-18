@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}Basemaps in OpenLayers &middot; Portolan Tiles{% endblock %}
+{% block head_extra %}
+<link rel="stylesheet" href="{{ ol_css_url }}" integrity="{{ ol_css_integrity }}" crossorigin="anonymous">
+{% endblock %}
+{% block content %}
+<h1>Basemaps in OpenLayers</h1>
+<p>
+Every style this service publishes is a plain MapLibre style document, and
+nothing about it is MapLibre-only. This page is the proof: the same style
+URLs as on <a href="/basemaps/">the basemaps page</a>, rendered here by
+OpenLayers {{ ol_version }} through
+<a href="https://github.com/openlayers/ol-mapbox-style" rel="noopener noreferrer nofollow">ol-mapbox-style</a>
+{{ olms_version }}, with no server-side step and no change to the styles.
+</p>
+
+{% if default_card %}
+<section class="basemap-compare" aria-labelledby="ol-compare-heading">
+<h2 id="ol-compare-heading">The styles, in OpenLayers</h2>
+<div id="basemaps-openlayers-map" class="basemap-switcher-map" role="region"
+     aria-label="OpenLayers map. Use the style names below to switch which basemap it shows; the view stays the same across styles so they are easy to compare."
+     data-ol-switcher
+     data-default-style-url="{{ default_card.style_url }}"
+     data-default-style-name="{{ default_card.name }}"
+     data-view-lon="{{ view.lon }}"
+     data-view-lat="{{ view.lat }}"
+     data-view-zoom="{{ view.zoom }}"></div>
+<noscript><p class="notice">Enable JavaScript to see the live OpenLayers map. Every style name below still links to its own page.</p></noscript>
+<p id="ol-switch-status" class="visually-hidden" role="status" aria-live="polite"></p>
+</section>
+
+<ul class="basemap-cards">
+{% for style in styles %}
+<li>
+<a class="basemap-card{% if style.name == default_card.name %} is-active{% endif %}"
+   href="{{ style.detail_url }}"
+   data-ol-switch
+   data-style-url="{{ style.style_url }}"
+   data-style-name="{{ style.name }}"
+   {% if style.is_hybrid %}data-overlay-only="true"{% endif %}
+   {% if style.name == default_card.name %}aria-current="true"{% endif %}>
+<span class="basemap-card-title">{{ style.title }}</span>
+<span class="basemap-card-desc">{{ style.description }}</span>
+<span class="basemap-card-link">See this style's own page &rarr;</span>
+</a>
+</li>
+{% endfor %}
+</ul>
+{% else %}
+<p class="notice">No basemap styles are published yet, so there is nothing to render here.</p>
+{% endif %}
+
+<h2>Using these styles in OpenLayers</h2>
+<p>
+With a bundler, <code>apply()</code> takes a target element and a style URL
+and builds the whole map:
+</p>
+<pre><code>import { apply } from 'ol-mapbox-style';
+
+apply('map', '{{ example_style_url }}');</code></pre>
+
+<h3>Pin OpenLayers 10.5.0 or newer</h3>
+<p>
+This matters more than it looks. <code>ol-mapbox-style</code> declares
+OpenLayers as <code>"ol": "*"</code> and pins nothing, so whichever version
+your project resolves is the one you get. OpenLayers 10.4.x and older throw
+<code>e.split is not a function</code> and render a blank map when a style
+places labels along a line &mdash; which these styles do for road and
+waterway names. OpenLayers 10.5.0 fixed that upstream. This page pins
+{{ ol_version }}; anything from 10.5.0 up works.
+</p>
+<p>
+One honest caveat on every version: along a line, OpenLayers flattens a
+multi-part label down to plain text, so a label that asks for a different
+typeface per script loses that distinction. Nothing crashes and nothing goes
+missing &mdash; the text is all there, in one font.
+</p>
+
+{% if styles | selectattr("is_hybrid") | list %}
+<h3>Portolan Hybrid</h3>
+<p>
+Portolan Hybrid draws labels and lines only: no background, no land fill.
+On this page it sits on a plain dark panel so you can see it at all. In your
+own map, add your own imagery or raster layer underneath it first.
+</p>
+{% endif %}
+{% endblock %}
+{% block scripts_extra %}
+<script src="{{ ol_js_url }}" integrity="{{ ol_js_integrity }}" crossorigin="anonymous"></script>
+<script src="{{ olms_js_url }}" integrity="{{ olms_js_integrity }}" crossorigin="anonymous"></script>
+{% endblock %}

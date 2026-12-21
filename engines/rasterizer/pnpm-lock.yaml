@@ -176,14 +176,14 @@ packages:
       '@google-cloud/storage':
         optional: true
 
-  fflate@0.8.3:
-    resolution: {integrity: sha512-tbZNuJrLwGUp3zshBtdy4W+ORxZuIh8a5ilyIEQDC5rY1f3U20JMry0Ll3WBzU58EZKsEuJFXhb5gwv8CsPvgA==}
+  fflate@0.8.4:
+    resolution: {integrity: sha512-31zLjOeUJqsPvFbeH42HtJbWsD1yuoqmx8qkBr34rC7FbWbN8R8wdFydoXLcT2zM+LjOdXZxUQ6e7lcub5vuoQ==}
 
   json-stringify-pretty-compact@4.0.0:
     resolution: {integrity: sha512-3CNZ2DnrpByG9Nqj6Xo8vqbjT4F6N+tb4Gb28ESAZjYZ5yqvmc56J+/kuIwkaAMOyblTQhUW7PxMkUb8Q36N3Q==}
 
-  lru-cache@11.5.4:
-    resolution: {integrity: sha512-B8nJCTi8JuSaDBg0tBdnImV6j5O2CXaqKfdj24ZTCFbyivN8KZ2Z+RL3aHjwJAfLutD9cNnObG4SIgW4gMufiw==}
+  lru-cache@11.6.3:
+    resolution: {integrity: sha512-bRx0MIfLd1NVOLmgnbTRw81pAj6UkXquFg2M3n6e2f8Bsw2C3Woh0gNMIgYdeZ8pbiPCEGAMBC1iy1FOjVLosg==}
     engines: {node: 20 || >=22}
 
   minimist@1.2.8:
@@ -333,20 +333,20 @@ snapshots:
       '@maplibre/maplibre-gl-style-spec': 26.11.0
       '@ml2drender/node': 0.7.4(@maplibre/maplibre-gl-style-spec@26.11.0)
       '@napi-rs/image': 1.16.1
-      lru-cache: 11.5.4
+      lru-cache: 11.6.3
       pmtiles: 4.5.0
 
-  fflate@0.8.3: {}
+  fflate@0.8.4: {}
 
   json-stringify-pretty-compact@4.0.0: {}
 
-  lru-cache@11.5.4: {}
+  lru-cache@11.6.3: {}
 
   minimist@1.2.8: {}
 
   pmtiles@4.5.0:
     dependencies:
-      fflate: 0.8.3
+      fflate: 0.8.4
 
   quickselect@3.0.0: {}
 

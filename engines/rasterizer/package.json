@@ -13,6 +13,6 @@
     "e2e": "node --test test/e2e.test.js"
   },
   "dependencies": {
-    "chiitiler": "2.0.5"
+    "chiitiler": "2.0.7"
   }
 }

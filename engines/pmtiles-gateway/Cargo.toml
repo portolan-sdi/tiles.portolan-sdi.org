@@ -91,11 +91,11 @@ zstd = ">=0.13, <0.15"
 [dev-dependencies]
 # Builds the small PMTiles fixtures tests serve from a localhost range server,
 # and the fake S3 server the manifest's S3 path is tested against.
-pmtiles = { version = "0.28", default-features = false, features = ["write"] }
-tiny_http = "0.12"
-tokio = { version = "1", features = ["test-util"] }
+pmtiles = { version = "=0.28.1", default-features = false, features = ["write"] }
+tiny_http = "=0.12.0"
+tokio = { version = "=1.54.1", features = ["test-util"] }
 # Already in Cargo.lock as a transitive dependency of the AWS SDK crates
 # (no new crate): used only by one `timing` test to pin the `Server-Timing`
 # header against a strict fixed-token/number regex (A2.1's "no URL/ID
 # leaks").
-regex-lite = "0.1"
+regex-lite = "=0.1.9"

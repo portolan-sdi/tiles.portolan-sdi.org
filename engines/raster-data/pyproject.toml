@@ -35,7 +35,7 @@ dependencies = [
     # tests in this task exercise it as a real app, not just titiler's
     # routers) -- pinned to task 1's measured, titiler.core==2.5.0-
     # compatible resolution.
-    "fastapi==0.165.2",
+    "fastapi==0.168.0",
     # Task 9 correction: task 6's own comment here (see this task's
     # report) assumed "the Lambda runtime wraps create_app's ASGI app with
     # its own adapter and never runs uvicorn" -- true of a zip+Mangum

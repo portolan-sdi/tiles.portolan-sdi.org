@@ -10,6 +10,6 @@
   "devDependencies": {
     "ol": "10.11.0",
     "ol-mapbox-style": "13.11.0",
-    "playwright": "1.66.0"
+    "playwright": "1.66.1"
   }
 }

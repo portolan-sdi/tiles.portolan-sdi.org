@@ -38,10 +38,11 @@ PORTOLAN_STYLE_IDS = (
     "portolan-dark",
     "portolan-hybrid",
     "portolan-paper",
+    "portolan-paper-hybrid",
 )
 # portolan-hybrid is an overlay: lines and labels over transparency, for a
 # client to draw on top of its own imagery.
-PORTOLAN_OVERLAY_STYLE_IDS = ("portolan-hybrid",)
+PORTOLAN_OVERLAY_STYLE_IDS = ("portolan-hybrid", "portolan-paper-hybrid")
 # Sprites are five prebuilt upstream sheets with the ink baked in, so each
 # Portolan flavor takes whichever suits it. Only portolan-dark is dark
 # enough to need the `dark` sheet; the rest reuse `light`.

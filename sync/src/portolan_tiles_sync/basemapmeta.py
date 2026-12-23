@@ -105,6 +105,7 @@ STYLE_ORDER: tuple[str, ...] = (
     "portolan-dark",
     "portolan-hybrid",
     "portolan-paper",
+    "portolan-paper-hybrid",
     "protomaps-light",
     "protomaps-dark",
     "protomaps-white",
@@ -176,6 +177,16 @@ STYLE_META: dict[str, StyleMeta] = {
             "The cartography of the Portolan Browser interface. Every "
             "neutral is one ink blended over one warm paper. The flavor "
             "holds no blue, so a blue data overlay reads as data."
+        ),
+        standing="recommended",
+    ),
+    "portolan-paper-hybrid": StyleMeta(
+        family="portolan",
+        title="Portolan Paper Hybrid",
+        description=(
+            "The Portolan Paper cartography as an overlay. It carries roads, "
+            "boundaries and labels over transparency. Draw it on your own "
+            "imagery. The service hosts no imagery."
         ),
         standing="recommended",
     ),

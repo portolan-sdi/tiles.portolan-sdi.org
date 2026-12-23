@@ -51,12 +51,16 @@ PORTOLAN_STYLES = [
     "portolan-dark",
     "portolan-hybrid",
     "portolan-paper",
+    "portolan-paper-hybrid",
 ]
 
 # The published typeface per flavor. Nunito is the 2026-12-18 decision for
 # every Portolan style. The paper flavors are a deliberate exception from
 # 2026-12-23: they match the Portolan Browser interface, which is Inter.
-PORTOLAN_STYLE_FONT_FAMILIES = {"portolan-paper": "Inter"}
+PORTOLAN_STYLE_FONT_FAMILIES = {
+    "portolan-paper": "Inter",
+    "portolan-paper-hybrid": "Inter",
+}
 
 
 def _published_family(style_name: str) -> str:

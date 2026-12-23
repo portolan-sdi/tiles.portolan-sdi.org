@@ -104,6 +104,7 @@ STYLE_ORDER: tuple[str, ...] = (
     "portolan-bright",
     "portolan-dark",
     "portolan-hybrid",
+    "portolan-paper",
     "protomaps-light",
     "protomaps-dark",
     "protomaps-white",
@@ -165,6 +166,16 @@ STYLE_META: dict[str, StyleMeta] = {
             "background, for drawing on top of satellite or aerial "
             "imagery. This style includes no imagery and no background "
             "of its own. Add a raster source beneath it."
+        ),
+        standing="recommended",
+    ),
+    "portolan-paper": StyleMeta(
+        family="portolan",
+        title="Portolan Paper",
+        description=(
+            "The cartography of the Portolan Browser interface. Every "
+            "neutral is one ink blended over one warm paper. The flavor "
+            "holds no blue, so a blue data overlay reads as data."
         ),
         standing="recommended",
     ),

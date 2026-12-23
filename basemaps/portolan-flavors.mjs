@@ -804,6 +804,146 @@ export const PORTOLAN_HYBRID = {
   },
 };
 
+// `portolan-paper`: the cartography of the redesigned Portolan Browser.
+//
+// Every neutral here is the browser's ink `#1B1A17` blended over its paper
+// `#F6F5F1`. The interface draws its hairlines at 10% and 17% ink, so the
+// minor road casing is that 10% blend and the major casing is the 17% one.
+// The map is not colour-matched to the interface. It is built from the same
+// two colours.
+//
+// The browser draws every STAC footprint, child item and point in `#4163cc`.
+// So this flavor vacates blue. Water is a pale slate at about 4% chroma,
+// roughly a tenth of the accent's saturation, which is what keeps a 2px
+// footprint line from reading as a lake.
+export const PORTOLAN_PAPER = {
+  // Typeface: Inter, a deliberate exception to the 2026-12-18 Nunito
+  // decision, confirmed 2026-12-23. These two flavors exist to match one
+  // user interface, and that interface is Inter. The other five keep Nunito.
+  regular: "Inter Regular",
+  bold: "Inter Medium",
+  italic: "Inter Italic",
+
+  // The browser's page colour exactly. Land and page are one surface.
+  background: "#F6F5F1",
+  earth: "#F8F6F2",
+
+  // Land cover: warm, all under about 6% saturation. It separates by value
+  // rather than hue, so hue stays free for the data drawn on top.
+  park_a: "#E7EADF",
+  park_b: "#D7DDC9",
+  wood_a: "#E4E7DC",
+  wood_b: "#D3D9C6",
+  scrub_a: "#EAEADF",
+  scrub_b: "#DCDCC9",
+
+  hospital: "#F0E9E7",
+  industrial: "#EDEBE6",
+  school: "#EFECE2",
+  pedestrian: "#EDEBE3",
+  glacier: "#F4F6F7",
+  sand: "#F2EEE1",
+  beach: "#F3EFDF",
+  aerodrome: "#EBEAE5",
+  runway: "#FBFAF7",
+  zoo: "#E8EBE2",
+  military: "#EDEBE5",
+
+  // Pale slate. Water must vacate blue because the data is blue.
+  water: "#DBE1E2",
+
+  // Tunnels take the 5% step of the ink ladder.
+  tunnel_other_casing: "#EBEAE6",
+  tunnel_minor_casing: "#EBEAE6",
+  tunnel_link_casing: "#E0DFDB",
+  tunnel_major_casing: "#E0DFDB",
+  tunnel_highway_casing: "#D1D0CC",
+  tunnel_other: "#F2F0EA",
+  tunnel_minor: "#F2F0EA",
+  tunnel_link: "#F2F0EA",
+  tunnel_major: "#F2F0EA",
+  tunnel_highway: "#F2F0EA",
+
+  pier: "#EDEBE3",
+  // Ink at 13%.
+  buildings: "#DAD9D5",
+
+  // Road fills are the interface's raised surface. Casings are the ink
+  // ladder: 10% for minor, 17% for major, 24% for highway.
+  minor_service_casing: "#E0DFDB",
+  minor_casing: "#E0DFDB",
+  link_casing: "#D1D0CC",
+  major_casing_late: "#D1D0CC",
+  highway_casing_late: "#C1C0BD",
+  other: "#F2F1EB",
+  minor_service: "#FDFCFA",
+  minor_a: "#FDFCFA",
+  minor_b: "#FFFFFF",
+  link: "#FFFFFF",
+  major_casing_early: "#D1D0CC",
+  major: "#FFFFFF",
+  highway_casing_early: "#C1C0BD",
+  highway: "#FFFFFF",
+  // Ink at 40%.
+  railway: "#9E9D9A",
+
+  // Ink at 30%.
+  boundaries: "#B4B3B0",
+
+  bridges_other_casing: "#E0DFDB",
+  bridges_minor_casing: "#E0DFDB",
+  bridges_link_casing: "#D1D0CC",
+  bridges_major_casing: "#D1D0CC",
+  bridges_highway_casing: "#C1C0BD",
+  bridges_other: "#F2F1EB",
+  bridges_minor: "#FFFFFF",
+  bridges_link: "#FFFFFF",
+  bridges_major: "#FFFFFF",
+  bridges_highway: "#FFFFFF",
+
+  // Labels are the interface's own text ramp, darkest first. Halos are the
+  // panel surface, so a halo reads as a gap in the ground rather than a
+  // bright outline.
+  roads_label_minor: "#8D8C88",
+  roads_label_minor_halo: "#FBFAF7",
+  roads_label_major: "#6E6B64",
+  roads_label_major_halo: "#FBFAF7",
+  ocean_label: "#8FA0A2",
+  subplace_label: "#6E6B64",
+  subplace_label_halo: "#FBFAF7",
+  city_label: "#353431",
+  city_label_halo: "#FBFAF7",
+  state_label: "#5C5A54",
+  state_label_halo: "#FBFAF7",
+  country_label: "#1B1A17",
+  address_label: "#8D8C88",
+  address_label_halo: "#FBFAF7",
+
+  // Icons are small and few, so they can hold chroma the fills cannot.
+  // These are the interface's own status family.
+  pois: {
+    blue: "#3670a0",
+    green: "#2d8659",
+    lapis: "#52679e",
+    pink: "#a85f84",
+    red: "#c44040",
+    slategray: "#746f81",
+    tangerine: "#e5a100",
+    turquoise: "#2f8f88",
+  },
+
+  landcover: {
+    grassland: "#E9ECE0",
+    barren: "#F0EDE3",
+    urban_area: "#EDEBE5",
+    farmland: "#EEEBE0",
+    glacier: "#F4F6F7",
+    scrub: "#EAEADF",
+    forest: "#DEE4D5",
+  },
+};
+
+
 export const PORTOLAN_FLAVORS = [
   { id: "portolan-positron", name: "Portolan Positron", flavor: PORTOLAN_POSITRON },
   { id: "portolan-light", name: "Portolan Light", flavor: PORTOLAN_LIGHT },
@@ -837,4 +977,5 @@ export const PORTOLAN_FLAVORS = [
     // halo every other label has.
     waterLabelHaloColor: HALO,
   },
+  { id: "portolan-paper", name: "Portolan Paper", flavor: PORTOLAN_PAPER },
 ];

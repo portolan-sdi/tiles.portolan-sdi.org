@@ -37,6 +37,7 @@ PORTOLAN_STYLE_IDS = (
     "portolan-bright",
     "portolan-dark",
     "portolan-hybrid",
+    "portolan-paper",
 )
 # portolan-hybrid is an overlay: lines and labels over transparency, for a
 # client to draw on top of its own imagery.

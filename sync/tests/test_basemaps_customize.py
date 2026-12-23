@@ -50,7 +50,17 @@ PORTOLAN_STYLES = [
     "portolan-bright",
     "portolan-dark",
     "portolan-hybrid",
+    "portolan-paper",
 ]
+
+# The published typeface per flavor. Nunito is the 2026-12-18 decision for
+# every Portolan style. The paper flavors are a deliberate exception from
+# 2026-12-23: they match the Portolan Browser interface, which is Inter.
+PORTOLAN_STYLE_FONT_FAMILIES = {"portolan-paper": "Inter"}
+
+
+def _published_family(style_name: str) -> str:
+    return PORTOLAN_STYLE_FONT_FAMILIES.get(style_name, "Nunito")
 
 
 def _header() -> dict:
@@ -556,7 +566,7 @@ def test_a_font_swap_rewrites_the_default_stack_and_spares_the_script_arms(style
         + "  originalUntouched: JSON.stringify(style) === before\n"
         + "}));"
     )
-    assert out["published"] == "Nunito"
+    assert out["published"] == _published_family(style_name)
     assert out["publishedLeft"] == 0
     assert out["redHat"] > 0
     assert out["devanagariBefore"] > 0

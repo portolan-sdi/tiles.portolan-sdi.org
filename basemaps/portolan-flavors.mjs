@@ -966,6 +966,10 @@ export const PORTOLAN_PAPER_HYBRID = {
   earth: PAPER_HALO,
   pier: "rgba(255, 255, 255, 0.5)",
   water: "rgba(146, 198, 224, 0.8)",
+  // A fourth token of the same kind. `runway` colours the roads_runway
+  // line, which reaches line-width 30 at z18. Left opaque it makes an
+  // airport the brightest mark on the overlay, brighter than a motorway.
+  runway: "rgba(251, 250, 247, 0.55)",
 
   // Every other area token goes transparent. They are listed only because
   // the Flavor shape requires every key.

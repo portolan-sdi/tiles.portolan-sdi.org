@@ -159,13 +159,18 @@ def test_customize_page_widens_csp_and_carries_imagery_config_for_hybrid(tmp_pat
 
 
 def test_customize_page_keeps_the_strict_csp_without_hybrid(tmp_path):
-    # Without hybrid among the offered styles both fetches the page makes --
-    # the committed style and its token map -- are same-origin, so
+    # Without an overlay among the offered styles both fetches the page makes
+    # -- the committed style and its token map -- are same-origin, so
     # connect-src 'self' already covers them and nothing is widened, and no
     # imagery config rides on the map element for site.js to act on.
+    #
+    # Every overlay widens the CSP, not just the first one, so this filters
+    # the whole overlay set rather than one name.
+    from portolan_tiles_sync import basemapmeta
+
     full = _basemaps_full()
     full["basemaps"]["protomaps"]["styles"] = [
-        name for name in PORTOLAN_STYLES if name != "portolan-hybrid"
+        name for name in PORTOLAN_STYLES if not basemapmeta.is_overlay_style(name)
     ]
     pages.write_pages(tmp_path, full)
     text = _page(tmp_path)
@@ -668,3 +673,31 @@ def test_every_colour_group_id_is_rendered_by_the_server():
         "console.log(JSON.stringify(m.COLOR_GROUPS.map(function (g) { return g.anchor; })));"
     )
     assert anchors == [group["anchor"] for group in pages.CUSTOMIZE_COLOR_GROUPS]
+
+
+# --- every overlay style gets the overlay treatment, not just the first one --
+
+
+@pytest.mark.parametrize("style_name", ["portolan-hybrid", "portolan-paper-hybrid"])
+def test_every_overlay_style_offers_imagery_under_it(style_name):
+    # An overlay draws lines and labels over transparency. A reader who
+    # copies a snippet without the raster block gets a blank map. The service
+    # knew this for portolan-hybrid and has to know it for every overlay.
+    from portolan_tiles_sync import basemapmeta
+
+    assert basemapmeta.is_overlay_style(style_name)
+    url = f"https://tiles.portolan-sdi.org/basemaps/styles/{style_name}.json"
+    for snippet in (
+        pages._basemap_maplibre_snippet(url, is_hybrid=True),
+        pages._basemap_qgis_snippet(url, is_hybrid=True),
+        pages._basemap_openlayers_snippet(url, is_hybrid=True),
+    ):
+        assert style_name in snippet, "the snippet names a different style"
+        assert "portolan-hybrid" in snippet or style_name == "portolan-hybrid"
+
+
+def test_a_ground_style_is_not_an_overlay():
+    from portolan_tiles_sync import basemapmeta
+
+    assert not basemapmeta.is_overlay_style("portolan-paper")
+    assert not basemapmeta.is_overlay_style("portolan-light")

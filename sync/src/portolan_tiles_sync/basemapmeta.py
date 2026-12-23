@@ -98,6 +98,23 @@ class StyleMeta:
 #: overlay-only style last since it is not a backdrop at all. A style not
 #: listed here sorts after every listed one, alphabetically, by
 #: ``style_order_key``.
+#: The overlay-only styles. An overlay carries lines and symbols over
+#: transparency, so a client has to draw its own imagery underneath. Each id
+#: here has ``overlayOnly: true`` in basemaps/portolan-flavors.mjs.
+#:
+#: This is the one canonical home for that fact. The pages, the snippets and
+#: the CSP all read it from here, so a new overlay flavor cannot ship with
+#: its own pages silently treating it as a backdrop.
+OVERLAY_STYLE_IDS: frozenset[str] = frozenset(
+    {"portolan-hybrid", "portolan-paper-hybrid"}
+)
+
+
+def is_overlay_style(style_name: str) -> bool:
+    """Report whether the style draws over a client's own imagery."""
+    return style_name in OVERLAY_STYLE_IDS
+
+
 STYLE_ORDER: tuple[str, ...] = (
     "portolan-positron",
     "portolan-light",
@@ -176,7 +193,7 @@ STYLE_META: dict[str, StyleMeta] = {
         description=(
             "The cartography of the Portolan Browser interface. Every "
             "neutral is one ink blended over one warm paper. The flavor "
-            "holds no blue, so a blue data overlay reads as data."
+            "holds no accent blue, so a blue data overlay reads as data."
         ),
         standing="recommended",
     ),

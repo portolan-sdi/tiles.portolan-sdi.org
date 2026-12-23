@@ -499,7 +499,9 @@ def _maplibre_snippet(tileset: Mapping[str, Any]) -> str:
 _HYBRID_IMAGERY_PLACEHOLDER_TILE_URL = "https://…/{z}/{x}/{y}.jpg"
 
 
-def _basemap_maplibre_snippet(style_url: str, *, is_hybrid: bool) -> str:
+def _basemap_maplibre_snippet(
+    style_url: str, *, is_hybrid: bool, style_name: str = "portolan-hybrid"
+) -> str:
     """The "Use in MapLibre" snippet for a basemap *style* page (as opposed
     to ``_maplibre_snippet``, which is for one tileset's own overlay
     style). Every interpolated value is a JSON-encoded literal
@@ -519,7 +521,7 @@ def _basemap_maplibre_snippet(style_url: str, *, is_hybrid: bool) -> str:
     if is_hybrid:
         lines += [
             "",
-            "// portolan-hybrid ships no imagery or background of its own --",
+            f"// {style_name} ships no imagery or background of its own --",
             "// add your own raster source beneath it (replace the URL below",
             "// with your own imagery; this page's own preview uses EOX's",
             "// EOxCloudless Sentinel-2 mosaic, CC BY-NC-SA 4.0, non-commercial",
@@ -539,7 +541,9 @@ def _basemap_maplibre_snippet(style_url: str, *, is_hybrid: bool) -> str:
     return "\n".join(lines)
 
 
-def _basemap_qgis_snippet(style_url: str, *, is_hybrid: bool) -> str:
+def _basemap_qgis_snippet(
+    style_url: str, *, is_hybrid: bool, style_name: str = "portolan-hybrid"
+) -> str:
     """The "Use in QGIS" snippet for a basemap style page. QGIS's "Vector
     Tiles" connection (Data Source Manager -> Vector Tiles -> New Generic
     Connection) takes a Style URL directly and parses the data source from
@@ -555,14 +559,16 @@ def _basemap_qgis_snippet(style_url: str, *, is_hybrid: bool) -> str:
     if is_hybrid:
         lines += [
             "",
-            "portolan-hybrid draws no imagery of its own: add a separate",
+            f"{style_name} draws no imagery of its own: add a separate",
             "XYZ/WMTS raster connection for your own imagery first, then add",
             "this style's vector tile connection on top of it.",
         ]
     return "\n".join(lines)
 
 
-def _basemap_openlayers_snippet(style_url: str, *, is_hybrid: bool) -> str:
+def _basemap_openlayers_snippet(
+    style_url: str, *, is_hybrid: bool, style_name: str = "portolan-hybrid"
+) -> str:
     """The "Use in OpenLayers" snippet for a basemap style page, via
     ol-mapbox-style's ``apply()`` (verified against its own README,
     2026-12-17: ``apply(target, styleUrl)`` builds an entire map from a
@@ -580,7 +586,7 @@ def _basemap_openlayers_snippet(style_url: str, *, is_hybrid: bool) -> str:
     if is_hybrid:
         lines += [
             "",
-            "// portolan-hybrid ships no imagery of its own; add your own",
+            f"// {style_name} ships no imagery of its own; add your own",
             "// raster layer to the map before calling apply(), so the",
             "// overlay has something underneath it to draw on.",
         ]
@@ -1025,7 +1031,7 @@ def _basemap_card(style_name: str, info: Mapping[str, Any]) -> dict[str, Any]:
         "standing": meta.standing,
         "style_url": f"{PUBLIC_BASE}/basemaps/styles/{style_name}.json",
         "detail_url": f"/basemaps/{style_name}/",
-        "is_hybrid": style_name == "portolan-hybrid",
+        "is_hybrid": basemapmeta.is_overlay_style(style_name),
         "sets": list(info.get("sets") or []),
     }
 
@@ -1467,7 +1473,7 @@ def _basemaps_customize_context(
     # on, mirroring _basemaps_index_context's needs_eox: the CSP widening
     # and the data-eox-* attributes always travel together, so the page can
     # never hold imagery config its CSP would then block.
-    needs_eox = any(card["name"] == "portolan-hybrid" for card in cards)
+    needs_eox = any(basemapmeta.is_overlay_style(card["name"]) for card in cards)
     return {
         "csp": CSP_CONTENT_WITH_EOX if needs_eox else CSP_CONTENT,
         "eox": EOX_IMAGERY if needs_eox else None,
@@ -1514,9 +1520,15 @@ def _basemap_detail_context(style_name: str, info: Mapping[str, Any]) -> dict[st
         "license": info.get("license"),
         "minzoom": info.get("minzoom"),
         "maxzoom": info.get("maxzoom"),
-        "maplibre_snippet": _basemap_maplibre_snippet(style_url, is_hybrid=is_hybrid),
-        "qgis_snippet": _basemap_qgis_snippet(style_url, is_hybrid=is_hybrid),
-        "openlayers_snippet": _basemap_openlayers_snippet(style_url, is_hybrid=is_hybrid),
+        "maplibre_snippet": _basemap_maplibre_snippet(
+            style_url, is_hybrid=is_hybrid, style_name=style_name
+        ),
+        "qgis_snippet": _basemap_qgis_snippet(
+            style_url, is_hybrid=is_hybrid, style_name=style_name
+        ),
+        "openlayers_snippet": _basemap_openlayers_snippet(
+            style_url, is_hybrid=is_hybrid, style_name=style_name
+        ),
         "eox": EOX_IMAGERY if is_hybrid else None,
     }
 

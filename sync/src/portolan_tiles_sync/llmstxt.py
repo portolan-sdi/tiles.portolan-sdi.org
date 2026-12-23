@@ -207,7 +207,8 @@ lists what data exists; this service serves tiles for it.
   `manifest/gateway.json` are never served; every path under `manifest/`
   404s at the edge by design. Use `/index.json`, a catalog index, or
   `/lookup.json` instead.
-- **`portolan-hybrid` ships no imagery of its own.** It draws lines,
+- **The overlay styles ship no imagery of their own.** `portolan-hybrid`
+  and `portolan-paper-hybrid` are overlays. Each draws lines,
   boundaries and labels over transparency, and is meant to sit on
   satellite or aerial imagery that you supply. Its own page, and the
   `/basemaps/` preview where built, stand that imagery in with EOX's
@@ -230,7 +231,7 @@ lists what data exists; this service serves tiles for it.
   persistent. `{{build}}` changes on every basemap rebuild; use the style
   or TileJSON URL above instead and let the client resolve it.
 - Do not fetch anything under `manifest/`. It is never public.
-- Do not redistribute `portolan-hybrid`'s stand-in imagery, or reuse
+- Do not redistribute an overlay style's stand-in imagery, or reuse
   EOX's tiles commercially, without meeting the licence above.
 
 ## Optional

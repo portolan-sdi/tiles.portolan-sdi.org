@@ -20,7 +20,7 @@
         "runway"
       ],
       "paint": {
-        "line-color": "#FBFAF7",
+        "line-color": "rgba(251, 250, 247, 0.55)",
         "line-width": [
           "interpolate",
           [
@@ -51,7 +51,7 @@
         "taxiway"
       ],
       "paint": {
-        "line-color": "#FBFAF7",
+        "line-color": "rgba(251, 250, 247, 0.55)",
         "line-width": [
           "interpolate",
           [

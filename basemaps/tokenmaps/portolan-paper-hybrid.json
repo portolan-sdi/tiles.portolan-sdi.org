@@ -2068,7 +2068,7 @@
       ]
     },
     "runway": {
-      "value": "#FBFAF7",
+      "value": "rgba(251, 250, 247, 0.55)",
       "paths": [
         [
           "layers",

@@ -1054,7 +1054,7 @@
   // fetch against one: every basemap style URL here is already a complete,
   // self-contained MapLibre style, so map.setStyle(url) (a string, which
   // MapLibre fetches itself) is the whole job. The one thing neither style
-  // document can supply is imagery under portolan-hybrid (it is
+  // document can supply is imagery under an overlay style (each is
   // overlayOnly by design -- see pages.py's EOX_IMAGERY comment) -- that is
   // added/removed here, directly, as one small raster source+layer, rather
   // than through buildCombinedStyle's style-merging machinery, which exists
@@ -1070,9 +1070,29 @@
   // The EOX raster source config from a map element's data-eox-* attributes
   // (pages.py's EOX_IMAGERY, written once per page by _basemaps_index_context
   // / _basemap_detail_context), or null when the page carries none -- a
-  // style page for a non-hybrid style never has these attributes at all,
+  // style page for a ground style never has these attributes at all,
   // and that absence is exactly what tells this code never to touch the
   // map's sources/layers for imagery.
+  // The overlay style names a page offers, from data-overlay-styles
+  // (pages.py's _overlay_style_names, written alongside the data-eox-*
+  // block). Returns a membership test rather than a list, because that is
+  // the only question any caller has.
+  //
+  // 2026-12-24: this replaces `name === "portolan-hybrid"` at the two call
+  // sites below. That literal was written when portolan-hybrid was the only
+  // overlay; portolan-paper-hybrid made it wrong, and wrong in the silent
+  // direction -- removeEoxImagery() ran instead, so the style drew lines and
+  // labels over an empty canvas while the page still carried EOX's
+  // attribution. The server already knew the answer (basemapmeta
+  // .OVERLAY_STYLE_IDS); it just was not telling the client.
+  function overlayStyleTest(mapEl) {
+    var raw = mapEl.getAttribute("data-overlay-styles") || "";
+    var names = raw.split(/\s+/).filter(Boolean);
+    return function (name) {
+      return names.indexOf(name) !== -1;
+    };
+  }
+
   function eoxSourceFromElement(mapEl) {
     var tileUrl = mapEl.getAttribute("data-eox-tile-url");
     if (!tileUrl) {
@@ -1103,7 +1123,7 @@
     }
     map.addSource(EOX_LAYER_ID, eoxSource);
     var layers = map.getStyle().layers || [];
-    // portolan-hybrid is overlayOnly (no background, no fill): its first
+    // An overlay style is overlayOnly (no background, no fill): its first
     // layer is already the bottom of the stack, so inserting before it
     // puts the imagery underneath everything, exactly where it belongs.
     var beforeId = layers.length ? layers[0].id : undefined;
@@ -1112,7 +1132,7 @@
 
   // Removes the EOX raster source+layer if present -- a defensive, always-
   // idempotent cleanup run every time the switcher's shared map finishes
-  // loading a style that is NOT portolan-hybrid. setStyle()'s own diffing
+  // loading a style that is NOT an overlay. setStyle()'s own diffing
   // may already drop a source/layer absent from the target style on its
   // own; this makes that certain rather than assumed, at negligible cost
   // (two no-op checks) when it was not needed.
@@ -1202,7 +1222,12 @@
     });
     map.addControl(new maplibregl.NavigationControl());
 
-    var controller = { map: map, name: name, eoxSource: eoxSource };
+    var controller = {
+      map: map,
+      name: name,
+      eoxSource: eoxSource,
+      isOverlayStyle: overlayStyleTest(mapEl),
+    };
 
     // 2026-12-18 finding (verified against maplibre-gl 3.6.2 source via
     // Context7, not assumed -- this is the bug behind the original user
@@ -1220,8 +1245,8 @@
     // exactly ONCE per map's lifetime regardless, so the EOX add/remove
     // below it silently never ran again after the first style. It never
     // showed up as a bug before because removeEoxImagery() on every
-    // non-hybrid style is a harmless no-op either way; portolan-hybrid is
-    // the one style where the missing call is visible at all.
+    // ground style is a harmless no-op either way; an overlay style is
+    // where the missing call is visible at all.
     //
     // The fix is 'styledata', not 'style.load': Style#update() (reached
     // from both _load() and the diff path's setState()) fires a style
@@ -1243,7 +1268,7 @@
     // glyph sources refetched -- on every switch, for a problem that was
     // really just this code listening for the wrong event.
     map.on("styledata", function () {
-      if (controller.name === "portolan-hybrid") {
+      if (controller.isOverlayStyle(controller.name)) {
         // Item 3 of the brief ("if hybrid is selected in a compare mode,
         // the imagery must sit under the hybrid side only"): ensure/remove
         // is called on THIS controller's own map only, with THIS
@@ -2402,23 +2427,25 @@
     });
     map.addControl(new maplibregl.NavigationControl());
 
-    // portolan-hybrid gets the same EOX imagery underneath here as on
-    // /basemaps/ and its own detail page (data-eox-* on the map element;
-    // absent when the hybrid style isn't offered). NOT the switcher's
+    // An overlay style gets the same EOX imagery underneath here as on
+    // /basemaps/ and its own detail page (data-eox-* and
+    // data-overlay-styles on the map element; both absent when no overlay
+    // style is offered). NOT the switcher's
     // pendingStyleNames queue: that pairs each style.load with the
     // setStyle(url) that caused it, but this map's setStyle(doc) usually
     // takes MapLibre's diff path, which fires no style.load at all -- and
     // the diff also strips the runtime-added imagery layer (absent from
     // every patched doc). So instead one persistent styledata listener
     // re-asserts the invariant after every style mutation, full load or
-    // diff: hybrid on screen means imagery underneath, anything else means
-    // none. ensureEoxImagery/removeEoxImagery are both idempotent no-ops
+    // diff: an overlay on screen means imagery underneath, anything else
+    // means none. ensureEoxImagery/removeEoxImagery are both idempotent no-ops
     // when the map is already right, so firing often is free, and a
     // styledata that lands between a switch's state change and its doc
     // applying is corrected by the next one a frame later.
     var eoxSource = eoxSourceFromElement(mapEl);
+    var isOverlayStyle = overlayStyleTest(mapEl);
     map.on("styledata", function () {
-      if (state.name === "portolan-hybrid") {
+      if (isOverlayStyle(state.name)) {
         ensureEoxImagery(map, eoxSource);
       } else {
         removeEoxImagery(map);
@@ -2777,6 +2804,7 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       isHttpsUrl: isHttpsUrl,
+      overlayStyleTest: overlayStyleTest,
       buildOutlineStyle: buildOutlineStyle,
       buildCombinedStyle: buildCombinedStyle,
       fetchStyleJson: fetchStyleJson,

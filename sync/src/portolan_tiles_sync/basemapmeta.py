@@ -94,17 +94,37 @@ class StyleMeta:
 #: The Portolan order (coordinator note, 2026-12-17: "positron, light,
 #: bright, dark, hybrid reads best -- pale to dark, overlay last") is a
 #: deliberate choice, not README's own listing order (which predates
-#: portolan-bright/portolan-dark): light-to-dark backdrops first, the
-#: overlay-only style last since it is not a backdrop at all. A style not
-#: listed here sorts after every listed one, alphabetically, by
-#: ``style_order_key``.
+#: portolan-bright/portolan-dark): backdrops first, palest to darkest, then
+#: the overlays, which are not backdrops at all. ``portolan-paper``
+#: (2026-12-25) sits second by that same rule -- its paper ground is barely
+#: darker than positron's -- and its overlay joins the others at the end
+#: rather than travelling with it. A style not listed here sorts after
+#: every listed one, alphabetically, by ``style_order_key``.
+STYLE_ORDER: tuple[str, ...] = (
+    "portolan-positron",
+    "portolan-paper",
+    "portolan-light",
+    "portolan-bright",
+    "portolan-dark",
+    "portolan-hybrid",
+    "portolan-paper-hybrid",
+    "protomaps-light",
+    "protomaps-dark",
+    "protomaps-white",
+    "protomaps-grayscale",
+    "protomaps-black",
+)
+
+
 #: The overlay-only styles. An overlay carries lines and symbols over
 #: transparency, so a client has to draw its own imagery underneath. Each id
 #: here has ``overlayOnly: true`` in basemaps/portolan-flavors.mjs.
 #:
-#: This is the one canonical home for that fact. The pages, the snippets and
-#: the CSP all read it from here, so a new overlay flavor cannot ship with
-#: its own pages silently treating it as a backdrop.
+#: This is the one canonical home for that fact. The pages, the snippets,
+#: the CSP and the client script all read it from here, so a new overlay
+#: flavor cannot ship with its own pages silently treating it as a backdrop.
+#: ``sync/tests/test_basemaps_styles.py`` pins this set against the built
+#: style documents, so it cannot drift from what ``overlayOnly`` produced.
 OVERLAY_STYLE_IDS: frozenset[str] = frozenset(
     {"portolan-hybrid", "portolan-paper-hybrid"}
 )
@@ -115,20 +135,17 @@ def is_overlay_style(style_name: str) -> bool:
     return style_name in OVERLAY_STYLE_IDS
 
 
-STYLE_ORDER: tuple[str, ...] = (
-    "portolan-positron",
-    "portolan-light",
-    "portolan-bright",
-    "portolan-dark",
-    "portolan-hybrid",
-    "portolan-paper",
-    "portolan-paper-hybrid",
-    "protomaps-light",
-    "protomaps-dark",
-    "protomaps-white",
-    "protomaps-grayscale",
-    "protomaps-black",
-)
+def family_style_count(family: str) -> int:
+    """How many styles this service defines in ``family``.
+
+    ``/basemaps/`` tells a reader how many flavors
+    ``basemaps/portolan-flavors.mjs`` defines, which is a fact about the
+    source repository rather than about what one build published, so the
+    page cannot count its own cards for it. Counting ``STYLE_META`` here
+    instead means adding a flavor updates the prose, which is how the page
+    came to say "five" on the day a seventh shipped.
+    """
+    return sum(1 for meta in STYLE_META.values() if meta.family == family)
 
 STYLE_META: dict[str, StyleMeta] = {
     "portolan-positron": StyleMeta(

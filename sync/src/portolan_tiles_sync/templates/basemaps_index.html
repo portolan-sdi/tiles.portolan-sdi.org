@@ -105,6 +105,7 @@ MapLibre.</span>
      data-eox-tile-size="{{ eox.tile_size }}"
      data-eox-max-zoom="{{ eox.max_zoom }}"
      data-eox-attribution="{{ eox.attribution }}"
+     data-overlay-styles="{{ overlay_style_names }}"
      {% endif %}></div>
 <div id="basemap-switcher-map-right" class="basemap-switcher-map basemap-switcher-map-right" role="region"
      aria-label="Second preview map, shown in Swipe and Side-by-side mode."
@@ -115,6 +116,7 @@ MapLibre.</span>
      data-eox-tile-size="{{ eox.tile_size }}"
      data-eox-max-zoom="{{ eox.max_zoom }}"
      data-eox-attribution="{{ eox.attribution }}"
+     data-overlay-styles="{{ overlay_style_names }}"
      {% endif %}></div>
 <div class="basemap-swipe-divider" data-basemap-swipe-divider tabindex="0" role="slider"
      aria-orientation="vertical" aria-label="Swipe position between the left and right styles"
@@ -239,19 +241,26 @@ of the families above, or use
 <a href="/basemaps/customize/">the customizer</a>, which rewrites the font
 tokens for you.
 </p>
+{% if overlay_cards %}
+{% set one = overlay_cards | length == 1 %}
+{% set it = "it" if one else "each one" %}
 <p>
-<code>portolan-hybrid</code> is overlay-only. It has no background or
-imagery layer of its own, so loading it alone shows roads, boundaries and
-labels over nothing. Add your own raster imagery source beneath it. Its
-own page has a worked example and the EOX preview imagery's
-non-commercial license terms. This service does not host or proxy any
-imagery for it.
+{% for card in overlay_cards %}<code>{{ card.name }}</code>{% if not loop.last %}{{ " and " if loop.revindex == 2 else ", " }}{% endif %}{% endfor %}
+ {{ "is overlay-only. It has" if one else "are overlay-only. Each has" }} no
+background or imagery layer of its own, so loading {{ "it" if one else "one" }}
+alone shows roads, boundaries and labels over nothing. Add your own raster
+imagery source beneath {{ it }}.
+{{ "Its own page has" if one else "Each style's own page has" }} a worked
+example and the EOX preview imagery's non-commercial license terms. This
+service does not host or proxy any imagery for {{ "it" if one else "either" }}.
 </p>
+{% endif %}
 <p>
 These style documents are generated.
 <code>basemaps/portolan-flavors.mjs</code> in the source repository
-defines the five <code>portolan-*</code> colour flavors as plain colour-
-token objects, fed to the same layer generator the five <code>protomaps-*</code>
+defines the {{ portolan_flavor_count }} <code>portolan-*</code> colour
+flavors as plain colour-token objects, fed to the same layer generator the
+{{ protomaps_flavor_count }} <code>protomaps-*</code>
 flavors use, so a future upstream release carries both along with it. To
 add a flavor of your own, start from that file rather than hand-editing a
 generated style document layer by layer.

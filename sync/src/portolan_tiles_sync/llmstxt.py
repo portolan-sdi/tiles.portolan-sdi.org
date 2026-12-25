@@ -210,12 +210,12 @@ lists what data exists; this service serves tiles for it.
 - **The overlay styles ship no imagery of their own.** `portolan-hybrid`
   and `portolan-paper-hybrid` are overlays. Each draws lines,
   boundaries and labels over transparency, and is meant to sit on
-  satellite or aerial imagery that you supply. Its own page, and the
-  `/basemaps/` preview where built, stand that imagery in with EOX's
+  satellite or aerial imagery that you supply. Each style's own page, and
+  the `/basemaps/` preview where built, stand that imagery in with EOX's
   EOxCloudless Sentinel-2 mosaic, licensed {eox["license"]}
   ({eox["license_url"]}), for non-commercial use only. Required
   attribution for that specific imagery: "{eox["attribution"]}". This
-  service hosts and proxies none of it. To reuse this style, supply your
+  service hosts and proxies none of it. To reuse either style, supply your
   own imagery under your own provider's terms.
 - **Keyless, CORS-open, rate-limited.** There is no account or API key.
   Every response carries `Access-Control-Allow-Origin: *`. A WAF rule

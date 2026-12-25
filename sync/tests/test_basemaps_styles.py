@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from portolan_tiles_sync import basemapmeta
 from portolan_tiles_sync.basemaps import PUBLIC_BASE, discover_style_references, find_foreign_urls
 
 REPO_ROOT = Path(__file__).parent.parent.parent
@@ -174,6 +175,29 @@ def test_portolan_overlay_style_draws_no_areas(style_id):
     assert types <= {"line", "symbol"}
     assert set(document["sources"]) == {"protomaps"}
     assert document["sources"]["protomaps"]["type"] == "vector"
+
+
+def test_basemapmeta_knows_exactly_which_built_styles_are_overlays():
+    """``basemapmeta.OVERLAY_STYLE_IDS`` is what the pages, the snippets,
+    the CSP and site.js's ``data-overlay-styles`` all read, but nothing
+    tied it to the styles actually built from ``overlayOnly: true`` -- a
+    third overlay flavor could ship with every test green while its own
+    pages treated it as a backdrop (no stand-in imagery, strict CSP, a
+    MapLibre snippet with no raster block). So derive the answer from the
+    built documents themselves, which is the only source that cannot lie,
+    and pin the constant against it.
+
+    An overlay is exactly a style that draws no background and no fill:
+    the same property ``test_portolan_overlay_style_draws_no_areas``
+    asserts, read in the other direction."""
+    built_overlays = {
+        style_id
+        for style_id in PORTOLAN_STYLE_IDS
+        if not {layer["type"] for layer in _load(style_id)["layers"]}
+        & {"background", "fill"}
+    }
+    assert built_overlays == set(PORTOLAN_OVERLAY_STYLE_IDS)
+    assert built_overlays == set(basemapmeta.OVERLAY_STYLE_IDS)
 
 
 @pytest.mark.parametrize(

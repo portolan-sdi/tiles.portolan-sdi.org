@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -500,7 +500,7 @@ _HYBRID_IMAGERY_PLACEHOLDER_TILE_URL = "https://…/{z}/{x}/{y}.jpg"
 
 
 def _basemap_maplibre_snippet(
-    style_url: str, *, is_hybrid: bool, style_name: str = "portolan-hybrid"
+    style_url: str, *, is_hybrid: bool, style_name: str
 ) -> str:
     """The "Use in MapLibre" snippet for a basemap *style* page (as opposed
     to ``_maplibre_snippet``, which is for one tileset's own overlay
@@ -542,7 +542,7 @@ def _basemap_maplibre_snippet(
 
 
 def _basemap_qgis_snippet(
-    style_url: str, *, is_hybrid: bool, style_name: str = "portolan-hybrid"
+    style_url: str, *, is_hybrid: bool, style_name: str
 ) -> str:
     """The "Use in QGIS" snippet for a basemap style page. QGIS's "Vector
     Tiles" connection (Data Source Manager -> Vector Tiles -> New Generic
@@ -567,7 +567,7 @@ def _basemap_qgis_snippet(
 
 
 def _basemap_openlayers_snippet(
-    style_url: str, *, is_hybrid: bool, style_name: str = "portolan-hybrid"
+    style_url: str, *, is_hybrid: bool, style_name: str
 ) -> str:
     """The "Use in OpenLayers" snippet for a basemap style page, via
     ol-mapbox-style's ``apply()`` (verified against its own README,
@@ -1071,6 +1071,44 @@ def _pick_contrasting_card(
     return dark or pool[0]
 
 
+#: The overlay style ids a page offers, space-separated, for
+#: ``data-overlay-styles`` on a map element. site.js tests the style it is
+#: about to show against this list to decide whether imagery belongs
+#: underneath. It used to compare the name against the literal
+#: ``"portolan-hybrid"`` in two places, which meant the second overlay
+#: (portolan-paper-hybrid, 2026-12-23) drew its lines and labels over
+#: nothing on ``/basemaps/`` and in the customizer, even though the CSP and
+#: the data-eox-* attributes had already been made overlay-generic. Derived
+#: from ``basemapmeta.OVERLAY_STYLE_IDS``, so a third overlay needs no
+#: client change at all. Sorted only so the attribute is deterministic.
+#: Small counts spelled out, because the pages write prose ("the seven
+#: portolan-* colour flavors"), not figures. Only the range a style family
+#: can plausibly reach is covered; anything past it falls back to the
+#: numeral, which is wrong-looking enough to notice but still true.
+_NUMBER_WORDS = {
+    1: "one",
+    2: "two",
+    3: "three",
+    4: "four",
+    5: "five",
+    6: "six",
+    7: "seven",
+    8: "eight",
+    9: "nine",
+    10: "ten",
+    11: "eleven",
+    12: "twelve",
+}
+
+
+def _spelled(count: int) -> str:
+    return _NUMBER_WORDS.get(count, str(count))
+
+
+def _overlay_style_names(names: Iterable[str]) -> str:
+    return " ".join(sorted(name for name in names if basemapmeta.is_overlay_style(name)))
+
+
 def _basemaps_index_context(
     full: Mapping[str, Any], sources: Mapping[str, Mapping[str, Any]]
 ) -> dict[str, Any]:
@@ -1129,6 +1167,9 @@ def _basemaps_index_context(
     needs_eox = any(
         card["is_hybrid"] for family in families for card in family["styles"]
     )
+    overlay_style_names = _overlay_style_names(
+        card["name"] for family in families for card in family["styles"]
+    )
 
     return {
         "csp": CSP_CONTENT_WITH_EOX if needs_eox else CSP_CONTENT,
@@ -1151,6 +1192,23 @@ def _basemaps_index_context(
         # and it's one fewer EOX-pointing attribute on a page that will
         # never load EOX's imagery anyway.
         "eox": EOX_IMAGERY if needs_eox else None,
+        # Travels with ``eox`` for the same reason the comment above gives:
+        # the attribute is only useful on a page that can show imagery.
+        "overlay_style_names": overlay_style_names,
+        # The "these style documents are generated" paragraph names how many
+        # flavors the source repository defines, per family. Counted, not
+        # written out: see basemapmeta.family_style_count.
+        "portolan_flavor_count": _spelled(basemapmeta.family_style_count("portolan")),
+        "protomaps_flavor_count": _spelled(basemapmeta.family_style_count("protomaps")),
+        # The overlay-only cards this build published, for the paragraph that
+        # warns a reader an overlay shows nothing on its own. Named rather
+        # than counted, because the reader needs the ids.
+        "overlay_cards": [
+            card
+            for family in families
+            for card in family["styles"]
+            if card["is_hybrid"]
+        ],
         # The customizing section names the hosted typefaces. Taken from
         # the same list the edge and the customizer use, so adding a
         # family cannot leave this page telling readers it is unsupported.
@@ -1477,6 +1535,7 @@ def _basemaps_customize_context(
     return {
         "csp": CSP_CONTENT_WITH_EOX if needs_eox else CSP_CONTENT,
         "eox": EOX_IMAGERY if needs_eox else None,
+        "overlay_style_names": _overlay_style_names(card["name"] for card in cards),
         "maplibre_js_url": MAPLIBRE_JS_URL,
         "maplibre_css_url": MAPLIBRE_CSS_URL,
         "maplibre_js_integrity": MAPLIBRE_JS_INTEGRITY,

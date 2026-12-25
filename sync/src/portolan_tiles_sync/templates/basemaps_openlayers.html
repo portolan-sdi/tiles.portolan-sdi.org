@@ -82,12 +82,18 @@ plain text, so a label that asks for a different typeface per script loses
 that distinction. The text is still drawn in full, in a single font.
 </p>
 
-{% if styles | selectattr("is_hybrid") | list %}
-<h3>Portolan Hybrid</h3>
+{% set overlay_styles = styles | selectattr("is_hybrid") | list %}
+{% if overlay_styles %}
+<h3>Overlay styles</h3>
+{% for style in overlay_styles %}
 <p>
-Portolan Hybrid draws labels and lines only: no background, no land fill.
-On this page it sits on a plain dark panel so that it is visible. In your
-own map, add an imagery or raster layer underneath it first.
+{{ style.title }} draws labels and lines only: no background, no land fill.
+</p>
+{% endfor %}
+<p>
+On this page an overlay style sits on a plain dark panel so that it is
+visible. In your own map, add an imagery or raster layer underneath it
+first.
 </p>
 {% endif %}
 {% endblock %}

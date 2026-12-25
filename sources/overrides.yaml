@@ -293,3 +293,258 @@ rasters:
     mosaic: true
   gwl-fcs30d/gwl-fcs30d/mosaic/data:
     mosaic: true
+  # portolan-mirrors raster collections (registry PRs portolan-registry
+  # #463-#496). Measured 2026-12-25 against each published items.parquet:
+  # items per MOSAIC_QUADKEY_ZOOM quadkey, overlap in time, and one
+  # representative item COG's dtype/nodata (gdalinfo). Every collection here
+  # is detected automatically once its catalog is in the registry export;
+  # the entries below only add the presets the ladder cannot derive (no
+  # renders, no classification:classes, no per-band statistics) and
+  # suppress candidates that would publish a wrong or holey picture.
+  #
+  # DLR World Settlement Footprint. Colours match the catalog's own
+  # overview COGs (tools/make_overview.py in the mirror repo), so the map
+  # looks the same above and below the overview switch zoom. Explicit
+  # colormaps, not rescale + nodata: a cog-mosaic tile never passes the
+  # preset's nodata to the reader (app.py _render_mosaic_tile), and these
+  # items declare no nodata of their own, so 0 ("no settlement") is
+  # transparent only because it is not a colormap key.
+  dlr-wsf/wsf-2019/mosaic/data:
+    presets:
+      settlement:
+        title: "Settlement extent (2019)"
+        colormap:
+          "255": [215, 48, 31, 255]
+  dlr-wsf/wsf-evolution/mosaic/data:
+    presets:
+      year:
+        title: "Year of settlement detection (1985-2015)"
+        colormap:
+          "1985": [68, 1, 84, 255]
+          "1986": [69, 13, 94, 255]
+          "1987": [70, 24, 105, 255]
+          "1988": [70, 36, 115, 255]
+          "1989": [70, 47, 124, 255]
+          "1990": [67, 57, 128, 255]
+          "1991": [64, 67, 133, 255]
+          "1992": [61, 77, 137, 255]
+          "1993": [57, 86, 139, 255]
+          "1994": [53, 95, 140, 255]
+          "1995": [49, 103, 141, 255]
+          "1996": [45, 112, 142, 255]
+          "1997": [42, 120, 142, 255]
+          "1998": [39, 128, 141, 255]
+          "1999": [36, 137, 141, 255]
+          "2000": [33, 145, 140, 255]
+          "2001": [35, 153, 137, 255]
+          "2002": [37, 160, 134, 255]
+          "2003": [39, 168, 130, 255]
+          "2004": [44, 176, 126, 255]
+          "2005": [58, 183, 118, 255]
+          "2006": [72, 190, 110, 255]
+          "2007": [87, 197, 102, 255]
+          "2008": [105, 204, 91, 255]
+          "2009": [126, 209, 78, 255]
+          "2010": [147, 214, 65, 255]
+          "2011": [168, 219, 51, 255]
+          "2012": [189, 222, 46, 255]
+          "2013": [210, 225, 43, 255]
+          "2014": [232, 228, 40, 255]
+          "2015": [253, 231, 37, 255]
+  # WSF 3D: the 453 per-tile items cover only part of the world, and DLR's
+  # global COG (one item, 90 m) covers all of it, so the global height
+  # mosaic is the one served. Stored value is 0.1 m (300 = 30 m); land
+  # with no building is the file's own nodata, -32767.
+  dlr-wsf/wsf-3d/mosaic/global-building-height:
+    presets:
+      height:
+        title: "Mean building height (0-30 m)"
+        rescale: [[0, 300]]
+        colormap_name: magma
+  # GLOBathy: lake depth in metres, float32, the file's own nodata
+  # (-9999) outside lakes.
+  globathy/bathymetry/mosaic/depth:
+    presets:
+      depth:
+        title: "Lake depth (0-50 m)"
+        rescale: [[0, 50]]
+        colormap_name: blues
+  # Second asset keys of the same DLR products: the full global COG (as a
+  # one-item mosaic) and the unmodified upstream files. They carry no
+  # preset, so each would only cost a scan and a warning.
+  dlr-wsf/wsf-2019/mosaic/global:
+    mosaic: false
+  dlr-wsf/wsf-2019/mosaic/global-source:
+    mosaic: false
+  dlr-wsf/wsf-2019/mosaic/source:
+    mosaic: false
+  dlr-wsf/wsf-evolution/mosaic/global:
+    mosaic: false
+  dlr-wsf/wsf-evolution/mosaic/global-source:
+    mosaic: false
+  dlr-wsf/wsf-evolution/mosaic/source:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/building-area:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/building-area-source:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/building-fraction:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/building-fraction-source:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/building-height:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/building-height-source:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/building-volume:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/building-volume-source:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/global-building-area:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/global-building-area-source:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/global-building-fraction:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/global-building-fraction-source:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/global-building-height-source:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/global-building-volume:
+    mosaic: false
+  dlr-wsf/wsf-3d/mosaic/global-building-volume-source:
+    mosaic: false
+  # A raster of lake IDs, not a picture.
+  globathy/bathymetry/mosaic/lake_id:
+    mosaic: false
+  # LANDFIRE EVT and EVC have 995 and 271 classes, past
+  # presets.MAX_COLORMAP_ENTRIES (256), so no rung can colour them.
+  landfire/evt/mosaic/data:
+    mosaic: false
+  landfire/evc/mosaic/data:
+    mosaic: false
+  # One collection holds every year, and the items of different years
+  # overlap. The engine reads a quadkey's items first-wins by item id, so
+  # these mosaics would show the oldest year (2008 / 2017) and hide the
+  # rest. They come back with time-sliced mosaics (#43) or per-year
+  # collections.
+  usda-cdl/cdl-30m/mosaic/data:
+    mosaic: false
+  usda-cdl/cdl-30m/mosaic/overview:
+    mosaic: false
+  usda-cdl/cdl-30m/mosaic/overview-crops:
+    mosaic: false
+  io-lulc-annual/io-lulc-annual/mosaic/data:
+    mosaic: false
+  # Two items cover the same area, 250 m and 30 m; first-wins by id would
+  # show the 250 m one.
+  nbac-canada/most-recent-burn/mosaic/data:
+    mosaic: false
+  # NOAA Emergency Response Imagery: 61 to 39,432 aerial frames per event, a
+  # median of 57 to 1,458 per z8 quadkey against MAX_MOSAIC_ASSETS_PER_TILE
+  # (8), so most tiles would draw a few frames and leave the rest blank.
+  # They wait for a finer index zoom (#50).
+  noaa-eri/hurricane-katrina-2005/mosaic/image:
+    mosaic: false
+  noaa-eri/tropical-storm-ernesto-2006/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-humberto-2007/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-gustav-2008/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-ike-2008/mosaic/image:
+    mosaic: false
+  noaa-eri/noreaster-2009/mosaic/image:
+    mosaic: false
+  noaa-eri/joplin-tornado-2011/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-irene-2011/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-isaac-2012/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-sandy-2012/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-arthur-2014/mosaic/image:
+    mosaic: false
+  noaa-eri/illinois-tornadoes-2015/mosaic/image:
+    mosaic: false
+  noaa-eri/midwest-flood-2015/mosaic/image:
+    mosaic: false
+  noaa-eri/louisiana-flooding-2016/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-matthew-2016/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-harvey-2017/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-irma-2017/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-maria-2017/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-nate-2017/mosaic/image:
+    mosaic: false
+  noaa-eri/tropical-storm-gordon-2018/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-florence-2018/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-michael-2018/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-barry-2019/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-dorian-2019/mosaic/image:
+    mosaic: false
+  noaa-eri/nashville-tornado-2020/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-laura-2020/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-sally-2020/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-delta-2020/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-zeta-2020/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-henri-2021/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-ida-2021/mosaic/image:
+    mosaic: false
+  noaa-eri/pre-event-2022/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-ian-2022/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-nicole-2022/mosaic/image:
+    mosaic: false
+  noaa-eri/pre-event-2023/mosaic/image:
+    mosaic: false
+  noaa-eri/california-2023/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-idalia-2023/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-lee-2023/mosaic/image:
+    mosaic: false
+  noaa-eri/pre-event-2024/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-debby-2024/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-francine-2024/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-helene-2024/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-milton-2024/mosaic/image:
+    mosaic: false
+  noaa-eri/pre-event-2025/mosaic/image:
+    mosaic: false
+  noaa-eri/california-fires-2025/mosaic/image:
+    mosaic: false
+  noaa-eri/midwest-flood-2025/mosaic/image:
+    mosaic: false
+  noaa-eri/texas-flood-2025/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-erin-2025/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-melissa-2025/mosaic/image:
+    mosaic: false
+  noaa-eri/pre-event-2026/mosaic/image:
+    mosaic: false
+  noaa-eri/midwest-flood-2026/mosaic/image:
+    mosaic: false
+  noaa-eri/hurricane-isaias-2026/mosaic/image:
+    mosaic: false

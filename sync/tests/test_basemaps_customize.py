@@ -50,7 +50,21 @@ PORTOLAN_STYLES = [
     "portolan-bright",
     "portolan-dark",
     "portolan-hybrid",
+    "portolan-paper",
+    "portolan-paper-hybrid",
 ]
+
+# The published typeface per flavor. Nunito is the 2026-12-18 decision for
+# every Portolan style. The paper flavors are a deliberate exception from
+# 2026-12-23: they match the Portolan Browser interface, which is Inter.
+PORTOLAN_STYLE_FONT_FAMILIES = {
+    "portolan-paper": "Inter",
+    "portolan-paper-hybrid": "Inter",
+}
+
+
+def _published_family(style_name: str) -> str:
+    return PORTOLAN_STYLE_FONT_FAMILIES.get(style_name, "Nunito")
 
 
 def _header() -> dict:
@@ -145,13 +159,18 @@ def test_customize_page_widens_csp_and_carries_imagery_config_for_hybrid(tmp_pat
 
 
 def test_customize_page_keeps_the_strict_csp_without_hybrid(tmp_path):
-    # Without hybrid among the offered styles both fetches the page makes --
-    # the committed style and its token map -- are same-origin, so
+    # Without an overlay among the offered styles both fetches the page makes
+    # -- the committed style and its token map -- are same-origin, so
     # connect-src 'self' already covers them and nothing is widened, and no
     # imagery config rides on the map element for site.js to act on.
+    #
+    # Every overlay widens the CSP, not just the first one, so this filters
+    # the whole overlay set rather than one name.
+    from portolan_tiles_sync import basemapmeta
+
     full = _basemaps_full()
     full["basemaps"]["protomaps"]["styles"] = [
-        name for name in PORTOLAN_STYLES if name != "portolan-hybrid"
+        name for name in PORTOLAN_STYLES if not basemapmeta.is_overlay_style(name)
     ]
     pages.write_pages(tmp_path, full)
     text = _page(tmp_path)
@@ -556,7 +575,7 @@ def test_a_font_swap_rewrites_the_default_stack_and_spares_the_script_arms(style
         + "  originalUntouched: JSON.stringify(style) === before\n"
         + "}));"
     )
-    assert out["published"] == "Nunito"
+    assert out["published"] == _published_family(style_name)
     assert out["publishedLeft"] == 0
     assert out["redHat"] > 0
     assert out["devanagariBefore"] > 0
@@ -654,3 +673,87 @@ def test_every_colour_group_id_is_rendered_by_the_server():
         "console.log(JSON.stringify(m.COLOR_GROUPS.map(function (g) { return g.anchor; })));"
     )
     assert anchors == [group["anchor"] for group in pages.CUSTOMIZE_COLOR_GROUPS]
+
+
+@_needs_node
+def test_the_client_reads_the_overlay_set_from_the_page():
+    # The two styledata handlers used to ask `name === "portolan-hybrid"`.
+    # They ask this instead, so a third overlay needs no client change.
+    out = _run_node(
+        "const el = { getAttribute: function (k) {\n"
+        "  return k === 'data-overlay-styles'\n"
+        "    ? ' portolan-hybrid  portolan-paper-hybrid '\n"
+        "    : null;\n"
+        "} };\n"
+        "const isOverlay = m.overlayStyleTest(el);\n"
+        "const bare = m.overlayStyleTest({ getAttribute: function () { return null; } });\n"
+        "console.log(JSON.stringify({\n"
+        "  hybrid: isOverlay('portolan-hybrid'),\n"
+        "  paperHybrid: isOverlay('portolan-paper-hybrid'),\n"
+        "  paper: isOverlay('portolan-paper'),\n"
+        "  empty: isOverlay(''),\n"
+        "  withoutAttribute: bare('portolan-hybrid')\n"
+        "}));"
+    )
+    assert out["hybrid"] is True
+    assert out["paperHybrid"] is True
+    # A ground style, and the empty name a missing attribute would produce,
+    # must never pull imagery under a style that has its own background.
+    assert out["paper"] is False
+    assert out["empty"] is False
+    # A page with no overlay published carries no attribute at all, and must
+    # then treat every style as a backdrop rather than crashing.
+    assert out["withoutAttribute"] is False
+
+
+def test_customize_map_names_every_published_overlay_for_the_client(tmp_path):
+    full = _basemaps_full()
+    pages.write_pages(tmp_path, full)
+    text = _page(tmp_path)
+    assert 'data-overlay-styles="portolan-hybrid portolan-paper-hybrid"' in text
+
+
+def test_customize_map_carries_no_overlay_list_without_an_overlay(tmp_path):
+    from portolan_tiles_sync import basemapmeta
+
+    full = _basemaps_full()
+    full["basemaps"]["protomaps"]["styles"] = [
+        name for name in PORTOLAN_STYLES if not basemapmeta.is_overlay_style(name)
+    ]
+    pages.write_pages(tmp_path, full)
+    text = _page(tmp_path)
+    assert "data-overlay-styles" not in text
+
+
+# --- every overlay style gets the overlay treatment, not just the first one --
+
+
+@pytest.mark.parametrize("style_name", ["portolan-hybrid", "portolan-paper-hybrid"])
+def test_every_overlay_style_offers_imagery_under_it(style_name):
+    # An overlay draws lines and labels over transparency. A reader who
+    # copies a snippet without the raster block gets a blank map. The service
+    # knew this for portolan-hybrid and has to know it for every overlay.
+    from portolan_tiles_sync import basemapmeta
+
+    assert basemapmeta.is_overlay_style(style_name)
+    url = f"https://tiles.portolan-sdi.org/basemaps/styles/{style_name}.json"
+    for snippet in (
+        pages._basemap_maplibre_snippet(url, is_hybrid=True, style_name=style_name),
+        pages._basemap_qgis_snippet(url, is_hybrid=True, style_name=style_name),
+        pages._basemap_openlayers_snippet(url, is_hybrid=True, style_name=style_name),
+    ):
+        # The URL carries the style name too, so `style_name in snippet` on
+        # its own proves nothing about the prose. What has to hold is that
+        # the imagery note names THIS style and no other: strip the URL
+        # line out and the name must still be there.
+        prose = "\n".join(line for line in snippet.splitlines() if url not in line)
+        assert style_name in prose, "the imagery note does not name this style"
+        if style_name != "portolan-hybrid":
+            assert "portolan-hybrid" not in prose, "the note names the first overlay"
+
+
+def test_a_ground_style_is_not_an_overlay():
+    from portolan_tiles_sync import basemapmeta
+
+    assert not basemapmeta.is_overlay_style("portolan-paper")
+    assert not basemapmeta.is_overlay_style("portolan-light")

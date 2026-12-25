@@ -72,7 +72,7 @@ terse entry point for an agent arriving with no other context: the route
 families, the published basemap styles, the registry relationship (see
 below), and the gotchas below (fontstack aliasing, the 4 MiB tile cap,
 `/raster`'s preset requirement, `manifest/*` being private, the Overture
-withdrawal, and `portolan-hybrid`'s imagery license) — in the
+withdrawal, and the overlay styles' imagery license) — in the
 [llms.txt](https://llmstxt.org/) shape (an H1, a one-line summary, then
 link lists under headings). This is **not** the repository-root
 `AGENTS.md` a coding agent would read before changing this codebase (see
@@ -146,10 +146,10 @@ Known gotchas, so you don't waste a round trip rediscovering them:
 - `manifest/full.json` and `manifest/gateway.json` are private; don't
   try to fetch them. Use `/index.json`, a catalog index, or
   `/lookup.json` instead.
-- `portolan-hybrid` ships no imagery; if you use its preview pattern,
-  the stand-in Sentinel-2 imagery (EOX EOxCloudless) is
-  CC BY-NC-SA 4.0, non-commercial only, and you must supply your own
-  imagery for anything but a non-commercial preview.
+- `portolan-hybrid` and `portolan-paper-hybrid` ship no imagery; if you
+  use their preview pattern, the stand-in Sentinel-2 imagery (EOX
+  EOxCloudless) is CC BY-NC-SA 4.0, non-commercial only, and you must
+  supply your own imagery for anything but a non-commercial preview.
 
 Do not invent endpoints outside what /index.json and /llms.txt
 advertise, and do not assume a URL works just because it matches the
@@ -228,7 +228,7 @@ like this one.
   `https://tiles.portolan-sdi.org/basemaps/styles/{name}.json`, e.g.
   [`/basemaps/styles/protomaps-light.json`](https://tiles.portolan-sdi.org/basemaps/styles/protomaps-light.json).
   Current basemap style names: `protomaps-{light,dark,white,grayscale,black}`
-  and `portolan-{positron,light,bright,dark,hybrid}`.
+  and `portolan-{positron,paper,light,bright,dark,hybrid,paper-hybrid}`.
 
   Every basemap style URL above is, like the per-tileset ones, a plain,
   public MapLibre style document: open it directly in MapLibre, or point
@@ -243,7 +243,7 @@ like this one.
   are cached and rate-limited the same way as any other tile on this
   service (see "Usage terms" below).
 
-  The five `portolan-*` styles are this service's own cartography over the
+  The seven `portolan-*` styles are this service's own cartography over the
   same Protomaps/OpenStreetMap tiles:
   - **`portolan-positron`** — a port of the CARTO/Stamen "Positron" basemap
     (warm off-white land, blue-grey water, white roads, dusty-rose
@@ -277,7 +277,7 @@ like this one.
     map.addLayer({ id: "imagery", type: "raster", source: "imagery" }, map.getStyle().layers[0].id);
     ```
 
-    This page's own preview, and `portolan-hybrid`'s detail page, stand
+    This page's own preview, and each overlay style's detail page, stand
     that imagery in with EOX's EOxCloudless Sentinel-2 mosaic so the style
     is visible at all. **That imagery is licensed CC BY-NC-SA 4.0
     ([creativecommons.org/licenses/by-nc-sa/4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/))
@@ -285,9 +285,21 @@ like this one.
     its service endpoints. Required attribution for it: *EOxCloudless
     https://cloudless.eox.at by EOX IT Services GmbH (Contains modified
     Copernicus Sentinel data 2025)*. This is not this service's license —
-    it governs only that specific stand-in imagery; if you use the
-    `portolan-hybrid` style yourself, you supply your own imagery under
-    your own provider's terms, not EOX's.
+    it governs only that specific stand-in imagery; if you use either
+    overlay style yourself, you supply your own imagery under your own
+    provider's terms, not EOX's.
+
+  - **`portolan-paper`** — the cartography of the redesigned Portolan Browser
+    interface, carried onto the map. Every neutral is the browser's one ink
+    (`#1B1A17`) blended over its one warm paper (`#F6F5F1`), so the whole
+    backdrop is a single ladder of that ink. It holds no accent blue, which
+    leaves blue free to mean data: a blue overlay on top reads as the
+    overlay, not as part of the basemap.
+  - **`portolan-paper-hybrid`** — the same paper cartography as an overlay:
+    roads, boundaries and labels over transparency, haloed in the browser's
+    ink rather than in pure black. Like `portolan-hybrid` it ships **no
+    imagery and no background** — add your own raster source beneath it, and
+    see that bullet for the imagery this service's own previews stand in.
 
 ### Rendered tiles, WMTS and OGC API - Tiles
 

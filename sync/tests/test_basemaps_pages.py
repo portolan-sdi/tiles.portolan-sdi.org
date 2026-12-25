@@ -122,6 +122,27 @@ def test_portolan_family_orders_positron_light_bright_dark_hybrid(tmp_path):
     assert positions == sorted(positions)
 
 
+def test_portolan_paper_sits_between_positron_and_light(tmp_path):
+    # Asked for 2026-12-25: the paper ground is barely darker than
+    # positron's, so it belongs second on the pale-to-dark ramp rather than
+    # in a pair of its own at the end. Its overlay stays with the other
+    # overlay -- see basemapmeta.STYLE_ORDER's own comment.
+    full = _basemaps_full(extra_styles=["portolan-paper", "portolan-paper-hybrid"])
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    expected_order = [
+        "portolan-positron",
+        "portolan-paper",
+        "portolan-light",
+        "portolan-bright",
+        "portolan-dark",
+        "portolan-hybrid",
+        "portolan-paper-hybrid",
+    ]
+    positions = [text.index(f'data-style-name="{name}"') for name in expected_order]
+    assert positions == sorted(positions)
+
+
 def test_no_overture_heading_or_styles_anywhere(tmp_path):
     # Overture is gone from these pages entirely (coordinator note,
     # 2026-12-17): no "Experimental"/"Overture" section, no overture-*
@@ -584,6 +605,68 @@ def test_both_maps_carry_eox_attributes_when_hybrid_is_published(tmp_path):
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "basemaps" / "index.html").read_text()
     assert text.count(f'data-eox-tile-url="{pages.EOX_IMAGERY["tile_url"]}"') == 2
+
+
+def test_index_maps_name_every_published_overlay_for_the_client(tmp_path):
+    # site.js decides whether to put stand-in imagery under the style it is
+    # about to show by testing the name against data-overlay-styles. It used
+    # to compare against the literal "portolan-hybrid", so the second overlay
+    # drew its lines and labels over nothing while the page still carried
+    # EOX's attribution. Both of the index's maps need the list, for the same
+    # reason both carry the data-eox-* block.
+    full = _basemaps_full(extra_styles=["portolan-paper", "portolan-paper-hybrid"])
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    expected = 'data-overlay-styles="portolan-hybrid portolan-paper-hybrid"'
+    assert text.count(expected) == 2
+    # A ground style published alongside them is not in the list.
+    assert "portolan-paper " not in expected
+
+
+def test_index_maps_carry_no_overlay_list_without_an_overlay(tmp_path):
+    # The attribute travels with the data-eox-* block: a page that can never
+    # show imagery must not carry imagery config, per the CSP pairing that
+    # _basemaps_index_context's own comment describes.
+    full = _basemaps_full()
+    full["basemaps"]["protomaps"]["styles"] = [
+        name
+        for name in full["basemaps"]["protomaps"]["styles"]
+        if not basemapmeta.is_overlay_style(name)
+    ]
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    assert "data-overlay-styles" not in text
+    assert "data-eox-tile-url" not in text
+
+
+def test_index_names_every_published_overlay_in_its_overlay_warning(tmp_path):
+    # The paragraph telling a reader that an overlay shows nothing on its own
+    # named one style by hand. With two published it has to name both, or the
+    # second one's readers are told nothing.
+    full = _basemaps_full(extra_styles=["portolan-paper", "portolan-paper-hybrid"])
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    warning = text.split("are overlay-only")[0].rsplit("<p>", 1)[-1]
+    assert "portolan-hybrid" in warning
+    assert "portolan-paper-hybrid" in warning
+    # The template builds this sentence out of {% %} tags, and trim_blocks
+    # eats the newline after each one, so a tag on its own line glues the
+    # words around it ("portolan-paper-hybridare overlay-only"). Check the
+    # rendered words, not just the names.
+    assert "</code> are overlay-only" in text
+    assert "<code>portolan-hybrid</code> and <code>portolan-paper-hybrid</code>" in text
+
+
+def test_index_counts_the_flavors_it_claims_to_have(tmp_path):
+    # This prose said "five portolan-* colour flavors" on the day a seventh
+    # shipped. It is counted from STYLE_META now, so it cannot say five again
+    # while seven exist.
+    full = _basemaps_full(extra_styles=["portolan-paper", "portolan-paper-hybrid"])
+    pages.write_pages(tmp_path, full)
+    text = (tmp_path / "basemaps" / "index.html").read_text()
+    assert basemapmeta.family_style_count("portolan") == 7
+    assert "seven <code>portolan-*</code>" in text
+    assert "five <code>protomaps-*</code>" in text
 
 
 def test_index_structural_checker_finds_no_problems(tmp_path):

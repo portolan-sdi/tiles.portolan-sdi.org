@@ -16,28 +16,30 @@ which version/commit is pinned, and its licence.
 | Map data: Protomaps/OpenStreetMap | `data.source.coop/protomaps/openstreetmap/v4.pmtiles` | n/a (read live; `sources/basemaps.yaml`) | **ODbL** (© OpenStreetMap contributors) |
 | Colour palette: `portolan-bright` | Overture Maps Explorer styles via `overture-pmtiles-styles` (`github.com/cholmes/overture-pmtiles-styles`, `style.json`) | commit `a512b6e249dc25de597350824643504a98764bb6` (2026-05-06) | Style definitions derived from the Overture Maps Explorer; no separate licence stated for the style JSON itself beyond that attribution. **Colour values only** — not a layer list, not a style document; see `portolan-flavors.mjs` |
 | Colour palette: `portolan-dark` | Hand-authored here (2026-12), informed by a study of CARTO Dark Matter, Esri Dark Gray Canvas and the Protomaps dark/black flavors; no values copied from any of them. (It began as an Overture Explorer "dark" port — see git history.) | n/a | This repository's licence; see `portolan-flavors.mjs` |
+| Colour palettes: `portolan-paper`, `portolan-paper-hybrid` | Hand-authored here (2026-12), from the cartography of the redesigned Portolan Browser interface: every neutral is the browser's ink `#1B1A17` blended over its paper `#F6F5F1`. The typeface is Inter, a deliberate exception (confirmed 2026-12-23) to the 2026-12-18 Nunito decision for the other five flavors; its glyphs come from the Inter row above. | n/a | This repository's licence; see `portolan-flavors.mjs` |
 
 ## What's generated vs. vendored vs. fetched
 
-- **Generated and committed**: `basemaps/styles/*.json` (10 files), written by
+- **Generated and committed**: `basemaps/styles/*.json` (12 files), written by
   `node build-styles.mjs` (see `package.json`'s `"build"` script). Five
-  Protomaps flavors from `@protomaps/basemaps`, plus five of this service's
+  Protomaps flavors from `@protomaps/basemaps`, plus seven of this service's
   own colour flavors over the same Protomaps source
-  (`portolan-{positron,light,bright,dark,hybrid}`, defined in
-  `basemaps/portolan-flavors.mjs`).
-  The five `portolan-*` styles are colour tokens only: they are fed to the
+  (`portolan-{positron,paper,light,bright,dark,hybrid,paper-hybrid}`,
+  defined in `basemaps/portolan-flavors.mjs`).
+  The seven `portolan-*` styles are colour tokens only: they are fed to the
   same upstream `layers()` generator as the five named flavors, so the layer
   list, filters and zoom ramps come from `@protomaps/basemaps` and track it
   across version bumps. None of them adds a font or a sprite sheet -- all
   reuse the existing glyph route, and all but `portolan-dark` the upstream
   `v4/light` sprites (`portolan-dark` takes `v4/dark`, since the `light`
   sheet's POI glyphs are dark marks that vanish on a dark land fill).
-  `portolan-hybrid` is additionally marked `overlayOnly`, which drops every
-  `background` and `fill` layer from the generated list, so the style is
-  transparent apart from its lines and labels. It ships no imagery source:
-  this service does not proxy or re-host third-party imagery, and
-  contracts.md §8's URL backstop would reject a foreign host in a style
-  anyway, so the client supplies the imagery underneath.
+  `portolan-hybrid` and `portolan-paper-hybrid` are additionally marked
+  `overlayOnly`, which drops every `background` and `fill` layer from the
+  generated list, so each style is transparent apart from its lines and
+  labels. Neither ships an imagery source: this service does not proxy or
+  re-host third-party imagery, and contracts.md §8's URL backstop would
+  reject a foreign host in a style anyway, so the client supplies the
+  imagery underneath.
 - **Vendored and committed**: nothing, as of the withdrawal of the
   Overture-sourced styles (see below).
 - **Fetched, never committed**: `fonts/` and `sprites/v4/`, written by

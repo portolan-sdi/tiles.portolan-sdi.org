@@ -207,14 +207,15 @@ lists what data exists; this service serves tiles for it.
   `manifest/gateway.json` are never served; every path under `manifest/`
   404s at the edge by design. Use `/index.json`, a catalog index, or
   `/lookup.json` instead.
-- **`portolan-hybrid` ships no imagery of its own.** It draws lines,
+- **The overlay styles ship no imagery of their own.** `portolan-hybrid`
+  and `portolan-paper-hybrid` are overlays. Each draws lines,
   boundaries and labels over transparency, and is meant to sit on
-  satellite or aerial imagery that you supply. Its own page, and the
-  `/basemaps/` preview where built, stand that imagery in with EOX's
+  satellite or aerial imagery that you supply. Each style's own page, and
+  the `/basemaps/` preview where built, stand that imagery in with EOX's
   EOxCloudless Sentinel-2 mosaic, licensed {eox["license"]}
   ({eox["license_url"]}), for non-commercial use only. Required
   attribution for that specific imagery: "{eox["attribution"]}". This
-  service hosts and proxies none of it. To reuse this style, supply your
+  service hosts and proxies none of it. To reuse either style, supply your
   own imagery under your own provider's terms.
 - **Keyless, CORS-open, rate-limited.** There is no account or API key.
   Every response carries `Access-Control-Allow-Origin: *`. A WAF rule
@@ -230,7 +231,7 @@ lists what data exists; this service serves tiles for it.
   persistent. `{{build}}` changes on every basemap rebuild; use the style
   or TileJSON URL above instead and let the client resolve it.
 - Do not fetch anything under `manifest/`. It is never public.
-- Do not redistribute `portolan-hybrid`'s stand-in imagery, or reuse
+- Do not redistribute an overlay style's stand-in imagery, or reuse
   EOX's tiles commercially, without meeting the licence above.
 
 ## Optional

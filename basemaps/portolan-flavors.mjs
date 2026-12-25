@@ -804,6 +804,279 @@ export const PORTOLAN_HYBRID = {
   },
 };
 
+// `portolan-paper`: the cartography of the redesigned Portolan Browser.
+//
+// Every neutral here is the browser's ink `#1B1A17` blended over its paper
+// `#F6F5F1`. The interface draws its hairlines at 10% and 17% ink, so the
+// minor road casing is that 10% blend and the major casing is the 17% one.
+// The map is not colour-matched to the interface. It is built from the same
+// two colours.
+//
+// The browser draws every STAC footprint, child item and point in `#4163cc`.
+// So this flavor vacates blue. Water is a pale slate at about 4% chroma,
+// roughly a tenth of the accent's saturation, which is what keeps a 2px
+// footprint line from reading as a lake.
+// The browser's ink at 72 percent. Every hybrid label carries it.
+const PAPER_HALO = "rgba(27, 26, 23, 0.72)";
+const TRANSPARENT = "rgba(0, 0, 0, 0)";
+
+export const PORTOLAN_PAPER = {
+  // Typeface: Inter, a deliberate exception to the 2026-12-18 Nunito
+  // decision, confirmed 2026-12-23. These two flavors exist to match one
+  // user interface, and that interface is Inter. The other five keep Nunito.
+  regular: "Inter Regular",
+  bold: "Inter Medium",
+  italic: "Inter Italic",
+
+  // The browser's page colour exactly. Land and page are one surface.
+  background: "#F6F5F1",
+  earth: "#F8F6F2",
+
+  // Land cover: warm, all under about 6% saturation. It separates by value
+  // rather than hue, so hue stays free for the data drawn on top.
+  park_a: "#E7EADF",
+  park_b: "#D7DDC9",
+  wood_a: "#E4E7DC",
+  wood_b: "#D3D9C6",
+  scrub_a: "#EAEADF",
+  scrub_b: "#DCDCC9",
+
+  hospital: "#F0E9E7",
+  industrial: "#EDEBE6",
+  school: "#EFECE2",
+  pedestrian: "#EDEBE3",
+  glacier: "#F4F6F7",
+  sand: "#F2EEE1",
+  beach: "#F3EFDF",
+  aerodrome: "#EBEAE5",
+  runway: "#FBFAF7",
+  zoo: "#E8EBE2",
+  military: "#EDEBE5",
+
+  // Pale slate. Water must vacate blue because the data is blue.
+  water: "#DBE1E2",
+
+  // Tunnels take the 5% step of the ink ladder.
+  tunnel_other_casing: "#EBEAE6",
+  tunnel_minor_casing: "#EBEAE6",
+  tunnel_link_casing: "#E0DFDB",
+  tunnel_major_casing: "#E0DFDB",
+  tunnel_highway_casing: "#D1D0CC",
+  tunnel_other: "#F2F0EA",
+  tunnel_minor: "#F2F0EA",
+  tunnel_link: "#F2F0EA",
+  tunnel_major: "#F2F0EA",
+  tunnel_highway: "#F2F0EA",
+
+  pier: "#EDEBE3",
+  // Ink at 13%.
+  buildings: "#DAD9D5",
+
+  // Road fills are the interface's raised surface. Casings are the ink
+  // ladder: 10% for minor, 17% for major, 24% for highway.
+  minor_service_casing: "#E0DFDB",
+  minor_casing: "#E0DFDB",
+  link_casing: "#D1D0CC",
+  major_casing_late: "#D1D0CC",
+  highway_casing_late: "#C1C0BD",
+  other: "#F2F1EB",
+  minor_service: "#FDFCFA",
+  minor_a: "#FDFCFA",
+  minor_b: "#FFFFFF",
+  link: "#FFFFFF",
+  major_casing_early: "#D1D0CC",
+  major: "#FFFFFF",
+  highway_casing_early: "#C1C0BD",
+  highway: "#FFFFFF",
+  // Ink at 40%.
+  railway: "#9E9D9A",
+
+  // Ink at 30%.
+  boundaries: "#B4B3B0",
+
+  bridges_other_casing: "#E0DFDB",
+  bridges_minor_casing: "#E0DFDB",
+  bridges_link_casing: "#D1D0CC",
+  bridges_major_casing: "#D1D0CC",
+  bridges_highway_casing: "#C1C0BD",
+  bridges_other: "#F2F1EB",
+  bridges_minor: "#FFFFFF",
+  bridges_link: "#FFFFFF",
+  bridges_major: "#FFFFFF",
+  bridges_highway: "#FFFFFF",
+
+  // Labels are the interface's own text ramp, darkest first. Halos are the
+  // panel surface, so a halo reads as a gap in the ground rather than a
+  // bright outline.
+  roads_label_minor: "#8D8C88",
+  roads_label_minor_halo: "#FBFAF7",
+  roads_label_major: "#6E6B64",
+  roads_label_major_halo: "#FBFAF7",
+  ocean_label: "#8FA0A2",
+  subplace_label: "#6E6B64",
+  subplace_label_halo: "#FBFAF7",
+  city_label: "#353431",
+  city_label_halo: "#FBFAF7",
+  state_label: "#5C5A54",
+  state_label_halo: "#FBFAF7",
+  country_label: "#1B1A17",
+  address_label: "#8D8C88",
+  address_label_halo: "#FBFAF7",
+
+  // Icons are small and few, so they can hold chroma the fills cannot.
+  // These are the interface's own status family.
+  pois: {
+    blue: "#3670a0",
+    green: "#2d8659",
+    lapis: "#52679e",
+    pink: "#a85f84",
+    red: "#c44040",
+    slategray: "#746f81",
+    tangerine: "#e5a100",
+    turquoise: "#2f8f88",
+  },
+
+  landcover: {
+    grassland: "#E9ECE0",
+    barren: "#F0EDE3",
+    urban_area: "#EDEBE5",
+    farmland: "#EEEBE0",
+    glacier: "#F4F6F7",
+    scrub: "#EAEADF",
+    forest: "#DEE4D5",
+  },
+};
+
+
+// `portolan-paper-hybrid`: the paper cartography over imagery.
+//
+// A separate palette, not the ground palette at lower opacity. The
+// background is dark, noisy satellite imagery, and that inverts every
+// legibility decision the ground flavor makes.
+//
+// The halo is the browser's ink rather than pure black, so even the marks
+// that exist to be read against imagery stay inside the interface's palette.
+export const PORTOLAN_PAPER_HYBRID = {
+  ...PORTOLAN_PAPER,
+
+  // Three tokens that look like area tokens and are not. `earth` is the text
+  // halo of `places_country` and of `pois`. `pier` colours a line. `water`
+  // colours the river and stream lines and the water label halo. Setting any
+  // of them transparent silently deletes a mark.
+  earth: PAPER_HALO,
+  pier: "rgba(255, 255, 255, 0.5)",
+  water: "rgba(146, 198, 224, 0.8)",
+  // A fourth token of the same kind. `runway` colours the roads_runway
+  // line, which reaches line-width 30 at z18. Left opaque it makes an
+  // airport the brightest mark on the overlay, brighter than a motorway.
+  runway: "rgba(251, 250, 247, 0.55)",
+
+  // Every other area token goes transparent. They are listed only because
+  // the Flavor shape requires every key.
+  background: TRANSPARENT,
+  park_a: TRANSPARENT,
+  park_b: TRANSPARENT,
+  wood_a: TRANSPARENT,
+  wood_b: TRANSPARENT,
+  scrub_a: TRANSPARENT,
+  scrub_b: TRANSPARENT,
+  hospital: TRANSPARENT,
+  industrial: TRANSPARENT,
+  school: TRANSPARENT,
+  pedestrian: TRANSPARENT,
+  glacier: TRANSPARENT,
+  sand: TRANSPARENT,
+  beach: TRANSPARENT,
+  aerodrome: TRANSPARENT,
+  zoo: TRANSPARENT,
+  military: TRANSPARENT,
+  buildings: TRANSPARENT,
+
+  // Roads take hierarchy from warmth as well as brightness, so a city does
+  // not become an undifferentiated white web.
+  minor_service_casing: "rgba(0, 0, 0, 0.34)",
+  minor_casing: "rgba(0, 0, 0, 0.4)",
+  link_casing: "rgba(0, 0, 0, 0.5)",
+  major_casing_late: "rgba(0, 0, 0, 0.52)",
+  highway_casing_late: "rgba(0, 0, 0, 0.6)",
+  other: "rgba(255, 255, 255, 0.3)",
+  minor_service: "rgba(255, 255, 255, 0.34)",
+  minor_a: "rgba(255, 255, 255, 0.4)",
+  minor_b: "rgba(255, 255, 255, 0.55)",
+  link: "rgba(240, 230, 205, 0.8)",
+  major_casing_early: "rgba(0, 0, 0, 0.52)",
+  major: "rgba(246, 240, 225, 0.88)",
+  highway_casing_early: "rgba(0, 0, 0, 0.6)",
+  highway: "rgba(228, 209, 161, 0.95)",
+  railway: "rgba(255, 255, 255, 0.42)",
+
+  tunnel_other_casing: TRANSPARENT,
+  tunnel_minor_casing: TRANSPARENT,
+  tunnel_link_casing: TRANSPARENT,
+  tunnel_major_casing: TRANSPARENT,
+  tunnel_highway_casing: TRANSPARENT,
+  tunnel_other: TRANSPARENT,
+  tunnel_minor: TRANSPARENT,
+  tunnel_link: TRANSPARENT,
+  tunnel_major: TRANSPARENT,
+  tunnel_highway: TRANSPARENT,
+
+  bridges_other_casing: "rgba(0, 0, 0, 0.34)",
+  bridges_minor_casing: "rgba(0, 0, 0, 0.4)",
+  bridges_link_casing: "rgba(0, 0, 0, 0.5)",
+  bridges_major_casing: "rgba(0, 0, 0, 0.52)",
+  bridges_highway_casing: "rgba(0, 0, 0, 0.6)",
+  bridges_other: "rgba(255, 255, 255, 0.34)",
+  bridges_minor: "rgba(255, 255, 255, 0.55)",
+  bridges_link: "rgba(240, 230, 205, 0.8)",
+  bridges_major: "rgba(246, 240, 225, 0.88)",
+  bridges_highway: "rgba(228, 209, 161, 0.95)",
+
+  // The interface's warning amber. Imagery does not produce this hue at this
+  // saturation, and it is not the accent blue, so a border never reads as
+  // data. Checked over desert, snow, forest and a dense city.
+  boundaries: "rgba(229, 161, 0, 0.9)",
+
+  // Labels are the interface's paper rather than pure white, over the ink
+  // halo. The ranking matches the ground flavor.
+  roads_label_minor: "rgba(251, 250, 247, 0.85)",
+  roads_label_minor_halo: PAPER_HALO,
+  roads_label_major: "#FBFAF7",
+  roads_label_major_halo: PAPER_HALO,
+  ocean_label: "rgba(225, 240, 245, 0.9)",
+  subplace_label: "rgba(251, 250, 247, 0.85)",
+  subplace_label_halo: PAPER_HALO,
+  city_label: "#FBFAF7",
+  city_label_halo: PAPER_HALO,
+  state_label: "rgba(251, 250, 247, 0.8)",
+  state_label_halo: PAPER_HALO,
+  country_label: "#FBFAF7",
+  address_label: "rgba(251, 250, 247, 0.75)",
+  address_label_halo: PAPER_HALO,
+
+  // Icons lift toward the light end, because they sit on dark imagery.
+  pois: {
+    blue: "#a8dcf5",
+    green: "#b6e8a2",
+    lapis: "#b4c6f7",
+    pink: "#f9bcde",
+    red: "#ffb3a0",
+    slategray: "#d6dbe6",
+    tangerine: "#ffd194",
+    turquoise: "#a5f0ec",
+  },
+
+  landcover: {
+    grassland: TRANSPARENT,
+    barren: TRANSPARENT,
+    urban_area: TRANSPARENT,
+    farmland: TRANSPARENT,
+    glacier: TRANSPARENT,
+    scrub: TRANSPARENT,
+    forest: TRANSPARENT,
+  },
+};
+
 export const PORTOLAN_FLAVORS = [
   { id: "portolan-positron", name: "Portolan Positron", flavor: PORTOLAN_POSITRON },
   { id: "portolan-light", name: "Portolan Light", flavor: PORTOLAN_LIGHT },
@@ -836,5 +1109,23 @@ export const PORTOLAN_FLAVORS = [
     // halo over imagery of unknown brightness, so they get the same dark
     // halo every other label has.
     waterLabelHaloColor: HALO,
+  },
+  { id: "portolan-paper", name: "Portolan Paper", flavor: PORTOLAN_PAPER },
+  {
+    id: "portolan-paper-hybrid",
+    name: "Portolan Paper Hybrid",
+    // Drop every area fill and the background, leaving lines and symbols
+    // over transparency.
+    overlayOnly: true,
+    flavor: PORTOLAN_PAPER_HYBRID,
+    // The generator paints shield text with `roads_label_major`, which here
+    // is paper white. A white sprite pill then carries white text and every
+    // shield reads blank. Shields are the one mark drawn on an opaque
+    // background of their own, so they get ink.
+    shieldTextColor: "#1f2d36",
+    // Water labels take their halo from `water`, which must stay a visible
+    // blue for the river lines. That leaves pale text on a pale blue halo
+    // over imagery of unknown brightness.
+    waterLabelHaloColor: PAPER_HALO,
   },
 ];

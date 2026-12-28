@@ -12,8 +12,8 @@ importers:
         specifier: 10.11.0
         version: 10.11.0
       ol-mapbox-style:
-        specifier: 13.11.0
-        version: 13.11.0(ol@10.11.0)
+        specifier: 13.12.0
+        version: 13.12.0(ol@10.11.0)
       playwright:
         specifier: 1.66.1
         version: 1.66.1
@@ -27,8 +27,8 @@ packages:
   '@mapbox/unitbezier@1.0.0':
     resolution: {integrity: sha512-fqd515fjBmANKGGsQ286E2Wvj/XvDFpGzwJxq4CI6jMQue6Oy04uCKp+JWKF00xRTmk6cEu1jPJ9p3xqH8YWqQ==}
 
-  '@maplibre/maplibre-gl-style-spec@26.11.0':
-    resolution: {integrity: sha512-MQMBqOkmVm7fLLun2l/bwOv9bURkvyEVISo/OYleb9/nsnfjQ6gs29isysARt5FK/k9RFM4SmH4eMTUQGlv0Pw==}
+  '@maplibre/maplibre-gl-style-spec@27.7.0':
+    resolution: {integrity: sha512-RzPpbOPGxU1pycKYMDxnw+zY1SwqMi7Se2eJ07zxjE/xBg4xPktxdva3NdFBBqQVWE/RiMq2e2R/Avi8MbpDWg==}
     hasBin: true
 
   '@petamoriken/float16@3.9.3':
@@ -65,8 +65,8 @@ packages:
   numcodecs@0.3.2:
     resolution: {integrity: sha512-6YSPnmZgg0P87jnNhi3s+FVLOcIn3y+1CTIgUulA3IdASzK9fJM87sUFkpyA+be9GibGRaST2wCgkD+6U+fWKw==}
 
-  ol-mapbox-style@13.11.0:
-    resolution: {integrity: sha512-qOF31jtYzttDfymSQJp1deX0qP76D9SysKub3IC4WWdL+kUsWgiEKnXv/FlgC9pJYjom5agY4ul2e6pnfBq1ow==}
+  ol-mapbox-style@13.12.0:
+    resolution: {integrity: sha512-KXEECWWMjsVypZx1oLexn3JjeUoG69d2Pu4rEC7bLc0Af2eIUWIzM5UD0msTX1zoAariG0mbVms1GihULZufWg==}
     peerDependencies:
       ol: '*'
 
@@ -137,7 +137,7 @@ snapshots:
 
   '@mapbox/unitbezier@1.0.0': {}
 
-  '@maplibre/maplibre-gl-style-spec@26.11.0':
+  '@maplibre/maplibre-gl-style-spec@27.7.0':
     dependencies:
       '@mapbox/jsonlint-lines-primitives': 2.0.3
       '@mapbox/unitbezier': 1.0.0
@@ -182,9 +182,9 @@ snapshots:
     dependencies:
       fflate: 0.8.4
 
-  ol-mapbox-style@13.11.0(ol@10.11.0):
+  ol-mapbox-style@13.12.0(ol@10.11.0):
     dependencies:
-      '@maplibre/maplibre-gl-style-spec': 26.11.0
+      '@maplibre/maplibre-gl-style-spec': 27.7.0
       mapbox-to-css-font: 3.3.0
       ol: 10.11.0
 

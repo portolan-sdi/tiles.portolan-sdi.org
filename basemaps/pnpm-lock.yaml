@@ -13,8 +13,8 @@ importers:
         version: 5.7.2
     devDependencies:
       '@maplibre/maplibre-gl-style-spec':
-        specifier: 26.11.0
-        version: 26.11.0
+        specifier: 27.7.0
+        version: 27.7.0
       fontnik:
         specifier: 0.7.7
         version: 0.7.7
@@ -28,8 +28,8 @@ packages:
   '@mapbox/unitbezier@1.0.0':
     resolution: {integrity: sha512-fqd515fjBmANKGGsQ286E2Wvj/XvDFpGzwJxq4CI6jMQue6Oy04uCKp+JWKF00xRTmk6cEu1jPJ9p3xqH8YWqQ==}
 
-  '@maplibre/maplibre-gl-style-spec@26.11.0':
-    resolution: {integrity: sha512-MQMBqOkmVm7fLLun2l/bwOv9bURkvyEVISo/OYleb9/nsnfjQ6gs29isysARt5FK/k9RFM4SmH4eMTUQGlv0Pw==}
+  '@maplibre/maplibre-gl-style-spec@27.7.0':
+    resolution: {integrity: sha512-RzPpbOPGxU1pycKYMDxnw+zY1SwqMi7Se2eJ07zxjE/xBg4xPktxdva3NdFBBqQVWE/RiMq2e2R/Avi8MbpDWg==}
     hasBin: true
 
   '@protomaps/basemaps@5.7.2':
@@ -98,7 +98,7 @@ snapshots:
 
   '@mapbox/unitbezier@1.0.0': {}
 
-  '@maplibre/maplibre-gl-style-spec@26.11.0':
+  '@maplibre/maplibre-gl-style-spec@27.7.0':
     dependencies:
       '@mapbox/jsonlint-lines-primitives': 2.0.3
       '@mapbox/unitbezier': 1.0.0

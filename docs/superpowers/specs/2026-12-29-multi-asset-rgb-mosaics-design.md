@@ -246,73 +246,12 @@ because it is not a struct, union, map, or json
 ```
 
 So this collection builds no mosaic today, single-asset or otherwise.
-
-**The full defect list, from the validator.** Development Seed's
-`stac-geoparquet-validator` (released November 2026,
-`POST https://validate.stac-geoparquet.org/api/validate` with
-`{"href": "..."}`) reports `summary.stac_geoparquet_valid: false` and
-**4 errors** — two more than the scan failure alone reveals:
-
-| id | what |
-|----|------|
-| `stac.column_type` | `bbox` is `List(Float64)`; must be a struct of floats named `xmin, ymin, [zmin,] xmax, ymax, [zmax]` |
-| `stac.column_type` | `assets` is `Utf8`; must be a struct whose children are structs with an `href` field |
-| `stac.column_missing` | the required column `stac_extensions` is missing |
-| `stac.metadata_missing` | no `stac-geoparquet` footer metadata |
-
-Three warnings are worth fixing in the same pass: 4 of 5 row groups fall
-outside the 50,000–150,000 row best practice (`bp.row_group_size`), and
-the file is ordered neither spatially nor spatio-temporally — the average
-row group bbox covers 53% of the file's extent (`bp.spatial_order`,
-`stacbp.spatiotemporal_order`). For a file read by quadkey lookup that
-ordering is not cosmetic: it decides how much of it one tile has to
-touch.
-
-One `compat` note, not an error: the geometry column uses the native
-Parquet `GEOMETRY` logical type (GeoParquet 2.0.0), which gpq and
-arrow-go before v18 cannot read. DuckDB reads it, which is all this
-service needs.
-
-**For calibration, FTW's mirror is not clean either** — 1 error
-(`stac.metadata_missing`, the same absent footer) plus a redundant `type`
-column warning. So calling FTW "the conformant shape" earlier was too
-strong: its `bbox` and `assets` structs are right, which is why the scan
-works, but it is not spec-valid.
-
-**Write it with `rustac`, not the `stac-geoparquet` Python library.**
-Measured, not assumed:
-
-- `gpio` cannot do this at all. Every STAC path runs the other way
-  (`gpio publish stac` emits STAC JSON *from* GeoParquet, `gpio check
-  stac` refuses a `.parquet` argument, `gpio extract` has no STAC
-  source). `gpio add stac-metadata` writes the footer key but checks only
-  that columns named `bbox`/`assets` *exist*, never their Arrow types,
-  and only warns — so it would stamp this very file as stac-geoparquet
-  with both defects intact.
-- The `stac-geoparquet` Python library installed here is **0.7.0,
-  released 2025-05-15** — 19 months old and three minor versions behind
-  0.9.1 (2026-12-15).
-- `rustac` 0.9.19 was verified end to end for this design: 200 items
-  reconstructed from the current mirror, written with
-  `await rustac.write(path, items)`, then uploaded to the validator. It
-  produces `bbox` as a struct (`bbox.xmin` resolves), `assets` as a
-  struct (`assets.B04.href` resolves — exactly what `mosaic_for` needs),
-  `stac_extensions` present, and the footer key
-  `stac-geoparquet: {"version":"1.0.0"}`. It writes GeoParquet 1.1.0 with
-  WKB geometry rather than the native 2.0.0 type, which also clears the
-  gpq/arrow-go compat note above. The only error left in that run was
-  `links` typed `List(Null)`, an artifact of the test passing empty
-  `links: []`; the real mirror carries real links. Note the API is async
-  in this version (`asyncio.run`) and exposes no `write_sync`.
-
-So reshaping in place is confirmed feasible: the existing file carries
-everything each Item needs (`assets` as a JSON string, the flat
-`{band}_href` columns, `bbox`, `geometry`, `links`, datetimes), so rows
-can be reconstructed and rewritten through `rustac` without touching
-source data or re-running the pipeline. `tools/schema.py` is where the
-shape is decided today, and the `{band}_href` convenience columns are
-deliberate there — whether to keep them alongside a conformant `assets`
-struct is a question for that repo's PR, not this one.
+Per the user's decision this is fixed in the catalog repo: `bbox` becomes
+a struct and `assets` a struct, validated with the stac-geoparquet
+validator, as its own PR, then published. Worth checking whether the
+existing `items.parquet` can simply be reshaped in place rather than
+regenerated from source — the row content does not change, only two
+column types, and the flat `{band}_href` columns already carry the hrefs.
 
 ## The design
 
@@ -472,28 +411,13 @@ and a representative item probe, so it takes the "different shape" branch
 and would otherwise hand the overview a neutral preset — leaving each side
 stretched by an unrelated transform.
 
-**No probe is needed: the publisher documented the transform.** The
-collection-level overview asset's own `description` (committed in
-c67b266, see 0b) states it: "Composited from the published B04, B03 and
-B02 COGs, stretched 0..2500 reflectance units to 0..255 with exponent
-0.55", on the EPSG:3857 grid at zoom 9, 305.75 m per pixel, with a mask
-that is 0 where the quarter has no valid observation.
-
-So the item side matches by using the same numbers — `rescale
-[[0, 2500]]` per band with gamma 0.55 — read from the publisher's own
-metadata rather than estimated. That removes the probe this section first
-called for, and with it the risk that percentiles taken from a
-JPEG-compressed overview disagree with the transform actually applied.
-
-The builder should still check the claim against the pixels, since it is
-prose. If it does not hold, fall back to probing the overview's per-band
-statistics, and only then to `[[0, 3000]]` with a warning. A literal
-`rescale` in the override always wins, so an admin can pin it either way.
-
-One consequence for §4: the overview's mask is 0 over no-data and "a
-reader that ignores masks shows those pixels black". That is the same
-decision as call 3 on the item side, so either both sides honour masks or
-both grow black seams.
+So the sync probes the overview's own per-band statistics and derives the
+item `rescale` from them, writing the result onto the preset. A literal
+`rescale` in the override, when present, wins over the derived one, so a
+publisher or admin can still pin it. If the probe fails, fall back to
+`[[0, 3000]]` — the usual Sentinel-2 L2A display stretch, already used by
+this repo for `global-data/s2-planting-harvest-composites-zarr` — and
+warn, rather than refusing the preset.
 
 Latest-only follows from the override being the only way to declare a
 group: the machinery enumerates every quarter it can, and exactly one
@@ -522,9 +446,9 @@ same commit.
   the global constant. Prefer per-record; if the constant must move,
   bring the before/after zoom ranges of the existing mosaics back before
   committing to it.
-- Whether to keep `tools/schema.py`'s flat `{band}_href` convenience
-  columns alongside a conformant `assets` struct, and whether to fix the
-  row-group sizing and spatial ordering warnings in the same PR.
+- Whether `items.parquet` can be reshaped in place for 0c rather than
+  regenerated, which decides whether that prerequisite is an afternoon or
+  a pipeline run.
 
 ## Budget for the read amplification
 

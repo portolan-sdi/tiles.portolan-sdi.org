@@ -98,9 +98,15 @@
 mosaic_hosts: []
 tilesets: {}
 rasters:
-  # FTW (Fields of The World) Zarr stores, registered under both the
-  # "global-data" and "ftw-global-data-2e" catalogs (same publisher hrefs,
-  # two catalog entries -- confirmed against a real build 2026-12-07).
+  # FTW (Fields of The World) Zarr stores, under the "global-data"
+  # catalog. They were once reachable under a second registry entry,
+  # "ftw-global-data-2e", and this file carried a duplicate key per store
+  # for it; the registry has since folded that entry into "global-data"
+  # (the 2e tree is a child of ftw/global-data/catalog.json and its
+  # collections carry portolan_registry:id = global-data), so the
+  # duplicates were dead keys and are gone. A key that matches nothing is
+  # only a warning, never an error, which is how they rotted unnoticed --
+  # re-check these ids after any registry re-registration.
   # Neither store reaches an automatic preset from presets.py's ladder:
   #
   # - predictions-zarr: a single "variables" array with two non-spatial
@@ -137,28 +143,7 @@ rasters:
         rescale: [[0, 1]]
         colormap_name: magma
         sel: { time: "2025-01-01", band: field_boundaries }
-  ftw-global-data-2e/predictions-zarr:
-    title: "FTW field predictions"
-    presets:
-      fields:
-        title: "Field probability (2025)"
-        rescale: [[0, 1]]
-        colormap_name: viridis
-        sel: { time: "2025-01-01", band: field }
-      boundaries:
-        title: "Field boundary probability (2025)"
-        rescale: [[0, 1]]
-        colormap_name: magma
-        sel: { time: "2025-01-01", band: field_boundaries }
   global-data/s2-planting-harvest-composites-zarr:
-    title: "FTW Sentinel-2 planting/harvest composites"
-    presets:
-      planting-nir:
-        title: "Sentinel-2 median NIR, planting season (2025)"
-        rescale: [[0, 3000]]
-        colormap_name: ylgn
-        sel: { time: "2025-01-01", band: "s2med_planting:B08" }
-  ftw-global-data-2e/s2-planting-harvest-composites-zarr:
     title: "FTW Sentinel-2 planting/harvest composites"
     presets:
       planting-nir:
@@ -171,7 +156,7 @@ rasters:
   # statistics needs exactly 1), so without this the nine year mosaics
   # earn no preset and serve nothing. Band 1 is field-interior
   # probability, band 2 field-boundary probability, both 0-255 = 0-1.
-  ftw-global-data-2e/ftw-raster-2017/mosaic/data:
+  global-data/ftw-raster-2017/mosaic/data:
     presets:
       fields:
         title: "Field-interior probability (2017)"
@@ -183,7 +168,7 @@ rasters:
         bidx: [2]
         rescale: [[0, 255]]
         colormap_name: magma
-  ftw-global-data-2e/ftw-raster-2018/mosaic/data:
+  global-data/ftw-raster-2018/mosaic/data:
     presets:
       fields:
         title: "Field-interior probability (2018)"
@@ -195,7 +180,7 @@ rasters:
         bidx: [2]
         rescale: [[0, 255]]
         colormap_name: magma
-  ftw-global-data-2e/ftw-raster-2019/mosaic/data:
+  global-data/ftw-raster-2019/mosaic/data:
     presets:
       fields:
         title: "Field-interior probability (2019)"
@@ -207,7 +192,7 @@ rasters:
         bidx: [2]
         rescale: [[0, 255]]
         colormap_name: magma
-  ftw-global-data-2e/ftw-raster-2020/mosaic/data:
+  global-data/ftw-raster-2020/mosaic/data:
     presets:
       fields:
         title: "Field-interior probability (2020)"
@@ -219,7 +204,7 @@ rasters:
         bidx: [2]
         rescale: [[0, 255]]
         colormap_name: magma
-  ftw-global-data-2e/ftw-raster-2021/mosaic/data:
+  global-data/ftw-raster-2021/mosaic/data:
     presets:
       fields:
         title: "Field-interior probability (2021)"
@@ -231,7 +216,7 @@ rasters:
         bidx: [2]
         rescale: [[0, 255]]
         colormap_name: magma
-  ftw-global-data-2e/ftw-raster-2022/mosaic/data:
+  global-data/ftw-raster-2022/mosaic/data:
     presets:
       fields:
         title: "Field-interior probability (2022)"
@@ -243,7 +228,7 @@ rasters:
         bidx: [2]
         rescale: [[0, 255]]
         colormap_name: magma
-  ftw-global-data-2e/ftw-raster-2023/mosaic/data:
+  global-data/ftw-raster-2023/mosaic/data:
     presets:
       fields:
         title: "Field-interior probability (2023)"
@@ -255,7 +240,7 @@ rasters:
         bidx: [2]
         rescale: [[0, 255]]
         colormap_name: magma
-  ftw-global-data-2e/ftw-raster-2024/mosaic/data:
+  global-data/ftw-raster-2024/mosaic/data:
     presets:
       fields:
         title: "Field-interior probability (2024)"
@@ -267,7 +252,7 @@ rasters:
         bidx: [2]
         rescale: [[0, 255]]
         colormap_name: magma
-  ftw-global-data-2e/ftw-raster-2025/mosaic/data:
+  global-data/ftw-raster-2025/mosaic/data:
     presets:
       fields:
         title: "Field-interior probability (2025)"

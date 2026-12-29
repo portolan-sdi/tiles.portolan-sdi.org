@@ -741,19 +741,16 @@ def test_ftw_predictions_gets_fields_and_boundaries_from_the_real_override():
     assert result["boundaries"].colormap_name == "magma"
 
 
-def test_ftw_predictions_second_catalog_entry_matches_the_first():
-    # The same store is registered a second time under
-    # "ftw-global-data-2e" (task-1-brief.md); its override entry must
-    # produce the identical presets.
-    original = _ftw_predictions_original()
-    probe = _zarr_probe()
+def test_ftw_predictions_has_exactly_one_override_entry():
+    # The store once had a second, identical override entry under a
+    # separate registry id, "ftw-global-data-2e" (task-1-brief.md). The
+    # registry has folded that entry into "global-data", so the duplicate
+    # matched nothing and is gone; one entry is now the whole truth.
     raster_overrides = _ftw_overrides_from_the_real_file()
-    override = raster_overrides["ftw-global-data-2e/predictions-zarr"].presets
 
-    result, reasons = presets.zarr_presets_for(original, probe, override)
+    matching = [key for key in raster_overrides if key.endswith("/predictions-zarr")]
 
-    assert set(result) == {"fields", "boundaries"}
-    assert reasons == ["override rung matched"]
+    assert matching == ["global-data/predictions-zarr"]
 
 
 def test_ftw_features_gets_planting_nir_from_the_real_override():
@@ -781,27 +778,24 @@ def test_ftw_features_gets_planting_nir_from_the_real_override():
     assert result["planting-nir"].colormap_name == "ylgn"
 
 
-def test_ftw_features_second_catalog_entry_matches_the_first():
-    original = {
-        "cube:dimensions": {
-            "y": {"type": "spatial", "axis": "y"},
-            "x": {"type": "spatial", "axis": "x"},
-        }
-    }
-    probe = _zarr_probe()
+def test_ftw_features_has_exactly_one_override_entry():
+    # Same story as predictions-zarr above: the "ftw-global-data-2e"
+    # duplicate is gone because that registry id is gone.
     raster_overrides = _ftw_overrides_from_the_real_file()
-    override = raster_overrides["ftw-global-data-2e/s2-planting-harvest-composites-zarr"].presets
 
-    result, reasons = presets.zarr_presets_for(original, probe, override)
+    matching = [
+        key for key in raster_overrides if key.endswith("/s2-planting-harvest-composites-zarr")
+    ]
 
-    assert set(result) == {"planting-nir"}
-    assert reasons == ["override rung matched"]
+    assert matching == ["global-data/s2-planting-harvest-composites-zarr"]
 
 
 # ---------------------------------------------------------------------------
 # no_rung_can_match: refusing a mosaic nobody can serve before it is built
 #
-# ftw-global-data-2e's nine year collections each declare a 2-band uint8
+# FTW's nine ftw-raster-YYYY collections (catalog id global-data; they
+# were registered as ftw-global-data-2e when this was written) each
+# declare a 2-band uint8
 # "data" asset (field-interior and field-boundary probability), carry no
 # renders, no classification:classes, no classes sidecar and no per-band
 # statistics -- so the rgb rung (3 or 4 bands) and the statistics rung (a

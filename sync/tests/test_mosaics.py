@@ -2905,7 +2905,7 @@ def _two_band_bands() -> list[dict]:
 
 
 def test_a_two_band_mosaic_candidate_is_refused_before_it_is_built(tmp_path: Path):
-    """ftw-global-data-2e's shape. The rgb rung takes 3 or 4 bands and the
+    """The shape of FTW's ftw-raster-YYYY collections. The rgb rung takes 3 or 4 bands and the
     statistics rung takes a single band, so a 2-band asset was always
     going to earn nothing -- after nine collections had each scanned
     14,593 item rows to find out, in silence. Refused up front now, with

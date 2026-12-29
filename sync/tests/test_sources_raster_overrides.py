@@ -359,31 +359,74 @@ def test_the_real_overrides_yaml_still_loads():
     }
 
 
-def test_the_real_overrides_yaml_carries_the_four_ftw_raster_overrides():
-    """The two FTW (Fields of The World) Zarr stores are registered under
-    both the ``global-data`` and ``ftw-global-data-2e`` catalogs (confirmed
-    against a real build, 2026-12-07) -- this admin override is the only
-    path to a preset for either store (contracts.md §18's ladder has no
-    automatic rung for a multi-dimensional Zarr variable, or for a store
-    with no STAC ``cube:variables`` at all). Every one of the four raster
-    IDs must carry a well-formed entry."""
+def test_the_real_overrides_yaml_carries_the_two_ftw_zarr_overrides():
+    """The two FTW (Fields of The World) Zarr stores live under the
+    ``global-data`` catalog -- this admin override is the only path to a
+    preset for either store (contracts.md §18's ladder has no automatic
+    rung for a multi-dimensional Zarr variable, or for a store with no
+    STAC ``cube:variables`` at all). Both raster IDs must carry a
+    well-formed entry.
+
+    Each store once had a second, identical entry under a separate
+    registry id, ``ftw-global-data-2e``; see
+    ``test_no_override_names_the_retired_ftw_catalog_id`` for why there is
+    exactly one entry per store now."""
     path = Path(__file__).parent.parent.parent / "sources" / "overrides.yaml"
     result = load_overrides_file(path)
     assert result.schema_errors == ()
     rasters = result.overrides.rasters
 
-    for catalog in ("global-data", "ftw-global-data-2e"):
-        predictions = rasters[f"{catalog}/predictions-zarr"]
-        assert set(predictions.presets) == {"fields", "boundaries"}
-        assert predictions.presets["fields"]["sel"] == {"time": "2025-01-01", "band": "field"}
-        assert predictions.presets["boundaries"]["sel"] == {
-            "time": "2025-01-01",
-            "band": "field_boundaries",
-        }
+    predictions = rasters["global-data/predictions-zarr"]
+    assert set(predictions.presets) == {"fields", "boundaries"}
+    assert predictions.presets["fields"]["sel"] == {"time": "2025-01-01", "band": "field"}
+    assert predictions.presets["boundaries"]["sel"] == {
+        "time": "2025-01-01",
+        "band": "field_boundaries",
+    }
 
-        features = rasters[f"{catalog}/s2-planting-harvest-composites-zarr"]
-        assert set(features.presets) == {"planting-nir"}
-        assert features.presets["planting-nir"]["sel"] == {
-            "time": "2025-01-01",
-            "band": "s2med_planting:B08",
-        }
+    features = rasters["global-data/s2-planting-harvest-composites-zarr"]
+    assert set(features.presets) == {"planting-nir"}
+    assert features.presets["planting-nir"]["sel"] == {
+        "time": "2025-01-01",
+        "band": "s2med_planting:B08",
+    }
+
+
+def test_the_real_overrides_yaml_keys_the_ftw_year_mosaics_to_global_data():
+    """FTW's nine ``ftw-raster-YYYY`` collections each need an override to
+    earn a preset at all (two uint8 bands match no automatic rung), and the
+    override's catalog segment must be the registry id their collections
+    actually carry: ``global-data``.
+
+    They were first written against ``ftw-global-data-2e``, a registry
+    entry that has since been folded into ``global-data`` -- the 2e tree is
+    now a child of ``ftw/global-data/catalog.json`` and its collections are
+    indexed with ``portolan_registry:id = global-data``. For four months
+    every one of these keys therefore matched nothing and the nine mosaics
+    served no tiles, which a non-matching key only warns about."""
+    path = Path(__file__).parent.parent.parent / "sources" / "overrides.yaml"
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    rasters = result.overrides.rasters
+
+    for year in range(2017, 2026):
+        entry = rasters[f"global-data/ftw-raster-{year}/mosaic/data"]
+        assert set(entry.presets) == {"fields", "outlines"}
+        assert entry.presets["fields"]["bidx"] == [1]
+        assert entry.presets["outlines"]["bidx"] == [2]
+
+
+def test_no_override_names_the_retired_ftw_catalog_id():
+    """``ftw-global-data-2e`` is no longer a registry catalog id, so no
+    override key may name it. A key that matches no record is a warning and
+    never an error -- the only thing standing between a silently dead
+    override and a noisy one is this test."""
+    path = Path(__file__).parent.parent.parent / "sources" / "overrides.yaml"
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+
+    retired = "ftw-global-data-2e"
+    dead = [key for key in result.overrides.rasters if key.split("/")[0] == retired]
+    assert dead == [], f"override keys name the retired catalog id {retired!r}: {dead}"
+    dead_tilesets = [key for key in result.overrides.tilesets if key.split("/")[0] == retired]
+    assert dead_tilesets == []

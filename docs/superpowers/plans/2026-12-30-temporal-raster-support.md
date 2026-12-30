@@ -288,10 +288,15 @@ git commit -m "feat(temporal): classify a collection's shape per partition"
     — ordered labels oldest-first, and warnings. From the partition value where
     one exists (`quarter=2025.Q4` → `2025.Q4`), else `start_datetime`/`datetime`
     normalised to month (`2000-01`).
-  - `series_steps(items_url: str, asset_key: str) -> tuple[dict[str, str], list[str]]`
-    — label → the item's own asset href, for a `SERIES`. **No quadkey index.**
-  - `mosaic_for(..., step: str | None = None)` — unchanged behaviour when
-    `step is None`; filters to that partition when given.
+  - `series_steps(items_url: str, asset_key: str) -> tuple[dict[str, str], dict[str, Any], list[str]]`
+    — `(label → the item's own asset href, meta, warnings)` for a `SERIES`.
+    `meta` carries `bounds`, `minzoom`, `maxzoom`, computed exactly as
+    `mosaic_for` computes them (`mosaic_minzoom(bbox)`, `zoom_for_gsd`), since
+    the scan already reads the columns. **No quadkey index.**
+  - `mosaic_for(..., step: str | None = None, step_column: str | None = None)`
+    — unchanged behaviour when `step is None`; when given, adds
+    `WHERE <step_column> = <step>` to the one scan (`_quoted_ident` for the
+    column, `_quoted_literal` for the value, never f-string interpolation).
   - `step_document_key(raster_id: str, step: str) -> str` →
     `f"raster/{raster_id}/{step}/mosaic.json"`
 
@@ -301,8 +306,9 @@ git commit -m "feat(temporal): classify a collection's shape per partition"
 def test_series_steps_returns_one_href_per_label_and_builds_no_tiles(tmp_path):
     items = tmp_path / "items.parquet"
     _write_items_parquet(items, _series_rows(months=3), temporal_columns=("start_datetime",))
-    steps, warnings = mosaics.series_steps(str(items), "data")
+    steps, meta, warnings = mosaics.series_steps(str(items), "data")
     assert warnings == []
+    assert set(meta) >= {"bounds", "minzoom", "maxzoom"}
     assert list(steps) == ["2000-01", "2000-02", "2000-03"]
     assert all(href.endswith(".tif") for href in steps.values())
 
@@ -372,6 +378,10 @@ git commit -m "feat(mosaics): per-step documents, and no quadkey index for a ser
   derive them; `None` for a `STEPPED` mosaic, whose per-step URL is
   `raster/{raster_id}/{step}/mosaic.json`. `MAX_STEPS_PER_RASTER = 400` in
   `rasters.py`. All three go in `$defs/raster`.
+  **A `SERIES` record's `read_url` is `step_urls[default_step]`** and its
+  `bounds`/`minzoom`/`maxzoom` come from `series_steps`' meta — so a no-step
+  URL renders the newest step through the existing `kind: "cog"` path with no
+  engine special-casing, and the engine's step swap only ever *replaces* `u`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -522,9 +532,13 @@ git commit -m "feat(documents): compact the time axis under 't', and document it
 **Interfaces:**
 - Produces:
   - `raster_lookup_hrefs(record) -> list[str]` — replaces the single-href
-    `raster_lookup_href` at its call site in `_by_raster_href_map`. For a
-    temporal record it returns the item-mirror URL **plus every step's overview
-    COG href**. Keep `raster_lookup_href` as-is for compatibility.
+    `raster_lookup_href` at its call site in `_by_raster_href_map`. Returns
+    every href **a client can discover in STAC** that this record serves tiles
+    for: the item-mirror URL, `record["overview_href"]` when set (today that
+    href is *not* keyed — the actual gap the widget hit), and for a `SERIES`
+    every `step_urls` value (≤ `MAX_STEPS_PER_RASTER`). Per-step overview COGs
+    of a stepped mosaic are **not** keyed: they are not declared in STAC, so no
+    client can ever look one up. Keep `raster_lookup_href` as-is.
   - Raster TileJSON gains `"steps"` and `"default_step"` when present.
 
 **Why:** `cng-map-widgets` resolves a collection-level overview COG **by href**
@@ -537,20 +551,24 @@ with no error anywhere. This task is the reason that does not happen.
 - [ ] **Step 1: Write the failing tests**
 
 ```python
-def test_every_steps_overview_href_is_keyed_into_the_lookup():
-    record = _overview_mosaic_record(steps=["2025.Q3", "2025.Q4"],
-                                     step_overviews={"2025.Q3": "https://ex.com/q3.tif",
-                                                     "2025.Q4": "https://ex.com/q4.tif"})
+def test_the_declared_overview_href_is_keyed_into_the_lookup():
+    record = _overview_mosaic_record()          # overview_href set
     hrefs = documents.raster_lookup_hrefs(record)
-    assert "https://ex.com/q3.tif" in hrefs
-    assert "https://ex.com/q4.tif" in hrefs
+    assert record["overview_href"] in hrefs
     assert record["items_url"] in hrefs
+
+def test_a_series_keys_every_steps_item_href():
+    record = _series_record(steps=["2000-01", "2000-02"], default_step="2000-02",
+                            step_urls={"2000-01": "https://ex.com/jan.tif",
+                                       "2000-02": "https://ex.com/feb.tif"})
+    hrefs = documents.raster_lookup_hrefs(record)
+    assert {"https://ex.com/jan.tif", "https://ex.com/feb.tif"} <= set(hrefs)
 
 def test_a_step_overview_href_resolves_to_the_raster_through_the_shards(tmp_path):
     full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: _overview_mosaic_record(...)})
     shards = documents.build_lookup_shards(full, gateway, NOW_ISO)
-    prefix = documents.href_shard_prefix("https://ex.com/q4.tif")
-    entries = shards[prefix]["by_raster_href"]["https://ex.com/q4.tif"]
+    prefix = documents.href_shard_prefix(record["overview_href"])
+    entries = shards[prefix]["by_raster_href"][record["overview_href"]]
     assert entries[0]["id"] == _MOSAIC_RASTER_ID
 
 def test_raster_tilejson_carries_the_step_list_so_one_fetch_is_enough(tmp_path):
@@ -592,12 +610,16 @@ git commit -m "feat(documents): key each step's overview href, and list steps in
 - Test: `engines/raster-data/tests/test_route.py`, `edge/test/raster-viewer-request.test.js`
 
 **Interfaces:**
-- Produces: `RasterPath` gains `step: str | None`. Parsing stays right-anchored:
-  last three segments are `{z}/{x}/{y}.{ext}`; the segment before is the preset;
-  **whether the one before *that* is a step or part of the dataset prefix is not
-  decided here** — `parse_raster_path` returns both readings' prefix and the
-  candidate step, and Task 7's resolve picks, exactly as §17's two-lookup rule
-  already decides asset-vs-collection-path.
+- Produces: **no change to `RasterPath`'s fields.** The one right-anchored
+  reading already carries everything: for a step path, `parsed.preset` holds the
+  candidate step and `parsed.prefix_segments[-1]` the real preset, so Task 7
+  derives the step reading as
+  `(prefix_segments[:-1], prefix_segments[-1], preset)` and picks by lookup,
+  exactly as §17's two-lookup rule already decides asset-vs-collection-path.
+  This task pins that behaviour in tests (the step path must keep parsing, and
+  the derivation must stay possible) and locks the edge forward. If
+  `parse_raster_path` turns out to reject any valid step path (for example on a
+  segment-count floor), fix the floor; otherwise this task adds no engine code.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -661,9 +683,12 @@ git commit -m "feat(raster-data): parse an optional step segment, and lock the e
 **Interfaces:**
 - Consumes: Task 4's compact `"t"`.
 - Produces: `resolve_step(record, candidate_step) -> Mapping[str, Any] | None`
-  — the record to render, with `"u"` swapped for that step's URL (derived as
-  `raster/{id}/{step}/mosaic.json`, or read from `t.m`); `None` when the label is
-  not in `t.s`. A record with no `"t"` returns `None` for any candidate.
+  — the record to render, with `"u"` swapped for that step's URL; `None` when
+  the label is not in `t.s`. A record with no `"t"` returns `None` for any
+  candidate. The URL comes from `t.m` when present; otherwise it is derived
+  **from `u` itself** — `u` ends in `mosaic.json`, and the step slots in before
+  it: `u[: -len("mosaic.json")] + step + "/mosaic.json"` — because the engine
+  has the record, not the raster id.
 
 - [ ] **Step 1: Write the failing tests**
 

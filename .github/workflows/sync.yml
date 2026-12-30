@@ -52,7 +52,17 @@ permissions: {}
 jobs:
   sync:
     name: build, fetch basemap assets, publish
-    runs-on: ubuntu-latest
+    # Overridable so the runner can be upgraded WITHOUT a code change, by
+    # setting the `SYNC_RUNNER` repository variable (#90). Defaults to
+    # `ubuntu-latest` deliberately: larger GitHub-hosted runners are not
+    # configured for this organization today (`GET /orgs/portolan-sdi/
+    # actions/hosted-runners` answers 404 "not supported for this
+    # organization"), and a `runs-on` label nothing provides does not fail
+    # -- the job queues until the 6-hour ceiling, which is strictly worse
+    # than the 16 GB we have. When bigger runners land, set the variable;
+    # if the label turns out to be wrong, unset it and the next run is
+    # back on `ubuntu-latest`.
+    runs-on: ${{ vars.SYNC_RUNNER || 'ubuntu-latest' }}
     # Raised 45 -> 90 for issue #50, as defence in depth ALONGSIDE the real
     # fix (bounded-pool mosaic scans + a per-run item budget), never
     # instead of it. The outage this number presided over was not a build
@@ -186,6 +196,35 @@ jobs:
           esac
           echo "regions=$regions" >> "$GITHUB_OUTPUT"
 
+      # The 2026-12-30 outage (#89) was the kernel OOM-killing the process
+      # tree -- the runner agent with it, which is why GitHub could report
+      # only "The operation was canceled" with no diagnostic anywhere in
+      # 51,213 log lines. #89 cut `manifest/full.json` from 7.02 GB to
+      # 20.1 MB and peak RSS by 21%, but the remaining peak is the mosaic
+      # BUILD stage, where every payload coexists: 2,556 mosaics projects
+      # to ~14.4 GB against this runner's 16 GB. That is under the line,
+      # with no margin for a registry that grew 129 -> 200 catalogs in five
+      # days.
+      #
+      # Swap is the one headroom lever available without a bigger runner.
+      # An overshoot then costs minutes of paging instead of the whole run,
+      # which for a nightly batch job is the right trade. `ubuntu-latest`
+      # ships a 4 GB swapfile on /mnt; /mnt has ~70 GB free, so this
+      # replaces it with 16 GB and takes total addressable memory to ~32 GB.
+      # Remove this step once a bigger runner makes it pointless.
+      - name: Enlarge swap
+        run: |
+          set -euo pipefail
+          free -h
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          echo '--- after ---'
+          free -h
+
       - name: Build site
         id: build
         env:
@@ -209,7 +248,27 @@ jobs:
           if [ -n "$GATEWAY_REGION_LIST" ]; then
             args+=(--gateway-regions "$GATEWAY_REGION_LIST")
           fi
-          uv run --project sync portolan-tiles-sync build "${args[@]}"
+          # Wrapped in /usr/bin/time so the run REPORTS its own peak memory
+          # (#90). Every number behind #89 came from reproducing one catalog
+          # on a laptop; this job has never once said what it actually used,
+          # which is why "did it OOM?" took a day of inference to answer.
+          # `-v` prints "Maximum resident set size (kbytes)" to stderr, so
+          # the peak lands in the log of every run, successful ones
+          # included, and the next capacity decision starts from a
+          # measurement. GNU time propagates the command's exit status, so
+          # `$?` below is still the build's own.
+          #
+          # Guarded rather than assumed: /usr/bin/time is GNU coreutils'
+          # `time` package, not the shell builtin, and if the runner image
+          # ever ships without it the bare call would exit 127 under the
+          # `set +e` above -- recording a build failure that never happened.
+          # Measuring the build must not be able to break the build.
+          if [ -x /usr/bin/time ]; then
+            /usr/bin/time -v uv run --project sync portolan-tiles-sync build "${args[@]}"
+          else
+            echo "::warning::/usr/bin/time not on this image; building without peak-memory reporting"
+            uv run --project sync portolan-tiles-sync build "${args[@]}"
+          fi
           code=$?
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           exit $code

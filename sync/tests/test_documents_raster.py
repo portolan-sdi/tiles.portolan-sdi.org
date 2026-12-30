@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 
 import jsonschema
+import pytest
 from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, build_full_and_gateway
 
 from portolan_tiles_sync import documents, publish
@@ -306,6 +307,43 @@ def test_a_document_over_8mib_is_skipped_with_a_warning_not_raised(tmp_path, mon
     # the run goes on: other documents are still written.
     assert (tmp_path / "index.json").exists()
     assert (tmp_path / "lookup.json").exists()
+
+
+def test_manifest_raster_json_is_critical_and_survives_the_8mib_cap(tmp_path, monkeypatch):
+    # 2026-12-30 outage: the manifest crossed MAX_DOCUMENT_BYTES, was
+    # skipped with a warning, and publish --delete removed it from the
+    # bucket -- the raster Lambda then held /healthz at 503 and every
+    # /raster request 502ed. The manifest is critical: written past the
+    # per-document cap, hard-failing only at MAX_CRITICAL_DOCUMENT_BYTES.
+    monkeypatch.setattr(documents, "MAX_DOCUMENT_BYTES", 10)
+    record = _raster_record(presets={"fwi": {"bidx": [1], "rescale": [[0, 1000]]}})
+    full, gateway = _full_with_rasters({"unosat/fwi-rp10": record})
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    assert (tmp_path / "manifest" / "raster.json").is_file()
+    assert "manifest/raster.json" in result.keys
+    assert not any("manifest/raster.json not written" in w for w in result.warnings), (
+        result.warnings
+    )
+
+
+def test_manifest_raster_json_past_the_critical_limit_stops_the_build(tmp_path, monkeypatch):
+    # The limit must bite the raster manifest, not lookup.json/index.json,
+    # which write_documents pre-measures against the same constant: keep it
+    # comfortably above this fixture's lookup/index sizes and pad only the
+    # raster manifest past it.
+    monkeypatch.setattr(documents, "MAX_CRITICAL_DOCUMENT_BYTES", 200_000)
+    real_build = documents.build_raster_manifest
+
+    def padded(full, now_iso, *, warnings):
+        doc = real_build(full, now_iso, warnings=warnings)
+        return {**doc, "pad": "x" * 300_000}
+
+    monkeypatch.setattr(documents, "build_raster_manifest", padded)
+    record = _raster_record(presets={"fwi": {"bidx": [1], "rescale": [[0, 1000]]}})
+    full, gateway = _full_with_rasters({"unosat/fwi-rp10": record})
+    with pytest.raises(documents.DocumentTooLargeError, match="manifest/raster.json"):
+        documents.write_documents(tmp_path, full, gateway)
 
 
 # ---------------------------------------------------------------------------

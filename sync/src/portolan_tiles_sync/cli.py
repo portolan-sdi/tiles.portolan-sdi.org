@@ -994,8 +994,10 @@ async def _run_build(args: argparse.Namespace) -> int:
             print(f"Documents step failed: {exc}")
             print("Nothing was written for this step; the published site is unchanged.")
             print(
-                "The output tree is incomplete (it has no lookup.json or index.json) "
-                "and must not be published; publish refuses it mechanically."
+                "The output tree is incomplete (a document that must always be "
+                "written -- lookup.json, index.json or manifest/raster.json -- "
+                "is missing) and must not be published; publish refuses it "
+                "mechanically."
             )
             return 4
         if not args.skip_pages:

@@ -41,14 +41,17 @@ which is the original request this whole thread started from.
 ## Goals
 
 - A temporal collection publishes **one** raster record carrying a time axis.
-- `GET /raster/{id}/{z}/{x}/{y}.{fmt}?time=…` returns that step's tile.
-- The same URL with no `time` returns the **most recent** step.
+- `GET /raster/{id}/{preset}/{time}/{z}/{x}/{y}.{fmt}` returns that step's tile,
+  with `{time}` as a **path segment** — see "Serving" for why not a query
+  parameter.
+- The same URL without the `{time}` segment returns the **most recent** step,
+  byte-for-byte as it does today.
 - WMTS exposes `TIME` as a dimension with a default and an enumerated value
   list, so a client can populate a time slider from one capabilities fetch.
 - The step list is discoverable from **one small document**, never N fetches —
   this is what makes animation smooth.
 - `sentinel-2-quarterly-cloudless-mosaics` serves a global natural-colour
-  mosaic per quarter, addressable as `?time=2025-Q4`.
+  mosaic per quarter, addressable as `/raster/{id}/natural/2025-Q4/{z}/{x}/{y}.png`.
 - `openlandmap-ecodatacube` LST serves 264 months as one layer instead of one
   45.8 MB first-wins mosaic.
 - **Zero publisher action required to be correct today.** Both reference
@@ -61,7 +64,7 @@ which is the original request this whole thread started from.
   The tiler renders a step, it does not synthesise one. A publisher who wants a
   composite publishes it as an item.
 - **Arbitrary datetime interpolation.** Only declared or discovered steps are
-  addressable; `?time=2025-07-13` against a quarterly collection is an error,
+  addressable; a `2025-07-13` step segment against a quarterly collection is an error,
   not a nearest-match.
 - **Scene archives get no raster layer at all.** Not deferred — ruled out, with
   `tge-labs/s2-stac-geoparquet` as the worked example. See "Scene archives"
@@ -133,7 +136,7 @@ projection, and never reads the temporal columns.
 ### A. One record, time as a parameter — **chosen**
 
 One `kind: "cog-mosaic-temporal"` record carrying the step list. The tile route
-takes `?time=`; the mosaic document is resolved per step. Pinning a quarter is
+takes a step segment; the mosaic document is resolved per step. Pinning a quarter is
 the same URL with the value fixed.
 
 - *For:* a 264-step collection costs ~one record, one TileJSON, one WMTS layer.
@@ -253,15 +256,40 @@ and in WMTS `<Value>`, so they are sanitised by the same
 ### Serving
 
 ```
-/raster/{id}/{z}/{x}/{y}.png            → default_step (most recent)
-/raster/{id}/{z}/{x}/{y}.png?time=2025-Q4
+/raster/{id}/{preset}/{z}/{x}/{y}.png              → default_step (most recent)
+/raster/{id}/{preset}/2025-Q4/{z}/{x}/{y}.png      → that step
 WMTS  <Dimension><Identifier>TIME</Identifier>
         <Default>2025-Q4</Default><Value>2024-Q1</Value>…
 ```
 
-An unknown `time` value is a 400 naming the valid range, never a silent
-nearest-match and never a 500. A `time` on a non-temporal layer is ignored, so
-a client can send it uniformly.
+**Time is a path segment, not a query parameter.** An earlier draft of this
+design specified `?time=2025-Q4`. That cannot work here, and would have failed
+silently rather than loudly:
+
+- `docs/superpowers/plans/2026-12-05-phase-2-compat-layer.md` sets a binding
+  constraint — "**No query-string cache keys, anywhere.** The cache key stays
+  the path only (`CachingOptimized`, `contracts.md` §2) … The viewer's query
+  string is discarded by the edge on every route."
+- `edge/raster-viewer-request.js:137` enforces it: `request.querystring = {}`.
+
+So a `?time=` would never reach the engine, and every step would collide on one
+cache key — the same class of silently-wrong output this design exists to
+remove. A path segment instead gives one cache entry per step, which is what we
+want anyway.
+
+It is also the *correct* shape for this service's WMTS. Capabilities here are
+static and RESTful, so a dimension belongs in the `ResourceURL` template path
+(`.../{TIME}/{TileMatrix}/{TileRow}/{TileCol}.png`), not in a KVP query. The
+query-parameter draft would have been wrong for WMTS independently.
+
+The step segment sits **after `{preset}` and before `{z}`**, so a request is
+parsed from the right exactly as `/rendered` already is: the last three segments
+are `{z}/{x}/{y}.{ext}`, and whether the segment before them is a preset or a
+step is decided by segment count against the record.
+
+An unknown step is a 400 naming the valid range, never a silent nearest-match
+and never a 500. A step segment on a non-temporal layer is a 404 from the route
+parse, not a 500.
 
 ### What stops happening
 

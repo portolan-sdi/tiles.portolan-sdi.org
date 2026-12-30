@@ -61,15 +61,14 @@ DuckDB + httpfs (real parquet fixtures, never mocked), FastAPI + rio-tiler,
 - **Verification:** `cd sync && uv run pytest && uv run ruff check .`;
   `cd edge && node --test`; `cd infra && pnpm install --frozen-lockfile && pnpm test`;
   `cd engines/raster-data && uv run pytest`.
-- **KNOWN LOCAL BLOCKER:** `cd engines/raster-data && uv run pytest` cannot run
-  on this machine — `tests/conftest.py:26` imports `rio_tiler`, which calls
-  `CRS.from_epsg(3857)` at import and raises `rasterio.errors.CRSError`: a stray
-  conda `proj.db` at `DATABASE.LAYOUT.VERSION.MINOR = 5` shadows the one
-  rasterio's wheel expects (`>= 6`). This is an environment fault, not a code
-  fault, and **no raster-data test has been run locally**. Tasks 6 and 7 touch
-  that engine: their tests must be written, and CI is the gate that proves them.
-  Do not claim an engine test passes locally without first fixing the env (a
-  dedicated venv, or clearing `PROJ_DATA`) and saying so.
+- **Engine tests are hermetic against a conda shell.** This machine's shell
+  auto-activates a conda env whose activate scripts export
+  `PROJ_DATA`/`GDAL_DATA`/`GDAL_DRIVER_PATH`, which poisons rasterio's bundled
+  PROJ (`DATABASE.LAYOUT.VERSION.MINOR = 5` vs `>= 6` expected).
+  `engines/raster-data/tests/conftest.py` now pops those variables before
+  anything imports rasterio, and the full suite passes locally (184 passed).
+  Do not remove that guard; production is unaffected (the Lambda image owns
+  those variables via `gdalenv.py`).
 
 ## Review Focus
 

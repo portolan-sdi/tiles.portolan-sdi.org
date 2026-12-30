@@ -1472,6 +1472,27 @@ def _bounded_json_list(
     return kept
 
 
+def _drop_mosaic_payload(full: Mapping[str, Any], raster_id: str | None) -> None:
+    """Remove one record's built ``mosaic`` payload, once its own documents
+    have been written (the 2026-12-30 sync failure -- see the mosaic loop in
+    ``write_documents``).
+
+    A no-op for ``None`` (nothing written yet), for a ``full`` or record
+    that is not mutable, and for a record that has no payload -- so a caller
+    that passes the same id twice, or a ``full`` built by a test from plain
+    mappings, is never an error. The payload's only reader is
+    ``mosaics.iter_documents_for``, which is done with this record by the
+    time this is called."""
+    if raster_id is None:
+        return
+    rasters = full.get("rasters")
+    if not isinstance(rasters, dict):
+        return
+    record = rasters.get(raster_id)
+    if isinstance(record, dict):
+        record.pop("mosaic", None)
+
+
 def write_documents(
     out_dir: Path,
     full: Mapping[str, Any],
@@ -1661,8 +1682,32 @@ def write_documents(
         # here, never written or raised over, exactly like an oversized
         # tileset TileJSON above, and now per shard: one refused shard
         # costs only itself, the root and its siblings still land.
+        #
+        # Streamed one record at a time, and each record's payload dropped
+        # as soon as its own documents are bytes (the 2026-12-30 sync
+        # failure). ``mosaics.iter_documents_for`` yields per record rather
+        # than returning the whole run's documents at once; this loop then
+        # removes ``record["mosaic"]``, whose ONLY reader it is. Two things
+        # follow, and the run that died needed both:
+        #
+        #   * this step holds one record's item index at a time instead of
+        #     every record's, and
+        #   * ``manifest/full.json`` -- written LAST (cli.py, contracts.md
+        #     §6), so every payload was still live and got serialized whole,
+        #     twice, since ``oversized_manifest_warning`` re-sizes it --
+        #     stops carrying the indexes at all. Measured on one catalog's
+        #     1,000 mosaics: a 7.0 GB full.json and 7.09 GB peak RSS,
+        #     against a 16 GB runner, at 2,556 mosaics in production.
+        #
+        # ``manifest/raster.json`` is built ABOVE this loop and never
+        # carried the payload (``_compact_raster_record``), so nothing
+        # downstream loses a field it used to read.
         raster_mosaic_counts: dict[str, int] = {}
-        for mosaic_key, mosaic_doc in sorted(mosaics_mod.documents_for(full).items()):
+        mosaic_payload_owner: str | None = None
+        for raster_id, mosaic_key, mosaic_doc in mosaics_mod.iter_documents_for(full):
+            if raster_id != mosaic_payload_owner:
+                _drop_mosaic_payload(full, mosaic_payload_owner)
+                mosaic_payload_owner = raster_id
             with guard.item_guard(
                 "raster mosaic document",
                 mosaic_key,
@@ -1674,6 +1719,7 @@ def write_documents(
                 _write_bounded(
                     out_dir, mosaic_key, mosaic_doc, keys=written, warnings=warnings, compact=True
                 )
+        _drop_mosaic_payload(full, mosaic_payload_owner)
         guard.finish_counts(raster_mosaic_counts, warnings)
 
     #: task-15 review round 2, F2: the catalogs (per family) whose

@@ -3163,3 +3163,65 @@ def test_the_record_invariant_splits_the_gap_by_kind(caplog):
     assert "3 record(s) earned no preset" in message
     assert "2 mosaic(s), named in this run's own warnings" in message
     assert "1 other record(s), listed with their reason on the catalog page" in message
+
+
+# ---------------------------------------------------------------------------
+# Memory: one record's documents at a time (the 2026-12-30 sync failure)
+#
+# The run that died held THREE copies of every mosaic's item index at once:
+# the manifest's own ``record["mosaic"]`` payload, ``documents_for``'s dict
+# of every root and shard for the whole run, and -- because
+# ``manifest/full.json`` is written last -- a full JSON serialization of the
+# first. Measured on one catalog (openlandmap-ecodatacube, 1,000 mosaics):
+# 7.09 GB peak RSS and a 7.0 GB ``manifest/full.json``. Production had 2,556
+# mosaics against a 16 GB runner.
+#
+# The payload is a build-time intermediate: ``documents_for`` is its only
+# reader (``manifest/raster.json``'s compact record never carried it), so it
+# has no business in the published manifest or in memory once its own
+# documents are bytes.
+# ---------------------------------------------------------------------------
+
+
+def test_iter_documents_for_builds_one_records_documents_at_a_time(monkeypatch):
+    """Lazy per record: taking the first document must not have built the
+    other records' shards. ``documents_for`` returning one dict for the
+    whole run is what made peak memory scale with the run's mosaic COUNT
+    rather than with the largest single mosaic."""
+    full = {
+        "rasters": {
+            f"cat/col/mosaic/a{index}": {
+                "kind": "cog-mosaic",
+                "mosaic": _naip_shaped_mosaic(40),
+            }
+            for index in range(3)
+        }
+    }
+    sharded: list[str] = []
+    real_shard_mosaic = mosaics.shard_mosaic
+
+    def counting_shard_mosaic(mosaic):
+        sharded.append("called")
+        return real_shard_mosaic(mosaic)
+
+    monkeypatch.setattr(mosaics, "shard_mosaic", counting_shard_mosaic)
+
+    stream = mosaics.iter_documents_for(full)
+    next(stream)
+    assert len(sharded) == 1, (
+        "taking one document built every record's documents: "
+        f"{len(sharded)} records sharded, expected 1"
+    )
+
+
+def test_documents_for_still_returns_every_document_as_one_mapping():
+    """The eager helper stays, built on the lazy one: its callers (and the
+    golden-fixture tests above) are unchanged."""
+    full = {
+        "rasters": {
+            "cat/col/mosaic/image": {"kind": "cog-mosaic", "mosaic": _naip_shaped_mosaic(40)}
+        }
+    }
+    assert mosaics.documents_for(full) == {
+        key: document for _raster_id, key, document in mosaics.iter_documents_for(full)
+    }

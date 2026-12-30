@@ -24,7 +24,8 @@ inside ONE partition -- 29,738 footprints at a single timestamp (a step)
 versus a year of overlapping acquisitions at millions of timestamps (a
 scene archive). Run against a whole collection instead, the quarterly
 mosaics look like one plain spatial mosaic and the quarters are never
-discovered.
+discovered. A key under any other ``partition:strategy`` is not a step
+axis at all (``_step_partition_keys``).
 """
 
 from __future__ import annotations
@@ -94,23 +95,45 @@ def partition_keys(collection_original: Mapping[str, Any]) -> list[str]:
     return names
 
 
+def _step_partition_keys(collection_original: Mapping[str, Any]) -> list[str]:
+    """The partition keys whose values can be STEPS -- the declared
+    ``partition:keys``, but only when ``partition:strategy`` is
+    ``"temporal"``.
+
+    The strategy check is the whole of it, and it is load-bearing: both
+    reference catalogs declare ``partition:strategy: "temporal"``, while
+    a SPATIALLY partitioned plain collection (``partition:keys:
+    [{"name": "zone"}]``, many footprints, one timestamp) is exactly the
+    shape one STEPPED partition has. Without the check that collection's
+    zones would be served as time steps -- a plain mosaic silently given
+    a fabricated time axis, which is the failure class this design exists
+    to remove. ``partition_keys`` itself stays honest and reports what
+    the collection declares whatever the strategy; the gate lives here,
+    where a shape is decided.
+    """
+    if collection_original.get("partition:strategy") != "temporal":
+        return []
+    return partition_keys(collection_original)
+
+
 def declared_shape(collection_original: Mapping[str, Any]) -> Shape | None:
     """The shape the collection DECLARES with ``cube:dimensions``, or
     ``None`` when it declares no temporal dimension.
 
-    A declared temporal axis over a partitioned collection is
-    ``STEPPED`` -- the partitions are its steps -- and over an
-    unpartitioned one is ``SERIES``. The subfields a good declaration
-    also carries (``step``, ``count``, ``values``, ``sampling``) are read
-    downstream where labels are derived, not here: the presence of the
-    dimension is what settles the shape.
+    A declared temporal axis over a TEMPORALLY partitioned collection is
+    ``STEPPED`` -- those partitions are its steps -- and otherwise is
+    ``SERIES`` (see ``_step_partition_keys`` for why a spatial partition
+    key must not be read as a step axis). The subfields a good
+    declaration also carries (``step``, ``count``, ``values``,
+    ``sampling``) are read downstream where labels are derived, not here:
+    the presence of the dimension is what settles the shape.
     """
     dimensions = collection_original.get("cube:dimensions")
     if not isinstance(dimensions, Mapping):
         return None
     for dimension in dimensions.values():
         if isinstance(dimension, Mapping) and dimension.get("type") == "temporal":
-            return Shape.STEPPED if partition_keys(collection_original) else Shape.SERIES
+            return Shape.STEPPED if _step_partition_keys(collection_original) else Shape.SERIES
     return None
 
 
@@ -132,8 +155,9 @@ def classify(items_url: str, collection_original: Mapping[str, Any]) -> tuple[Sh
     The rules, in order:
 
     1. no temporal column present -> ``PLAIN``
-    2. ``partition_keys`` and ``bbox > 1`` and ``time > 1`` -> ``SCENES``
-    3. ``partition_keys`` and ``bbox > 1`` -> ``STEPPED``
+    2. ``_step_partition_keys`` and ``bbox > 1`` and ``time > 1`` ->
+       ``SCENES``
+    3. ``_step_partition_keys`` and ``bbox > 1`` -> ``STEPPED``
     4. ``time <= 1`` -> ``PLAIN``
     5. ``bbox == 1`` -> ``SERIES``
     6. otherwise -> ``PLAIN``
@@ -141,10 +165,13 @@ def classify(items_url: str, collection_original: Mapping[str, Any]) -> tuple[Sh
     Rules 2 and 3 are tried BEFORE the single-timestamp rule, and that
     order is the point: a single timestamp over many footprints is
     precisely what one STEPPED partition holds, so a collection with a
-    partition key reads it as a step while the same table without one
-    reads as the plain mosaic it is today. (The plan's own table listed
-    ``time <= 1 -> PLAIN`` first, which would have made ``STEPPED``
-    unreachable and contradicted the plan's own stepped test.)
+    temporal partition key reads it as a step while the same table
+    without one reads as the plain mosaic it is today. (The plan's own
+    table listed ``time <= 1 -> PLAIN`` first, which would have made
+    ``STEPPED`` unreachable and contradicted the plan's own stepped
+    test.) Both rules key off ``_step_partition_keys``, not
+    ``partition_keys``, so a SPATIAL partition key is never read as a
+    step axis.
 
     A ``STEPPED`` verdict is reached on whatever table it was given;
     which partitions actually become steps is confirmed when the stepped
@@ -160,7 +187,7 @@ def classify(items_url: str, collection_original: Mapping[str, Any]) -> tuple[Sh
     if declared is not None:
         return declared, []
 
-    keys = partition_keys(collection_original)
+    keys = _step_partition_keys(collection_original)
     url_literal = _quoted_literal(items_url)
     try:
         connection = _connect(items_url)

@@ -22,13 +22,22 @@ from portolan_tiles_sync import temporal
 def _collection_original(
     *,
     partition_keys: list[str] | None = None,
+    partition_strategy: str | None = "temporal",
     cube_dimensions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """A collection document shaped like a registry one, carrying only
-    the two fields classification reads."""
+    the three fields classification reads.
+
+    ``partition_strategy`` is written only alongside ``partition_keys``
+    (a strategy with no keys is not a thing a catalog writes) and
+    defaults to ``"temporal"``, which is what both reference catalogs
+    declare; pass ``"spatial"`` or ``None`` for a plain partitioned
+    collection."""
     original: dict[str, Any] = {"id": "example", "type": "Collection"}
     if partition_keys is not None:
         original["partition:keys"] = [{"name": name} for name in partition_keys]
+        if partition_strategy is not None:
+            original["partition:strategy"] = partition_strategy
     if cube_dimensions is not None:
         original["cube:dimensions"] = cube_dimensions
     return original
@@ -92,15 +101,45 @@ def test_one_bbox_and_many_timestamps_is_a_series(tmp_path):
 def test_many_bboxes_at_one_timestamp_under_a_partition_key_is_stepped(tmp_path):
     items = tmp_path / "items.parquet"
     _write_items_parquet(items, _tiled_rows(count=4), temporal_columns=("start_datetime",))
-    original = _collection_original(partition_keys=["quarter"])
+    original = _collection_original(partition_keys=["quarter"], partition_strategy="temporal")
     shape, _ = temporal.classify(str(items), original)
     assert shape is temporal.Shape.STEPPED
+
+
+def test_a_spatial_partition_key_is_not_a_step_axis(tmp_path):
+    """The same table and the same ``partition:keys`` shape, partitioned
+    SPATIALLY: zones are not time steps, so this stays the plain mosaic
+    it is today rather than being given a fabricated time axis."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _tiled_rows(count=4), temporal_columns=("start_datetime",))
+    original = _collection_original(partition_keys=["zone"], partition_strategy="spatial")
+    shape, warnings = temporal.classify(str(items), original)
+    assert shape is temporal.Shape.PLAIN
+    assert warnings == []
+
+
+def test_a_partition_key_with_no_declared_strategy_is_not_a_step_axis(tmp_path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _tiled_rows(count=4), temporal_columns=("start_datetime",))
+    original = _collection_original(partition_keys=["zone"], partition_strategy=None)
+    assert "partition:strategy" not in original
+    shape, _ = temporal.classify(str(items), original)
+    assert shape is temporal.Shape.PLAIN
+
+
+def test_a_spatially_partitioned_scene_archive_is_not_scenes_either(tmp_path):
+    """The SCENES row is gated on the same strategy check as STEPPED."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _scene_rows(count=6), temporal_columns=("datetime",))
+    original = _collection_original(partition_keys=["zone"], partition_strategy="spatial")
+    shape, _ = temporal.classify(str(items), original)
+    assert shape is temporal.Shape.PLAIN
 
 
 def test_many_bboxes_and_many_timestamps_under_a_partition_key_is_a_scene_archive(tmp_path):
     items = tmp_path / "items.parquet"
     _write_items_parquet(items, _scene_rows(count=6), temporal_columns=("datetime",))
-    original = _collection_original(partition_keys=["year"])
+    original = _collection_original(partition_keys=["year"], partition_strategy="temporal")
     shape, _ = temporal.classify(str(items), original)
     assert shape is temporal.Shape.SCENES
 
@@ -182,6 +221,7 @@ def test_inference_never_downgrades_a_declared_axis(tmp_path):
     _write_items_parquet(items, _scene_rows(count=6), temporal_columns=("datetime",))
     original = _collection_original(
         partition_keys=["quarter"],
+        partition_strategy="temporal",
         cube_dimensions={"time": {"type": "temporal", "extent": ["2024-01-01", "2025-12-31"]}},
     )
     shape, _ = temporal.classify(str(items), original)
@@ -209,7 +249,7 @@ def test_a_non_temporal_cube_dimension_declares_nothing():
     assert temporal.declared_shape(original) is None
 
 
-def test_declared_shape_is_stepped_when_the_collection_is_partitioned():
+def test_declared_shape_is_stepped_only_when_the_partitioning_is_temporal():
     declaration = {"time": {"type": "temporal", "extent": ["2024-01-01", "2025-12-31"]}}
     assert (
         temporal.declared_shape(_collection_original(cube_dimensions=declaration))
@@ -217,9 +257,25 @@ def test_declared_shape_is_stepped_when_the_collection_is_partitioned():
     )
     assert (
         temporal.declared_shape(
-            _collection_original(partition_keys=["quarter"], cube_dimensions=declaration)
+            _collection_original(
+                partition_keys=["quarter"],
+                partition_strategy="temporal",
+                cube_dimensions=declaration,
+            )
         )
         is temporal.Shape.STEPPED
+    )
+    # A declared time axis over a SPATIALLY partitioned collection is a series:
+    # its partitions are zones, so they cannot be its steps.
+    assert (
+        temporal.declared_shape(
+            _collection_original(
+                partition_keys=["zone"],
+                partition_strategy="spatial",
+                cube_dimensions=declaration,
+            )
+        )
+        is temporal.Shape.SERIES
     )
 
 
@@ -240,6 +296,13 @@ def test_partition_keys_reads_both_the_dict_and_the_string_form():
     assert temporal.partition_keys({"partition:keys": [{"name": "quarter"}]}) == ["quarter"]
     assert temporal.partition_keys({"partition:keys": ["year"]}) == ["year"]
     assert temporal.partition_keys({}) == []
+
+
+def test_partition_keys_reports_the_keys_whatever_the_strategy():
+    """``partition_keys`` answers what the collection declares; only the
+    shape deciders care whether the strategy is temporal."""
+    spatial = {"partition:keys": [{"name": "zone"}], "partition:strategy": "spatial"}
+    assert temporal.partition_keys(spatial) == ["zone"]
 
 
 def test_partition_keys_skips_entries_with_no_usable_name():

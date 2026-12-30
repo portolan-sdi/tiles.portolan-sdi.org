@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import math
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urljoin as _urljoin
@@ -77,11 +78,16 @@ def _write_items_parquet(
     *,
     resolution_columns: tuple[str, ...] = (),
     temporal_columns: tuple[str, ...] = (),
+    extra_columns: Mapping[str, str] | None = None,
 ) -> None:
     """``rows`` -- each ``{"id": ..., "bbox": (xmin, ymin, xmax, ymax),
     "assets": {key: href_or_None, ...}}`` -- written as a parquet file
     shaped like a real registry items table (measured live, see module
     docstring).
+
+    A row's ``"bbox"`` may be ``None`` for a NULL bbox struct -- the shape
+    a row that no mosaic can place has, and the one
+    ``mosaics.step_labels`` has to recognise as a step with nothing in it.
 
     ``resolution_columns`` (#36 G3) names which of
     ``gsd``/``proj:transform``/``proj:code`` the table carries at all --
@@ -96,12 +102,18 @@ def _write_items_parquet(
     a collection with no time axis at all has none of them, which is
     what ``temporal.classify`` has to detect. Each row may carry that key
     as an ISO 8601 string (cast to the column's timestamp type on
-    insert), or omit it for a NULL."""
+    insert), or omit it for a NULL.
+
+    ``extra_columns`` is any further ``{name: DuckDB type}`` the table
+    carries -- a publisher's own partition-key column
+    (``{"quarter": "VARCHAR"}``), which no constant here can enumerate
+    because the publisher names it."""
     asset_keys = sorted({key for row in rows for key in row["assets"]})
     asset_fields = ", ".join(f"{key} STRUCT(href VARCHAR)" for key in asset_keys)
-    extra_columns = [(name, _RESOLUTION_COLUMN_TYPES[name]) for name in resolution_columns]
-    extra_columns += [(name, _TEMPORAL_COLUMN_TYPE) for name in temporal_columns]
-    extra_fields = "".join(f', "{name}" {type_}' for name, type_ in extra_columns)
+    declared = [(name, _RESOLUTION_COLUMN_TYPES[name]) for name in resolution_columns]
+    declared += [(name, _TEMPORAL_COLUMN_TYPE) for name in temporal_columns]
+    declared += list((extra_columns or {}).items())
+    extra_fields = "".join(f', "{name}" {type_}' for name, type_ in declared)
     connection = duckdb.connect()
     connection.execute(
         f"""
@@ -113,16 +125,18 @@ def _write_items_parquet(
         """
     )
     for row in rows:
-        xmin, ymin, xmax, ymax = row["bbox"]
+        if row["bbox"] is None:
+            bbox_value = "NULL"
+        else:
+            xmin, ymin, xmax, ymax = row["bbox"]
+            bbox_value = f"{{xmin: {xmin}, ymin: {ymin}, xmax: {xmax}, ymax: {ymax}}}"
         asset_values = ", ".join(
             f"{key}: " + (f"{{href: '{row['assets'][key]}'}}" if row["assets"][key] else "NULL")
             for key in asset_keys
         )
-        extra_values = "".join(f", {_sql_literal(row.get(name))}" for name, _ in extra_columns)
+        extra_values = "".join(f", {_sql_literal(row.get(name))}" for name, _ in declared)
         connection.execute(
-            "INSERT INTO items VALUES (?, "
-            f"{{xmin: {xmin}, ymin: {ymin}, xmax: {xmax}, ymax: {ymax}}}, "
-            f"{{{asset_values}}}{extra_values})",
+            f"INSERT INTO items VALUES (?, {bbox_value}, {{{asset_values}}}{extra_values})",
             [row["id"]],
         )
     connection.execute(f"COPY items TO '{path.as_posix()}' (FORMAT PARQUET)")
@@ -3242,3 +3256,371 @@ def test_documents_for_still_returns_every_document_as_one_mapping():
     assert mosaics.documents_for(full) == {
         key: document for _raster_id, key, document in mosaics.iter_documents_for(full)
     }
+
+
+# ---------------------------------------------------------------------------
+# Time steps: per-step mosaics, and no quadkey index for a pure series
+# (docs/superpowers/specs/2026-12-30-temporal-raster-support-design.md)
+#
+# Two shapes, two mechanisms. A STEPPED collection is a spatial mosaic per
+# partition, so each step gets its own ``mosaic_for`` scan filtered to that
+# partition's value and its own document under ``step_document_key``. A pure
+# SERIES is one item per step, so it gets no quadkey index at all -- which
+# is where the design's 45.8 MB of openlandmap index bytes go away.
+# ---------------------------------------------------------------------------
+
+
+#: One footprint, repeated -- the series shape (openlandmap's LST).
+_SERIES_BBOX = (5.0, 45.0, 6.0, 46.0)
+
+
+def _series_rows(*, months: int = 3) -> list[dict]:
+    """``months`` items at ONE footprint, one per month, newest last --
+    ``temporal.Shape.SERIES``' own shape."""
+    return [
+        {
+            "id": f"lst_2000_{month:02d}",
+            "bbox": _SERIES_BBOX,
+            "assets": {"data": f"https://example.com/lst/2000{month:02d}/lst.tif"},
+            "start_datetime": f"2000-{month:02d}-15T12:00:00Z",
+        }
+        for month in range(1, months + 1)
+    ]
+
+
+def _quarter_rows(
+    quarters: tuple[tuple[str, str], ...] = (
+        ("2025.Q3", "2025-07-01T00:00:00Z"),
+        ("2025.Q4", "2025-10-01T00:00:00Z"),
+    ),
+) -> list[dict]:
+    """Two footprints per quarter under a ``quarter`` partition column --
+    ``temporal.Shape.STEPPED``' own shape (the Sentinel-2 quarterly
+    cloudless mosaics, in miniature)."""
+    rows: list[dict] = []
+    for label, when in quarters:
+        for index, bbox in enumerate(((5.0, 45.0, 6.0, 46.0), (6.0, 45.0, 7.0, 46.0))):
+            rows.append(
+                {
+                    "id": f"{label}-{index}",
+                    "bbox": bbox,
+                    "assets": {"visual": f"https://example.com/{label}/{index}.tif"},
+                    "start_datetime": when,
+                    "quarter": label,
+                }
+            )
+    return rows
+
+
+def _quarter_rows_with_one_empty() -> list[dict]:
+    """``2025.Q4`` is a real step; ``2025.Q3`` has rows but not one a
+    mosaic can place (a NULL bbox is exactly what ``mosaic_for`` skips),
+    so it must not be advertised as a step the engine can serve."""
+    rows = [row for row in _quarter_rows() if row["quarter"] == "2025.Q4"]
+    rows += [
+        {
+            "id": f"2025.Q3-{index}",
+            "bbox": None,
+            "assets": {"visual": f"https://example.com/2025.Q3/{index}.tif"},
+            "start_datetime": "2025-07-01T00:00:00Z",
+            "quarter": "2025.Q3",
+        }
+        for index in range(2)
+    ]
+    return rows
+
+
+def test_series_steps_returns_one_href_per_label_and_builds_no_tiles(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=3), temporal_columns=("start_datetime",))
+    steps, meta, warnings = mosaics.series_steps(str(items), "data")
+    assert warnings == []
+    assert set(meta) >= {"bounds", "minzoom", "maxzoom"}
+    assert list(steps) == ["2000-01", "2000-02", "2000-03"]
+    assert all(href.endswith(".tif") for href in steps.values())
+
+
+def test_series_steps_carries_the_same_meta_mosaic_for_would_have(tmp_path: Path):
+    """``meta`` is the mosaic document's own header, minus the index: the
+    record's ``bounds``/``minzoom``/``maxzoom`` must not change just
+    because the collection stopped paying for a quadkey index."""
+    items = tmp_path / "items.parquet"
+    rows = _series_rows(months=2)
+    _write_items_parquet(
+        items, rows, temporal_columns=("start_datetime",), resolution_columns=("gsd",)
+    )
+    _, meta, _ = mosaics.series_steps(str(items), "data")
+    document, _ = mosaics.mosaic_for(str(items), "data", None)
+    assert meta["bounds"] == document["bounds"]
+    assert meta["minzoom"] == document["minzoom"]
+    assert meta["maxzoom"] == document["maxzoom"]
+    assert "tiles" not in meta and "items" not in meta
+
+
+def test_series_steps_applies_the_same_href_gate_as_a_mosaic(tmp_path: Path):
+    """A series' per-step href becomes the record's own ``read_url``, so
+    it reaches GDAL exactly as a mosaic item's does -- an ``http://`` row
+    must be refused here too, not served because this path is new."""
+    items = tmp_path / "items.parquet"
+    rows = _series_rows(months=2)
+    rows[0]["assets"]["data"] = "http://example.com/lst/200001/lst.tif"
+    _write_items_parquet(items, rows, temporal_columns=("start_datetime",))
+    steps, _, warnings = mosaics.series_steps(str(items), "data")
+    assert list(steps) == ["2000-02"]
+    assert any("denied host" in w for w in warnings)
+
+
+def test_series_steps_reports_a_collection_with_no_time_column_at_all(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=2))
+    steps, meta, warnings = mosaics.series_steps(str(items), "data")
+    assert steps == {}
+    assert meta == {}
+    assert any("no time column" in w for w in warnings)
+
+
+def test_step_labels_prefer_the_partition_value_over_the_timestamp(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    labels, _ = mosaics.step_labels(str(items), partition_key="quarter")
+    assert labels == ["2025.Q3", "2025.Q4"]
+
+
+def test_step_labels_order_partition_values_by_time_not_by_name(tmp_path: Path):
+    """"Oldest first" is the contract (``default_step`` is the LAST
+    label), and a publisher's own partition names need not sort that way --
+    ``autumn`` precedes ``winter`` alphabetically and follows it here."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(
+            quarters=(("winter", "2025-01-01T00:00:00Z"), ("autumn", "2025-10-01T00:00:00Z"))
+        ),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    labels, warnings = mosaics.step_labels(str(items), partition_key="quarter")
+    assert labels == ["winter", "autumn"]
+    assert warnings == []
+
+
+def test_step_labels_fall_back_to_the_month_when_there_is_no_partition_key(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=3), temporal_columns=("start_datetime",))
+    labels, warnings = mosaics.step_labels(str(items), partition_key=None)
+    assert labels == ["2000-01", "2000-02", "2000-03"]
+    assert warnings == []
+
+
+def test_step_labels_refuse_a_label_that_would_be_renamed_in_a_url(tmp_path: Path):
+    """A label is a URL path segment, so it faces ``ids.sanitize_segment``'s
+    own character set. A value that sanitizes to something DIFFERENT is
+    dropped with a warning rather than silently renamed: the renamed
+    segment is not a step the publisher's data has, and a client reading
+    the label back would ask for a step nothing serves."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(
+            quarters=(("2025/Q3", "2025-07-01T00:00:00Z"), ("2025.Q4", "2025-10-01T00:00:00Z"))
+        ),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    labels, warnings = mosaics.step_labels(str(items), partition_key="quarter")
+    assert labels == ["2025.Q4"]
+    assert any("2025/Q3" in w for w in warnings)
+
+
+def test_step_document_key_nests_the_step_under_the_raster_id():
+    assert (
+        mosaics.step_document_key("cat/col/mosaic/visual", "2025.Q4")
+        == "raster/cat/col/mosaic/visual/2025.Q4/mosaic.json"
+    )
+
+
+# REVIEW FOCUS 3
+def test_a_step_whose_mosaic_is_empty_is_left_out_of_the_labels(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows_with_one_empty(),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    labels, warnings = mosaics.step_labels(str(items), partition_key="quarter")
+    assert "2025.Q3" not in labels
+    assert any("2025.Q3" in w for w in warnings)
+
+
+def test_mosaic_for_a_step_holds_only_that_steps_items(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    document, warnings = mosaics.mosaic_for(
+        str(items), "visual", None, step="2025.Q4", step_column="quarter"
+    )
+    assert warnings == []
+    assert _all_hrefs(document) == {
+        "https://example.com/2025.Q4/0.tif",
+        "https://example.com/2025.Q4/1.tif",
+    }
+    assert document["item_count"] == 2
+
+
+def test_a_step_value_with_a_quote_cannot_escape_the_filter(tmp_path: Path):
+    """The step comes from publisher data and goes into SQL, so it is
+    quoted as a LITERAL (never f-string interpolated): a value carrying a
+    quote matches nothing and raises nothing."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    document, warnings = mosaics.mosaic_for(
+        str(items), "visual", None, step="' OR 1=1 --", step_column="quarter"
+    )
+    assert document is None
+    assert any("no item carries that asset" in w for w in warnings)
+
+
+def test_mosaic_for_refuses_a_step_with_no_column_to_filter_on(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    document, warnings = mosaics.mosaic_for(str(items), "visual", None, step="2025.Q4")
+    assert document is None
+    assert any("step_column" in w for w in warnings)
+
+
+def test_a_stepped_record_publishes_one_document_tree_per_step():
+    """A stepped record's per-step payloads each publish exactly where a
+    plain record's single payload does, one level deeper: the root at
+    ``step_document_key`` (which is the step's own ``read_url``) and its
+    shards derived from that root the same way the engine derives them."""
+    full = {
+        "rasters": {
+            "cat/col/mosaic/visual": {
+                "kind": "cog-mosaic",
+                "step_mosaics": {
+                    "2025.Q3": _naip_shaped_mosaic(4),
+                    "2025.Q4": _naip_shaped_mosaic(4),
+                },
+            }
+        }
+    }
+    documents = mosaics.documents_for(full)
+    q3_root = mosaics.step_document_key("cat/col/mosaic/visual", "2025.Q3")
+    q4_root = mosaics.step_document_key("cat/col/mosaic/visual", "2025.Q4")
+    assert q3_root in documents
+    assert q4_root in documents
+    assert mosaics.root_document_key("cat/col/mosaic/visual") not in documents
+    assert all(key.startswith("raster/cat/col/mosaic/visual/2025.Q") for key in documents)
+    # Every other key is one step's shard, derived from that step's own
+    # root exactly as ``shard_document_key`` derives a plain record's.
+    for root in (q3_root, q4_root):
+        prefix_base = root.removesuffix(".json") + "/"
+        shards = [key for key in documents if key.startswith(prefix_base)]
+        assert shards == sorted(
+            f"{prefix_base}{prefix}.json" for prefix in documents[root]["shards"]
+        )
+
+
+def test_a_series_record_publishes_no_mosaic_document_at_all():
+    """The design's whole saving: a pure series serves its steps from the
+    publisher's own COGs, so there is no quadkey index to publish."""
+    full = {
+        "rasters": {
+            "cat/col/lst": {
+                "kind": "cog",
+                "steps": ["2000-01", "2000-02"],
+                "step_urls": {
+                    "2000-01": "https://example.com/lst/200001/lst.tif",
+                    "2000-02": "https://example.com/lst/200002/lst.tif",
+                },
+            }
+        }
+    }
+    assert mosaics.documents_for(full) == {}
+
+
+def test_step_labels_read_a_hive_partitioned_mirror_through_the_glob(tmp_path: Path):
+    """The real Sentinel-2 shape: the quarter is a DIRECTORY
+    (``quarter=2025.Q4/items.parquet``) and not a column of any one file.
+    Pointed at the collection's own partition glob, DuckDB derives the
+    hive key as a column, so the same column read covers both -- and the
+    per-step ``mosaic_for`` filter then works against the same glob."""
+    for label, when in (("2025.Q3", "2025-07-01T00:00:00Z"), ("2025.Q4", "2025-10-01T00:00:00Z")):
+        partition = tmp_path / f"quarter={label}"
+        partition.mkdir()
+        # No ``quarter`` COLUMN anywhere: the directory name is the only
+        # place the quarter is written, exactly as the real mirror has it.
+        _write_items_parquet(
+            partition / "items.parquet",
+            _quarter_rows(quarters=((label, when),)),
+            temporal_columns=("start_datetime",),
+        )
+    glob = str(tmp_path / "quarter=*" / "items.parquet")
+    labels, warnings = mosaics.step_labels(glob, partition_key="quarter")
+    assert labels == ["2025.Q3", "2025.Q4"]
+    assert warnings == []
+    document, _ = mosaics.mosaic_for(glob, "visual", None, step="2025.Q4", step_column="quarter")
+    assert _all_hrefs(document) == {
+        "https://example.com/2025.Q4/0.tif",
+        "https://example.com/2025.Q4/1.tif",
+    }
+
+
+def test_step_labels_warn_when_the_declared_partition_key_is_not_a_column(tmp_path: Path):
+    """One partition's own parquet usually carries neither the key nor
+    the directory, so the labels fall back to the month -- a quarterly
+    collection silently labelled by month is worth a warning."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _quarter_rows(), temporal_columns=("start_datetime",))
+    labels, warnings = mosaics.step_labels(str(items), partition_key="quarter")
+    assert labels == ["2025-07", "2025-10"]
+    assert any("'quarter' is not a column" in w for w in warnings)
+
+
+def test_a_stepped_records_steps_are_sharded_one_step_at_a_time(monkeypatch):
+    """The 2026-12-30 memory failure, one level down: each step of a
+    264-step record is a whole global mosaic, so taking the first
+    document must not have sharded every step of the record either."""
+    full = {
+        "rasters": {
+            "cat/col/mosaic/visual": {
+                "kind": "cog-mosaic",
+                "step_mosaics": {
+                    f"2025.Q{quarter}": _naip_shaped_mosaic(40) for quarter in range(1, 5)
+                },
+            }
+        }
+    }
+    sharded: list[str] = []
+    real_shard_mosaic = mosaics.shard_mosaic
+
+    def counting_shard_mosaic(mosaic):
+        sharded.append("called")
+        return real_shard_mosaic(mosaic)
+
+    monkeypatch.setattr(mosaics, "shard_mosaic", counting_shard_mosaic)
+
+    next(mosaics.iter_documents_for(full))
+    assert len(sharded) == 1, (
+        f"taking one document sharded {len(sharded)} of the record's steps, expected 1"
+    )

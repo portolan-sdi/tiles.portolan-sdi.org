@@ -37,17 +37,22 @@ from typing import Any
 
 import duckdb
 
-from .mosaics import _connect, _present_columns, _quoted_ident, _quoted_literal
+from .mosaics import (
+    TEMPORAL_COLUMNS,
+    _connect,
+    _present_columns,
+    _quoted_ident,
+    _quoted_literal,
+)
 
 logger = logging.getLogger(__name__)
 
-#: The timestamp columns a stac-geoparquet mirror may carry, in the order
-#: a reader should prefer them. A real mirror carries some subset: a
-#: collection with no time axis at all carries none of them, which is
-#: exactly what ``_present_columns`` is asked to detect here (naming an
-#: absent column in the aggregate's own SELECT would fail the whole
-#: query, the same trap ``mosaics``' resolution columns spring).
-TEMPORAL_COLUMNS = ("datetime", "start_datetime", "end_datetime")
+#: Re-exported from ``mosaics``, which defines it beside the step-label
+#: and series SQL that also reads it. This module owns the classification
+#: RULES and imports ``mosaics``, so the column list cannot live here
+#: without a cycle. ``temporal.TEMPORAL_COLUMNS`` stays the name every
+#: reader already uses.
+__all__ = ["TEMPORAL_COLUMNS", "Shape", "classify", "declared_shape", "partition_keys"]
 
 
 class Shape(StrEnum):

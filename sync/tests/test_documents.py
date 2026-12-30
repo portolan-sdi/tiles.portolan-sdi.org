@@ -14,7 +14,7 @@ import json
 import pytest
 from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, _tileset, build_full_and_gateway
 
-from portolan_tiles_sync import documents, ogcapi, wmts
+from portolan_tiles_sync import documents, manifest, ogcapi, siteio, wmts
 
 # --- raster_mosaic_url (final review, C3) -------------------------------------
 
@@ -1389,3 +1389,76 @@ def test_rendered_urls_byte_budget_is_measured_not_guessed():
     assert len(encoded) <= documents.MAX_RENDERED_URLS_BYTES_IN_INDEX_ENTRY
     # measured, not guessed: with URLs this long, far fewer than 50/60 fit.
     assert 0 < len(entry["rendered_urls"]) < len(long_ids)
+
+
+# --- the mosaic payload never reaches manifest/full.json -------------------------
+#
+# The 2026-12-30 sync died in this step. ``manifest/full.json`` is written
+# LAST (cli.py, contracts.md §6), so every ``record["mosaic"]`` payload the
+# build accumulated was still live here and then serialized whole -- measured
+# at 7.0 GB for one catalog's 1,000 mosaics, twice over, since
+# ``oversized_manifest_warning`` re-serializes to size it. The payload is a
+# build-time intermediate with exactly one reader (``mosaics.documents_for``);
+# once its documents are bytes it is dead weight.
+
+
+def _full_and_gateway_with_one_mosaic() -> tuple[dict, dict]:
+    full, gateway = build_full_and_gateway()
+    full["rasters"] = {
+        "trimet/aerial/mosaic/image": {
+            "kind": "cog-mosaic",
+            "catalog": "trimet",
+            "read_url": "raster/trimet/aerial/mosaic/image/mosaic.json",
+            "items_url": "https://trimet.example.org/data/items.parquet",
+            "minzoom": 8,
+            "maxzoom": 16,
+            "mosaic_minzoom": 8,
+            "bounds": [-123.0, 45.0, -122.0, 46.0],
+            "mosaic": {
+                "quadkey_zoom": 8,
+                "minzoom": 8,
+                "maxzoom": 16,
+                "bounds": [-123.0, 45.0, -122.0, 46.0],
+                "items": [f"https://trimet.example.org/data/{n}.tif" for n in range(40)],
+                "tiles": {"02103": list(range(40))},
+                "item_count": 40,
+            },
+        }
+    }
+    return full, gateway
+
+
+def test_write_documents_writes_the_mosaic_documents(tmp_path):
+    full, gateway = _full_and_gateway_with_one_mosaic()
+    documents.write_documents(tmp_path, full, gateway)
+    assert (tmp_path / "raster/trimet/aerial/mosaic/image/mosaic.json").exists()
+
+
+def test_write_documents_drops_the_mosaic_payload_from_the_record(tmp_path):
+    """Once a record's mosaic documents are written, its payload is gone
+    from ``full`` -- so the ``manifest/full.json`` written after this step
+    never carries it, and the documents step stops holding the whole run's
+    item indexes at once."""
+    full, gateway = _full_and_gateway_with_one_mosaic()
+    documents.write_documents(tmp_path, full, gateway)
+    record = full["rasters"]["trimet/aerial/mosaic/image"]
+    assert "mosaic" not in record, "the payload is still on the record"
+    # The fields a client and the engine actually read are untouched.
+    assert record["minzoom"] == 8
+    assert record["maxzoom"] == 16
+    assert record["read_url"] == "raster/trimet/aerial/mosaic/image/mosaic.json"
+
+
+def test_dropping_the_payload_keeps_full_json_small(tmp_path):
+    """The size check that matters: the manifest this step leaves behind
+    must not grow with the mosaic's item count."""
+    full, gateway = _full_and_gateway_with_one_mosaic()
+    before = manifest.manifest_json_bytes(full)
+    documents.write_documents(tmp_path, full, gateway)
+    after = manifest.manifest_json_bytes(full)
+    assert after < before, (
+        f"the manifest did not shrink: {before} bytes before, {after} after"
+    )
+    assert "trimet.example.org/data/39.tif" not in siteio.json_body(full), (
+        "an item href from the mosaic payload reached manifest/full.json"
+    )

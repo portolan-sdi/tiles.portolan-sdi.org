@@ -96,7 +96,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
@@ -1532,12 +1532,15 @@ def shard_mosaic(
     return root, shards
 
 
-def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+def iter_documents_for(
+    full: Mapping[str, Any],
+) -> Iterator[tuple[str, str, dict[str, Any]]]:
     """Every mosaic document this run publishes, keyed by site-bucket key
     (contracts.md §8/§18), for every ``full["rasters"]`` record of kind
     ``cog-mosaic`` that carries a built ``mosaic`` payload
     (``manifest._attach_raster_mosaics`` attaches it before this ever
-    runs).
+    runs) -- yielded ``(raster id, key, document)``, ONE RECORD AT A TIME,
+    in ``(raster id, key)`` order.
 
     Two kinds of key per record since #42 (#36 G5): the small root
     document at ``root_document_key`` -- which is the record's own
@@ -1546,6 +1549,20 @@ def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     payload cannot be sharded (``shard_mosaic``'s malformed-input case)
     still publishes its single pre-#42 document at the root key alone.
 
+    **Lazy per record, and that is the point** (the 2026-12-30 sync
+    failure). This used to be ``documents_for``: one dict holding every
+    root and every shard for the whole run, built before a single byte
+    was written, while the manifest still held each record's own payload.
+    Peak memory therefore scaled with the run's mosaic COUNT, not with
+    its largest mosaic -- measured at 7.09 GB for one catalog's 1,000
+    mosaics, against a 16 GB runner, when a newly registered catalog took
+    the run from 1,376 mosaics to 2,556. Yielding per record lets the
+    caller write each record's documents and let them go, so the step
+    holds one record's index at a time.
+
+    The raster id travels with each document so the caller can tell when
+    a record is finished (the id changes) without re-parsing the key.
+
     Pure: reads ``full`` only, writes nothing -- ``documents.
     write_documents`` is what turns this into bytes, through the same
     bounded per-item writer every other generated document goes through
@@ -1553,16 +1570,27 @@ def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     there, never here, and one refused shard costs only itself."""
     rasters = full.get("rasters")
     if not isinstance(rasters, Mapping):
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-    for raster_id, record in rasters.items():
+        return
+    for raster_id in sorted(rasters):
+        record = rasters[raster_id]
         if not isinstance(record, Mapping) or record.get("kind") != "cog-mosaic":
             continue
         mosaic = record.get("mosaic")
         if not isinstance(mosaic, Mapping):
             continue
         root, shards = shard_mosaic(mosaic)
-        out[root_document_key(raster_id)] = root
+        documents = {root_document_key(raster_id): root}
         for prefix, shard in shards.items():
-            out[shard_document_key(raster_id, prefix)] = shard
-    return out
+            documents[shard_document_key(raster_id, prefix)] = shard
+        for key in sorted(documents):
+            yield raster_id, key, documents[key]
+
+
+def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """``iter_documents_for`` collected into one mapping, key to document.
+
+    Every mosaic document at once, which is exactly what the documents
+    step must NOT do (see ``iter_documents_for``) -- this stays for tests
+    and for any caller that genuinely wants the whole set and knows it is
+    small."""
+    return {key: document for _raster_id, key, document in iter_documents_for(full)}

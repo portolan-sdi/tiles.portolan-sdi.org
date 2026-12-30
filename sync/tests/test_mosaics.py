@@ -3543,16 +3543,39 @@ def test_a_stepped_record_publishes_one_document_tree_per_step():
 
 def test_a_series_record_publishes_no_mosaic_document_at_all():
     """The design's whole saving: a pure series serves its steps from the
-    publisher's own COGs, so there is no quadkey index to publish."""
+    publisher's own COGs, so there is no quadkey index to publish.
+
+    The record is ``kind: "cog-mosaic"`` deliberately, so the ruling is
+    exercised in ``_mosaic_payloads`` rather than vacuously satisfied by
+    the kind filter that runs before it -- a series record carrying
+    ``step_urls`` and NEITHER ``mosaic`` nor ``step_mosaics`` is the shape
+    whose branch this pins."""
     full = {
         "rasters": {
             "cat/col/lst": {
-                "kind": "cog",
+                "kind": "cog-mosaic",
                 "steps": ["2000-01", "2000-02"],
                 "step_urls": {
                     "2000-01": "https://example.com/lst/200001/lst.tif",
                     "2000-02": "https://example.com/lst/200002/lst.tif",
                 },
+            }
+        }
+    }
+    assert mosaics._mosaic_payloads("cat/col/lst", full["rasters"]["cat/col/lst"]) == []
+    assert mosaics.documents_for(full) == {}
+
+
+def test_a_series_record_publishes_nothing_through_the_cog_kind_either():
+    """And the kind a series record actually carries (its ``read_url`` is
+    one COG, so it serves through the plain ``cog`` path) publishes
+    nothing either."""
+    full = {
+        "rasters": {
+            "cat/col/lst": {
+                "kind": "cog",
+                "steps": ["2000-01"],
+                "step_urls": {"2000-01": "https://example.com/lst/200001/lst.tif"},
             }
         }
     }
@@ -3624,3 +3647,29 @@ def test_a_stepped_records_steps_are_sharded_one_step_at_a_time(monkeypatch):
     assert len(sharded) == 1, (
         f"taking one document sharded {len(sharded)} of the record's steps, expected 1"
     )
+
+
+def test_series_steps_refuses_a_table_too_large_to_read(tmp_path: Path):
+    """``series_steps`` reads the whole table into memory, and it is
+    reachable with NO count taken before it (``temporal.declared_shape``
+    short-circuits ``classify`` with no SQL at all, so a declared
+    temporal dimension on a huge mirror lands here directly). A table
+    over the ceiling is not a series of single rasters, and reading it is
+    the 2026-12-30 OOM again -- so it is refused exactly as
+    ``mosaic_for`` refuses one."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=3), temporal_columns=("start_datetime",))
+    steps, meta, warnings = mosaics.series_steps(str(items), "data", max_items=2)
+    assert steps == {}
+    assert meta == {}
+    assert any("3 items exceeds MAX_MOSAIC_ITEMS (2)" in w for w in warnings)
+
+
+def test_series_steps_builds_a_table_at_exactly_the_ceiling(tmp_path: Path):
+    """The ceiling is inclusive, the same way ``mosaic_for``'s is
+    (``count > max_items``): a series of exactly the limit still builds."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=3), temporal_columns=("start_datetime",))
+    steps, _, warnings = mosaics.series_steps(str(items), "data", max_items=3)
+    assert list(steps) == ["2000-01", "2000-02", "2000-03"]
+    assert warnings == []

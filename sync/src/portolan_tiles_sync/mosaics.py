@@ -104,7 +104,7 @@ from urllib.parse import urljoin, urlsplit
 
 import duckdb
 
-from .ids import sanitize_segment
+from .ids import is_valid_segment
 from .models import Catalog, Collection
 from .probe import MAX_WEB_MERCATOR_LAT as _MAX_WEB_MERCATOR_LAT
 from .probe import zoom_from_gsd
@@ -775,21 +775,6 @@ def _coalesced_time(present: Sequence[str]) -> str:
     answer and must not be empty."""
     columns = ", ".join(_quoted_ident(name) for name in present)
     return f"CAST(coalesce({columns}) AS VARCHAR)"
-
-
-def _accepted_label(label: str) -> bool:
-    """Whether ``label`` can be a step label as it stands.
-
-    A label is a URL path segment (``/raster/{id}/{preset}/{step}/...``)
-    and a WMTS ``<Value>``, so it faces exactly the character set
-    ``ids.sanitize_segment`` enforces on every other identifier this
-    service publishes. A value that sanitizes to something DIFFERENT is
-    REFUSED rather than renamed: the renamed segment names a step the
-    publisher's own data does not have, so a client reading the label
-    back out of the TileJSON would ask for a step the engine cannot find,
-    and the publisher would have no way to tell why. (``2025.Q4``, the
-    headline case, sanitizes to itself.)"""
-    return bool(label) and sanitize_segment(label) == label
 
 
 def _named_steps(labels: Sequence[str]) -> str:
@@ -1547,9 +1532,16 @@ def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str]
     Two classes of label are DROPPED with a warning rather than
     published:
 
-    * one that ``sanitize_segment`` would rename (``_accepted_label``) --
-      a label is a URL segment, and a renamed one names a step nothing
-      serves;
+    * one that is not already a legal path segment
+      (``ids.is_valid_segment``, which is the one home of that character
+      set: a segment is legal exactly when it is a fixed point of
+      ``sanitize_segment``). A label is a URL segment
+      (``/raster/{id}/{preset}/{step}/...``) and a WMTS ``<Value>``, and
+      it is REFUSED rather than renamed: the renamed segment names a step
+      the publisher's own data does not have, so a client reading the
+      label back out of the TileJSON would ask for a step the engine
+      cannot find, and the publisher would have no way to tell why.
+      (``2025.Q4``, the headline case, is already legal.)
     * one with no row a mosaic could place -- every row's ``id`` or
       ``bbox`` NULL (REVIEW FOCUS 3). Advertising such a step would make
       the engine 404 on a step the TileJSON promised. A step whose rows
@@ -1632,7 +1624,7 @@ def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str]
             # in no step at all. Counted, never guessed into one.
             unlabelled += 1
             continue
-        if not _accepted_label(label):
+        if not is_valid_segment(label):
             renamed.append(label)
             continue
         if not placeable:
@@ -1642,8 +1634,8 @@ def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str]
 
     if unlabelled:
         warnings.append(
-            f"steps for {items_url!r}: {unlabelled} row group(s) carry no step label "
-            "at all (a NULL partition value or timestamp) and are in no step"
+            f"steps for {items_url!r}: {unlabelled} group(s) of rows carry no step "
+            "label at all (a NULL partition value or timestamp) and are in no step"
         )
     if renamed:
         warnings.append(
@@ -1664,6 +1656,7 @@ def series_steps(
     items_url: str,
     asset_key: str,
     *,
+    max_items: int = MAX_MOSAIC_ITEMS,
     denied_hosts: AbstractSet[str] = frozenset(),
     allowed_hosts: AbstractSet[str] | None = None,
     item_bases_by_id: Mapping[str, str] | None = None,
@@ -1687,7 +1680,7 @@ def series_steps(
     ``{}`` when no step survives.
 
     Labels are ``step_labels``' rule 2 -- the timestamp normalised to
-    MONTH -- and face the same ``_accepted_label`` gate for the same
+    MONTH -- and face the same ``ids.is_valid_segment`` gate for the same
     reason. There is no partition value to prefer here: a collection with
     a temporal partition key classifies as ``STEPPED``, not ``SERIES``.
     The first item of a month wins, oldest first.
@@ -1698,6 +1691,17 @@ def series_steps(
     ``allowed_hosts`` and ``item_bases_by_id`` mean what they mean there,
     with the same defaults, and a refused row is folded into one summary
     warning rather than one per row.
+
+    **``max_items`` is the same refusal ``mosaic_for`` makes, for the same
+    reason, and it is not optional here.** This scan ``fetchall``s the
+    whole table, and the path is reachable with no count taken anywhere
+    before it: ``temporal.declared_shape`` short-circuits ``classify``
+    with no SQL at all, so a publisher who DECLARES a temporal dimension
+    on a 51-million-row mirror arrives here directly, and an INFERRED
+    series only needs ``distinct_bbox == 1``. A series is *expected* to
+    be one item per step -- a few hundred rows -- so a table over the
+    ceiling is not a series at all, and reading it into memory is the
+    2026-12-30 OOM again. Refused as ``({}, {}, [warning])``.
     """
     warnings: list[str] = []
     url_literal = _quoted_literal(items_url)
@@ -1705,6 +1709,19 @@ def series_steps(
     try:
         connection = _connect(items_url)
         _set_utc(connection)
+        count = connection.execute(
+            f"SELECT count(*) FROM read_parquet({url_literal})"
+        ).fetchone()[0]
+        if count > max_items:
+            return (
+                {},
+                {},
+                [
+                    f"series for {items_url!r} asset {asset_key!r} refused: {count} items "
+                    f"exceeds MAX_MOSAIC_ITEMS ({max_items}); a time series of single "
+                    "rasters does not have that many items"
+                ],
+            )
         present = _present_columns(connection, url_literal, TEMPORAL_COLUMNS)
         if not present:
             return (
@@ -1764,7 +1781,7 @@ def series_steps(
             or ymax is None
         ):
             continue
-        if not _accepted_label(label):
+        if not is_valid_segment(label):
             if label not in renamed:
                 renamed.append(label)
             continue
@@ -1883,7 +1900,7 @@ def step_document_key(raster_id: str, step: str) -> str:
     ``shard_document_key`` on the same string -- the engine derives a
     shard's location from the root URL it already holds and from nothing
     else (``shard_document_key``), and a step is just another root. The
-    step is sanitized before it ever gets here (``_accepted_label``), so
+    step is sanitized before it ever gets here (``ids.is_valid_segment``), so
     it is a legal single URL segment."""
     return root_document_key(f"{raster_id}/{step}")
 

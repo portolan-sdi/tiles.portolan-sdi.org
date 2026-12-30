@@ -287,9 +287,21 @@ parsed from the right exactly as `/rendered` already is: the last three segments
 are `{z}/{x}/{y}.{ext}`, and whether the segment before them is a preset or a
 step is decided by segment count against the record.
 
-An unknown step is a 400 naming the valid range, never a silent nearest-match
-and never a 500. A step segment on a non-temporal layer is a 404 from the route
-parse, not a 500.
+An unknown step is a **404** with the service's existing fixed body,
+`{"error": "not found"}` — identical to an unknown preset today
+(`app.py:654-656`). Not a 400, and never a message naming the valid range: §17
+binds every error body to this module's own fixed generic strings, "never a URL,
+host, dataset path, preset id or upstream error text" (`respond.py:141-145`),
+and a step label is exactly that class of request-derived text. An earlier draft
+of this design specified "a 400 naming the valid range"; that is not
+implementable here, and the 404 needs no new status, no new error constant and
+no change to §17's table.
+
+The valid step list is discoverable where a client should already be looking —
+TileJSON and WMTS capabilities — which is the design's "one small document"
+goal, not an error body.
+
+A step segment on a non-temporal layer is a 404 from the route parse.
 
 ### What stops happening
 

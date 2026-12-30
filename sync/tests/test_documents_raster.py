@@ -328,10 +328,21 @@ def test_manifest_raster_json_is_critical_and_survives_the_8mib_cap(tmp_path, mo
 
 
 def test_manifest_raster_json_past_the_critical_limit_stops_the_build(tmp_path, monkeypatch):
-    monkeypatch.setattr(documents, "MAX_CRITICAL_DOCUMENT_BYTES", 10)
+    # The limit must bite the raster manifest, not lookup.json/index.json,
+    # which write_documents pre-measures against the same constant: keep it
+    # comfortably above this fixture's lookup/index sizes and pad only the
+    # raster manifest past it.
+    monkeypatch.setattr(documents, "MAX_CRITICAL_DOCUMENT_BYTES", 200_000)
+    real_build = documents.build_raster_manifest
+
+    def padded(full, now_iso, *, warnings):
+        doc = real_build(full, now_iso, warnings=warnings)
+        return {**doc, "pad": "x" * 300_000}
+
+    monkeypatch.setattr(documents, "build_raster_manifest", padded)
     record = _raster_record(presets={"fwi": {"bidx": [1], "rescale": [[0, 1000]]}})
     full, gateway = _full_with_rasters({"unosat/fwi-rp10": record})
-    with pytest.raises(documents.DocumentTooLargeError):
+    with pytest.raises(documents.DocumentTooLargeError, match="manifest/raster.json"):
         documents.write_documents(tmp_path, full, gateway)
 
 

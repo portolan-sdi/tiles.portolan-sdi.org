@@ -943,12 +943,15 @@ def errors_404() -> dict[str, str]:
 #: so the page's "see index.json" links still resolve).
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 
-#: ``lookup.json`` and ``index.json`` are the two documents a client needs
-#: to find anything at all, and ``publish.py --delete`` removes from the
-#: bucket whatever this run did not write -- so refusing to write one for
-#: its size would delete it from production (review fix round 5, ruling 6:
-#: the reviewer measured ``lookup.json`` at 15,196,029 bytes for 5,002
-#: tilesets with 2,048-character hrefs, i.e. gone). They are exempt from
+#: ``lookup.json`` and ``index.json`` are the documents a client needs
+#: to find anything at all, and ``manifest/raster.json`` is what the
+#: raster-data Lambda needs to answer at all; ``publish.py --delete``
+#: removes from the bucket whatever this run did not write -- so refusing
+#: to write one for its size would delete it from production (review fix
+#: round 5, ruling 6: the reviewer measured ``lookup.json`` at 15,196,029
+#: bytes for 5,002 tilesets with 2,048-character hrefs, i.e. gone; the
+#: 2026-12-30 outage: ``manifest/raster.json`` at 21,882,885 bytes was
+#: skipped, deleted, and every ``/raster`` request 502ed). They are exempt from
 #: ``MAX_DOCUMENT_BYTES`` and bounded by this far higher hard limit instead;
 #: past it the documents step raises and the build stops, having written
 #: nothing, rather than publishing a site missing its index.
@@ -1643,12 +1646,19 @@ def write_documents(
             counts=raster_manifest_counts,
         ):
             raster_manifest_doc = build_raster_manifest(full, now_iso, warnings=warnings)
-            _write_bounded(
+            # manifest/raster.json is load-bearing the same way lookup.json
+            # and index.json are: the raster-data Lambda holds /healthz at
+            # 503 until it loads this document, so a run that skips it for
+            # size lets ``publish.py --delete`` remove it from the bucket
+            # and every /raster request 502s until the next good publish
+            # (2026-12-30 outage: 21,882,885 bytes against the 8 MiB
+            # MAX_DOCUMENT_BYTES). Write it as critical: exempt from the
+            # per-document cap, hard-fail past MAX_CRITICAL_DOCUMENT_BYTES.
+            _write_critical(
                 out_dir,
                 "manifest/raster.json",
                 raster_manifest_doc,
                 keys=written,
-                warnings=warnings,
             )
         guard.finish_counts(raster_manifest_counts, warnings)
 

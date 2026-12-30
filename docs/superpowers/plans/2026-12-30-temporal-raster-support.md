@@ -248,14 +248,21 @@ on timestamp aggregates in this environment. Decision table, in order:
 returns that answer and issues no SQL at all. Inference runs only when nothing
 is declared, and never downgrades a declared axis. Otherwise:
 
-| condition | shape |
+| condition (first match wins; `temporal_partition` means `partition_keys`
+is non-empty AND `partition:strategy == "temporal"` — a spatially partitioned
+collection, e.g. keys `[zone]`, must never reach the partition rows) | shape |
 |---|---|
 | no temporal column present | `PLAIN` |
+| `temporal_partition` and `distinct_bbox > 1` and `distinct_time > 1` | `SCENES` |
+| `temporal_partition` and `distinct_bbox > 1` | `STEPPED` |
 | `distinct_time <= 1` | `PLAIN` |
 | `distinct_bbox == 1` | `SERIES` |
-| `partition_keys` and `distinct_bbox > 1` and `distinct_time > 1` | `SCENES` |
-| `partition_keys` and `distinct_bbox > 1` | `STEPPED` |
 | otherwise | `PLAIN` |
+
+The partition rows come **first**: the mirror a stepped collection declares is
+one partition's parquet, so its scan shows one timestamp, and a
+`distinct_time <= 1` row evaluated earlier would make `STEPPED` unreachable
+(found by Task 1's implementer — ruling R8).
 
 A `STEPPED` verdict is reached on the whole-collection aggregate here; Task 2
 confirms it per partition when it builds. `SCENES` is reported so the caller can

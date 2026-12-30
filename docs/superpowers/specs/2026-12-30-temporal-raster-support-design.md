@@ -63,8 +63,9 @@ which is the original request this whole thread started from.
 - **Arbitrary datetime interpolation.** Only declared or discovered steps are
   addressable; `?time=2025-07-13` against a quarterly collection is an error,
   not a nearest-match.
-- **Scene collections** whose items overlap in both space and time and need a
-  choice rule (least cloud, latest). Out of scope here; see "What's left open".
+- **Scene archives get no raster layer at all.** Not deferred — ruled out, with
+  `tge-labs/s2-stac-geoparquet` as the worked example. See "Scene archives"
+  below for why, and for what serves them instead.
 - Changing anything about how non-temporal collections are served.
 
 ## Anti-goals — this fails even if it technically works
@@ -110,7 +111,17 @@ openlandmap-ecodatacube LST, items.parquet
   no grid:code column · 1 distinct bbox · 264 distinct start_datetime
   datetime NULL on all 264; start_datetime/end_datetime populated on all 264
   → pure temporal series
+
+s2-stac-geoparquet sentinel-2-c1-l2a
+  30.4M items (sibling sentinel-2-l2a: 51.25M) · 2015-10 -> now
+  partition:strategy temporal, keys [year]; no collection-level mirror asset
+  → scene archive: neither a mosaic nor a series (see "Scene archives" below)
 ```
+
+All three declare their time honestly, and all three need different handling —
+which is the whole argument for a declaration. Note that the first and third
+both carry `partition:strategy: temporal`, so that field alone cannot separate
+them.
 
 `datetime` being null is **correct** STAC for an item covering an interval, not
 sloppiness. Both catalogs are well-formed. The defect is entirely ours:
@@ -171,18 +182,49 @@ Two sources, declaration first:
    only `{type, extent}`, which duplicates `extent.temporal.interval` and tells
    a consumer nothing new.
 2. **Inferred**, when no declaration is present — which is every catalog today.
-   One extra aggregate on the item mirror, alongside the count the pricing stage
-   already runs:
+   One extra aggregate alongside the count the pricing stage already runs:
 
    ```sql
    SELECT count(*),
           count(DISTINCT (bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax)),
           count(DISTINCT coalesce(datetime, start_datetime))
-   FROM read_parquet(<mirror>)
+   FROM read_parquet(<one partition>)
    ```
 
-   `distinct_bbox = 1 AND distinct_time > 1` → temporal series. This is cheap
-   (same scan, more aggregates) and decisive on both reference catalogs.
+**Per partition, not per collection.** This is the correction the
+`s2-stac-geoparquet` test case forced, and getting it wrong would have left the
+Sentinel-2 quarterly mosaics — the headline case — without a time axis.
+
+`partition:strategy: temporal` does **not** by itself mean "steppable". Both of
+these declare it:
+
+```
+quarterly mosaics : partition:keys [quarter] · quarter=*/items.parquet
+s2 scene archive  : partition:keys [year]    · year=*/*.parquet
+```
+
+What separates them is what is *inside* one partition, measured:
+
+```
+quarter=2025.Q4 :  29,738 items · 29,738 distinct bbox · 1 distinct start_datetime
+year=2025       :  millions of items · millions of distinct datetimes
+```
+
+One partition of the mosaics is a single complete view at one instant; one
+partition of the scene archive is a year of overlapping acquisitions. So:
+
+- `distinct_bbox = 1 AND distinct_time > 1` over the whole collection → a
+  temporal series of single rasters (openlandmap LST).
+- `partition:keys` present AND one partition has a single (or near-single)
+  timestamp → each partition is a **step**, and the items within it are a
+  spatial mosaic (the quarterly mosaics: both axes).
+- `partition:keys` present and one partition has many timestamps over many
+  footprints → a **scene archive**. Not a mosaic and not a series; see the
+  non-goal below.
+
+Run against a whole collection instead, the first rule would see the quarterly
+mosaics' 29,738 distinct bboxes, call them one plain spatial mosaic, and never
+discover the quarters.
 
 A declaration always wins over inference. Inference never *downgrades* a
 declared spatial mosaic.
@@ -241,13 +283,62 @@ items, everywhere."
 - Whether `sampling: "point"` versus `"area"` changes anything in rendering (it
   probably only affects how a label is *displayed*, not which tile is served).
 
+## Scene archives, and why they get nothing
+
+`tge-labs/s2-stac-geoparquet` is the case that settles this. Measured:
+
+- `sentinel-2-c1-l2a` holds **30.4 million** items; `sentinel-2-l2a` holds
+  **51.25 million**. `MAX_MOSAIC_ITEMS` is 1,000,000.
+- Its only collection-level asset is `thumbnail`. The items sit behind
+  `partition:glob`, so `mosaics.items_asset_href` finds nothing and **no mosaic
+  candidate is proposed today**, before any of this design.
+- Live: `/catalogs/s2-stac-geoparquet/index.json` serves two tilesets
+  (`stats`, `stats-c1`) and `rasters: []`.
+
+It should stay that way. There is no single correct composite of 30 million
+overlapping scenes at different dates and cloud cover; first-wins would produce
+an arbitrary cloudy patchwork, which is worse than no layer. A choice rule
+(least cloud, most recent) is a *query*, and a query belongs to the client, not
+to a nightly batch that must pick one answer for everybody.
+
+**Three complementary layers serve this, and all three already exist:**
+
+| need | served by | how |
+|---|---|---|
+| "show something" basemap | `sentinel-2-quarterly-cloudless-mosaics` | raster tiles; z0–z9 today from the collection overview, full resolution and per-quarter once this design lands |
+| coverage / scene search | `s2-stac-geoparquet/stats-c1` | its `pmtiles` asset (role `visual`) plus a default style — already two tilesets and two styles on the service |
+| the scenes themselves | the published STAC-GeoParquet | the client range-reads it directly, which is what the catalog description says it is for |
+
+### The client contract this must not break
+
+`cng-map-widgets`' imagery-search renders scenes **client-side** — range reads
+against the GeoParquet for search, then deck.gl-raster against the chosen COG.
+It needs no raster service for scenes, which is why the non-goal above costs
+nothing.
+
+But it does use this service for one thing, and the mechanism is specific:
+`preferServerTiles`/`resolveCogTileset` looks up a **collection-level overview
+COG by its href** in `lookup/{shard}.json`, and when this service has pre-tiled
+that exact file it uses `/raster/{id}/{preset}/tilejson.json` instead of
+rendering in-browser. Its own comment records checking nine scene hrefs on
+2026-12-15, all absent — the service indexes collection-level assets, not items.
+
+**A temporal record must therefore key every step's overview COG href into
+`lookup.json`, not only its item-mirror URL.** Today `raster_lookup_href` keys a
+`cog-mosaic` by `items_url` alone. Left that way, per-quarter overviews would be
+invisible to that lookup and the widget would silently fall back to
+client-side-rendering a 1.5 GB COG — a performance regression with no error
+anywhere. The builder owns the lookup shape; this is the requirement it must
+satisfy, and it is worth a test that asserts a step's overview href resolves.
+
 ## What's left open, deliberately
 
-- **Scene collections.** Items overlapping in both space and time need a choice
-  rule. `grid:code` does *not* settle this: it is Item-only by schema, carries
-  no disjointness guarantee (Planet Ortho Tiles overlap neighbours by 1 km *by
-  design*), says nothing about time, and N time steps over one footprint all
-  carry the same code. Deferred.
+- **A choice rule for overlapping items** (least cloud, most recent) within a
+  single step, should a future collection need one. `grid:code` does *not*
+  settle it: Item-only by schema, no disjointness guarantee (Planet Ortho Tiles
+  overlap neighbours by 1 km *by design*), silent on time, and N time steps over
+  one footprint all carry the same code. The widget reads no `grid:code` or
+  `proj:*` either, so nothing downstream depends on it today.
 - **One-item collections.** 622 of them in `openlandmap-ecodatacube`, with no
   collection-level COG, so suppressing them would remove their only raster
   layer. They are the degenerate case of this design — a time axis of length

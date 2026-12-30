@@ -63,8 +63,20 @@ def _sql_literal(value: object) -> str:
     return repr(value)
 
 
+#: The DuckDB type a stac-geoparquet mirror's
+#: ``datetime``/``start_datetime``/``end_datetime`` columns read back as:
+#: stac-geoparquet writes them as ``timestamp[us, tz=UTC]``, which is a
+#: TIMESTAMPTZ here -- the type whose aggregates need
+#: ``temporal.classify``'s ``CAST(... AS VARCHAR)``.
+_TEMPORAL_COLUMN_TYPE = "TIMESTAMP WITH TIME ZONE"
+
+
 def _write_items_parquet(
-    path: Path, rows: list[dict], *, resolution_columns: tuple[str, ...] = ()
+    path: Path,
+    rows: list[dict],
+    *,
+    resolution_columns: tuple[str, ...] = (),
+    temporal_columns: tuple[str, ...] = (),
 ) -> None:
     """``rows`` -- each ``{"id": ..., "bbox": (xmin, ymin, xmax, ymax),
     "assets": {key: href_or_None, ...}}`` -- written as a parquet file
@@ -77,12 +89,19 @@ def _write_items_parquet(
     column absent from the table is exactly what ``mosaics.
     _present_columns`` has to detect, since naming it in the scan's own
     SELECT would fail the whole scan). Each row may then carry that key,
-    or omit it for a NULL."""
+    or omit it for a NULL.
+
+    ``temporal_columns`` names which of ``temporal.TEMPORAL_COLUMNS`` the
+    table carries, on the same opt-in terms and for the same reason --
+    a collection with no time axis at all has none of them, which is
+    what ``temporal.classify`` has to detect. Each row may carry that key
+    as an ISO 8601 string (cast to the column's timestamp type on
+    insert), or omit it for a NULL."""
     asset_keys = sorted({key for row in rows for key in row["assets"]})
     asset_fields = ", ".join(f"{key} STRUCT(href VARCHAR)" for key in asset_keys)
-    extra_fields = "".join(
-        f', "{name}" {_RESOLUTION_COLUMN_TYPES[name]}' for name in resolution_columns
-    )
+    extra_columns = [(name, _RESOLUTION_COLUMN_TYPES[name]) for name in resolution_columns]
+    extra_columns += [(name, _TEMPORAL_COLUMN_TYPE) for name in temporal_columns]
+    extra_fields = "".join(f', "{name}" {type_}' for name, type_ in extra_columns)
     connection = duckdb.connect()
     connection.execute(
         f"""
@@ -99,9 +118,7 @@ def _write_items_parquet(
             f"{key}: " + (f"{{href: '{row['assets'][key]}'}}" if row["assets"][key] else "NULL")
             for key in asset_keys
         )
-        extra_values = "".join(
-            f", {_sql_literal(row.get(name))}" for name in resolution_columns
-        )
+        extra_values = "".join(f", {_sql_literal(row.get(name))}" for name, _ in extra_columns)
         connection.execute(
             "INSERT INTO items VALUES (?, "
             f"{{xmin: {xmin}, ymin: {ymin}, xmax: {xmax}, ymax: {ymax}}}, "

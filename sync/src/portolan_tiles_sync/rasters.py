@@ -75,11 +75,18 @@ MAX_ASSET_KEY_LENGTH = 64
 
 def sanitize_asset_key(key: str) -> str:
     """``key`` cut to the asset-key grammar (contracts.md §1): every
-    character outside ``[A-Za-z0-9._~:@-]`` replaced by ``-``, cut to 64
-    characters (the last 9 replaced by ``-`` plus 8 hex digits of the
-    SHA-256 of the full sanitized key, mirroring ``ids.sanitize_segment``'s
-    own truncation shape) when longer. An empty result becomes ``_``."""
+    character outside ``[A-Za-z0-9._~:@-]`` replaced by ``-``, then every
+    run of adjacent dots collapsed to the same number of ``_``
+    (``ids.collapse_dot_runs`` -- the asset-key grammar admits ``.``, same
+    as a collection-path segment, so it needs the same "no substring
+    ``..``" guard; a publisher's depth-band naming like ``b0cm..20cm``
+    would otherwise sanitize to a raster ID the edge 404s on every
+    request, contracts.md §1/§2), then cut to 64 characters (the last 9
+    replaced by ``-`` plus 8 hex digits of the SHA-256 of the full
+    sanitized key, mirroring ``ids.sanitize_segment``'s own truncation
+    shape) when longer. An empty result becomes ``_``."""
     sanitized = _ASSET_KEY_DISALLOWED.sub("-", key)
+    sanitized = ids.collapse_dot_runs(sanitized)
     if len(sanitized) > MAX_ASSET_KEY_LENGTH:
         digest = hashlib.sha256(sanitized.encode("utf-8")).hexdigest()[:8]
         sanitized = f"{sanitized[: MAX_ASSET_KEY_LENGTH - 9]}-{digest}"

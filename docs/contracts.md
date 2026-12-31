@@ -89,7 +89,17 @@ Public base URL: `https://tiles.portolan-sdi.org` (config name `PUBLIC_BASE`).
   rewritten: a silently slugified preset id would not match the one the
   browser uses, and `docs/plan.md`'s whole point is that our rendering
   matches the browser's. An **asset key** in a `/raster` path obeys the
-  same rule. The reserved preset id is `default` -- narrowed by the final
+  same character class, but — unlike a preset id — it names one more
+  segment of a raster ID rather than being validated on its own, so it is
+  *sanitized* into that segment (`rasters.sanitize_asset_key`) rather than
+  dropped when it strays outside the class: every character outside the
+  class becomes `-`, and, exactly like a collection-path segment
+  (`ids.sanitize_segment`'s own `ids.collapse_dot_runs`), every run of
+  adjacent `.` is collapsed to the same number of `_` — a publisher's own
+  depth-band naming (`b0cm..20cm`) sanitizes to `b0cm__20cm`, never to a
+  segment carrying the substring `..`, which §2's edge 404s unconditionally
+  regardless of where in the URI it falls. The reserved preset id is
+  `default` -- narrowed by the final
 review's I5 ruling: no rung/override may **invent** the id `default`, but
 a publisher's own `renders` key that happens to be spelled `default` is
 real render-extension data, not a fabricated id, and keeps it (§18 point
@@ -2156,12 +2166,15 @@ Each such `item_assets` key becomes one candidate at the same
 `{catalog}/{collection path}/mosaic/{asset key}` id the override form
 already used (`mosaics.candidates_for` × `manifest._mosaic_targets`), with
 the key sanitized by `rasters.sanitize_asset_key` exactly as every other
-raster ID's asset segment is. Nothing here reads a catalog or collection
-id, so no catalog is ever special-cased. Two `item_assets` keys that
-sanitize to the same segment (`my data` and `my-data`) are one id: the
-first in asset-key order keeps it — `rasters.assign_raster_ids`' own call
-for a colliding raster ID — and the loser is named in a warning, never
-dropped silently.
+raster ID's asset segment is — §1's asset-key-grammar bullet's dot-collapse
+clause included, so a depth-band key like `b0cm..20cm` lands at
+`b0cm__20cm`, never at a segment the edge 404s on. Nothing here reads a
+catalog or collection id, so no catalog is ever special-cased. Two
+`item_assets` keys that sanitize to the same segment (`my data` and
+`my-data`, or a `b0cm..20cm`/`b0cm__20cm` pair) are one id: `manifest.
+_mosaic_targets` keeps whichever sanitizes to it first in collection order
+and warns naming the loser's own catalog/collection/asset key, never
+dropping either silently.
 
 Every existing gate still applies, and one is extended: an items table over
 `mosaics.MAX_MOSAIC_ITEMS` is refused inside `mosaic_for`; `deny.yaml`'s

@@ -21,7 +21,7 @@ import httpx
 import pytest
 from _raster_fixtures import build_cog_bytes
 
-from portolan_tiles_sync import probe, rasters
+from portolan_tiles_sync import ids, probe, rasters
 from portolan_tiles_sync.models import AssetRef, Collection
 from portolan_tiles_sync.probe import CogProbe, Limiter, ProbeFailure, ZarrProbe
 
@@ -700,6 +700,76 @@ def test_sanitize_asset_key_truncates_long_keys():
     long_key = "a" * 100
     sanitized = rasters.sanitize_asset_key(long_key)
     assert len(sanitized) <= rasters.MAX_ASSET_KEY_LENGTH
+
+
+def test_sanitize_asset_key_collapses_adjacent_dots():
+    # The live bug (openlandmap-ecodatacube): depth-band asset keys like
+    # "b0cm..20cm" are real-world publisher naming. "." is inside the
+    # asset-key grammar, so unlike a disallowed character it would
+    # otherwise survive untouched -- but the substring ".." must never
+    # reach a raster ID, since the edge 404s any URI containing it
+    # (contracts.md §1/§2), regardless of position.
+    assert rasters.sanitize_asset_key("b0cm..20cm") == "b0cm__20cm"
+    assert rasters.sanitize_asset_key("..") == "__"
+    assert ".." not in rasters.sanitize_asset_key("a..b..c")
+
+
+def test_raster_id_with_a_dotted_asset_segment_never_contains_a_double_dot():
+    raw_asset_key = "bd.core_iso.11272.2017.g.cm3_m_30m_b0cm..20cm"
+    raster_id = rasters.raster_id("openlandmap-ecodatacube", "col/mosaic", raw_asset_key)
+    assert ".." not in raster_id
+    # The fixed ID is a legal segment by the single rule every other
+    # identifier in this codebase is checked against (ids.is_valid_segment
+    # is a fixed point of ids.sanitize_segment) -- so it is exactly the ID
+    # that would ever be advertised AND exactly the ID documents are
+    # written under, never two different strings.
+    assert ids.is_valid_segment(raster_id.rsplit("/", 1)[-1])
+
+
+def test_assign_raster_ids_resolves_a_collision_created_by_dot_collapsing():
+    """Collision-safety check (ruling in the task brief): if collapsing
+    ".." ever makes two distinct asset keys sanitize to the same segment
+    -- "b0cm..20cm" and a sibling literally spelled "b0cm__20cm" -- the
+    existing bump machinery (``-2``, ``-3``, ...) resolves it exactly like
+    any other raster-ID collision, naming both sides in a warning. Neither
+    candidate is silently dropped or silently served under the other's
+    id."""
+    collection_href = "https://example.com/cat/col"
+    candidates = [
+        rasters.RasterCandidate(
+            catalog="cat",
+            collection_id="col",
+            collection_href=collection_href,
+            asset_key="b0cm..20cm",
+            href="https://example.com/a.tif",
+            kind="cog",
+            asset_type=None,
+            title=None,
+            description=None,
+            license=None,
+            attribution=None,
+        ),
+        rasters.RasterCandidate(
+            catalog="cat",
+            collection_id="col",
+            collection_href=collection_href,
+            asset_key="b0cm__20cm",
+            href="https://example.com/b.tif",
+            kind="cog",
+            asset_type=None,
+            title=None,
+            description=None,
+            license=None,
+            attribution=None,
+        ),
+    ]
+
+    assigned, warnings = rasters.assign_raster_ids(candidates)
+
+    assigned_ids = set(assigned.values())
+    assert len(assigned_ids) == 2  # neither candidate silently lost its record
+    assert all(".." not in rid for rid in assigned_ids)
+    assert any("collision" in warning for warning in warnings)
 
 
 # ---------------------------------------------------------------------------

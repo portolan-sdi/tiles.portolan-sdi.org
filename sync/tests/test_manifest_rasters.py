@@ -1696,12 +1696,18 @@ def _prepare_partition_per_file(
     partitions: list[str],
     declared_values: list[str] | None = None,
     mirror: str | None = None,
+    glob: bool = False,
 ):
     """The headline quarterly shape, as the catalog actually publishes it
     (ruling R9): one parquet PER quarter under its own
     ``quarter=<label>/`` directory, none of them carrying a ``quarter``
     column, and the collection declaring exactly ONE of them -- its newest
     -- as the mirror.
+
+    ``glob`` declares the partition GLOB as the mirror instead
+    (``./quarter=*/items.parquet``) -- the other real shape, where DuckDB
+    derives the hive key as a COLUMN over every partition at once and the
+    column path serves the steps.
 
     ``declared_values`` is the ``cube:dimensions`` temporal dimension's
     own ``values``: the partition labels the publisher says exist, which
@@ -1735,7 +1741,9 @@ def _prepare_partition_per_file(
         declared=True,
     )
     original["assets"]["geoparquet-items"]["href"] = (
-        f"./quarter={mirror or partitions[-1]}/items.parquet"
+        "./quarter=*/items.parquet"
+        if glob
+        else f"./quarter={mirror or partitions[-1]}/items.parquet"
     )
     if declared_values is not None:
         original["cube:dimensions"]["time"]["values"] = declared_values
@@ -1842,11 +1850,17 @@ def test_per_file_steps_are_charged_once_per_step_table_not_once_per_scan(tmp_pa
     once each, so the run's budget is charged the SUM of those tables --
     six items over three quarters -- and never the ``scan_count``
     inflation that prices N filtered scans of ONE table (which would have
-    charged 6 x 4 = 24 here)."""
+    charged 6 x 4 = 24 here).
+
+    Past the whole budget it DEGRADES to the one quarter its mirror holds
+    (review of R9, important 1): the sum of the step tables is what the
+    stepped build costs, and a charge no run could ever pay must not be
+    called "deferred to a later run" -- the plain pass over the mirror is
+    two items and fits easily."""
     fits_dir = tmp_path / "fits"
-    deferred_dir = tmp_path / "deferred"
+    degraded_dir = tmp_path / "degraded"
     fits_dir.mkdir()
-    deferred_dir.mkdir()
+    degraded_dir.mkdir()
     quarters = ["2025.Q2", "2025.Q3", "2025.Q4"]
     monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 6)
     fits = _run(
@@ -1857,9 +1871,45 @@ def test_per_file_steps_are_charged_once_per_step_table_not_once_per_scan(tmp_pa
     assert fits.full["rasters"]["synthcat/grid/mosaic/visual"]["steps"] == quarters
 
     monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 5)
-    deferred = _run(
+    degraded = _run(
         _prepare_partition_per_file(
-            deferred_dir, partitions=quarters, declared_values=quarters
+            degraded_dir, partitions=quarters, declared_values=quarters
         )
     )
-    assert "synthcat/grid/mosaic/visual" not in deferred.full["rasters"]
+    record = degraded.full["rasters"]["synthcat/grid/mosaic/visual"]
+    # The layer still serves -- as the one quarter the mirror itself is.
+    assert record["steps"] is None
+    assert record["mosaic"]["item_count"] == 2
+    assert record["read_url"] == "raster/synthcat/grid/mosaic/visual/mosaic.json"
+    assert any(
+        "ONE plain mosaic" in w and "6 items" in w and "no later run" in w
+        for w in degraded.warnings
+    ), degraded.warnings
+    # The charge is the sum, so the scan count is never named here -- each
+    # of those tables is read once.
+    assert not any("scan(s)" in w for w in degraded.warnings), degraded.warnings
+    assert not any("deferred to a later run" in w for w in degraded.warnings)
+    jsonschema.validate(degraded.full, _load_schema("manifest-full.schema.json"))
+
+
+def test_a_hive_glob_mirror_still_serves_its_steps_through_the_column(tmp_path):
+    """Review of R9, minor 1: the GLOB mirror's own ``quarter=*`` segment
+    is no label, and falling through to the column path is the DESIGNED
+    answer -- DuckDB derives the hive key as a column over every
+    partition at once. So the axis is served, and nothing says otherwise:
+    a warning here fired on every run of a collection whose partitions
+    are served perfectly."""
+    quarters = ["2025.Q2", "2025.Q3", "2025.Q4"]
+    result = _run(
+        _prepare_partition_per_file(
+            tmp_path, partitions=quarters, declared_values=quarters, glob=True
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/visual"]
+    assert record["steps"] == quarters
+    assert record["default_step"] == "2025.Q4"
+    assert record["step_mosaics"]["2025.Q4"]["item_count"] == 2
+    assert not any("not served as steps" in w for w in result.warnings), result.warnings
+    assert not any("not a legal URL segment" in w for w in result.warnings), result.warnings
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))

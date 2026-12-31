@@ -413,3 +413,39 @@ def test_a_label_can_never_move_the_url_off_the_mirrors_host():
 
     assert list(urls) == ["2025.Q3", "2025.Q4"]
     assert all(url.startswith("https://data.example.com/s2/quarter=") for url in urls.values())
+
+
+def test_a_glob_mirror_falls_through_silently():
+    """Review of R9, minor 1: ``quarter=*`` is no label, and the column
+    path serves that mirror's steps perfectly -- so the fall-through says
+    nothing rather than announcing a failure that did not happen."""
+    urls, warnings = temporal.step_url_overrides(
+        "https://data.example.com/s2/quarter=*/items.parquet",
+        _partitioned(["2025.Q3", "2025.Q4"]),
+    )
+
+    assert urls is None
+    assert warnings == []
+
+
+def test_declared_values_out_of_order_are_warned_about_and_kept_as_written():
+    """Ruled on review of R9, minor 2: ascending lexicographic order IS
+    chronological for every hive label scheme in play, so a declaration
+    out of it is near-certainly a publisher error -- and it decides
+    ``default_step``. Warn, naming the collection; never reorder."""
+    urls, warnings = temporal.step_url_overrides(
+        _MIRROR, _partitioned(["2025.Q4", "2025.Q2", "2025.Q3"])
+    )
+
+    assert list(urls) == ["2025.Q4", "2025.Q2", "2025.Q3"]
+    assert any(
+        "not in ascending order" in w and "'example'" in w and "'2025.Q3'" in w
+        for w in warnings
+    ), warnings
+
+
+def test_declared_values_in_order_say_nothing_about_order():
+    _, warnings = temporal.step_url_overrides(
+        _MIRROR, _partitioned(["2025.Q2", "2025.Q3", "2025.Q4"])
+    )
+    assert warnings == []

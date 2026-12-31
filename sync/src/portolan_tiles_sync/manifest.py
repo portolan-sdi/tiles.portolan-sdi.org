@@ -2602,10 +2602,13 @@ def _attach_raster_mosaics(
 
     def _priced(target: _MosaicTarget, items_url: str, tier: int) -> mosaics_mod.BudgetCandidate:
         """One candidate's price. A partition-per-file plan's steps are
-        separate tables, so what the run pays is their SUM while the
-        ``MAX_MOSAIC_ITEMS`` ceiling stays about ONE of them (``largest_
-        items``) -- 36 quarters of 29,738 items each is a million items
-        the run really does read, and not one oversized mosaic."""
+        separate tables, so what the run pays is their SUM, while the
+        ``MAX_MOSAIC_ITEMS`` ceiling stays about ONE of them
+        (``largest_items``) -- 36 quarters of 29,738 items each is a
+        million items the run really does read, and not one oversized
+        mosaic -- and the degrade-to-plain rule stays about the MIRROR
+        this candidate would fall back to (``plain_items``), which is one
+        of those tables but not necessarily the largest."""
         plan = plans[_plan_key(target.collection, items_url)]
         step_urls = plan.mirror_urls()
         if not step_urls:
@@ -2624,6 +2627,10 @@ def _attach_raster_mosaics(
             key=target.raster_id,
             item_count=sum(known) if known else None,
             largest_items=max(known) if known else None,
+            # The mirror is one of those step tables (its own partition is
+            # always in the axis), and it is the table the plain
+            # fall-back would read.
+            plain_items=counts.get(items_url),
             tier=tier,
             scan_count=1,
         )

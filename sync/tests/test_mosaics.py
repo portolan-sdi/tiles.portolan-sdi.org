@@ -2412,6 +2412,61 @@ def test_a_stepped_candidate_too_big_for_the_whole_budget_degrades_to_plain():
     assert not any("deferred to a later run" in w for w in warnings), warnings
 
 
+def test_a_per_file_stepped_candidate_degrades_on_its_mirrors_own_count():
+    """Review of R9, important 1: per-URL steps have ``scan_count`` 1, so
+    their charge IS ``item_count`` (the sum over separate step tables) and
+    the degrade cannot be tested against it. The plain fall-back reads the
+    MIRROR, so ``plain_items`` is what decides -- 1,000 items of steps
+    past a budget of 100, falling back to the mirror's own 30."""
+    decisions, warnings = mosaics.admit_within_budget(
+        [
+            mosaics.BudgetCandidate(
+                key="quarterly",
+                item_count=1_000,
+                largest_items=400,
+                plain_items=30,
+                tier=mosaics.ADMIT_NEW,
+                scan_count=1,
+            )
+        ],
+        budget=100,
+    )
+
+    assert [(d.key, d.admitted, d.plain_only) for d in decisions] == [("quarterly", True, True)]
+    assert not any("deferred to a later run" in w for w in warnings), warnings
+    # The mirror's own count is what was charged and what the line names,
+    # and no scan count is named: each step table is read once.
+    assert any(
+        "ONE plain mosaic" in w and "1000 items" in w and "(30 items)" in w and "scan(s)" not in w
+        for w in warnings
+    ), warnings
+
+
+def test_a_candidate_whose_largest_step_is_oversized_is_refused_on_that_step():
+    """The ceiling's boundary: ``largest_items`` past ``MAX_MOSAIC_ITEMS``
+    is refused outright, and the refusal names the largest STEP's count --
+    the number that broke the ceiling -- not the sum the run would pay."""
+    decisions, warnings = mosaics.admit_within_budget(
+        [
+            mosaics.BudgetCandidate(
+                key="quarterly",
+                item_count=mosaics.MAX_MOSAIC_ITEMS * 3,
+                largest_items=mosaics.MAX_MOSAIC_ITEMS + 1,
+                plain_items=10,
+                tier=mosaics.ADMIT_NEW,
+            )
+        ],
+        budget=mosaics.MAX_MOSAIC_ITEMS * 10,
+    )
+
+    assert [(d.key, d.admitted) for d in decisions] == [("quarterly", False)]
+    assert warnings == [
+        f"mosaic 'quarterly' refused: its largest step's {mosaics.MAX_MOSAIC_ITEMS + 1} "
+        f"items exceed MAX_MOSAIC_ITEMS ({mosaics.MAX_MOSAIC_ITEMS}); no later run will "
+        "build it either"
+    ]
+
+
 def test_a_stepped_candidate_that_fits_a_later_run_is_still_deferred_not_degraded():
     """The degrade is only for a charge no run could ever fit. One that
     merely does not fit what is LEFT of this run keeps its honest

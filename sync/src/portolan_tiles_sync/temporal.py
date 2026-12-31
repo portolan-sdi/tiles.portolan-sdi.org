@@ -191,11 +191,23 @@ def step_url_overrides(
        step is built (a value naming a quarter that does not exist yet
        404s and drops out of the axis there).
 
-    Order is the declaration's own, which the datacube extension already
-    means chronologically, because nothing here can order labels by time
-    without reading every partition. The mirror's own label is appended
-    when the declaration omits it, with a warning: it is the one step we
-    know exists.
+    Order is the declaration's own, because nothing here can order labels
+    by time without opening every partition -- and it is load-bearing,
+    since the LAST label is ``default_step``. A declaration out of
+    ascending order is WARNED about and kept as written, never reordered:
+    ascending lexicographic order is chronological for every hive label
+    scheme in play, so a mismatch is near-certainly a publisher error,
+    but rewriting a publisher's own statement of their axis would be
+    guessing. The mirror's own label is appended when the declaration
+    omits it, with a warning of its own: it is the one step we know
+    exists.
+
+    A mirror whose own ``<key>=`` segment is not a legal label -- the
+    real GLOB shape, ``.../quarter=*/items.parquet`` -- answers ``None``
+    SILENTLY. That mirror carries the partition key as a column for every
+    partition at once, so ``mosaics.step_labels`` serves its steps; a
+    warning here would announce a failure on a collection whose
+    partitions are served perfectly.
 
     **Nothing derived here can leave the mirror's host.** A label is
     substituted into one PATH segment of ``urlsplit``'s own parse, and
@@ -223,16 +235,21 @@ def step_url_overrides(
         return None, [
             f"steps for {items_url!r}: its path names the partition key {key!r} "
             f"{len(at)} times, so no one segment of it identifies the partition this "
-            "mirror holds; its partitions are not served as steps"
+            "mirror holds and no per-file step axis is derived from its path"
         ]
     index = at[0]
     own = segments[index][len(prefix) :]
     if not ids.is_valid_segment(own):
-        return None, [
-            f"steps for {items_url!r}: the partition value {own!r} in its own path is "
-            "not a legal URL segment, so it cannot be a step label; its partitions are "
-            "not served as steps"
-        ]
+        # SILENTLY, and that silence is the point (review of R9, minor 1).
+        # The real Sentinel-2 GLOB mirror is ``.../quarter=*/
+        # items.parquet``: its own "partition value" is ``*``, which is no
+        # label -- but that mirror carries the ``quarter`` column for
+        # every partition at once, so the column path serves its steps
+        # perfectly. Warning here would print "its partitions are not
+        # served as steps" on every run of a collection whose partitions
+        # ARE served as steps. Falling through is designed behaviour, not
+        # a failure.
+        return None, []
 
     def url_for(label: str) -> str:
         path = list(segments)
@@ -261,9 +278,31 @@ def step_url_overrides(
         if labels:
             warnings.append(
                 f"steps for {items_url!r}: its own partition {own!r} is not among the "
-                f"{len(labels)} declared step label(s), and is served as the newest step"
+                f"{len(labels)} declared step label(s), and is appended as the last step"
             )
         labels.append(own)
+    # Warn, never reorder (ruling on review of R9, minor 2). Ascending
+    # lexicographic order IS chronological for every hive label scheme in
+    # play (``2025.Q4``, ``2025-10``, ``2025``), so a declaration out of
+    # that order is near-certainly a publisher error -- and it decides
+    # ``default_step``, the step every request with no step segment gets.
+    # Reordering is still refused: the declaration is the publisher's own
+    # statement of their axis, and a service that silently rewrote it
+    # would be guessing at a chronology it cannot read without opening
+    # every partition.
+    if labels != sorted(labels):
+        # Named by the collection's own declared id as well as its mirror:
+        # this one is a flaw in the publisher's METADATA, which they fix
+        # in the collection document, not in the table the URL points at.
+        declared_id = collection_original.get("id")
+        named = f" of collection {declared_id!r}" if isinstance(declared_id, str) else ""
+        warnings.append(
+            f"steps for {items_url!r}{named}: the declared step label(s) are not in ascending "
+            f"order ({', '.join(repr(label) for label in labels[:5])}"
+            f"{', ...' if len(labels) > 5 else ''}), so the newest step this service "
+            f"serves by default is {labels[-1]!r} -- the declaration's own order is kept "
+            "and nothing is reordered"
+        )
     return {label: url_for(label) for label in labels}, warnings
 
 

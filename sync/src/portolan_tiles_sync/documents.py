@@ -1219,7 +1219,13 @@ def _compact_raster_record(record: Mapping[str, Any]) -> dict[str, Any]:
     is written to ``"p"`` -- including one whose own ``compact_preset``
     is ``{}`` (see that function's docstring); only the record's PRESETS
     MAPPING being empty excludes the whole record, and that is the
-    caller's job (``renderable_rasters``), not this function's."""
+    caller's job (``renderable_rasters``), not this function's.
+
+    ``"t"`` is the record's compact time axis -- ``{"s": steps, "d":
+    default_step}``, plus ``"m": step_urls`` only for a time SERIES --
+    and is omitted entirely from a record with no time axis (``steps``
+    is ``None``/empty), exactly as ``"o"`` is omitted from a record with
+    no overview fallback."""
     out: dict[str, Any] = {
         "u": record["read_url"],
         "k": record["kind"],
@@ -1243,6 +1249,13 @@ def _compact_raster_record(record: Mapping[str, Any]) -> dict[str, Any]:
     levels = record.get("levels")
     if levels:
         out["l"] = [dict(level) for level in levels]
+    steps = record.get("steps")
+    if steps:
+        time_axis: dict[str, Any] = {"s": list(steps), "d": record.get("default_step")}
+        step_urls = record.get("step_urls")
+        if step_urls:
+            time_axis["m"] = dict(step_urls)
+        out["t"] = time_axis
     out["p"] = {
         preset_id: compact_preset(preset)
         for preset_id, preset in sorted((record.get("presets") or {}).items())

@@ -147,6 +147,34 @@ def test_an_all_empty_compact_preset_is_a_valid_renderable_dict_not_falsy():
     assert not compact  # it IS falsy -- the bug is treating that as absence
 
 
+def test_a_stepped_mosaic_compacts_its_steps_without_a_url_map():
+    record = _mosaic_record(
+        mosaic={"minzoom": 8, "maxzoom": 22, "bounds": [0.0, 0.0, 1.0, 1.0]},
+        steps=["2025.Q3", "2025.Q4"],
+        default_step="2025.Q4",
+    )
+    compact = documents._compact_raster_record(record)
+    assert compact["t"] == {"s": ["2025.Q3", "2025.Q4"], "d": "2025.Q4"}
+    assert "m" not in compact["t"]
+
+
+def test_a_series_compacts_its_per_step_hrefs():
+    record = _series_record(
+        steps=["2000-01"],
+        default_step="2000-01",
+        step_urls={"2000-01": "https://example.com/jan.tif"},
+    )
+    assert documents._compact_raster_record(record)["t"] == {
+        "s": ["2000-01"],
+        "d": "2000-01",
+        "m": {"2000-01": "https://example.com/jan.tif"},
+    }
+
+
+def test_a_record_with_no_time_axis_has_no_t_key():
+    assert "t" not in documents._compact_raster_record(_raster_record())
+
+
 def test_a_record_whose_only_preset_compacts_to_empty_dict_still_serializes_with_it(
     tmp_path,
 ):
@@ -475,6 +503,8 @@ def _mosaic_record(
     items_url: str | None = _ITEMS_URL,
     presets: dict | None = None,
     raster_id: str | None = None,
+    steps: list[str] | None = None,
+    default_step: str | None = None,
 ) -> dict:
     record = _raster_record(
         kind="cog-mosaic",
@@ -494,6 +524,38 @@ def _mosaic_record(
     )
     record["items_url"] = items_url
     record["mosaic"] = mosaic
+    record["steps"] = steps
+    record["default_step"] = default_step
+    # contracts.md §6: a stepped mosaic's per-step URL is derived from its
+    # own read_url -- never a url map.
+    record["step_urls"] = None
+    return record
+
+
+def _series_record(
+    *,
+    steps: list[str],
+    default_step: str,
+    step_urls: dict[str, str],
+    asset_key: str = "data",
+    items_url: str | None = _ITEMS_URL,
+    presets: dict | None = None,
+) -> dict:
+    # contracts.md §6's one exception: a time series is a ``kind: "cog"``
+    # record (its default step's own COG), discovered through a
+    # collection's item mirror, so it keeps that mirror in ``items_url``
+    # exactly like a mosaic.
+    record = _raster_record(
+        kind="cog",
+        collection_id="series-collection",
+        asset_key=asset_key,
+        href=step_urls[default_step],
+        presets={"default": {}} if presets is None else presets,
+    )
+    record["items_url"] = items_url
+    record["steps"] = steps
+    record["default_step"] = default_step
+    record["step_urls"] = step_urls
     return record
 
 

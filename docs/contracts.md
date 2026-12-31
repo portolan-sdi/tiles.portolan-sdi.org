@@ -1829,7 +1829,7 @@ quadkey-prefix sharding, `raster/{id}/mosaic/{prefix}.json` -- two S3
 documents the public edge forwards either. Shape:
 `{"schema": 1, "generated": "…", "rasters": {"<raster ID>": {"u": read_url,
 "k": kind, "a": asset_key, "v": variable, "c": crs, "b": bounds,
-"z": [minzoom, maxzoom], "l": levels, "o": overview,
+"z": [minzoom, maxzoom], "l": levels, "o": overview, "t": time axis,
 "p": {preset id: compact preset}}}}`, short keys for size as §3 does. Budget: **≤ 2 MB uncompressed for 1,000
 raster records** (measured in Task 3 step 5; 600 records is the expected
 Phase 3 number).
@@ -1859,6 +1859,20 @@ anything at"), so every document built from it — its static per-preset
 TileJSON (§8), its WMTS `TileMatrixLimits` (§15), its OGC collection (§16)
 and the engine's own `tilejson.json`/`info` (§17) — advertises the whole
 range from z0 without any of them needing to know about overviews.
+
+**Compact time axis shape (Task 4).** `"t"` is present on a record that
+carries a time axis (§6's `steps`/`default_step`/`step_urls`, kind-
+agnostic exactly as there) and is **omitted entirely** from a record with
+no axis — never written `null`, the same rule `"o"` and every presence-
+gated key in this shape already follow. Its shape is
+`{"s": steps, "d": default_step, "m": step_urls}`: `"s"` and `"d"` are
+`steps` and `default_step` verbatim (the same step labels, oldest first,
+and the same default), and `"m"` is `step_urls` — present only on a time
+**SERIES** (whose record is `kind: "cog"`, per §6's one exception), and
+omitted on a stepped `cog-mosaic`, whose per-step URL raster-data derives
+from the record's own `"u"` instead of a url map (`mosaics.
+step_document_key`, one path segment deeper than the root document key
+"u" already names).
 
 **Raster ID collisions.** Task 3's `collisions()` (Review Focus 3) detects
 two independent cases, both resolved before any document is written,

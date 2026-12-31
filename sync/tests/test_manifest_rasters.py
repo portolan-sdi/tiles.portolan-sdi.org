@@ -1657,8 +1657,13 @@ def test_a_stepped_mirror_is_charged_for_every_step_scan_it_will_make(tmp_path, 
     mirror of a million rows would make 400 passes the budget had priced
     as one. Four items over two steps is three passes (two steps plus the
     fall-through), so 12 is the charge: a budget of 12 fits it and 11
-    defers it, where pricing the mirror alone would have admitted it at
-    4."""
+    does not, where pricing the mirror alone would have admitted it at 4.
+
+    Past the WHOLE budget the collection is not deferred but DEGRADED to
+    its plain mosaic (task 3's deferred minor, fixed under R9): no later
+    run has a larger budget, so "deferred to a later run" was untrue every
+    run, and the collection would have been silently served nothing at
+    all."""
     fits_dir = tmp_path / "fits"
     deferred_dir = tmp_path / "deferred"
     fits_dir.mkdir()
@@ -1670,11 +1675,191 @@ def test_a_stepped_mirror_is_charged_for_every_step_scan_it_will_make(tmp_path, 
         "2025.Q4",
     ]
 
-    # One under the charge: deferred, and the warning names the passes
-    # rather than pretending the build was one scan.
+    # One under the charge: the time axis goes, the layer stays, and the
+    # warning names the passes rather than pretending the build was one
+    # scan -- or that a later run would do better.
     monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 11)
-    deferred = _run(_prepare_quarterly(deferred_dir, quarters=["2025.Q3", "2025.Q4"]))
-    assert "synthcat/grid/mosaic/visual" not in deferred.full["rasters"]
+    degraded = _run(_prepare_quarterly(deferred_dir, quarters=["2025.Q3", "2025.Q4"]))
+    record = degraded.full["rasters"]["synthcat/grid/mosaic/visual"]
+    assert record["steps"] is None
+    assert record["mosaic"]["item_count"] == 4
     assert any(
-        "deferred to a later run" in w and "over 3 scan(s)" in w for w in deferred.warnings
-    ), deferred.warnings
+        "ONE plain mosaic" in w and "over 3 scan(s)" in w and "no later run" in w
+        for w in degraded.warnings
+    ), degraded.warnings
+    assert not any("deferred to a later run" in w for w in degraded.warnings)
+
+
+def _prepare_partition_per_file(
+    tmp_path,
+    *,
+    partitions: list[str],
+    declared_values: list[str] | None = None,
+    mirror: str | None = None,
+):
+    """The headline quarterly shape, as the catalog actually publishes it
+    (ruling R9): one parquet PER quarter under its own
+    ``quarter=<label>/`` directory, none of them carrying a ``quarter``
+    column, and the collection declaring exactly ONE of them -- its newest
+    -- as the mirror.
+
+    ``declared_values`` is the ``cube:dimensions`` temporal dimension's
+    own ``values``: the partition labels the publisher says exist, which
+    is the only thing that can extend the axis past the mirror's own
+    partition (nothing can list a remote prefix). A value with no
+    directory here is a quarter that does not exist -- the 404 case.
+    """
+    directory = tmp_path / "grid"
+    directory.mkdir()
+    for index, quarter in enumerate(partitions):
+        partition = directory / f"quarter={quarter}"
+        partition.mkdir()
+        _write_items_parquet(
+            partition / "items.parquet",
+            [
+                {
+                    "id": f"{quarter}-{tile}",
+                    "bbox": (6.0 + tile, 0.0, 7.0 + tile, 1.0),
+                    "assets": {"visual": f"https://example.com/{quarter}-{tile}.tif"},
+                    "datetime": _stamp(index),
+                }
+                for tile in (0, 1)
+            ],
+            temporal_columns=("datetime",),
+        )
+    original = _temporal_collection_original(
+        asset_key="visual",
+        presets=("visual",),
+        bbox=(6.0, 0.0, 8.0, 1.0),
+        partition_key="quarter",
+        declared=True,
+    )
+    original["assets"]["geoparquet-items"]["href"] = (
+        f"./quarter={mirror or partitions[-1]}/items.parquet"
+    )
+    if declared_values is not None:
+        original["cube:dimensions"]["time"]["values"] = declared_values
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "synthcat",
+                "id": "grid",
+                "href": f"file://{directory.as_posix()}/collection.json",
+                "original": original,
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+    return _prepare(
+        registry_parquet=str(parquet_path),
+        registry_catalogs=str(catalogs_path),
+        client=_no_network_client(),
+    )
+
+
+def test_a_partition_per_file_catalog_serves_every_declared_quarter(tmp_path):
+    """R9's headline: the declared mirror is ONE quarter's parquet, and
+    the declaration's ``values`` extend the axis to every quarter by
+    substituting the ``quarter=`` path segment. Each step is built from
+    its OWN table, with no step filter -- the table IS the step."""
+    result = _run(
+        _prepare_partition_per_file(
+            tmp_path,
+            partitions=["2025.Q2", "2025.Q3", "2025.Q4"],
+            declared_values=["2025.Q2", "2025.Q3", "2025.Q4"],
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/visual"]
+    assert record["steps"] == ["2025.Q2", "2025.Q3", "2025.Q4"]
+    assert record["default_step"] == "2025.Q4"
+    # Each step holds only its own partition's two items.
+    assert record["step_mosaics"]["2025.Q2"]["item_count"] == 2
+    assert record["step_mosaics"]["2025.Q4"]["item_count"] == 2
+    assert record["read_url"] == "raster/synthcat/grid/mosaic/visual/2025.Q4/mosaic.json"
+    # The record still holds the ONE mirror the collection declares.
+    assert record["items_url"].endswith("quarter=2025.Q4/items.parquet")
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+def test_a_declared_quarter_with_no_partition_drops_out_of_the_axis(tmp_path):
+    """The H3 rule, through the built-steps intersection: a declaration
+    naming a quarter that does not exist yet degrades to the quarters
+    that do, rather than advertising a step that 404s."""
+    result = _run(
+        _prepare_partition_per_file(
+            tmp_path,
+            partitions=["2025.Q3", "2025.Q4"],
+            declared_values=["2025.Q3", "2025.Q4", "2026.Q1"],
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/visual"]
+    assert record["steps"] == ["2025.Q3", "2025.Q4"]
+    assert record["default_step"] == "2025.Q4"
+    assert any("2026.Q1" in w and "no mosaic" in w for w in result.warnings), result.warnings
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+def test_a_partition_mirror_without_a_declaration_stays_a_plain_mosaic(tmp_path):
+    """The single-step rule stands: with no declared values the axis is
+    the mirror's own one partition, which is no axis at all -- today's
+    single-quarter mosaic, unchanged."""
+    result = _run(
+        _prepare_partition_per_file(tmp_path, partitions=["2025.Q3", "2025.Q4"])
+    )
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/visual"]
+    assert record["steps"] is None
+    assert record["default_step"] is None
+    assert record["mosaic"]["item_count"] == 2
+    assert record["read_url"] == "raster/synthcat/grid/mosaic/visual/mosaic.json"
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+def test_the_step_cap_truncates_an_extended_axis_newest_first(tmp_path, monkeypatch):
+    """``MAX_STEPS_PER_RASTER`` applies to the extended axis too, and it
+    truncates NEWEST-first like every other axis."""
+    monkeypatch.setattr(manifest.rasters_mod, "MAX_STEPS_PER_RASTER", 2)
+    result = _run(
+        _prepare_partition_per_file(
+            tmp_path,
+            partitions=["2025.Q2", "2025.Q3", "2025.Q4"],
+            declared_values=["2025.Q2", "2025.Q3", "2025.Q4"],
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/visual"]
+    assert record["steps"] == ["2025.Q3", "2025.Q4"]
+    assert any("MAX_STEPS_PER_RASTER" in w for w in result.warnings), result.warnings
+
+
+def test_per_file_steps_are_charged_once_per_step_table_not_once_per_scan(tmp_path, monkeypatch):
+    """Task 3's charging hand-off: per-URL steps read N DIFFERENT tables
+    once each, so the run's budget is charged the SUM of those tables --
+    six items over three quarters -- and never the ``scan_count``
+    inflation that prices N filtered scans of ONE table (which would have
+    charged 6 x 4 = 24 here)."""
+    fits_dir = tmp_path / "fits"
+    deferred_dir = tmp_path / "deferred"
+    fits_dir.mkdir()
+    deferred_dir.mkdir()
+    quarters = ["2025.Q2", "2025.Q3", "2025.Q4"]
+    monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 6)
+    fits = _run(
+        _prepare_partition_per_file(
+            fits_dir, partitions=quarters, declared_values=quarters
+        )
+    )
+    assert fits.full["rasters"]["synthcat/grid/mosaic/visual"]["steps"] == quarters
+
+    monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 5)
+    deferred = _run(
+        _prepare_partition_per_file(
+            deferred_dir, partitions=quarters, declared_values=quarters
+        )
+    )
+    assert "synthcat/grid/mosaic/visual" not in deferred.full["rasters"]

@@ -1855,19 +1855,41 @@ class _TimeAxisPlan:
     """
 
     shape: temporal_mod.Shape
-    #: The partition column a step filters on -- ``None`` unless STEPPED.
+    #: The partition column a step filters on -- ``None`` unless STEPPED,
+    #: and unused when ``step_urls`` is set (there the table IS the step).
     step_column: str | None = None
     #: Derived step labels, oldest first, already capped. STEPPED only.
     labels: tuple[str, ...] = ()
+    #: ``{label: that step's OWN items URL}`` for a partition-per-file
+    #: catalog, whose steps are separate tables rather than values of one
+    #: column (``temporal.step_url_overrides``, R9). ``None`` -- every
+    #: other plan -- means the steps are filtered out of ``items_url``
+    #: itself. Keyed by exactly ``labels``.
+    step_urls: Mapping[str, str] | None = None
     warnings: tuple[str, ...] = ()
 
     @property
     def scan_count(self) -> int:
-        """Passes over the mirror the build will make -- one per planned
+        """Passes over the MIRROR the build will make -- one per planned
         step PLUS one, since a stepped build whose every step refuses
         falls through to a whole-mirror mosaic (``_build_one_mosaic``'s
-        fall-through 2), and that scan is as real as the others."""
+        fall-through 2), and that scan is as real as the others.
+
+        One for a ``step_urls`` plan, whatever its step count: those steps
+        read their OWN tables once each, and each is priced as the mirror
+        it is (``_count_mirrors`` over every step URL). Inflating that by
+        the step count would charge the sum of the partitions once per
+        partition (R9's charging hand-off)."""
+        if self.step_urls is not None:
+            return 1
         return len(self.labels) + 1 if self.labels else 1
+
+    def mirror_urls(self) -> tuple[str, ...]:
+        """Every URL this plan's build will READ, beyond the mirror it was
+        planned for -- the per-step tables of a partition-per-file
+        catalog, which the pricing phase has to see because each is a
+        whole table of its own."""
+        return tuple((self.step_urls or {}).values())
 
 
 def _plan_time_axis(
@@ -1883,6 +1905,13 @@ def _plan_time_axis(
     time shape of a mirror does not depend on which asset key will be
     mosaicked from it. Same reasoning, and same ~7x saving, as
     ``_count_mirrors`` pricing per URL rather than per candidate.
+
+    A ``STEPPED`` mirror's labels come from ONE of two places, and
+    ``temporal.step_url_overrides`` is asked first: a catalog that
+    publishes one parquet PER partition has its steps in other FILES,
+    which no query over this one can see (R9). Only when that answers
+    with fewer than two steps are the labels a column of the mirror
+    itself (``mosaics.step_labels``).
     """
     warnings: list[str] = []
     shape, classify_warnings = temporal_mod.classify(items_url, collection.original)
@@ -1909,6 +1938,31 @@ def _plan_time_axis(
             f"{len(keys)} temporal partition keys; {step_column!r} is the step axis "
             "and the rest are not served as one"
         )
+    # A partition-per-file catalog FIRST, because its steps are other
+    # tables and no query over this one can see them (R9): the mirror is
+    # one partition's parquet, so ``step_labels`` below would find one
+    # label or none and the axis would never extend past the quarter the
+    # mirror happens to hold. Pure string work on the URL and the
+    # declaration -- no scan -- so asking first costs nothing.
+    #
+    # It takes over only for an axis of TWO OR MORE steps. One step is no
+    # axis (the single-step rule), and leaving that case to the column
+    # path below keeps a mirror that really does carry the partition
+    # column -- a hive GLOB over every partition at once, which also
+    # carries a ``<key>=`` segment in its path -- behaving exactly as it
+    # does today.
+    url_steps, url_warnings = temporal_mod.step_url_overrides(items_url, collection.original)
+    warnings.extend(url_warnings)
+    if url_steps is not None and len(url_steps) > 1:
+        labels, cap_warnings = _capped_steps(list(url_steps), items_url, max_steps=max_steps)
+        warnings.extend(cap_warnings)
+        return _TimeAxisPlan(
+            shape=shape,
+            labels=tuple(labels),
+            step_urls={label: url_steps[label] for label in labels},
+            warnings=tuple(warnings),
+        )
+
     labels: list[str] = []
     if step_column is not None:
         labels, label_warnings = mosaics_mod.step_labels(items_url, partition_key=step_column)
@@ -1994,11 +2048,15 @@ def _build_one_mosaic(
       warning naming the collection. The design's stated non-goal made
       executable; see the warning itself for why a first-wins composite
       of overlapping scenes is worse than no layer.
-    - ``STEPPED`` -- one complete spatial mosaic per partition value,
-      built from the ONE mirror by filtering on the partition column
-      (``mosaic_for(step=..., step_column=...)``). The column is
-      ``temporal.step_partition_keys``' first answer, which is the one
-      home of "a temporal partition key, and only a temporal one".
+    - ``STEPPED`` -- one complete spatial mosaic per partition value.
+      Either built from the ONE mirror by filtering on the partition
+      column (``mosaic_for(step=..., step_column=...)``, whose column is
+      ``temporal.step_partition_keys``' first answer -- the one home of
+      "a temporal partition key, and only a temporal one"), or, when the
+      catalog publishes one parquet PER partition, built from each step's
+      OWN table with no filter at all (``plan.step_urls``, R9): there the
+      table IS the step, and a declared label whose partition does not
+      exist simply fails to build and drops out below.
     - ``SERIES`` -- one item per step, so no quadkey index at all
       (``series_steps``): the record points at the publisher's own COG
       per step.
@@ -2084,15 +2142,23 @@ def _build_one_mosaic(
     elif shape is temporal_mod.Shape.STEPPED:
         labels = list(plan.labels)
         step_column = plan.step_column
-        if step_column is not None and labels:
+        if labels and (plan.step_urls is not None or step_column is not None):
             step_mosaics: dict[str, dict[str, Any]] = {}
             for label in labels:
+                # Two ways a step is a step, and the plan already chose:
+                # its own TABLE (a partition-per-file catalog -- no
+                # filter, because the table IS the step), or a value of
+                # one column of the one mirror.
+                if plan.step_urls is not None:
+                    step_url, step_filter = plan.step_urls[label], {}
+                else:
+                    step_url = items_url
+                    step_filter = {"step": label, "step_column": step_column}
                 payload, step_warnings = mosaics_mod.mosaic_for(
-                    items_url,
+                    step_url,
                     target.asset_key,
                     bbox,
-                    step=label,
-                    step_column=step_column,
+                    **step_filter,
                     **gates,
                 )
                 warnings.extend(step_warnings)
@@ -2202,6 +2268,7 @@ def _build_mosaics(
     denied_hosts: frozenset[str],
     allowed_item_hosts: frozenset[str] | None,
     plans: Mapping[str, _TimeAxisPlan] | None = None,
+    plain_only: frozenset[str] = frozenset(),
 ) -> dict[str, _MosaicOutcome]:
     """Build every admitted mosaic in parallel, keyed by raster id (#50).
 
@@ -2215,15 +2282,22 @@ def _build_mosaics(
     the time shape each mirror was ADMITTED as, so no worker re-derives
     one and the build makes exactly the passes the budget was charged
     for. A missing plan means ``PLAIN`` -- today's single mosaic.
+
+    ``plain_only`` names the raster ids the budget admitted WITHOUT their
+    time axis, because no run's whole budget could pay for the stepped
+    build (``mosaics.admit_within_budget``). The plan is not consulted for
+    those: they make the one plain pass the budget was charged for.
     """
     by_id = {target.raster_id: (target, items_url, bbox) for target, items_url, bbox in admitted}
     plans = plans or {}
+    plain = _TimeAxisPlan(shape=temporal_mod.Shape.PLAIN)
 
     def one(raster_id: str) -> _MosaicOutcome:
         target, items_url, bbox = by_id[raster_id]
-        plan = plans.get(
-            _plan_key(target.collection, items_url),
-            _TimeAxisPlan(shape=temporal_mod.Shape.PLAIN),
+        plan = (
+            plain
+            if raster_id in plain_only
+            else plans.get(_plan_key(target.collection, items_url), plain)
         )
         started = time.monotonic()
         try:
@@ -2491,23 +2565,18 @@ def _attach_raster_mosaics(
     # Back to target order, which everything downstream relies on.
     resolved = [entry for entry in resolved if entry[0].raster_id in capped_ids]
 
-    # ---- Phase 2 (parallel): price every distinct mirror, then admit
-    # what fits the run's own item budget. Both halves exist because
-    # auto-detection made the candidate set the registry's rather than
-    # ``overrides.yaml``'s -- see ``mosaics.MAX_MOSAIC_ITEMS_PER_RUN`` for
-    # the measurement.
-    mirror_urls = sorted({items_url for _, items_url, _, _ in resolved})
-    with stages.stage("mosaic pricing", mirrors=len(mirror_urls), candidates=len(resolved)):
-        counts, priced_warnings = _count_mirrors(mirror_urls, warnings=warnings)
-
-    # ---- Phase 2b (parallel): what SHAPE in time each distinct
+    # ---- Phase 2 (parallel): what SHAPE in time each distinct
     # (collection, mirror) has, and -- when that is STEPPED -- its step
-    # labels (the temporal-raster design, task 3). Before admission, not
-    # after, because a stepped build reads its mirror once per step and
-    # the budget below has to charge for passes rather than for mirrors:
-    # a 400-step mirror priced as one scan would do 400 the budget never
-    # saw. Deduplicated per (collection, mirror) for the same reason the
-    # pricing above is deduplicated per URL.
+    # labels (the temporal-raster design, task 3). Before pricing and
+    # admission, not after, for two reasons: a stepped build reads its
+    # mirror once per step and the budget below has to charge for passes
+    # rather than for mirrors (a 400-step mirror priced as one scan would
+    # do 400 the budget never saw), and a partition-per-file catalog's
+    # steps are OTHER TABLES whose own URLs this phase is what derives
+    # (R9) -- so pricing cannot know what to price until it has run.
+    # Deduplicated per (collection, mirror) for the same reason the
+    # pricing below is deduplicated per URL. No scan depends on a count,
+    # so nothing is lost by planning first.
     with stages.stage("mosaic time axes", candidates=len(resolved)) as plan_fields:
         plans = _plan_time_axes(resolved)
         plan_fields["mirrors"] = len(plans)
@@ -2518,17 +2587,49 @@ def _attach_raster_mosaics(
     for key in sorted(plans):
         warnings.extend(plans[key].warnings)
 
-    decisions, budget_warnings = mosaics_mod.admit_within_budget(
-        [
-            mosaics_mod.BudgetCandidate(
+    # ---- Phase 2b (parallel): price every distinct mirror -- and every
+    # per-step table a plan derived, each of which is a whole table this
+    # run will read -- then admit what fits the run's own item budget.
+    # Both halves exist because auto-detection made the candidate set the
+    # registry's rather than ``overrides.yaml``'s -- see
+    # ``mosaics.MAX_MOSAIC_ITEMS_PER_RUN`` for the measurement.
+    mirror_urls = sorted(
+        {items_url for _, items_url, _, _ in resolved}
+        | {url for plan in plans.values() for url in plan.mirror_urls()}
+    )
+    with stages.stage("mosaic pricing", mirrors=len(mirror_urls), candidates=len(resolved)):
+        counts, priced_warnings = _count_mirrors(mirror_urls, warnings=warnings)
+
+    def _priced(target: _MosaicTarget, items_url: str, tier: int) -> mosaics_mod.BudgetCandidate:
+        """One candidate's price. A partition-per-file plan's steps are
+        separate tables, so what the run pays is their SUM while the
+        ``MAX_MOSAIC_ITEMS`` ceiling stays about ONE of them (``largest_
+        items``) -- 36 quarters of 29,738 items each is a million items
+        the run really does read, and not one oversized mosaic."""
+        plan = plans[_plan_key(target.collection, items_url)]
+        step_urls = plan.mirror_urls()
+        if not step_urls:
+            return mosaics_mod.BudgetCandidate(
                 key=target.raster_id,
                 item_count=counts.get(items_url),
                 tier=tier,
                 # Every pass this candidate will make over its mirror.
-                scan_count=plans[_plan_key(target.collection, items_url)].scan_count,
+                scan_count=plan.scan_count,
             )
-            for target, items_url, _, tier in resolved
-        ],
+        # A step whose table could not be priced is already warned about
+        # and is charged nothing; it is the per-step build that reports
+        # the 404, and the step then drops out of the axis there.
+        known = [counts[url] for url in step_urls if counts.get(url) is not None]
+        return mosaics_mod.BudgetCandidate(
+            key=target.raster_id,
+            item_count=sum(known) if known else None,
+            largest_items=max(known) if known else None,
+            tier=tier,
+            scan_count=1,
+        )
+
+    decisions, budget_warnings = mosaics_mod.admit_within_budget(
+        [_priced(target, items_url, tier) for target, items_url, _, tier in resolved],
         # Read here, not left to ``admit_within_budget``'s own default: a
         # default argument is bound once at def time, so the module
         # attribute is the single source of truth only if the call site
@@ -2541,6 +2642,14 @@ def _attach_raster_mosaics(
         for (target, items_url, bbox, _tier), decision in zip(resolved, decisions, strict=True)
         if decision.admitted
     ]
+    # Admitted, but with its time axis dropped: its stepped build costs
+    # more than any run's whole budget (``admit_within_budget``, which
+    # says so in a warning of its own). Per RASTER ID rather than per
+    # plan, because the charge is a candidate's -- two asset keys of one
+    # mirror are priced separately.
+    plain_only = frozenset(
+        decision.key for decision in decisions if decision.admitted and decision.plain_only
+    )
 
     # ---- Phase 3 (parallel): build every admitted mosaic. Pure network
     # latency (measured 15.7x at MOSAIC_SCAN_WORKERS), so the pool is what
@@ -2576,6 +2685,7 @@ def _attach_raster_mosaics(
             denied_hosts=denied_hosts,
             allowed_item_hosts=allowed_item_hosts,
             plans=plans,
+            plain_only=plain_only,
         )
 
     # ---- Phase 4 (sequential, target order): apply the results. Every

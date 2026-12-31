@@ -1058,6 +1058,13 @@ class BudgetCandidate:
     #: without this a 400-step mirror of a million rows would do 400
     #: scans the budget had priced as one.
     scan_count: int = 1
+    #: The largest SINGLE mosaic this candidate will build, when its
+    #: steps are separate TABLES and ``item_count`` is therefore their
+    #: SUM (a partition-per-file catalog, R9). ``None`` -- every other
+    #: candidate -- means ``item_count`` is itself one mosaic's worth.
+    #: Only the ``MAX_MOSAIC_ITEMS`` ceiling reads this; the charge is
+    #: always ``item_count``, which is what the run actually pays.
+    largest_items: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1068,6 +1075,11 @@ class BudgetDecision:
     item_count: int | None
     #: Whether this run builds it.
     admitted: bool
+    #: Admitted, but as a PLAIN mosaic only: its stepped build costs more
+    #: than the whole run budget, so no run could ever afford it, while
+    #: the one plain pass over its mirror fits. The caller drops the time
+    #: axis for this candidate (``manifest._build_mosaics``).
+    plain_only: bool = False
 
 
 def admit_within_budget(
@@ -1120,18 +1132,31 @@ def admit_within_budget(
     A stepped mosaic reads the same table once per step, so pricing it as
     one scan would let a 400-step mirror do 400 of them against a budget
     that saw one. The ``MAX_MOSAIC_ITEMS`` refusal above deliberately
-    stays on ``item_count`` ALONE -- that ceiling is about how many items
+    stays on ONE MOSAIC's items -- that ceiling is about how many items
     one mosaic may hold, and a stepped mirror's steps each hold a
     fraction of the table, so inflating it there would refuse a
-    collection no step of which is oversized at all.
+    collection no step of which is oversized at all. A candidate whose
+    steps are separate TABLES says which number that is with
+    ``largest_items``, since its ``item_count`` is their sum (R9).
+
+    **A stepped charge past the WHOLE budget degrades to PLAIN rather
+    than deferring forever** (task 3's deferred minor, R9). ``count x
+    scan_count`` over ``budget`` cannot fit any run -- every run gets the
+    same budget -- so calling it "deferred to a later run" was untrue
+    every run, and the collection was silently never served. When the
+    single plain pass over the same mirror DOES fit, the candidate is
+    admitted charged ``count``, with ``plain_only`` set so the caller
+    builds it without a time axis, and the warning says exactly that.
     """
     order = sorted(
         range(len(priced)),
         key=lambda i: (priced[i].tier, priced[i].item_count or 0, priced[i].key),
     )
     admitted: set[int] = set()
+    plain_only: set[int] = set()
     spent = 0
     deferred: list[tuple[str, int, int]] = []
+    degraded: list[tuple[str, int, int]] = []
     oversized: list[tuple[str, int]] = []
     for index in order:
         candidate = priced[index]
@@ -1139,8 +1164,12 @@ def admit_within_budget(
         if count is None:
             admitted.add(index)
             continue
-        if count > MAX_MOSAIC_ITEMS:
-            oversized.append((candidate.key, count))
+        # One MOSAIC's items, which is ``item_count`` for every candidate
+        # whose steps share one table and ``largest_items`` for one whose
+        # steps are separate tables.
+        largest = count if candidate.largest_items is None else candidate.largest_items
+        if largest > MAX_MOSAIC_ITEMS:
+            oversized.append((candidate.key, largest))
             continue
         if candidate.tier in _BUDGET_EXEMPT_TIERS:
             # Exempt, not merely preferred: see _BUDGET_EXEMPT_TIERS.
@@ -1149,15 +1178,28 @@ def admit_within_budget(
         # Per PASS over the mirror, not per mirror: a stepped mosaic
         # scans the same table once per step (``scan_count``).
         charge = count * max(1, candidate.scan_count)
+        degrade = charge > budget >= count
+        if degrade:
+            charge = count
         if spent + charge > budget:
+            # Named with the charge it would really have made, degraded
+            # or not: a deferral is about what this run could not fit.
             deferred.append((candidate.key, count, charge))
             continue
         spent += charge
         admitted.add(index)
+        if degrade:
+            plain_only.add(index)
+            degraded.append(
+                (candidate.key, count, count * max(1, candidate.scan_count))
+            )
 
     decisions = [
         BudgetDecision(
-            key=candidate.key, item_count=candidate.item_count, admitted=index in admitted
+            key=candidate.key,
+            item_count=candidate.item_count,
+            admitted=index in admitted,
+            plain_only=index in plain_only,
         )
         for index, candidate in enumerate(priced)
     ]
@@ -1169,6 +1211,17 @@ def admit_within_budget(
         warnings.append(
             f"mosaic {key!r} refused: its {count} items exceed MAX_MOSAIC_ITEMS "
             f"({MAX_MOSAIC_ITEMS}); no later run will build it either"
+        )
+    # Admitted, so never a deferral line -- and named, because a
+    # collection quietly losing its time axis is exactly the silence #50's
+    # rule for a cap forbids.
+    for key, count, full_charge in sorted(degraded):
+        warnings.append(
+            f"mosaic {key!r} is served as ONE plain mosaic with no time axis: building "
+            f"its steps would read {full_charge} items ({count} over "
+            f"{full_charge // count} scan(s)), past the whole run's mosaic item budget "
+            f"({budget}, MAX_MOSAIC_ITEMS_PER_RUN), which no later run would fit either; "
+            f"the one pass over its whole mirror fits and is what was built"
         )
     if deferred:
         # Named individually, never as a bare count (#50's own rule for a

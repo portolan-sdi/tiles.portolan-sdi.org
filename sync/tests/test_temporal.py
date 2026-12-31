@@ -311,3 +311,105 @@ def test_partition_keys_skips_entries_with_no_usable_name():
     }
     assert temporal.partition_keys(original) == ["quarter"]
     assert temporal.partition_keys({"partition:keys": "quarter"}) == []
+
+
+# ---------------------------------------------------------------------------
+# step_url_overrides: a catalog whose partitions are separate files (R9)
+# ---------------------------------------------------------------------------
+
+
+_MIRROR = "https://data.example.com/s2/quarter=2025.Q4/items.parquet"
+
+
+def _partitioned(values: list[Any] | None = None) -> dict[str, Any]:
+    """The headline quarterly collection: a temporal ``quarter``
+    partition key plus a temporal dimension whose ``values`` are the
+    partition's own labels (the spec's own SHOULD for this layout)."""
+    dimension: dict[str, Any] = {"type": "temporal", "extent": ["2017-01-01T00:00:00Z", None]}
+    if values is not None:
+        dimension["values"] = values
+    return _collection_original(
+        partition_keys=["quarter"], cube_dimensions={"time": dimension}
+    )
+
+
+def test_a_partition_per_file_mirror_names_its_own_step():
+    """Mechanism bullet 1: with no declared values the axis is the ONE
+    label the mirror's own path spells, pointing back at the mirror
+    itself."""
+    urls, warnings = temporal.step_url_overrides(_MIRROR, _partitioned())
+
+    assert urls == {"2025.Q4": _MIRROR}
+    assert warnings == []
+
+
+def test_declared_values_substitute_into_the_partition_segment():
+    """Mechanism bullet 2: each declared value's items URL is the mirror
+    URL with its ``<key>=<label>`` segment substituted -- no globbing, no
+    listing, and the same host every time."""
+    urls, warnings = temporal.step_url_overrides(
+        _MIRROR, _partitioned(["2025.Q2", "2025.Q3", "2025.Q4"])
+    )
+
+    assert urls == {
+        "2025.Q2": "https://data.example.com/s2/quarter=2025.Q2/items.parquet",
+        "2025.Q3": "https://data.example.com/s2/quarter=2025.Q3/items.parquet",
+        "2025.Q4": _MIRROR,
+    }
+    assert warnings == []
+
+
+def test_an_illegal_declared_label_is_warned_and_dropped():
+    urls, warnings = temporal.step_url_overrides(
+        _MIRROR, _partitioned(["../etc", "2025.Q3", 7, "2025.Q4"])
+    )
+
+    assert list(urls) == ["2025.Q3", "2025.Q4"]
+    assert any("'../etc'" in w and "legal URL segment" in w for w in warnings), warnings
+
+
+def test_a_declaration_that_omits_the_mirrors_own_partition_still_serves_it():
+    urls, warnings = temporal.step_url_overrides(_MIRROR, _partitioned(["2025.Q2"]))
+
+    assert list(urls) == ["2025.Q2", "2025.Q4"]
+    assert any("2025.Q4" in w and "declared" in w for w in warnings), warnings
+
+
+def test_a_mirror_with_no_partition_segment_has_no_per_file_steps():
+    """A whole-collection mirror: its steps are a COLUMN, which is the
+    path ``mosaics.step_labels`` already serves."""
+    urls, warnings = temporal.step_url_overrides(
+        "https://data.example.com/s2/items.parquet", _partitioned(["2025.Q3"])
+    )
+
+    assert urls is None
+    assert warnings == []
+
+
+def test_a_spatial_partition_key_derives_no_step_urls():
+    """The one home of "a temporal partition key, and only a temporal
+    one" gates this too: a ``zone=`` segment is not a time axis."""
+    original = _collection_original(
+        partition_keys=["zone"],
+        partition_strategy="spatial",
+        cube_dimensions={"time": {"type": "temporal", "values": ["a", "b"]}},
+    )
+    urls, warnings = temporal.step_url_overrides(
+        "https://data.example.com/z/zone=a/items.parquet", original
+    )
+
+    assert urls is None
+    assert warnings == []
+
+
+def test_a_label_can_never_move_the_url_off_the_mirrors_host():
+    """Every derived URL keeps the mirror's scheme and authority, which
+    is what makes the host gates reach the same verdict on it: the
+    character class a legal segment is drawn from holds no ``/``, ``%``,
+    ``@`` or ``..``."""
+    urls, _ = temporal.step_url_overrides(
+        _MIRROR, _partitioned(["2025.Q3", "evil.com/x", "a@b", "..", "a%2Fb"])
+    )
+
+    assert list(urls) == ["2025.Q3", "2025.Q4"]
+    assert all(url.startswith("https://data.example.com/s2/quarter=") for url in urls.values())

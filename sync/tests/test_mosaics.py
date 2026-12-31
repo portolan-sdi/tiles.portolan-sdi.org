@@ -2391,6 +2391,71 @@ def test_admit_within_budget_defers_what_does_not_fit_and_names_each_one():
     )
 
 
+def test_a_stepped_candidate_too_big_for_the_whole_budget_degrades_to_plain():
+    """Task 3's deferred minor, now in scope: a stepped candidate whose
+    ``count x scan_count`` exceeds the WHOLE budget used to be "deferred
+    to a later run" every run forever -- no later run has a bigger budget,
+    so the line was simply untrue. When the plain pass alone fits, the
+    candidate is DEGRADED to it instead, and told so."""
+    decisions, warnings = mosaics.admit_within_budget(
+        [
+            mosaics.BudgetCandidate(
+                key="stepped", item_count=40, tier=mosaics.ADMIT_NEW, scan_count=4
+            )
+        ],
+        budget=100,
+    )
+
+    # 40 x 4 = 160 is past the whole budget; one pass over 40 is not.
+    assert [(d.key, d.admitted, d.plain_only) for d in decisions] == [("stepped", True, True)]
+    assert any("plain mosaic" in w and "no later run" in w for w in warnings), warnings
+    assert not any("deferred to a later run" in w for w in warnings), warnings
+
+
+def test_a_stepped_candidate_that_fits_a_later_run_is_still_deferred_not_degraded():
+    """The degrade is only for a charge no run could ever fit. One that
+    merely does not fit what is LEFT of this run keeps its honest
+    deferral, because the next run really will build it stepped: 50 items
+    over two scans is 100, which a whole budget of 100 fits and the 90
+    left after the first candidate does not."""
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(("first", 10, mosaics.ADMIT_NEW))
+        + [
+            mosaics.BudgetCandidate(
+                key="stepped", item_count=50, tier=mosaics.ADMIT_NEW, scan_count=2
+            )
+        ],
+        budget=100,
+    )
+
+    assert [(d.key, d.admitted) for d in decisions] == [("first", True), ("stepped", False)]
+    assert any("'stepped' deferred to a later run" in w for w in warnings), warnings
+    assert all(not d.plain_only for d in decisions)
+
+
+def test_the_item_ceiling_reads_one_mosaic_not_the_sum_of_separate_step_tables():
+    """``MAX_MOSAIC_ITEMS`` is about how many items ONE mosaic may hold.
+    A partition-per-file candidate's ``item_count`` is the SUM over its
+    step tables (what the run pays), so the ceiling reads
+    ``largest_items`` instead -- otherwise a catalog no step of which is
+    oversized would be refused outright, which is R9's headline case at
+    36 quarters of 29,738 items."""
+    decisions, warnings = mosaics.admit_within_budget(
+        [
+            mosaics.BudgetCandidate(
+                key="quarterly",
+                item_count=mosaics.MAX_MOSAIC_ITEMS + 100,
+                largest_items=10,
+                tier=mosaics.ADMIT_SERVING,
+            )
+        ],
+        budget=10,
+    )
+
+    assert [(d.key, d.admitted) for d in decisions] == [("quarterly", True)]
+    assert warnings == []
+
+
 def test_admit_within_budget_keeps_the_callers_order_in_its_decisions():
     """Admission is reordered internally (tier, then size); the decisions
     are not -- the caller zips them against its own target list."""

@@ -34,9 +34,11 @@ import logging
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import duckdb
 
+from . import ids
 from .mosaics import (
     TEMPORAL_COLUMNS,
     _connect,
@@ -59,6 +61,7 @@ __all__ = [
     "declared_shape",
     "partition_keys",
     "step_partition_keys",
+    "step_url_overrides",
 ]
 
 
@@ -136,6 +139,134 @@ def step_partition_keys(collection_original: Mapping[str, Any]) -> list[str]:
     return partition_keys(collection_original)
 
 
+def _temporal_dimension(collection_original: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The first ``cube:dimensions`` entry of ``type: "temporal"``, or
+    ``None``.
+
+    One home for "which dimension is THE time axis", because two readers
+    need the same answer about the same dimension: ``declared_shape``
+    reads its presence, and ``step_url_overrides`` reads its ``values``.
+    First-wins is the rule, and a collection declaring two temporal
+    dimensions is not a shape this service can serve anyway.
+    """
+    dimensions = collection_original.get("cube:dimensions")
+    if not isinstance(dimensions, Mapping):
+        return None
+    for dimension in dimensions.values():
+        if isinstance(dimension, Mapping) and dimension.get("type") == "temporal":
+            return dimension
+    return None
+
+
+def step_url_overrides(
+    items_url: str, collection_original: Mapping[str, Any]
+) -> tuple[dict[str, str] | None, list[str]]:
+    """``({label: that step's own items URL}, warnings)`` for a catalog
+    whose partitions are SEPARATE FILES, or ``(None, warnings)`` when
+    that shape does not apply (ruling R9).
+
+    **The case this exists for.** The headline Sentinel-2 quarterly
+    catalog declares ONE partition's parquet as its mirror
+    (``.../quarter=2025.Q4/items.parquet``) and the ``quarter`` column
+    exists only as that hive directory NAME. ``mosaics.step_labels``
+    therefore finds one label or none, every
+    ``mosaic_for(step=..., step_column=...)`` has no column to filter on,
+    and the record falls through -- safely but inertly -- to a plain
+    single-quarter mosaic. Multiple quarters need per-step URLs, and
+    nothing here can list a remote prefix.
+
+    **The mechanism, in two halves.**
+
+    1. The mirror URL's own ``<key>=<label>`` path segment names the step
+       the mirror holds, where ``<key>`` is the step axis
+       (``step_partition_keys``' first answer -- the same one home of "a
+       temporal partition key, and only a temporal one" that the step
+       BUILDER reads). Without a declaration that is the whole axis: one
+       label, which the single-step rule keeps PLAIN, exactly as today.
+    2. A ``cube:dimensions`` temporal dimension whose ``values``
+       enumerate the partition's own labels EXTENDS the axis: each value's
+       items URL is the mirror URL with that one path segment
+       substituted. No globbing, no listing, no new dependency -- and no
+       claim that any of those URLs exists, which is settled where each
+       step is built (a value naming a quarter that does not exist yet
+       404s and drops out of the axis there).
+
+    Order is the declaration's own, which the datacube extension already
+    means chronologically, because nothing here can order labels by time
+    without reading every partition. The mirror's own label is appended
+    when the declaration omits it, with a warning: it is the one step we
+    know exists.
+
+    **Nothing derived here can leave the mirror's host.** A label is
+    substituted into one PATH segment of ``urlsplit``'s own parse, and
+    only after ``ids.is_valid_segment`` has passed it -- whose character
+    class (``A-Za-z0-9._~:-``) holds no ``/``, no ``%``, no ``..`` and no
+    ``@``. So a derived URL's scheme and authority are the mirror's,
+    character for character, and ``denied_hosts``/``allowed_hosts`` reach
+    the same verdict on it as on the mirror. A label that is not a legal
+    segment is warned about and dropped -- it is published in a URL and a
+    WMTS ``<Value>``, and renaming it would name a step the publisher's
+    data does not have (``mosaics.step_labels`` refuses one for the same
+    reason).
+    """
+    keys = step_partition_keys(collection_original)
+    if not keys:
+        return None, []
+    key = keys[0]
+    split = urlsplit(items_url)
+    segments = split.path.split("/")
+    prefix = f"{key}="
+    at = [index for index, segment in enumerate(segments) if segment.startswith(prefix)]
+    if not at:
+        return None, []
+    if len(at) > 1:
+        return None, [
+            f"steps for {items_url!r}: its path names the partition key {key!r} "
+            f"{len(at)} times, so no one segment of it identifies the partition this "
+            "mirror holds; its partitions are not served as steps"
+        ]
+    index = at[0]
+    own = segments[index][len(prefix) :]
+    if not ids.is_valid_segment(own):
+        return None, [
+            f"steps for {items_url!r}: the partition value {own!r} in its own path is "
+            "not a legal URL segment, so it cannot be a step label; its partitions are "
+            "not served as steps"
+        ]
+
+    def url_for(label: str) -> str:
+        path = list(segments)
+        path[index] = prefix + label
+        return urlunsplit(split._replace(path="/".join(path)))
+
+    warnings: list[str] = []
+    declared = _temporal_dimension(collection_original) or {}
+    values = declared.get("values")
+    labels: list[str] = []
+    if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
+        dropped: list[str] = []
+        for value in values:
+            if not ids.is_valid_segment(value):
+                dropped.append(repr(value))
+                continue
+            if value not in labels:
+                labels.append(value)
+        if dropped:
+            warnings.append(
+                f"steps for {items_url!r}: declared step label(s) "
+                f"{', '.join(dropped[:5])}{', ...' if len(dropped) > 5 else ''} are not "
+                "legal URL segments and are not served as steps"
+            )
+    if own not in labels:
+        if labels:
+            warnings.append(
+                f"steps for {items_url!r}: its own partition {own!r} is not among the "
+                f"{len(labels)} declared step label(s), and is served as the newest step"
+            )
+        labels.append(own)
+    return {label: url_for(label) for label in labels}, warnings
+
+
 def declared_shape(collection_original: Mapping[str, Any]) -> Shape | None:
     """The shape the collection DECLARES with ``cube:dimensions``, or
     ``None`` when it declares no temporal dimension.
@@ -145,16 +276,13 @@ def declared_shape(collection_original: Mapping[str, Any]) -> Shape | None:
     ``SERIES`` (see ``step_partition_keys`` for why a spatial partition
     key must not be read as a step axis). The subfields a good
     declaration also carries (``step``, ``count``, ``values``,
-    ``sampling``) are read downstream where labels are derived, not here:
-    the presence of the dimension is what settles the shape.
+    ``sampling``) are read downstream where labels are derived
+    (``step_url_overrides`` reads ``values``), not here: the presence of
+    the dimension is what settles the shape.
     """
-    dimensions = collection_original.get("cube:dimensions")
-    if not isinstance(dimensions, Mapping):
+    if _temporal_dimension(collection_original) is None:
         return None
-    for dimension in dimensions.values():
-        if isinstance(dimension, Mapping) and dimension.get("type") == "temporal":
-            return Shape.STEPPED if step_partition_keys(collection_original) else Shape.SERIES
-    return None
+    return Shape.STEPPED if step_partition_keys(collection_original) else Shape.SERIES
 
 
 def classify(items_url: str, collection_original: Mapping[str, Any]) -> tuple[Shape, list[str]]:

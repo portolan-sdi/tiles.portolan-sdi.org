@@ -876,3 +876,52 @@ claims 37 documents holding 59% of that catalog's mosaic bytes go away.
 git add docs/contracts.md
 git commit -m "docs(contracts): the optional step segment, and its 404"
 ```
+
+---
+
+## Task 10: Steps for a partition-per-file catalog (ruling R9)
+
+Added mid-execution. Task 3's review proved the headline quarterly case inert
+as built: the catalog's **declared mirror is one partition's parquet**
+(`…/quarter=2025.Q4/items.parquet`), the `quarter` column exists only as a hive
+directory name, so `step_labels` on the mirror finds nothing and the record
+falls through — safely — to today's plain single-quarter mosaic with no axis.
+Multi-quarter steps need per-step URLs, and nothing can list a remote prefix.
+
+**Files:**
+- Modify: `sync/src/portolan_tiles_sync/temporal.py` (or `manifest.py`'s
+  `_build_one_mosaic` — implementer's call, one home), tests beside the code
+  they pin.
+
+**Interfaces:**
+- Consumes: Task 3's `_build_one_mosaic` flow, `temporal.declared_shape`,
+  the record's mirror URL.
+- Produces: `step_url_overrides(items_url, collection_original) ->
+  dict[str, str] | None` — label → that step's own items URL, or `None` when
+  the shape doesn't apply.
+
+**The mechanism, decided:**
+- When classify answers STEPPED and the mirror URL's path contains
+  `<temporal key>=<label>` (the hive convention), that label is the mirror's
+  own step.
+- A `cube:dimensions` temporal dimension whose `values` enumerate the
+  partition's own labels extends the axis: each value's items URL is the
+  mirror URL with its `<key>=<label>` path segment substituted. No globbing,
+  no listing, no new dependencies. Labels failing `ids.is_valid_segment` are
+  warned and dropped.
+- Each step builds via `mosaic_for` against its own URL (no `step`/
+  `step_column` filter — the table IS the step), each charged against the run
+  budget through the existing count machinery; a step whose URL 404s drops
+  out through the H3 intersection with a warning, so a declaration listing a
+  quarter that does not exist yet degrades to the quarters that do.
+- Without a declaration, the axis is the mirror's own single label → the
+  single-step rule keeps the record PLAIN, exactly as today.
+
+**Companion (outside this repo, controller-owned):** spec PR #341 gains a
+sentence: when the collection is partitioned by the temporal key, the
+dimension's `values` SHOULD be the partition's own labels. The s2 quarterly
+catalog PR then declares `values: ["2017.Q1", …, "2025.Q4"]`.
+
+Steps follow the plan's TDD shape: failing tests for the three bullets
+(mirror's own label; substitution across values; 404 step drops out), then
+implementation, suite, commit.

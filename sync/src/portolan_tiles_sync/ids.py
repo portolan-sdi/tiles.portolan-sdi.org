@@ -57,27 +57,41 @@ def is_version_shaped_final_segment(tileset_id: str) -> bool:
     return bool(_VERSION_TOKEN_SHAPE_RE.fullmatch(tileset_id.rsplit("/", 1)[-1]))
 
 
-def sanitize_segment(segment: str) -> str:
-    """Replace every character outside ``[A-Za-z0-9._~:-]`` with ``-``.
+def collapse_dot_runs(sanitized: str) -> str:
+    """Replace every run of 2+ adjacent ``.`` with the same number of ``_``
+    (``roads..2024`` -> ``roads__2024``), then -- if that leaves the whole
+    string dot-only, which after the rule above can only happen when it
+    was a single ``.`` to begin with -- replace that last dot too.
 
-    Inside the result, every ``.`` that is adjacent to another ``.`` is
-    replaced by ``_`` (``roads..2024`` -> ``roads__2024``), and a segment
-    made only of dots has its single remaining dot replaced too -- so no
+    This is the one home of the "no substring ``..``" rule (contracts.md
+    §1): every sanitizer whose character class admits ``.`` (``ids.
+    sanitize_segment`` and ``rasters.sanitize_asset_key``) calls this,
+    rather than each re-implementing it, so the rule can never drift
+    between them. The substring matters as much as the segment:
+    ``edge/viewer-request.js`` answers 404 for any URI containing ``..``,
+    so an identifier holding one -- even in the middle of an otherwise
+    legal segment -- would be published at a URL the edge refuses to
+    route.
+    """
+    sanitized = _ADJACENT_DOTS.sub(lambda match: "_" * len(match.group()), sanitized)
+    if _DOT_ONLY_SEGMENT.fullmatch(sanitized):
+        # Only a single "." can still be dot-only after the rule above.
+        sanitized = sanitized.replace(".", "_")
+    return sanitized
+
+
+def sanitize_segment(segment: str) -> str:
+    """Replace every character outside ``[A-Za-z0-9._~:-]`` with ``-``,
+    then collapse any run of adjacent dots (``collapse_dot_runs``) -- so no
     identifier ever contains a ``.`` or ``..`` path segment *or the
-    substring* ``..`` anywhere (contracts.md §1). The substring matters as
-    much as the segment: ``edge/viewer-request.js`` answers 404 for any URI
-    containing ``..``, so an identifier holding one would be published at a
-    URL the edge refuses to route.
+    substring* ``..`` anywhere (contracts.md §1).
 
     A result longer than 200 characters is cut to its first 191 characters,
     ``-``, and the first 8 hex characters of the SHA-256 of the full
     sanitized segment (contracts.md §1).
     """
     sanitized = _ALLOWED_SEGMENT_CHARS.sub("-", segment)
-    sanitized = _ADJACENT_DOTS.sub(lambda match: "_" * len(match.group()), sanitized)
-    if _DOT_ONLY_SEGMENT.fullmatch(sanitized):
-        # Only a single "." can still be dot-only after the rule above.
-        sanitized = sanitized.replace(".", "_")
+    sanitized = collapse_dot_runs(sanitized)
     if len(sanitized) <= _MAX_SEGMENT_LENGTH:
         return sanitized
     digest = hashlib.sha256(sanitized.encode("utf-8")).hexdigest()[:_HASH_SUFFIX_LENGTH]

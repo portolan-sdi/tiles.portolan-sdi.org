@@ -10,6 +10,7 @@ import pytest
 from portolan_tiles_sync.ids import (
     archive_stem,
     assign_tileset_ids,
+    collapse_dot_runs,
     collection_path,
     is_valid_catalog_id,
     is_valid_segment,
@@ -121,6 +122,37 @@ def test_sanitize_segment_mixed_dots_and_other_chars_is_not_dot_only():
     # "a." is not "made only of dots" -- only the disallowed-character
     # substitution applies.
     assert sanitize_segment("a.") == "a."
+
+
+def test_sanitize_segment_adjacent_dots_in_the_middle_become_underscores():
+    # contracts.md §1: the substring ".." never survives sanitization,
+    # wherever in the segment it falls -- a publisher's own depth-band
+    # naming (openlandmap-ecodatacube's "b0cm..20cm") is real-world data
+    # for this, not a contrived case.
+    assert sanitize_segment("roads..2024") == "roads__2024"
+    assert sanitize_segment("b0cm..20cm") == "b0cm__20cm"
+
+
+# --- collapse_dot_runs (the single home of the "no substring .." rule) -------
+
+
+def test_collapse_dot_runs_leaves_lone_dots_alone():
+    assert collapse_dot_runs("a.b.c") == "a.b.c"
+
+
+def test_collapse_dot_runs_collapses_a_run_to_the_same_length():
+    assert collapse_dot_runs("a..b") == "a__b"
+    assert collapse_dot_runs("a...b") == "a___b"
+
+
+def test_collapse_dot_runs_handles_dot_only_strings():
+    assert collapse_dot_runs(".") == "_"
+    assert collapse_dot_runs("..") == "__"
+
+
+def test_collapse_dot_runs_never_leaves_the_substring_dotdot():
+    for raw in (".", "..", "...", "a.", "a..b", "b0cm..20cm", ".a.", "..a..", ""):
+        assert ".." not in collapse_dot_runs(raw)
 
 
 # --- collection_path ----------------------------------------------------------

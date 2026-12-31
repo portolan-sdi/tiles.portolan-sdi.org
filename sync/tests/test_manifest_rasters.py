@@ -27,6 +27,7 @@ from _pmtiles_fixtures import build_archive
 from _raster_fixtures import build_cog_bytes
 
 from portolan_tiles_sync import manifest
+from portolan_tiles_sync.models import Collection
 
 FIXTURES = Path(__file__).parent / "fixtures" / "rasters"
 SCHEMA_DIR = Path(__file__).parent.parent.parent / "schema"
@@ -786,6 +787,91 @@ def _mosaic_collection_original(*, asset_keys: tuple[str, ...], bbox: tuple) -> 
     }
     original["extent"] = {"spatial": {"bbox": [list(bbox)]}}
     return original
+
+
+def _mosaic_collection(
+    *, catalog: str, collection_id: str, asset_keys: tuple[str, ...]
+) -> Collection:
+    """A ``Collection`` carrying collection-declared mosaic metadata for
+    ``asset_keys`` (#36 G2a auto-detection), for calling
+    ``manifest._mosaic_targets`` directly -- no items table or network
+    needed, since id derivation never scans items."""
+    return Collection(
+        catalog=catalog,
+        id=collection_id,
+        href=f"https://example.com/{catalog}/{collection_id}",
+        title=None,
+        description=None,
+        license=None,
+        tilesets=(),
+        styles=(),
+        raster_assets=(),
+        zarr_assets=(),
+        original=_mosaic_collection_original(
+            asset_keys=asset_keys, bbox=(0.0, 0.0, 1.0, 1.0)
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# mosaic asset-key dot collapsing -- the openlandmap-ecodatacube bug
+#
+# 37 of that catalog's raster records carry a depth-band asset key like
+# ``bd.core_iso...b0cm..20cm``: a literal ".." survived into the
+# published raster ID because ``rasters.sanitize_asset_key`` replaced
+# disallowed characters but never collapsed adjacent dots the way
+# ``ids.sanitize_segment`` already did for every other identifier
+# segment. The catalog index kept advertising ``tilejson_url``/
+# ``tiles_url`` built from that ID, but every request 404s at the edge
+# (``edge/viewer-request.js``'s ``isMalformed``: any URI containing the
+# substring ".." is rejected before origin is ever consulted) -- so the
+# failure was neither a dropped record nor a missing document, but an
+# advertised URL the edge structurally refuses to route.
+# ---------------------------------------------------------------------------
+
+
+def test_mosaic_targets_sanitizes_a_dotted_asset_key_with_no_double_dot(tmp_path):
+    collection = _mosaic_collection(
+        catalog="openlandmap-ecodatacube",
+        collection_id="edc-bd-core_iso-11272-2017-g-cm3",
+        asset_keys=("bd.core_iso.11272.2017.g.cm3_m_30m_b0cm..20cm",),
+    )
+    warnings: list[str] = []
+
+    targets = manifest._mosaic_targets([collection], {}, warnings=warnings)
+
+    assert len(targets) == 1
+    raster_id = targets[0].raster_id
+    assert ".." not in raster_id
+    assert raster_id == (
+        "openlandmap-ecodatacube/edc-bd-core_iso-11272-2017-g-cm3/mosaic/"
+        "bd.core_iso.11272.2017.g.cm3_m_30m_b0cm__20cm"
+    )
+    assert warnings == []
+
+
+def test_mosaic_targets_resolves_a_dot_collapse_collision_with_a_warning():
+    """Collision-safety check (task-brief ruling): if dot-collapsing ever
+    makes two distinct item_assets keys sanitize to the same mosaic id --
+    here ``b0cm..20cm`` and a sibling literally spelled ``b0cm__20cm`` --
+    ``_mosaic_targets``' own existing first-wins rule resolves it (#39
+    review, finding 1): exactly one target survives, its id never
+    contains "..", and the loser is named in a warning rather than
+    silently served under -- or merged into -- the winner's id."""
+    collection = _mosaic_collection(
+        catalog="cat",
+        collection_id="col",
+        asset_keys=("b0cm..20cm", "b0cm__20cm"),
+    )
+    warnings: list[str] = []
+
+    targets = manifest._mosaic_targets([collection], {}, warnings=warnings)
+
+    assert len(targets) == 1
+    assert targets[0].raster_id == "cat/col/mosaic/b0cm__20cm"
+    assert any(
+        "sanitizes to the id already claimed by" in warning for warning in warnings
+    ), warnings
 
 
 def _prepare_two_mosaic_collections(tmp_path, *, small_rows: int, big_rows: int):

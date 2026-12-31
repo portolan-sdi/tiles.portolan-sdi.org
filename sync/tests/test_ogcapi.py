@@ -693,7 +693,13 @@ def test_a_temporal_raster_item_link_carries_a_datetime_placeholder() -> None:
     }
 
 
-def test_a_temporal_raster_collection_advertises_a_datetime_extent() -> None:
+def test_a_temporal_raster_collection_has_no_extent_temporal() -> None:
+    """task-8 review, R13: a step label like ``"2025.Q4"`` is not a
+    verified RFC 3339 date-time, and ``extent.temporal.interval`` is a
+    position strict OGC API clients parse as one -- so a temporal raster
+    collection carries no ``extent.temporal`` at all. The step list stays
+    discoverable through the WMTS ``<Dimension>`` and this collection's own
+    ``{datetime}``-templated item link instead."""
     full = _minimal_full(
         tilesets={},
         styles={},
@@ -707,7 +713,7 @@ def test_a_temporal_raster_collection_advertises_a_datetime_extent() -> None:
     )
     docs = ogcapi.documents_for(full)
     collection_doc = docs["ogc/trimet/collections/trimet/imagery/index.json"]
-    assert collection_doc["extent"]["temporal"] == {"interval": [["2025.Q3", "2025.Q4"]]}
+    assert "temporal" not in collection_doc["extent"]
 
 
 def test_a_non_temporal_raster_collection_has_no_temporal_extent() -> None:

@@ -599,17 +599,15 @@ def _raster_collection_entry(
     ``wmts.raster_header`` (the record's own ``bounds``, world-extent
     fallback) rather than a tileset's ``header``.
 
-    ``extent.temporal`` (task-8 brief: "``datetime`` extent on a temporal
-    raster collection") is added only for a record with a time axis
-    (Task 3's ``steps``), carrying the record's own first/last step labels
-    verbatim -- the same labels WMTS's ``<Value>`` and this record's own
-    URLs already use. These are NOT guaranteed RFC 3339 timestamps (a
-    declared step label like ``"2025.Q4"`` is a publisher partition, not a
-    parsed date, `docs/superpowers/specs/.../design.md`'s "Step labels"),
-    so this is a deliberately honest extension rather than a claim of full
-    OGC API Common temporal-extent conformance -- no conformance class
-    declares it. Omitted entirely for a non-temporal record, so its
-    ``extent`` is unchanged."""
+    Deliberately carries no ``extent.temporal`` for a temporal record
+    (task-8 review, R13): a declared step label like ``"2025.Q4"`` is a
+    publisher partition, not a verified RFC 3339 date-time, and
+    ``extent.temporal.interval`` is a position strict OGC API clients parse
+    as one -- advertising a pseudo-date there risks breaking them for no
+    gain, since the step list is already discoverable through the WMTS
+    ``<Dimension>`` and this record's own ``{datetime}``-templated item
+    link. Add a true interval once a record carries real per-step
+    instants, not before."""
     header = wmts.raster_header(record)
     bbox = [float(v) for v in header["bounds"]]
     title = sanitize.display_text(
@@ -623,16 +621,12 @@ def _raster_collection_entry(
         byte_limit=sanitize.MAX_DESCRIPTION_JSON_BYTES,
         preserve_newlines=True,
     )
-    extent: dict[str, Any] = {"spatial": {"bbox": [bbox], "crs": CRS84}}
-    steps = record.get("steps")
-    if steps:
-        extent["temporal"] = {"interval": [[steps[0], steps[-1]]]}
     base = f"{PUBLIC_BASE}/ogc/{catalog}/collections/{encoded_collection_id(raster_id)}"
     return {
         "id": collection_id(raster_id),
         "title": title,
         "description": description,
-        "extent": extent,
+        "extent": {"spatial": {"bbox": [bbox], "crs": CRS84}},
         "crs": [CRS_3857],
         "links": [
             {"rel": "self", "type": "application/json", "title": title, "href": base},

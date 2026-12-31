@@ -148,6 +148,13 @@ lists what data exists; this service serves tiles for it.
   tileset/raster record underneath it).
 - Raster tiles from COG/Zarr, only for a record with a published preset:
   `{e["raster_tiles"]}`, TileJSON at `{e["raster_tilejson"]}`.
+- A raster record covering the same area at several dates serves each
+  date from one optional **step** segment, immediately before `{{z}}`:
+  `/raster/{{raster_id}}/{{preset}}/{{step}}/{{z}}/{{x}}/{{y}}.png`. With no
+  step segment you get the newest. The step labels are the publisher's
+  own partition values, and are discoverable without guessing: the
+  record's TileJSON carries `steps` (oldest first) and `default_step`,
+  and WMTS advertises the same list as a `TIME` dimension.
 - [Thumbnails]({e["thumbnails_index"]}): a self-describing discovery
   document for the thumbnail mirror.
 
@@ -203,6 +210,13 @@ lists what data exists; this service serves tiles for it.
   entirely; its catalog page names the reason. There is no
   render-parameter query string anywhere under `/raster`. A named preset
   is the only way to choose rendering, and any query string is ignored.
+- **A non-default step returns `204` (empty) at low zooms.** Below the
+  zoom where a collection's overview COG takes over from its item
+  mosaic, only the default (newest) step draws. The overview is one
+  date's pixels, so any other step answers empty there rather than
+  serving the wrong date under a `200`. An empty tile from an older step
+  at world view is this rule, not missing data; zoom in to the mosaic's
+  own range and the step renders.
 - **`manifest/*` is private.** `manifest/full.json` and
   `manifest/gateway.json` are never served; every path under `manifest/`
   404s at the edge by design. Use `/index.json`, a catalog index, or

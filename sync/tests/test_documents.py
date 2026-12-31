@@ -1462,3 +1462,64 @@ def test_dropping_the_payload_keeps_full_json_small(tmp_path):
     assert "trimet.example.org/data/39.tif" not in siteio.json_body(full), (
         "an item href from the mosaic payload reached manifest/full.json"
     )
+
+
+def _full_and_gateway_with_one_stepped_mosaic() -> tuple[dict, dict]:
+    """The same record with a TIME AXIS: its payloads live per step
+    (``step_mosaics``), and there are up to ``MAX_STEPS_PER_RASTER`` of
+    them on this one record."""
+    full, gateway = build_full_and_gateway()
+    full["rasters"] = {
+        "trimet/aerial/mosaic/image": {
+            "kind": "cog-mosaic",
+            "catalog": "trimet",
+            "read_url": "raster/trimet/aerial/mosaic/image/2025.Q4/mosaic.json",
+            "items_url": "https://trimet.example.org/data/items.parquet",
+            "minzoom": 8,
+            "maxzoom": 16,
+            "mosaic_minzoom": 8,
+            "bounds": [-123.0, 45.0, -122.0, 46.0],
+            "steps": ["2025.Q3", "2025.Q4"],
+            "default_step": "2025.Q4",
+            "step_urls": None,
+            "step_mosaics": {
+                step: {
+                    "quadkey_zoom": 8,
+                    "minzoom": 8,
+                    "maxzoom": 16,
+                    "bounds": [-123.0, 45.0, -122.0, 46.0],
+                    "items": [
+                        f"https://trimet.example.org/data/{step}/{n}.tif" for n in range(40)
+                    ],
+                    "tiles": {"02103": list(range(40))},
+                    "item_count": 40,
+                }
+                for step in ("2025.Q3", "2025.Q4")
+            },
+        }
+    }
+    return full, gateway
+
+
+def test_write_documents_writes_one_mosaic_document_per_step(tmp_path):
+    full, gateway = _full_and_gateway_with_one_stepped_mosaic()
+    documents.write_documents(tmp_path, full, gateway)
+    for step in ("2025.Q3", "2025.Q4"):
+        assert (tmp_path / f"raster/trimet/aerial/mosaic/image/{step}/mosaic.json").exists()
+    # ... and nothing at the bare root, which no record names.
+    assert not (tmp_path / "raster/trimet/aerial/mosaic/image/mosaic.json").exists()
+
+
+def test_write_documents_drops_every_steps_payload_from_the_record(tmp_path):
+    """The same bound as the plain payload, and a sharper one: a stepped
+    record holds up to ``MAX_STEPS_PER_RASTER`` whole spatial mosaics, so
+    leaving ``step_mosaics`` behind would put ONE collection past the peak
+    the drop exists to bound."""
+    full, gateway = _full_and_gateway_with_one_stepped_mosaic()
+    documents.write_documents(tmp_path, full, gateway)
+    record = full["rasters"]["trimet/aerial/mosaic/image"]
+    assert "step_mosaics" not in record, "the per-step payloads are still on the record"
+    # The axis itself stays -- it is what the record SERVES, not a payload.
+    assert record["steps"] == ["2025.Q3", "2025.Q4"]
+    assert record["default_step"] == "2025.Q4"
+    assert "trimet.example.org/data/2025.Q4/39.tif" not in siteio.json_body(full)

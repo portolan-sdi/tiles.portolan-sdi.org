@@ -582,6 +582,9 @@ Authority for generated documents; never read by a Lambda.
       "size": 0, "etag": "…", "last_modified": "…",
       "crs": "EPSG:3857", "bounds": [w, s, e, n],
       "minzoom": 7, "maxzoom": 18,
+      "steps": ["2025.Q3", "2025.Q4"],
+      "default_step": "2025.Q4",
+      "step_urls": {"2025.Q4": "that step's own read URL (series only)"},
       "mosaic_minzoom": "cog-mosaic only: the item index's own minzoom",
       "overview_href": "cog-mosaic only: the collection's overview COG, or null",
       "overview_preset": "cog-mosaic only: that COG's own preset, or null",
@@ -646,6 +649,38 @@ record's `lookup.json` `by_raster_href` key and its TileJSON's
 `portolan:source` (§8), and it never reaches `manifest/raster.json`, whose
 reader resolves a mosaic through `read_url` alone (§18). A `--catalog` run
 carries it forward with the rest of the record.
+
+`steps`, `default_step` and `step_urls` are a record's **time axis**
+(`docs/superpowers/specs/2026-12-30-temporal-raster-support-design.md`).
+Unlike `items_url` and the three mosaic zoom fields below, these three are
+present on **every** raster record and are `null` when it has no time
+axis — which is every record this service published before steps existed.
+A time axis is kind-agnostic (a pure time series is a `kind: "cog"`
+record, one COG per step), so a reader asks the same question of every
+record rather than branching on `kind` first.
+
+- `steps`: the step labels this record serves, **oldest first**, at most
+  `rasters.MAX_STEPS_PER_RASTER` of them (the newest are kept). Each label
+  is a legal path segment (§1's grammar) and is the publisher's own
+  partition value where one exists, else a `YYYY-MM` month. A label is
+  never also one of the record's own preset ids: that would make
+  `/raster/{id}/{segment}/…` ambiguous, so such a record is published with
+  its whole axis refused (`null`) and a warning naming both sides.
+- `default_step`: the last of `steps` — what a request carrying no step
+  segment serves.
+- `step_urls`: `{label: that step's own read URL}`, on a time **series**
+  only, whose per-step URLs are the publisher's own COG hrefs and so can
+  be derived from nothing. `null` on a stepped mosaic, whose per-step
+  document key *is* derivable: `raster/{raster ID}/{step}/mosaic.json`
+  (`mosaics.step_document_key`), the record's own root document key one
+  path segment deeper, with that step's shards derived from it exactly as
+  a plain mosaic's are from its root.
+
+A record with a time axis names its DEFAULT step in `read_url` — a series
+the publisher's newest COG, a stepped mosaic that step's own root document
+— so a no-step request renders the newest step through the existing path
+with no special case, and a step swap only ever replaces that one URL. A
+stepped mosaic therefore publishes no document at its bare root key.
 
 `mosaic_minzoom`, `overview_href` and `overview_preset` (issue #40, #36
 G3) are the zoom-range fields of a `kind: "cog-mosaic"` record: the item

@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -490,26 +490,50 @@ def test_prepare_manifests_zarr_record_carries_its_real_variable_name(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _write_items_parquet(path: Path, rows: list[dict]) -> None:
+def _write_items_parquet(
+    path: Path,
+    rows: list[dict],
+    *,
+    temporal_columns: tuple[str, ...] = (),
+    extra_columns: dict[str, str] | None = None,
+) -> None:
     """A tiny items table shaped like a real registry one -- an ``id``
     column, a ``bbox`` struct and an ``assets`` struct of ``href``s
     (``mosaics.py``'s own measured shape; ``test_mosaics.py`` has the
     fuller version of this helper, kept separate so neither module has
-    to import the other's privates)."""
+    to import the other's privates).
+
+    ``temporal_columns`` names which of ``temporal.TEMPORAL_COLUMNS`` the
+    table carries at all -- opt-in, because a collection with no time axis
+    carries none of them and that absence is exactly what
+    ``temporal.classify`` reads (naming a missing column would fail the
+    whole scan). ``extra_columns`` is any further ``{name: DuckDB type}``
+    the table carries -- a publisher's own partition-key column
+    (``{"quarter": "VARCHAR"}``), which no constant here can enumerate
+    because the publisher names it. A row may carry each such key or omit
+    it for a NULL."""
     asset_keys = sorted({key for row in rows for key in row["assets"]})
     asset_fields = ", ".join(f"{key} STRUCT(href VARCHAR)" for key in asset_keys)
+    # The type a stac-geoparquet mirror's datetime columns read back as
+    # (``test_mosaics.py``'s own ``_TEMPORAL_COLUMN_TYPE``).
+    declared = [(name, "TIMESTAMP WITH TIME ZONE") for name in temporal_columns]
+    declared += list((extra_columns or {}).items())
+    extra_fields = "".join(f', "{name}" {type_}' for name, type_ in declared)
     connection = duckdb.connect()
     connection.execute(
         f"CREATE TABLE items (id VARCHAR, "
         f"bbox STRUCT(xmin DOUBLE, ymin DOUBLE, xmax DOUBLE, ymax DOUBLE), "
-        f"assets STRUCT({asset_fields}))"
+        f"assets STRUCT({asset_fields}){extra_fields})"
     )
     for row in rows:
         xmin, ymin, xmax, ymax = row["bbox"]
         values = ", ".join(f"{key}: {{href: '{row['assets'][key]}'}}" for key in asset_keys)
+        extra_values = ", ?" * len(declared)
         connection.execute(
             f"INSERT INTO items VALUES ('{row['id']}', "
-            f"{{xmin: {xmin}, ymin: {ymin}, xmax: {xmax}, ymax: {ymax}}}, {{{values}}})"
+            f"{{xmin: {xmin}, ymin: {ymin}, xmax: {xmax}, ymax: {ymax}}}, "
+            f"{{{values}}}{extra_values})",
+            [row.get(name) for name, _ in declared],
         )
     connection.execute(f"COPY items TO '{path.as_posix()}' (FORMAT PARQUET)")
 
@@ -1142,3 +1166,342 @@ def test_per_catalog_build_log_counts_each_mirror_once(tmp_path, caplog):
     assert "mosaics=3" in lines[0]
     assert "mirrors=1" in lines[0]
     assert "items=4" in lines[0]
+
+
+# ---------------------------------------------------------------------------
+# Task 3 (temporal rasters): the record carries its time axis
+# ---------------------------------------------------------------------------
+
+
+def _temporal_collection_original(
+    *,
+    asset_key: str,
+    presets: tuple[str, ...],
+    bbox: tuple,
+    partition_key: str | None = None,
+    declared: bool = False,
+) -> dict:
+    """An auto-detected mosaic collection (``_mosaic_collection_original``)
+    plus whichever of the two temporal-metadata halves a case needs:
+    ``partition:strategy``/``partition:keys`` (what makes a partition value
+    a STEP axis at all) and a ``cube:dimensions`` temporal declaration
+    (which ``temporal.classify`` honours before it issues any SQL).
+
+    ``renders`` is what earns the mosaic its presets -- a mosaic that can
+    earn none is refused before the scan is paid for
+    (``presets.no_rung_can_match``), so a temporal fixture that wants to
+    reach the step build has to carry one.
+    """
+    original = _mosaic_collection_original(asset_keys=(asset_key,), bbox=bbox)
+    original["renders"] = {
+        preset: {"assets": [asset_key], "colormap_name": "terrain", "rescale": [[0, 4000]]}
+        for preset in presets
+    }
+    if partition_key is not None:
+        original["partition:strategy"] = "temporal"
+        original["partition:keys"] = [{"name": partition_key}]
+    if declared:
+        original["cube:dimensions"] = {
+            "time": {"type": "temporal", "extent": ["2000-01-01T00:00:00Z", None]}
+        }
+    return original
+
+
+def _stamp(index: int) -> str:
+    """One step's timestamp -- a day apart, so a step's own ordering is
+    the order its label was given in (``step_labels`` orders by the step's
+    earliest timestamp, never by the label's spelling)."""
+    return (datetime(2000, 1, 1, tzinfo=UTC) + timedelta(days=index)).isoformat()
+
+
+def _prepare_quarterly(
+    tmp_path,
+    *,
+    quarters: list[str],
+    presets: tuple[str, ...] = ("visual",),
+    client: httpx.AsyncClient | None = None,
+):
+    """A STEPPED collection: one mirror whose ``quarter`` column holds
+    ``quarters``, two footprints at one timestamp inside each (the measured
+    Sentinel-2 shape -- a complete spatial mosaic per step), a temporal
+    partition key, and a ``cube:dimensions`` declaration.
+
+    The declaration is load-bearing and not decoration: over the WHOLE
+    mirror (every quarter at once -- the partition glob's own shape)
+    inference sees many footprints at many timestamps and answers
+    ``SCENES``, which is Task 2's measured finding 6. A publisher who means
+    "these partitions are my steps" says so with ``cube:dimensions``, and
+    the declaration always wins (the design's own rule).
+    """
+    directory = tmp_path / "grid"
+    directory.mkdir()
+    _write_items_parquet(
+        directory / "items.parquet",
+        [
+            {
+                "id": f"{quarter}-{tile}",
+                "bbox": (6.0 + tile, 0.0, 7.0 + tile, 1.0),
+                "assets": {"visual": f"https://example.com/{quarter}-{tile}.tif"},
+                "datetime": _stamp(index),
+                "quarter": quarter,
+            }
+            for index, quarter in enumerate(quarters)
+            for tile in (0, 1)
+        ],
+        temporal_columns=("datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "synthcat",
+                "id": "grid",
+                "href": f"file://{directory.as_posix()}/collection.json",
+                "original": _temporal_collection_original(
+                    asset_key="visual",
+                    presets=presets,
+                    bbox=(6.0, 0.0, 8.0, 1.0),
+                    partition_key="quarter",
+                    declared=True,
+                ),
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+    return _prepare(
+        registry_parquet=str(parquet_path),
+        registry_catalogs=str(catalogs_path),
+        client=client or _no_network_client(),
+    )
+
+
+def _prepare_plain_mosaic(tmp_path):
+    """Today's mosaic, unchanged: no time column anywhere, so
+    ``temporal.classify`` answers ``PLAIN`` on the first rule."""
+    directory = tmp_path / "grid"
+    directory.mkdir()
+    _write_items_parquet(
+        directory / "items.parquet",
+        [
+            {
+                "id": f"N00_E00{tile}",
+                "bbox": (6.0 + tile, 0.0, 7.0 + tile, 1.0),
+                "assets": {"dem": f"https://example.com/N00_E00{tile}_DEM.tif"},
+            }
+            for tile in (0, 1)
+        ],
+    )
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "synthcat",
+                "id": "grid",
+                "href": f"file://{directory.as_posix()}/collection.json",
+                "original": _temporal_collection_original(
+                    asset_key="dem", presets=("dem",), bbox=(6.0, 0.0, 8.0, 1.0)
+                ),
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+    return _prepare(
+        registry_parquet=str(parquet_path),
+        registry_catalogs=str(catalogs_path),
+        client=_no_network_client(),
+    )
+
+
+def _prepare_scene_archive(tmp_path):
+    """A scene archive: a temporal partition key whose ONE partition holds
+    many footprints at many timestamps (``tge-labs/s2-stac-geoparquet``'s
+    measured shape, minus seven orders of magnitude). No declaration, so
+    inference decides -- and it answers ``SCENES``."""
+    directory = tmp_path / "scenes"
+    directory.mkdir()
+    _write_items_parquet(
+        directory / "items.parquet",
+        [
+            {
+                "id": f"S2-{index}-{tile}",
+                "bbox": (6.0 + tile, 0.0, 7.0 + tile, 1.0),
+                "assets": {"visual": f"https://example.com/S2-{index}-{tile}.tif"},
+                "datetime": _stamp(index),
+                "year": "2025",
+            }
+            for index in (0, 1)
+            for tile in (0, 1)
+        ],
+        temporal_columns=("datetime",),
+        extra_columns={"year": "VARCHAR"},
+    )
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "synthcat",
+                "id": "scenes",
+                "href": f"file://{directory.as_posix()}/collection.json",
+                "original": _temporal_collection_original(
+                    asset_key="visual",
+                    presets=("visual",),
+                    bbox=(6.0, 0.0, 8.0, 1.0),
+                    partition_key="year",
+                ),
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+    return _prepare(
+        registry_parquet=str(parquet_path),
+        registry_catalogs=str(catalogs_path),
+        client=_no_network_client(),
+    )
+
+
+def _prepare_series(tmp_path, *, months: list[str], client: httpx.AsyncClient | None = None):
+    """A pure time SERIES: ONE footprint, one item per month, no partition
+    key at all -- ``openlandmap-ecodatacube``'s LST shape, which inference
+    answers ``SERIES`` on (``distinct_bbox == 1``, many timestamps)."""
+    directory = tmp_path / "lst"
+    directory.mkdir()
+    _write_items_parquet(
+        directory / "items.parquet",
+        [
+            {
+                "id": f"lst-{month}",
+                "bbox": (6.0, 0.0, 7.0, 1.0),
+                "assets": {"lst": f"https://example.com/lst-{month}.tif"},
+                "datetime": f"{month}-15T00:00:00Z",
+            }
+            for month in months
+        ],
+        temporal_columns=("datetime",),
+    )
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "synthcat",
+                "id": "lst",
+                "href": f"file://{directory.as_posix()}/collection.json",
+                "original": _temporal_collection_original(
+                    asset_key="lst", presets=("lst",), bbox=(6.0, 0.0, 7.0, 1.0)
+                ),
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+    return _prepare(
+        registry_parquet=str(parquet_path),
+        registry_catalogs=str(catalogs_path),
+        client=client or _no_network_client(),
+    )
+
+
+def test_a_quarterly_collection_records_its_steps_newest_last(tmp_path):
+    result = _run(_prepare_quarterly(tmp_path, quarters=["2025.Q3", "2025.Q4"]))
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/visual"]
+    assert record["steps"] == ["2025.Q3", "2025.Q4"]
+    assert record["default_step"] == "2025.Q4"
+    # A stepped mosaic's per-step URL is derivable from the raster id and
+    # the label, so nothing is listed per step (unlike a series).
+    assert record["step_urls"] is None
+    # One mosaic document per step, each only that step's two items, and
+    # the record reads the newest step by default.
+    assert sorted(record["step_mosaics"]) == ["2025.Q3", "2025.Q4"]
+    assert record["step_mosaics"]["2025.Q4"]["item_count"] == 2
+    assert record["read_url"] == "raster/synthcat/grid/mosaic/visual/2025.Q4/mosaic.json"
+    assert "mosaic" not in record
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+def test_a_non_temporal_mosaic_carries_no_time_axis(tmp_path):
+    result = _run(_prepare_plain_mosaic(tmp_path))
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/dem"]
+    assert record["steps"] is None
+    assert record["default_step"] is None
+    assert record["step_urls"] is None
+    # The plain path is untouched: one whole-collection payload at the
+    # record's own root document key.
+    assert record["mosaic"]["item_count"] == 2
+    assert record["read_url"] == "raster/synthcat/grid/mosaic/dem/mosaic.json"
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+def test_more_steps_than_the_cap_keeps_the_most_recent_and_warns(tmp_path, monkeypatch):
+    """REVIEW FOCUS 4: the cap truncates NEWEST-first -- the steps a
+    client is most likely to ask for survive, and the drop is named."""
+    monkeypatch.setattr(manifest.rasters_mod, "MAX_STEPS_PER_RASTER", 3)
+    result = _run(_prepare_quarterly(tmp_path, quarters=["a", "b", "c", "d", "e"]))
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/visual"]
+    assert record["steps"] == ["c", "d", "e"]
+    assert record["default_step"] == "e"
+    assert any("step" in w for w in result.warnings)
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+def test_a_scene_archive_gets_no_mosaic_record_at_all(tmp_path):
+    result = _run(_prepare_scene_archive(tmp_path))
+
+    assert "synthcat/scenes/mosaic/visual" not in result.full["rasters"]
+    assert any("scene" in w.lower() for w in result.warnings)
+
+
+def test_a_step_label_equal_to_a_preset_id_is_refused_at_build(tmp_path):
+    """REVIEW FOCUS 1: a step label that is also one of the record's own
+    preset ids makes ``/raster/{id}/{segment}/...`` ambiguous, so the
+    whole axis is refused -- never half of it."""
+    result = _run(
+        _prepare_quarterly(
+            tmp_path, quarters=["2025.Q3", "natural"], presets=("natural", "visual")
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/visual"]
+    assert record["steps"] is None
+    assert record["default_step"] is None
+    assert any("natural" in w and "preset" in w for w in result.warnings)
+    # Refused means refused: no step documents are left behind for a step
+    # nothing advertises.
+    assert "step_mosaics" not in record
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+def test_a_time_series_record_reads_the_publishers_own_cog_per_step(tmp_path):
+    """A SERIES gets no quadkey index at all (the design's headline
+    saving): its steps are the publisher's own COGs, so the record is a
+    plain ``kind: "cog"`` one whose ``read_url`` is the newest step."""
+    cog_blob = build_cog_bytes(band_count=3, overview_count=1)
+    newest = "https://example.com/lst-2000-03.tif"
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_make_handler({newest: cog_blob}))
+    )
+    result = _run(
+        _prepare_series(tmp_path, months=["2000-01", "2000-02", "2000-03"], client=client)
+    )
+
+    record = result.full["rasters"]["synthcat/lst/mosaic/lst"]
+    assert record["kind"] == "cog"
+    assert record["steps"] == ["2000-01", "2000-02", "2000-03"]
+    assert record["default_step"] == "2000-03"
+    assert record["step_urls"]["2000-03"] == newest
+    assert record["read_url"] == newest
+    assert record["href"] == newest
+    # No index of any kind, which is where the 45.8 MB goes away.
+    assert "mosaic" not in record
+    assert "step_mosaics" not in record
+    assert record["presets"]
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))

@@ -1476,9 +1476,15 @@ def _bounded_json_list(
 
 
 def _drop_mosaic_payload(full: Mapping[str, Any], raster_id: str | None) -> None:
-    """Remove one record's built ``mosaic`` payload, once its own documents
+    """Remove one record's built mosaic payload(s), once its own documents
     have been written (the 2026-12-30 sync failure -- see the mosaic loop in
     ``write_documents``).
+
+    BOTH payload fields: a plain record's ``mosaic`` and a temporal one's
+    ``step_mosaics``, which is up to ``rasters.MAX_STEPS_PER_RASTER`` whole
+    spatial mosaics on ONE record -- so leaving it behind would put a single
+    stepped collection past the peak this function exists to bound, never
+    mind a run of them.
 
     A no-op for ``None`` (nothing written yet), for a ``full`` or record
     that is not mutable, and for a record that has no payload -- so a caller
@@ -1494,6 +1500,7 @@ def _drop_mosaic_payload(full: Mapping[str, Any], raster_id: str | None) -> None
     record = rasters.get(raster_id)
     if isinstance(record, dict):
         record.pop("mosaic", None)
+        record.pop("step_mosaics", None)
 
 
 def write_documents(
@@ -1697,7 +1704,8 @@ def write_documents(
         # as soon as its own documents are bytes (the 2026-12-30 sync
         # failure). ``mosaics.iter_documents_for`` yields per record rather
         # than returning the whole run's documents at once; this loop then
-        # removes ``record["mosaic"]``, whose ONLY reader it is. Two things
+        # removes ``record["mosaic"]``/``record["step_mosaics"]``, whose
+        # ONLY reader it is. Two things
         # follow, and the run that died needed both:
         #
         #   * this step holds one record's item index at a time instead of

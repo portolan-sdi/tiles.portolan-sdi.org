@@ -777,6 +777,16 @@ def _coalesced_time(present: Sequence[str]) -> str:
     return f"CAST(coalesce({columns}) AS VARCHAR)"
 
 
+def _month_label_expr(present: Sequence[str]) -> str:
+    """The step label for a STEPPED mosaic that falls back to the
+    timestamp (no partition key column): the first ``_MONTH_LABEL_LENGTH``
+    characters of ``_coalesced_time``, i.e. a month, in ``step_labels`` and
+    ``series_steps`` alike -- both read the same coalesced timestamp, so
+    the substring that names a month must be the same expression in both
+    or the two could disagree about where a step's label falls."""
+    return f"substr({_coalesced_time(present)}, 1, {_MONTH_LABEL_LENGTH})"
+
+
 def _named_steps(labels: Sequence[str]) -> str:
     """Up to ``_MAX_REPORTED_STEPS`` labels for one summary warning."""
     reported = ", ".join(repr(label) for label in labels[:_MAX_REPORTED_STEPS])
@@ -1702,7 +1712,7 @@ def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str]
         label_select = (
             f"CAST({_quoted_ident(key[0])} AS VARCHAR)"
             if key
-            else f"substr({_coalesced_time(present)}, 1, {_MONTH_LABEL_LENGTH})"
+            else _month_label_expr(present)
         )
         # The step's own earliest timestamp; the label itself when the
         # table carries no timestamp at all (a partition column alone).
@@ -1859,7 +1869,7 @@ def series_steps(
             f"""
             SELECT id, bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax,
                    assets.{asset_ident}.href,
-                   substr({_coalesced_time(present)}, 1, {_MONTH_LABEL_LENGTH}) AS label,
+                   {_month_label_expr(present)} AS label,
                    {_coalesced_time(present)} AS step_at{gsd_select}
             FROM read_parquet({url_literal})
             ORDER BY step_at, id

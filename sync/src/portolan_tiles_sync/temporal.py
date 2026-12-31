@@ -42,6 +42,7 @@ from . import ids
 from .mosaics import (
     TEMPORAL_COLUMNS,
     _connect,
+    _named_steps,
     _present_columns,
     _quoted_ident,
     _quoted_literal,
@@ -271,29 +272,28 @@ def step_url_overrides(
         # against the partition's own label strings, and coercing ``2020``
         # to ``"2020"`` would be guessing at how the publisher spelled it
         # (``2020`` vs ``2020.0`` vs ``year=2020``).
-        non_strings: list[str] = []
+        non_strings: list[Any] = []
         dropped: list[str] = []
         for value in values:
             if not isinstance(value, str):
-                non_strings.append(repr(value))
+                non_strings.append(value)
                 continue
             if not ids.is_valid_segment(value):
-                dropped.append(repr(value))
+                dropped.append(value)
                 continue
             if value not in labels:
                 labels.append(value)
         if non_strings:
             warnings.append(
                 f"steps for {items_url!r}: {len(non_strings)} declared step value(s) "
-                f"({', '.join(non_strings[:5])}"
-                f"{', ...' if len(non_strings) > 5 else ''}) are not strings (JSON "
+                f"({_named_steps(non_strings)}) are not strings (JSON "
                 "numbers?) -- step labels must be the partition's own label strings, so "
                 "these are not served as steps"
             )
         if dropped:
             warnings.append(
                 f"steps for {items_url!r}: declared step label(s) "
-                f"{', '.join(dropped[:5])}{', ...' if len(dropped) > 5 else ''} are not "
+                f"{_named_steps(dropped)} are not "
                 "legal URL segments and are not served as steps"
             )
     if own not in labels:
@@ -320,8 +320,7 @@ def step_url_overrides(
         named = f" of collection {declared_id!r}" if isinstance(declared_id, str) else ""
         warnings.append(
             f"steps for {items_url!r}{named}: the declared step label(s) are not in ascending "
-            f"order ({', '.join(repr(label) for label in labels[:5])}"
-            f"{', ...' if len(labels) > 5 else ''}), so the newest step this service "
+            f"order ({_named_steps(labels)}), so the newest step this service "
             f"serves by default is {labels[-1]!r} -- the declaration's own order is kept "
             "and nothing is reordered"
         )

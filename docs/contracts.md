@@ -1010,6 +1010,16 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   is `null` by construction and its `read_url` is a private site-bucket
   key the edge never serves (§18), so the mirror is the only URL a client
   can hold for one.
+  Beyond that one-rule-per-kind primary href, a record is ALSO keyed
+  under every other href a client can discover for it in STAC: its
+  declared `overview_href` when set (§18's below-`minzoom` overview COG
+  -- resolving that href here is the actual gap issue #41's widget hit,
+  2026-12-15: nine scene hrefs checked, all absent), and, for a temporal
+  SERIES (§6's one exception, already identified by two hrefs), every
+  value of its `step_urls`, since each is itself a declared per-step item
+  href. Never keyed: a STEPPED mosaic's per-step overview COGs -- STAC
+  never declares those, so no client can ever discover one to look up,
+  and keying them would only bloat the shards for nothing.
   Each value is a LIST of typed entries, sorted by `id`, never bare id
   strings: `id` (the raster ID), `kind`, `asset_key` (present when the
   record has one -- load-bearing for a mosaic, since one item mirror

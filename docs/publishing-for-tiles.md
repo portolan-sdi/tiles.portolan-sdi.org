@@ -86,12 +86,16 @@ usually earns nothing.
 A **2-band** asset is refused before anything is read, because no rung can
 serve it: it is not RGB, and there is no way to choose which band to show.
 Declare a `renders` block naming the band you want drawn, and it is served.
-(1, 3, 4 and 5-or-more band assets are never refused on band count alone.)
+A **5-or-more-band** asset is refused the same way and for the same reason —
+the `rgb` rung takes 3 or 4 uint8 bands and the `statistics` rung takes a
+single band — so it too needs a `renders` block (or
+`classification:classes`, or a classes sidecar) to be served. Only 1, 3 and
+4-band assets are never refused on band count alone.
 
 ### Zoom range: how far in and out your layer goes
 
 The **maximum zoom** comes from `gsd`. A 10 m collection ceilings at z14, a 1 km
-collection at z8. If your items carry no `gsd`, the service cannot tell how far
+collection at z7. If your items carry no `gsd`, the service cannot tell how far
 to let a client zoom, and you get a conservative default rather than your data's
 real resolution. Publishing `gsd` on items is cheap and directly widens the
 usable zoom range. The hard ceiling is z22.

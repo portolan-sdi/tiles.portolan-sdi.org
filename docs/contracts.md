@@ -918,7 +918,23 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   which is also why a mosaic with an overview fallback advertises
   `minzoom: 0` here, #40: the record genuinely serves that zoom, from a
   different dataset, and `maxzoom` is that mosaic's GSD-derived ceiling
-  rather than a flat 22);
+  rather than a flat 22). **Known limitation, a STEPPED mosaic that also
+  has an overview**: `minzoom` is ONE scalar shared by every step the
+  record advertises, and TileJSON, WMTS `<TileMatrixSetLimits>` and OGC
+  `tileMatrixSetLimits` each have room for exactly one -- none has a
+  per-step floor to spend. The `minzoom: 0` such a record advertises is
+  true of its DEFAULT step only: R10 (§17, "A step and the overview
+  fallback") makes every OTHER step answer 204 below the mosaic's own
+  item floor rather than that one date's overview pixels under a 200. So
+  a client that builds a time slider from `steps` and honours `minzoom`
+  gets empty tiles for the non-default steps between 0 and that floor.
+  The scalar is kept at 0 deliberately: the engine ENFORCES the
+  advertised floor before it considers the overview at all
+  (`app.py`'s `if parsed.z < zmin` gate precedes `_overview_target`), so
+  raising it to the mosaic floor would stop the default step -- and the
+  step-less URL, the common path -- getting its overview, trading a
+  wrong advertisement for a real loss of coverage. No live record is
+  both multi-step and overviewed today;
   `bounds` is the record's own `bounds` when it has one, else
   web-mercator's full extent (`DEFAULT_RASTER_BOUNDS`), and `center` is
   derived from `bounds` and the zoom pair, the only derived numbers in the

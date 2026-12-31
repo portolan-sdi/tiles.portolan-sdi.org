@@ -795,6 +795,119 @@ def test_resolve_hrefs_is_none_when_the_root_itself_never_loads():
     assert resolve_hrefs(cache, "raster/a/b/mosaic.json", 1, 1, 8) is None
 
 
+# --- MosaicCache eviction is LRU-by-use, not FIFO-by-fetch-time (the
+#     fix this module exists for): a temporal record can expose many
+#     step documents through one shared, bounded cache, and the entries
+#     actually being hit must survive over ones that merely happened to
+#     be fetched more recently. ``_fetched_at`` still means "last
+#     FETCHED" and is never touched by a hit -- that is what keeps TTL
+#     semantics exactly as they were.
+
+
+def _tick_time(monkeypatch, values: list[float]):
+    """Replace ``mosaic``'s own ``time`` import with a stub whose
+    ``monotonic()`` returns each of ``values`` in order -- one call per
+    ``get_or_fetch`` invocation (the function calls ``time.monotonic()``
+    exactly once), so the whole test is deterministic without sleeping."""
+    from types import SimpleNamespace
+
+    from portolan_raster_data import mosaic as mosaic_module
+
+    ticks = iter(values)
+    monkeypatch.setattr(mosaic_module, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+
+
+def test_eviction_is_lru_by_use_a_hot_entry_survives_a_merely_recently_fetched_one(
+    monkeypatch,
+):
+    """Four URLs through a ``maxsize=3`` cache. ``a``, ``b``, ``c`` are
+    fetched in order (ticks 0, 1, 2) and fit exactly at the bound. ``a``
+    is then HIT again (tick 3, well inside the TTL -- no new fetch), so
+    its fetch time stays the oldest (0) while its USE time becomes the
+    newest (3). A fourth URL, ``d``, is then fetched (tick 4) and must
+    evict one entry.
+
+    The old FIFO-by-fetch-time bug would evict ``a`` (``_fetched_at``
+    still the smallest). True LRU evicts ``b`` instead: it was fetched
+    more recently than ``a`` but has not been touched since, so its USE
+    time (1) is the smallest."""
+    from portolan_raster_data.mosaic import MosaicCache
+
+    # Ticks 0-4 drive the setup below; 5-7 are spent on the three
+    # post-eviction verification calls (each a cache hit, so each costs
+    # exactly one more ``time.monotonic()`` call).
+    _tick_time(monkeypatch, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+
+    def fetch(url: str) -> bytes:
+        return json.dumps({"url": url}).encode()
+
+    cache = MosaicCache(fetch=fetch, maxsize=3, ttl_s=1000.0)
+    cache.get_or_fetch("a")  # tick 0: fetch, insert
+    cache.get_or_fetch("b")  # tick 1: fetch, insert
+    cache.get_or_fetch("c")  # tick 2: fetch, insert -- cache now at maxsize, no eviction yet
+    cache.get_or_fetch("a")  # tick 3: cache HIT -- refreshes a's use time only
+    assert cache.fetches == 3
+
+    cache.get_or_fetch("d")  # tick 4: fetch, insert -- now over maxsize, evicts one
+    assert cache.fetches == 4
+
+    assert cache.get_or_fetch("a") is not None  # survived: recently USED
+    assert cache.get_or_fetch("c") is not None  # survived: never evicted
+    assert cache.get_or_fetch("d") is not None  # survived: just inserted
+    # ``b`` -- fetched more recently than ``a`` but never reused -- is the
+    # one that was evicted.
+    assert "b" not in cache._docs
+
+
+def test_ttl_expiry_still_refetches_a_stale_entry_even_though_it_was_recently_used(
+    monkeypatch,
+):
+    """Recency tracking must never leak into the TTL check: an entry
+    hit repeatedly, well inside the TTL each time, must still refetch
+    once its ORIGINAL fetch ages past the TTL -- hits do not reset
+    ``_fetched_at``, only ``_last_used``."""
+    from portolan_raster_data.mosaic import MosaicCache
+
+    # Fetched at t=0. Hit at t=1,2,3,4 (all < ttl_s=5 since fetch). At
+    # t=6, (6 - 0) >= 5, so this call must refetch rather than hit.
+    _tick_time(monkeypatch, [0.0, 1.0, 2.0, 3.0, 4.0, 6.0])
+
+    fetch_calls = {"n": 0}
+
+    def fetch(_url: str) -> bytes:
+        fetch_calls["n"] += 1
+        return json.dumps({"n": fetch_calls["n"]}).encode()
+
+    cache = MosaicCache(fetch=fetch, maxsize=10, ttl_s=5.0)
+    cache.get_or_fetch("x")  # t=0: fetch
+    assert cache.fetches == 1
+    for _ in range(4):  # t=1,2,3,4: hits -- recency moves, no refetch
+        cache.get_or_fetch("x")
+    assert cache.fetches == 1
+
+    cache.get_or_fetch("x")  # t=6: past the TTL despite the recent uses
+    assert cache.fetches == 2
+
+
+def test_the_last_used_dict_never_outgrows_maxsize():
+    """The recency bookkeeping added for LRU eviction must stay exactly
+    as bounded as ``_docs``/``_fetched_at`` -- it is popped alongside
+    them on every eviction, never left to grow on its own."""
+    from portolan_raster_data.mosaic import MosaicCache
+
+    def fetch(url: str) -> bytes:
+        return json.dumps({"url": url}).encode()
+
+    cache = MosaicCache(fetch=fetch, maxsize=5, ttl_s=1000.0)
+    for i in range(50):
+        cache.get_or_fetch(f"url-{i}")
+
+    assert len(cache._docs) == 5
+    assert len(cache._fetched_at) == 5
+    assert len(cache._last_used) == 5
+    assert set(cache._docs) == set(cache._fetched_at) == set(cache._last_used)
+
+
 # --- task 7: serving one step of a stepped mosaic (contracts.md §17's
 #     two-lookup rule, §18's compact "t"). The step is the segment
 #     immediately before {z}/{x}/{y}; route.py parses it into the preset

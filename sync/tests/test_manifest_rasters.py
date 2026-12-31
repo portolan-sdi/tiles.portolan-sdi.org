@@ -527,7 +527,14 @@ def _write_items_parquet(
     )
     for row in rows:
         xmin, ymin, xmax, ymax = row["bbox"]
-        values = ", ".join(f"{key}: {{href: '{row['assets'][key]}'}}" for key in asset_keys)
+        # A ``None`` href is a NULL asset struct -- the shape a row that
+        # carries no such asset has, and the one that makes a step's own
+        # ``mosaic_for`` come back empty.
+        values = ", ".join(
+            f"{key}: "
+            + (f"{{href: '{row['assets'][key]}'}}" if row["assets"].get(key) else "NULL")
+            for key in asset_keys
+        )
         extra_values = ", ?" * len(declared)
         connection.execute(
             f"INSERT INTO items VALUES ('{row['id']}', "
@@ -1179,6 +1186,7 @@ def _temporal_collection_original(
     presets: tuple[str, ...],
     bbox: tuple,
     partition_key: str | None = None,
+    extra_partition_keys: tuple[str, ...] = (),
     declared: bool = False,
 ) -> dict:
     """An auto-detected mosaic collection (``_mosaic_collection_original``)
@@ -1199,7 +1207,9 @@ def _temporal_collection_original(
     }
     if partition_key is not None:
         original["partition:strategy"] = "temporal"
-        original["partition:keys"] = [{"name": partition_key}]
+        original["partition:keys"] = [
+            {"name": name} for name in (partition_key, *extra_partition_keys)
+        ]
     if declared:
         original["cube:dimensions"] = {
             "time": {"type": "temporal", "extent": ["2000-01-01T00:00:00Z", None]}
@@ -1220,6 +1230,8 @@ def _prepare_quarterly(
     quarters: list[str],
     presets: tuple[str, ...] = ("visual",),
     client: httpx.AsyncClient | None = None,
+    assetless_quarters: tuple[str, ...] = (),
+    extra_partition_keys: tuple[str, ...] = (),
 ):
     """A STEPPED collection: one mirror whose ``quarter`` column holds
     ``quarters``, two footprints at one timestamp inside each (the measured
@@ -1241,7 +1253,13 @@ def _prepare_quarterly(
             {
                 "id": f"{quarter}-{tile}",
                 "bbox": (6.0 + tile, 0.0, 7.0 + tile, 1.0),
-                "assets": {"visual": f"https://example.com/{quarter}-{tile}.tif"},
+                "assets": {
+                    "visual": (
+                        None
+                        if quarter in assetless_quarters
+                        else f"https://example.com/{quarter}-{tile}.tif"
+                    )
+                },
                 "datetime": _stamp(index),
                 "quarter": quarter,
             }
@@ -1265,6 +1283,7 @@ def _prepare_quarterly(
                     presets=presets,
                     bbox=(6.0, 0.0, 8.0, 1.0),
                     partition_key="quarter",
+                    extra_partition_keys=extra_partition_keys,
                     declared=True,
                 ),
             }
@@ -1477,6 +1496,15 @@ def test_a_step_label_equal_to_a_preset_id_is_refused_at_build(tmp_path):
     # Refused means refused: no step documents are left behind for a step
     # nothing advertises.
     assert "step_mosaics" not in record
+    # ... and COLLAPSED, not deleted, which is the whole point: the
+    # newest step's own payload becomes the record's plain mosaic at its
+    # root document key, so the layer still serves.
+    assert record["mosaic"]["item_count"] == 2
+    assert record["read_url"] == "raster/synthcat/grid/mosaic/visual/mosaic.json"
+    # The zoom range is that one payload's, not the multi-step min/max.
+    assert record["minzoom"] == record["mosaic"]["minzoom"]
+    assert record["maxzoom"] == record["mosaic"]["maxzoom"]
+    assert record["mosaic_minzoom"] == record["mosaic"]["minzoom"]
     jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
 
 
@@ -1504,4 +1532,149 @@ def test_a_time_series_record_reads_the_publishers_own_cog_per_step(tmp_path):
     assert "mosaic" not in record
     assert "step_mosaics" not in record
     assert record["presets"]
+    # §6: the mosaic-only fields are ABSENT from a series, exactly as
+    # they are from any other kind: "cog" record -- there is no item
+    # index for a floor to belong to and no overview fallback below one.
+    for mosaic_only in ("mosaic_minzoom", "overview_href", "overview_preset"):
+        assert mosaic_only not in record, mosaic_only
+    # The documented exception: the mirror it was discovered through
+    # stays, so a client holding EITHER href resolves this record.
+    assert record["items_url"].endswith("items.parquet")
     jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+def _prepare_declared_stepped_without_the_key_column(tmp_path):
+    """The shape production actually meets (Task 2's finding 4): a
+    collection that DECLARES a temporal axis and a ``quarter`` partition
+    key, whose mirror is ONE partition's own parquet and so carries no
+    ``quarter`` column at all. ``step_labels`` falls back to month labels
+    and every ``mosaic_for(step=..., step_column="quarter")`` then refuses,
+    because there is no such column to filter on."""
+    directory = tmp_path / "grid"
+    directory.mkdir()
+    _write_items_parquet(
+        directory / "items.parquet",
+        [
+            {
+                "id": f"{month}-{tile}",
+                "bbox": (6.0 + tile, 0.0, 7.0 + tile, 1.0),
+                "assets": {"visual": f"https://example.com/{month}-{tile}.tif"},
+                "datetime": f"2000-{month}-15T00:00:00Z",
+            }
+            # Two MONTHS, so the timestamp fallback derives two labels and
+            # the single-step rule does not swallow the case first.
+            for month in ("01", "02")
+            for tile in (0, 1)
+        ],
+        temporal_columns=("datetime",),
+    )
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "synthcat",
+                "id": "grid",
+                "href": f"file://{directory.as_posix()}/collection.json",
+                "original": _temporal_collection_original(
+                    asset_key="visual",
+                    presets=("visual",),
+                    bbox=(6.0, 0.0, 8.0, 1.0),
+                    partition_key="quarter",
+                    declared=True,
+                ),
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["synthcat"])
+    return _prepare(
+        registry_parquet=str(parquet_path),
+        registry_catalogs=str(catalogs_path),
+        client=_no_network_client(),
+    )
+
+
+def test_a_step_with_no_mosaic_is_dropped_from_the_axis_and_named(tmp_path):
+    """Task-2 hand-off 3 / REVIEW FOCUS 3's other half: ``steps`` is the
+    steps that actually BUILT. ``step_labels`` sees a placeable row in
+    2025.Q3 and so derives the label, but no item in that quarter carries
+    the asset at all, so its mosaic comes back empty."""
+    result = _run(
+        _prepare_quarterly(
+            tmp_path, quarters=["2025.Q3", "2025.Q4"], assetless_quarters=("2025.Q3",)
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/visual"]
+    assert record["steps"] == ["2025.Q4"]
+    assert record["default_step"] == "2025.Q4"
+    assert sorted(record["step_mosaics"]) == ["2025.Q4"]
+    assert any("2025.Q3" in w and "no mosaic" in w for w in result.warnings), result.warnings
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+def test_a_stepped_collection_whose_every_step_refuses_falls_back_to_one_mosaic(tmp_path):
+    """Fall-through 2, and the branch production will actually hit: the
+    collection keeps the plain mosaic this service serves today rather
+    than losing its only raster layer, and the reason is named."""
+    result = _run(_prepare_declared_stepped_without_the_key_column(tmp_path))
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/visual"]
+    assert record["steps"] is None
+    assert record["default_step"] is None
+    assert "step_mosaics" not in record
+    # One whole-mirror mosaic of all four items, at the record's own root.
+    assert record["mosaic"]["item_count"] == 4
+    assert record["read_url"] == "raster/synthcat/grid/mosaic/visual/mosaic.json"
+    assert any("none of the 2 step(s) could be built" in w for w in result.warnings), (
+        result.warnings
+    )
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+def test_more_than_one_temporal_partition_key_names_the_one_that_is_the_axis(tmp_path):
+    """A collection may declare several temporal partition keys; only the
+    first is a step axis here, and the rest are reported rather than
+    silently ignored."""
+    result = _run(
+        _prepare_quarterly(
+            tmp_path, quarters=["2025.Q3", "2025.Q4"], extra_partition_keys=("zone",)
+        )
+    )
+
+    record = result.full["rasters"]["synthcat/grid/mosaic/visual"]
+    # Still stepped, on the FIRST key.
+    assert record["steps"] == ["2025.Q3", "2025.Q4"]
+    assert any(
+        "2 temporal partition keys" in w and "'quarter'" in w for w in result.warnings
+    ), result.warnings
+
+
+def test_a_stepped_mirror_is_charged_for_every_step_scan_it_will_make(tmp_path, monkeypatch):
+    """IMPORTANT 2: a stepped build reads its mirror once per step, so the
+    run's item budget charges ``items x scans`` -- otherwise a 400-step
+    mirror of a million rows would make 400 passes the budget had priced
+    as one. Four items over two steps is three passes (two steps plus the
+    fall-through), so 12 is the charge: a budget of 12 fits it and 11
+    defers it, where pricing the mirror alone would have admitted it at
+    4."""
+    fits_dir = tmp_path / "fits"
+    deferred_dir = tmp_path / "deferred"
+    fits_dir.mkdir()
+    deferred_dir.mkdir()
+    monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 12)
+    fits = _run(_prepare_quarterly(fits_dir, quarters=["2025.Q3", "2025.Q4"]))
+    assert fits.full["rasters"]["synthcat/grid/mosaic/visual"]["steps"] == [
+        "2025.Q3",
+        "2025.Q4",
+    ]
+
+    # One under the charge: deferred, and the warning names the passes
+    # rather than pretending the build was one scan.
+    monkeypatch.setattr(manifest.mosaics_mod, "MAX_MOSAIC_ITEMS_PER_RUN", 11)
+    deferred = _run(_prepare_quarterly(deferred_dir, quarters=["2025.Q3", "2025.Q4"]))
+    assert "synthcat/grid/mosaic/visual" not in deferred.full["rasters"]
+    assert any(
+        "deferred to a later run" in w and "over 3 scan(s)" in w for w in deferred.warnings
+    ), deferred.warnings

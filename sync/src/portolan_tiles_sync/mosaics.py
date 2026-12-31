@@ -1049,6 +1049,15 @@ class BudgetCandidate:
     item_count: int | None
     #: One of ``ADMIT_OPTED_IN``/``ADMIT_SERVING``/``ADMIT_NEW``.
     tier: int = ADMIT_NEW
+    #: How many PASSES over that mirror building this candidate will make
+    #: -- 1 for every plain mosaic and every time series (one scan), and
+    #: for a STEPPED mosaic one per planned step plus one for the
+    #: fall-through plain build, since each step is its own
+    #: ``WHERE``-filtered scan of the same table (the temporal-raster
+    #: design, task 3). The budget charges ``item_count * scan_count``:
+    #: without this a 400-step mirror of a million rows would do 400
+    #: scans the budget had priced as one.
+    scan_count: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -1105,6 +1114,16 @@ def admit_within_budget(
     deferring it -- would turn one transient mirror failure into a
     silently missing dataset. ``mosaic_for`` runs its own ``count(*)``
     and reports the failure itself.
+
+    **A candidate is charged per PASS over its mirror**
+    (``BudgetCandidate.scan_count``, task 3): ``item_count * scan_count``.
+    A stepped mosaic reads the same table once per step, so pricing it as
+    one scan would let a 400-step mirror do 400 of them against a budget
+    that saw one. The ``MAX_MOSAIC_ITEMS`` refusal above deliberately
+    stays on ``item_count`` ALONE -- that ceiling is about how many items
+    one mosaic may hold, and a stepped mirror's steps each hold a
+    fraction of the table, so inflating it there would refuse a
+    collection no step of which is oversized at all.
     """
     order = sorted(
         range(len(priced)),
@@ -1112,7 +1131,7 @@ def admit_within_budget(
     )
     admitted: set[int] = set()
     spent = 0
-    deferred: list[tuple[str, int]] = []
+    deferred: list[tuple[str, int, int]] = []
     oversized: list[tuple[str, int]] = []
     for index in order:
         candidate = priced[index]
@@ -1127,10 +1146,13 @@ def admit_within_budget(
             # Exempt, not merely preferred: see _BUDGET_EXEMPT_TIERS.
             admitted.add(index)
             continue
-        if spent + count > budget:
-            deferred.append((candidate.key, count))
+        # Per PASS over the mirror, not per mirror: a stepped mosaic
+        # scans the same table once per step (``scan_count``).
+        charge = count * max(1, candidate.scan_count)
+        if spent + charge > budget:
+            deferred.append((candidate.key, count, charge))
             continue
-        spent += count
+        spent += charge
         admitted.add(index)
 
     decisions = [
@@ -1154,9 +1176,14 @@ def admit_within_budget(
         # deferred"), and in key order rather than admission order so the
         # list reads like the manifest does. ``guard``'s per-kind warning
         # ceiling bounds the list itself.
-        for key, count in sorted(deferred):
+        for key, count, charge in sorted(deferred):
+            # The charge is named only when it differs from the item
+            # count -- i.e. only for a stepped candidate, whose steps are
+            # each their own scan of the same mirror. Otherwise this line
+            # stays what every run has printed since #50.
+            scans = f" over {charge // count} scan(s)" if count and charge != count else ""
             warnings.append(
-                f"mosaic {key!r} deferred to a later run: its {count} items do not fit "
+                f"mosaic {key!r} deferred to a later run: its {count} items{scans} do not fit "
                 f"this run's remaining mosaic item budget ({spent} of "
                 f"{budget} spent, MAX_MOSAIC_ITEMS_PER_RUN)"
             )

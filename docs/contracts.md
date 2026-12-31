@@ -637,8 +637,10 @@ naming the missing field (`docs/plan.md` component 5). `raster_warnings` is
 the raster-discovery run's own warning list, parallel to the top-level
 `warnings` tilesets and styles already share.
 
-`items_url` (issue #41) is present on a `kind: "cog-mosaic"` record only,
-and only once its `mosaic.json` was actually built: the collection's own
+`items_url` (issue #41) is present on a `kind: "cog-mosaic"` record, and
+on the **one** `kind: "cog"` record that carries a `step_urls` time axis
+(a time series — see below, and the exception stated there), and only once
+its `mosaic.json` was actually built: the collection's own
 item-mirror URL (`mosaics.items_asset_href`'s own role-first, key-fallback
 resolution, joined against the collection's href — the same URL
 `mosaic.json` was scanned from), whether that mosaic was auto-detected or
@@ -681,6 +683,20 @@ the publisher's newest COG, a stepped mosaic that step's own root document
 — so a no-step request renders the newest step through the existing path
 with no special case, and a step swap only ever replaces that one URL. A
 stepped mosaic therefore publishes no document at its bare root key.
+
+**The one exception to "`items_url` is `cog-mosaic` only".** A time series
+is a `kind: "cog"` record (one publisher COG per step, no item index at
+all) that was nevertheless *discovered* through a collection's item
+mirror, and it keeps that mirror in `items_url`. So a series is the single
+record kind identified by **two** hrefs, and `by_raster_href` keys it
+under both: its `href` (the default step's COG, exactly like any other
+`cog` record) and its `items_url` (the mirror, exactly like a mosaic) —
+a client holding either resolves the same record. Every *other*
+"`cog-mosaic` only" field is **absent** from a series, exactly as it is
+from any other `cog` record — `mosaic_minzoom`, `overview_href` and
+`overview_preset` included: there is no item index for a floor to belong
+to, and `_attach_mosaic_overviews` never visits a non-mosaic record, so no
+overview fallback exists for one either.
 
 `mosaic_minzoom`, `overview_href` and `overview_preset` (issue #40, #36
 G3) are the zoom-range fields of a `kind: "cog-mosaic"` record: the item

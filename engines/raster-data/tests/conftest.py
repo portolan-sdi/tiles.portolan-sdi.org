@@ -8,10 +8,23 @@ network or AWS.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
-import pytest
+# A conda/mamba shell (e.g. ``mamba activate <env>`` in ~/.zshrc) exports
+# PROJ_DATA / GDAL_DATA / GDAL_DRIVER_PATH pointing at ITS OWN PROJ and GDAL
+# data, and every child process inherits them. rasterio's wheel bundles its
+# own, newer PROJ; pointed at a conda proj.db it dies at import time with
+# "DATABASE.LAYOUT.VERSION.MINOR = 5 whereas a number >= 6 is expected"
+# before a single test collects. These tests are hermetic -- they must read
+# the wheel's own data, never the shell's -- so drop the inherited paths
+# before anything imports rasterio/rio_tiler below. Production is
+# unaffected: the Lambda image controls these variables itself (gdalenv.py).
+for _var in ("PROJ_DATA", "PROJ_LIB", "GDAL_DATA", "GDAL_DRIVER_PATH"):
+    os.environ.pop(_var, None)
+
+import pytest  # noqa: E402 -- load-bearing: must follow the env-var pops above
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from make_fixtures import (  # noqa: E402

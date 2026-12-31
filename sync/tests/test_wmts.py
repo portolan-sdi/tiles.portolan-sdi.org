@@ -114,11 +114,17 @@ def _raster(
     title: str | None = "A Raster",
     description: str | None = "A raster description.",
     kind: str = "cog",
+    steps: list[str] | None = None,
+    default_step: str | None = None,
 ) -> dict[str, Any]:
     """A ``full["rasters"]`` entry (contracts.md §18) -- note that, unlike
     a tileset record, there is no ``header``: ``bounds``/``minzoom``/
     ``maxzoom`` live directly on the record, and ``bounds`` may be
-    ``None`` (every COG record today, per §18's own "known gap" note)."""
+    ``None`` (every COG record today, per §18's own "known gap" note).
+
+    ``steps``/``default_step`` (Task 3, task-8 brief) default to ``None``,
+    exactly like a real non-temporal record's manifest fields
+    (``manifest.py:3275-3276``), so every existing call site is unchanged."""
     return {
         "catalog": catalog,
         "collection_id": collection_id,
@@ -149,6 +155,8 @@ def _raster(
         "fail_reason": None,
         "warnings": [],
         "presets": presets if presets is not None else {"natural": {"bidx": [1, 2, 3]}},
+        "steps": steps,
+        "default_step": default_step,
     }
 
 
@@ -500,6 +508,85 @@ def test_a_raster_with_two_presets_becomes_one_layer_with_two_styles() -> None:
     assert style_ids == ["classes", "natural"]
     for style in record["styles"]:
         assert style["format"] == "image/png"
+
+
+def test_a_temporal_raster_layer_advertises_a_time_dimension() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                presets={"natural": {}}, steps=["2025.Q3", "2025.Q4"], default_step="2025.Q4"
+            )
+        },
+    )
+    record = wmts.layer_records(full, "trimet")[0]
+    assert record["dimensions"] == [
+        {"identifier": "TIME", "default": "2025.Q4", "values": ["2025.Q3", "2025.Q4"]}
+    ]
+
+
+def test_a_temporal_raster_resource_url_carries_the_time_placeholder() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                presets={"natural": {}}, steps=["2025.Q3", "2025.Q4"], default_step="2025.Q4"
+            )
+        },
+    )
+    record = wmts.layer_records(full, "trimet")[0]
+    assert record["resource_urls"]["natural"] == (
+        "https://tiles.portolan-sdi.org/raster/trimet/imagery/natural/{TIME}/"
+        "{TileMatrix}/{TileCol}/{TileRow}.png"
+    )
+
+
+def _layer_record_with_dimension() -> dict[str, Any]:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                presets={"natural": {}}, steps=["2025.Q3", "2025.Q4"], default_step="2025.Q4"
+            )
+        },
+    )
+    return wmts.layer_records(full, "trimet")[0]
+
+
+def test_the_dimension_element_sits_after_format_and_before_tilematrixsetlink() -> None:
+    xml = wmts.capabilities_xml([_layer_record_with_dimension()], title="t", truncated_total=None)
+    layer = ET.fromstring(xml).find(".//{*}Layer")
+    assert layer is not None
+    tags = [child.tag.rsplit("}", 1)[-1] for child in layer]
+    assert tags.index("Dimension") > tags.index("Format")
+    assert tags.index("Dimension") < tags.index("TileMatrixSetLink")
+
+
+def test_the_dimension_element_has_identifier_default_and_values() -> None:
+    xml = wmts.capabilities_xml([_layer_record_with_dimension()], title="t", truncated_total=None)
+    dimension = ET.fromstring(xml).find(".//{*}Layer/{*}Dimension")
+    assert dimension is not None
+    assert dimension.find("{*}Identifier").text == "TIME"
+    assert dimension.find("{http://www.opengis.net/wmts/1.0}Default").text == "2025.Q4"
+    values = [
+        el.text for el in dimension.findall("{http://www.opengis.net/wmts/1.0}Value")
+    ]
+    assert values == ["2025.Q3", "2025.Q4"]
+
+
+def test_a_non_temporal_raster_layer_has_no_dimension_element() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={"trimet/imagery": _raster(presets={"natural": {}})},
+    )
+    record = wmts.layer_records(full, "trimet")[0]
+    assert "dimensions" not in record
+    xml = wmts.capabilities_xml([record], title="t", truncated_total=None)
+    assert "Dimension" not in xml
 
 
 def test_raster_resource_url_is_absolute_and_column_before_row() -> None:

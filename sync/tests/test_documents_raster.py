@@ -147,6 +147,105 @@ def test_an_all_empty_compact_preset_is_a_valid_renderable_dict_not_falsy():
     assert not compact  # it IS falsy -- the bug is treating that as absence
 
 
+def test_a_stepped_mosaic_compacts_its_steps_without_a_url_map():
+    record = _mosaic_record(
+        mosaic={"minzoom": 8, "maxzoom": 22, "bounds": [0.0, 0.0, 1.0, 1.0]},
+        steps=["2025.Q3", "2025.Q4"],
+        default_step="2025.Q4",
+    )
+    compact = documents._compact_raster_record(record)
+    assert compact["t"] == {"s": ["2025.Q3", "2025.Q4"], "d": "2025.Q4"}
+    assert "m" not in compact["t"]
+
+
+def test_a_series_compacts_its_per_step_hrefs():
+    record = _series_record(
+        steps=["2000-01"],
+        default_step="2000-01",
+        step_urls={"2000-01": "https://example.com/jan.tif"},
+    )
+    assert documents._compact_raster_record(record)["t"] == {
+        "s": ["2000-01"],
+        "d": "2000-01",
+        "m": {"2000-01": "https://example.com/jan.tif"},
+    }
+
+
+def _long_href_series(count: int) -> tuple[list[str], dict]:
+    """A SERIES whose ``step_urls`` alone blows the per-record cap: real
+    publisher COG hrefs run to a couple of hundred characters, so a few
+    hundred steps of them is past 64 KiB on the url map alone."""
+    labels = [f"{2000 + index // 12}-{index % 12 + 1:02d}" for index in range(count)]
+    padding = "deeply/nested/publisher/prefix" * 7
+    step_urls = {label: f"https://publisher.example.com/{padding}/{label}.tif" for label in labels}
+    return labels, step_urls
+
+
+def test_a_long_href_series_over_the_cap_is_trimmed_from_the_oldest_end():
+    """Ruling R14: a record whose compact form exceeds
+    ``MAX_RASTER_RECORD_BYTES`` loses its OLDEST steps until it fits,
+    rather than being skipped from manifest/raster.json while TileJSON,
+    WMTS and OGC go on advertising it (advertise-then-404)."""
+    labels, step_urls = _long_href_series(400)
+    record = _series_record(steps=labels, default_step=labels[-1], step_urls=step_urls)
+    # The premise: untrimmed, this record really is over the cap.
+    before = len(json.dumps(documents._compact_raster_record(record)).encode("utf-8"))
+    assert before > documents.MAX_RASTER_RECORD_BYTES
+
+    warnings: list[str] = []
+    documents.trim_raster_time_axes({"synthcat/lst/mosaic/lst": record}, warnings=warnings)
+
+    compact = documents._compact_raster_record(record)
+    assert len(json.dumps(compact).encode("utf-8")) <= documents.MAX_RASTER_RECORD_BYTES
+    kept = record["steps"]
+    assert 1 < len(kept) < len(labels)
+    # The NEWEST end survives, and with it ``default_step`` and the
+    # ``read_url`` that names it -- neither moves.
+    assert kept == labels[-len(kept) :]
+    assert record["default_step"] == labels[-1]
+    assert record["read_url"] == step_urls[labels[-1]]
+    # Lockstep: everything advertised is still servable, and nothing
+    # servable is left unadvertised.
+    assert list(record["step_urls"]) == kept
+    assert compact["t"]["s"] == kept
+    assert list(compact["t"]["m"]) == kept
+    assert compact["t"]["d"] == labels[-1]
+    assert len(warnings) == 1, warnings
+    assert f"the {len(labels) - len(kept)} oldest step(s)" in warnings[0]
+    assert "synthcat/lst/mosaic/lst" in warnings[0]
+
+
+def test_a_trimmed_series_is_then_written_to_the_manifest_not_skipped():
+    """The point of trimming rather than skipping: the record survives
+    into manifest/raster.json, so the engine can serve every step the
+    other documents advertise."""
+    labels, step_urls = _long_href_series(400)
+    record = _series_record(steps=labels, default_step=labels[-1], step_urls=step_urls)
+    full, _gateway = _full_with_rasters({"synthcat/lst/mosaic/lst": record})
+    warnings: list[str] = []
+    documents.trim_raster_time_axes(full["rasters"], warnings=warnings)
+
+    manifest = documents.build_raster_manifest(full, NOW_ISO, warnings=warnings)
+
+    assert "synthcat/lst/mosaic/lst" in manifest["rasters"]
+    assert not any("per-record cap" in w and "skipped" in w for w in warnings), warnings
+
+
+def test_a_record_within_the_cap_is_left_alone_with_no_warning():
+    labels, step_urls = _long_href_series(3)
+    record = _series_record(steps=labels, default_step=labels[-1], step_urls=step_urls)
+    warnings: list[str] = []
+    documents.trim_raster_time_axes({"r": record}, warnings=warnings)
+
+    assert record["steps"] == labels
+    assert list(record["step_urls"]) == labels
+    assert warnings == []
+
+
+def test_a_record_with_no_time_axis_has_no_t_key():
+    assert "t" not in documents._compact_raster_record(_raster_record())
+
+
 def test_a_record_whose_only_preset_compacts_to_empty_dict_still_serializes_with_it(
     tmp_path,
 ):
@@ -475,6 +574,8 @@ def _mosaic_record(
     items_url: str | None = _ITEMS_URL,
     presets: dict | None = None,
     raster_id: str | None = None,
+    steps: list[str] | None = None,
+    default_step: str | None = None,
 ) -> dict:
     record = _raster_record(
         kind="cog-mosaic",
@@ -494,6 +595,38 @@ def _mosaic_record(
     )
     record["items_url"] = items_url
     record["mosaic"] = mosaic
+    record["steps"] = steps
+    record["default_step"] = default_step
+    # contracts.md §6: a stepped mosaic's per-step URL is derived from its
+    # own read_url -- never a url map.
+    record["step_urls"] = None
+    return record
+
+
+def _series_record(
+    *,
+    steps: list[str],
+    default_step: str,
+    step_urls: dict[str, str],
+    asset_key: str = "data",
+    items_url: str | None = _ITEMS_URL,
+    presets: dict | None = None,
+) -> dict:
+    # contracts.md §6's one exception: a time series is a ``kind: "cog"``
+    # record (its default step's own COG), discovered through a
+    # collection's item mirror, so it keeps that mirror in ``items_url``
+    # exactly like a mosaic.
+    record = _raster_record(
+        kind="cog",
+        collection_id="series-collection",
+        asset_key=asset_key,
+        href=step_urls[default_step],
+        presets={"default": {}} if presets is None else presets,
+    )
+    record["items_url"] = items_url
+    record["steps"] = steps
+    record["default_step"] = default_step
+    record["step_urls"] = step_urls
     return record
 
 
@@ -635,6 +768,40 @@ def test_raster_tilejson_omits_portolan_source_when_there_is_no_such_href():
     assert "portolan:source" not in doc
 
 
+def test_raster_tilejson_omits_steps_when_the_record_has_no_time_axis():
+    record = _raster_record(presets={"fwi": {}})
+    doc = documents.build_raster_tilejson("unosat/fwi-rp10", "fwi", record)
+    assert "steps" not in doc
+    assert "default_step" not in doc
+
+
+def test_raster_tilejson_carries_the_step_list_so_one_fetch_is_enough(tmp_path):
+    # Task 5 brief: the whole step list in one TileJSON is what makes
+    # animating through steps one fetch instead of N, and is why no
+    # per-step TileJSON route exists (that would cost edge byte budget).
+    mosaic = {
+        "quadkey_zoom": 8,
+        "minzoom": 8,
+        "maxzoom": 22,
+        "bounds": [-180.0, -85.0, 180.0, 85.0],
+        "items": ["https://example.com/a.tif"],
+        "tiles": {"03032000": [0]},
+        "item_count": 1,
+    }
+    record = _mosaic_record(
+        mosaic=mosaic,
+        steps=["2025.Q3", "2025.Q4"],
+        default_step="2025.Q4",
+        presets={"natural": {}},
+    )
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: record})
+    documents.write_documents(tmp_path, full, gateway)
+
+    doc = json.loads((tmp_path / f"raster/{_MOSAIC_RASTER_ID}/natural/tilejson.json").read_text())
+    assert doc["steps"] == ["2025.Q3", "2025.Q4"]
+    assert doc["default_step"] == "2025.Q4"
+
+
 # ---------------------------------------------------------------------------
 # lookup.json / lookup/{prefix}.json raster branch (issue #41, #36 G4)
 # ---------------------------------------------------------------------------
@@ -676,6 +843,57 @@ def test_raster_lookup_href_ignores_a_non_string_href():
     record = _raster_record(presets={"fwi": {}})
     record["href"] = {"nested": "dict"}
     assert documents.raster_lookup_href(record) is None
+
+
+# ---------------------------------------------------------------------------
+# raster_lookup_hrefs -- every href a client can discover in STAC
+# (task-5 brief; closes contracts.md §6's "keys it under both" promise)
+# ---------------------------------------------------------------------------
+
+
+def test_raster_lookup_hrefs_of_a_plain_cog_is_just_its_own_href():
+    record = _raster_record(presets={"fwi": {}})
+    assert documents.raster_lookup_hrefs(record) == [_COG_HREF]
+
+
+def test_the_declared_overview_href_is_keyed_into_the_lookup():
+    record = _overview_mosaic_record()  # overview_href set
+    hrefs = documents.raster_lookup_hrefs(record)
+    assert record["overview_href"] in hrefs
+    assert record["items_url"] in hrefs
+
+
+def test_a_mosaic_with_no_overview_has_no_overview_href_to_key():
+    record = _mosaic_record(mosaic={"minzoom": 8, "maxzoom": 22, "bounds": None})
+    hrefs = documents.raster_lookup_hrefs(record)
+    assert hrefs == [_ITEMS_URL]
+
+
+def test_a_series_keys_every_steps_item_href():
+    record = _series_record(
+        steps=["2000-01", "2000-02"],
+        default_step="2000-02",
+        step_urls={
+            "2000-01": "https://ex.com/jan.tif",
+            "2000-02": "https://ex.com/feb.tif",
+        },
+    )
+    hrefs = documents.raster_lookup_hrefs(record)
+    assert {"https://ex.com/jan.tif", "https://ex.com/feb.tif"} <= set(hrefs)
+    # contracts.md §6's "one exception": a series is identified by TWO
+    # hrefs -- its own href (the default step's COG) and its items_url
+    # (the mirror) -- and both must be keyed.
+    assert record["href"] in hrefs
+    assert record["items_url"] in hrefs
+
+
+def test_a_step_overview_href_resolves_to_the_raster_through_the_shards(tmp_path):
+    record = _overview_mosaic_record()
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: record})
+    shards = documents.build_lookup_shards(full, gateway, NOW_ISO)
+    prefix = documents.href_shard_prefix(record["overview_href"])
+    entries = shards[prefix]["by_raster_href"][record["overview_href"]]
+    assert entries[0]["id"] == _MOSAIC_RASTER_ID
 
 
 def test_build_lookup_raster_branch_keys_a_cog_by_its_publisher_href():

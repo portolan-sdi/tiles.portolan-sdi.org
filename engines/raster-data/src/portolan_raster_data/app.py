@@ -62,7 +62,7 @@ from .config import Config
 from .gdalenv import GDAL_ENV
 from .manifest import ManifestStore, fetch_s3, fetch_url
 from .mosaic import MosaicCache, resolve_hrefs
-from .resolve import resolve, resolve_preset
+from .resolve import resolve, resolve_preset, resolve_step
 from .respond import (
     CACHE_CONTROL_MUTABLE,
     CACHE_CONTROL_NO_STORE,
@@ -410,6 +410,38 @@ def _overview_target(
     )
 
 
+def _step_target(
+    record: Mapping[str, Any],
+    candidate_preset: str | None,
+    candidate_step: str,
+) -> tuple[Mapping[str, Any], Mapping[str, Any]] | None:
+    """The ``(record, preset)`` pair to render a step-bearing tile path
+    with -- the step's own record (``resolve_step``, §18's ``"t"``) and
+    the preset named by the last PREFIX segment -- or ``None`` when the
+    path has no step reading at all, which is every record with no
+    ``"t"``, every unknown step label, and every candidate preset the
+    record does not advertise. §17's table has no 400 for any of them:
+    the caller answers all three with the same fixed-body 404.
+
+    ``candidate_preset`` is ``resolve``'s own asset/variable return -- the
+    prefix segment it dropped on lookup 2. ``None`` means the full prefix
+    was itself the raster ID, so no prefix segment is left over to be a
+    preset and no step reading of this path exists.
+
+    Swaps exactly like ``_overview_target``: the whole decision is made
+    before the render path sees anything, so the renderer never learns
+    that steps exist."""
+    if candidate_preset is None:
+        return None
+    preset = resolve_preset(record, candidate_preset)
+    if preset is None:
+        return None
+    step_record = resolve_step(record, candidate_step)
+    if step_record is None:
+        return None
+    return step_record, preset
+
+
 def _render_single_reader_tile(cache, record, preset, z, x, y, timings):
     """The COG/Zarr branch: one dataset, one cached reader, one read --
     everything ``_render_tile`` did before task 17 added the mosaic
@@ -649,11 +681,38 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         resolved, early = _resolve_record(request, parsed.prefix_segments)
         if early is not None:
             return early
-        record, _asset = resolved
+        record, asset_or_step_preset = resolved
 
         compact_preset = resolve_preset(record, parsed.preset)
+        # Review round 1, R10: whether a step OTHER than the record's own
+        # default resolved -- the one case §17's overview fallback must
+        # not apply to (see the overview gate below).
+        non_default_step = False
         if compact_preset is None:
-            return _err(request, 404, ERROR_NOT_FOUND, CACHE_CONTROL_SHORT)
+            # Task 7: the no-step reading above is always tried first and
+            # always costs the same two manifest lookups it did before,
+            # so every existing URL is exactly as cheap as it was. Only
+            # when that reading finds no preset is the path re-read as a
+            # step-bearing one -- the step in the preset slot, the real
+            # preset the last prefix segment (task 6's pinned parse) --
+            # and that re-reading needs no third lookup: `resolve`'s own
+            # asset/variable fallback already handed back the segment
+            # that is the candidate preset, together with the record it
+            # belongs to.
+            step_target = _step_target(record, asset_or_step_preset, parsed.preset)
+            if step_target is None:
+                return _err(request, 404, ERROR_NOT_FOUND, CACHE_CONTROL_SHORT)
+            # Swapped here, not at the `_render_tile` dispatch below, for
+            # one ordering reason: `_overview_target` substitutes a plain
+            # `{"k": "cog", "u": overview}` record that carries no `"t"`
+            # at all, so a step swap applied after it could never resolve.
+            # The step record keeps every other key (`"z"`, `"b"`, `"o"`,
+            # `"p"`), so every gate below -- and the renderer -- behaves
+            # exactly as it does for a step-less request.
+            record, compact_preset = step_target
+            axis = record.get("t")
+            default_step = axis.get("d") if isinstance(axis, Mapping) else None
+            non_default_step = parsed.preset != default_step
 
         zmin, zmax = record.get("z") or [0, 22]
         if parsed.z < zmin:
@@ -678,6 +737,19 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         # poisoning, the error table) identical for both datasets.
         overview_target = _overview_target(record, compact_preset, parsed.z)
         if overview_target is not None:
+            if non_default_step:
+                # Review round 1, R10. The collection's overview COG is ONE
+                # date's pixels -- sync declares a single collection-level
+                # overview and nothing in STAC declares a per-step one
+                # (§18). The step-less URL already IS the default step (its
+                # "u" is that step's own document), so substituting the
+                # overview for a DEFAULT-step request answers exactly what
+                # the step-less request answers, at every zoom. For any
+                # OTHER step it would answer a different date's pixels
+                # under a confident 200 -- every step of a quarterly
+                # mosaic byte-identical below the switch zoom. §17's
+                # standard no-data answer instead.
+                return _empty_204(start)
             record, compact_preset = overview_target
 
         # §18's minzoom floor, enforced a second time at the level-ladder

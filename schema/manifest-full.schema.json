@@ -204,6 +204,13 @@
         "fail_reason": { "type": ["string", "null"] },
         "warnings": { "type": "array", "items": { "type": "string" } },
         "mosaic": { "type": ["object", "null"] },
+        "step_mosaics": { "type": ["object", "null"] },
+        "steps": { "type": ["array", "null"], "items": { "type": "string" } },
+        "default_step": { "type": ["string", "null"] },
+        "step_urls": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": "string" }
+        },
         "mosaic_minzoom": { "type": ["integer", "null"], "minimum": 0, "maximum": 30 },
         "overview_href": { "type": ["string", "null"] },
         "overview_preset": { "type": ["object", "null"] }

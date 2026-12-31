@@ -20,7 +20,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -276,16 +276,31 @@ def rendered_tile_url(catalog: str, collection_path_str: str, style_id: str) -> 
     )
 
 
-def raster_tile_url(raster_id: str, preset_id: str) -> str:
-    """contracts.md §2/§18, task-15 brief: the raster tile XYZ URL for one
-    raster record's own preset -- used in that preset's own TileJSON
-    ``tiles[]`` entry (``build_raster_tilejson``). ``{z}``/``{x}``/``{y}``
-    are left as literal placeholders for the client, exactly like
-    ``unversioned_tiles_url`` leaves them for a vector tileset. A raster
-    preset carries no version token (unlike issue #18's versioned
-    ``tiles_url``) -- there is only ever this one template, never a
-    versioned twin."""
-    return f"{PUBLIC_BASE}/raster/{raster_id}/{preset_id}/{{z}}/{{x}}/{{y}}.png"
+def raster_tile_url(raster_id: str, preset_id: str, step: str | None = None) -> str:
+    """contracts.md §2/§17/§18, task-15/task-8 briefs: the raster tile XYZ
+    URL for one raster record's own preset -- used in that preset's own
+    TileJSON ``tiles[]`` entry (``build_raster_tilejson``), and reshaped
+    by both WMTS's ``ResourceURL`` (``wmts.raster_resource_url``) and OGC
+    API's templated item link (``ogcapi._raster_item_links``). This is
+    the single source of that template for all three -- a caller reshapes
+    only its own ``{z}``/``{x}``/``{y}`` placeholder spelling, never the
+    route shape itself. ``{z}``/``{x}``/``{y}`` are left as literal
+    placeholders for the client, exactly like ``unversioned_tiles_url``
+    leaves them for a vector tileset. A raster preset carries no version
+    token (unlike issue #18's versioned ``tiles_url``) -- there is only
+    ever this one template, never a versioned twin.
+
+    ``step`` is the optional segment between the preset and ``{z}/{x}/{y}``
+    (contracts.md §17: "the segment immediately before ``{z}/{x}/{y}``"),
+    omitted entirely when ``None`` -- the step-less URL a non-temporal
+    record, or a default-step request, always uses, byte-identical at
+    every zoom (Task 7 review, R10). A caller advertising the time AXIS
+    itself, rather than one fixed step, passes its own placeholder text
+    (WMTS's ``"{TIME}"``, OGC's ``"{datetime}"``) as ``step`` -- this
+    function never knows or cares which kind of placeholder it is, only
+    where it sits in the path."""
+    segment = f"/{step}" if step is not None else ""
+    return f"{PUBLIC_BASE}/raster/{raster_id}/{preset_id}{segment}/{{z}}/{{x}}/{{y}}.png"
 
 
 def raster_tilejson_url(raster_id: str, preset_id: str) -> str:
@@ -432,6 +447,60 @@ def raster_lookup_href(record: Mapping[str, Any]) -> str | None:
     return href if isinstance(href, str) and href else None
 
 
+def raster_lookup_hrefs(record: Mapping[str, Any]) -> list[str]:
+    """Every href a client can discover IN STAC that this record serves
+    tiles for -- the full set ``_by_raster_href_map`` keys the record
+    under. This is the fix for the actual gap issue #41's widget hit
+    (``cng-map-widgets``, 2026-12-15: nine scene hrefs checked, all
+    absent): it resolves a collection-level overview COG by href against
+    ``lookup/{shard}.json``, and until now only ``items_url``/``href``
+    (``raster_lookup_href``, kept above unchanged) were ever keyed, so a
+    declared overview COG was invisible to that check and the widget fell
+    back to client-rendering the full-resolution asset.
+
+    The set, in order, de-duplicated:
+
+    - ``raster_lookup_href(record)`` -- the record's own primary href,
+      unchanged from before this task (``href`` for ``cog``/``zarr``,
+      ``items_url`` for ``cog-mosaic``).
+    - ``record["items_url"]`` when set, even when it was not already the
+      primary href above -- the one case that adds it is a time SERIES
+      (``kind: "cog"`` with its own ``items_url``, contracts.md §6's "one
+      exception": identified by *two* hrefs, its ``href`` and its item
+      mirror). This closes §6's own promise -- "``by_raster_href`` keys
+      it under both" -- which this task makes true in code.
+    - ``record["overview_href"]`` when set: the collection-level overview
+      COG declared in STAC (contracts.md §18's ``_compact_overview``'s
+      ``"u"``) -- the href the widget actually needed.
+    - For a time SERIES, every value of ``record["step_urls"]``: each one
+      a declared per-step item href. ``rasters.MAX_STEPS_PER_RASTER``
+      already bounds how many ``step_urls`` can ever hold, so this never
+      needs its own cap.
+
+    Deliberately NOT keyed: a STEPPED mosaic's per-step overview COGs.
+    Nothing in STAC declares those hrefs -- only the collection-level
+    overview is a declared asset -- so no client can ever discover one to
+    look up; keying them would only bloat the shards for nothing.
+
+    Never raises on a malformed ``step_urls``/``overview_href`` value --
+    skipped, not fatal (contracts.md §8's "one bad record costs only
+    itself")."""
+    hrefs: list[str] = []
+
+    def _add(value: Any) -> None:
+        if isinstance(value, str) and value and value not in hrefs:
+            hrefs.append(value)
+
+    _add(raster_lookup_href(record))
+    _add(record.get("items_url"))
+    _add(record.get("overview_href"))
+    step_urls = record.get("step_urls")
+    if isinstance(step_urls, Mapping):
+        for value in step_urls.values():
+            _add(value)
+    return hrefs
+
+
 def _raster_lookup_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
     """One ``by_raster_href`` value: a typed entry, never a bare id string,
     so it can never be mistaken for one of ``by_href``'s own tileset IDs
@@ -462,9 +531,12 @@ def _raster_lookup_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str,
 
 def _by_raster_href_map(full: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
     """``by_raster_href`` (issue #41, #36 G4): the raster branch of the
-    lookup documents, keyed on the hrefs a client actually holds
-    (``raster_lookup_href``) and valued with typed entries
-    (``_raster_lookup_entry``).
+    lookup documents, keyed on every href a client can discover in STAC
+    for the record (``raster_lookup_hrefs`` -- an ``items_url``, a
+    declared ``overview_href``, and for a time SERIES every ``step_urls``
+    value, in addition to the record's own primary href) and valued with
+    typed entries (``_raster_lookup_entry``), the same one entry object
+    under each of that record's hrefs.
 
     Only RENDERABLE records appear (``renderable_rasters``, defined below
     with the other raster builders -- the same function
@@ -482,10 +554,12 @@ def _by_raster_href_map(full: Mapping[str, Any]) -> dict[str, list[dict[str, Any
     emptying out under a partial build."""
     by_raster_href: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for raster_id, record in renderable_rasters(full).items():
-        key = raster_lookup_href(record)
-        if key is None:
+        hrefs = raster_lookup_hrefs(record)
+        if not hrefs:
             continue
-        by_raster_href[key].append(_raster_lookup_entry(raster_id, record))
+        entry = _raster_lookup_entry(raster_id, record)
+        for href in hrefs:
+            by_raster_href[href].append(entry)
     return {
         href: sorted(entries, key=lambda entry: entry["id"])
         for href, entries in by_raster_href.items()
@@ -1219,7 +1293,13 @@ def _compact_raster_record(record: Mapping[str, Any]) -> dict[str, Any]:
     is written to ``"p"`` -- including one whose own ``compact_preset``
     is ``{}`` (see that function's docstring); only the record's PRESETS
     MAPPING being empty excludes the whole record, and that is the
-    caller's job (``renderable_rasters``), not this function's."""
+    caller's job (``renderable_rasters``), not this function's.
+
+    ``"t"`` is the record's compact time axis -- ``{"s": steps, "d":
+    default_step}``, plus ``"m": step_urls`` only for a time SERIES --
+    and is omitted entirely from a record with no time axis (``steps``
+    is ``None``/empty), exactly as ``"o"`` is omitted from a record with
+    no overview fallback."""
     out: dict[str, Any] = {
         "u": record["read_url"],
         "k": record["kind"],
@@ -1243,6 +1323,13 @@ def _compact_raster_record(record: Mapping[str, Any]) -> dict[str, Any]:
     levels = record.get("levels")
     if levels:
         out["l"] = [dict(level) for level in levels]
+    steps = record.get("steps")
+    if steps:
+        time_axis: dict[str, Any] = {"s": list(steps), "d": record.get("default_step")}
+        step_urls = record.get("step_urls")
+        if step_urls:
+            time_axis["m"] = dict(step_urls)
+        out["t"] = time_axis
     out["p"] = {
         preset_id: compact_preset(preset)
         for preset_id, preset in sorted((record.get("presets") or {}).items())
@@ -1320,6 +1407,71 @@ MAX_RASTER_RECORD_BYTES = 65_536
 DEFAULT_RASTER_BOUNDS = (-180.0, -85.05112878, 180.0, 85.05112878)
 
 
+def trim_raster_time_axes(
+    rasters: Mapping[str, Any], *, warnings: list[str] | None = None
+) -> None:
+    """Ruling R14, applied IN PLACE to ``full["rasters"]``: shorten any
+    record whose COMPACT form (``_compact_raster_record``) would exceed
+    ``MAX_RASTER_RECORD_BYTES`` until it fits, by dropping steps from the
+    OLDEST end of its time axis.
+
+    Why here and not in ``build_raster_manifest``: a record over that cap
+    used to be skipped from ``manifest/raster.json`` alone, while the FULL
+    record it was compacted from stayed in ``full.json`` -- so TileJSON
+    (``build_raster_tilejson``), WMTS (§15) and OGC (§16) all went on
+    advertising a record, and a whole step axis, the engine had never
+    loaded. That is advertise-then-404, the design's core taboo. Trimming
+    the full record, before any document is written from it, keeps every
+    reader looking at one axis.
+
+    A long-href time SERIES is the shape that reaches the cap: its
+    ``step_urls`` map carries one publisher URL per step, so ~300 hrefs of
+    ~200 characters is already past 64 KiB. Trimming from the oldest end
+    is what keeps the record coherent: ``default_step`` is the NEWEST step
+    (§6), so it -- and ``read_url``, which names it -- never move, and
+    ``step_urls`` is trimmed in lockstep with ``steps`` so that everything
+    still advertised is still servable.
+
+    One step is never dropped: an axis of one is left alone even if it
+    still does not fit, because the record's own ``read_url`` names it.
+    Such a record is then skipped by ``build_raster_manifest``'s cap check,
+    which is the backstop this function does not replace."""
+    collected = warnings if warnings is not None else []
+    for raster_id, record in sorted(rasters.items()):
+        if not isinstance(record, MutableMapping) or not record.get("steps"):
+            continue
+        dropped = 0
+        while True:
+            try:
+                size = len(json.dumps(_compact_raster_record(record)).encode("utf-8"))
+            except Exception:  # noqa: BLE001 - a malformed record is
+                # ``build_raster_manifest``'s own warning to make, once,
+                # rather than this function's to make twice.
+                break
+            if size <= MAX_RASTER_RECORD_BYTES:
+                break
+            steps = list(record.get("steps") or ())
+            if len(steps) <= 1:
+                break
+            oldest = steps.pop(0)
+            record["steps"] = steps
+            step_urls = record.get("step_urls")
+            if isinstance(step_urls, Mapping):
+                record["step_urls"] = {
+                    label: url for label, url in step_urls.items() if label != oldest
+                }
+            dropped += 1
+        if dropped:
+            kept = list(record.get("steps") or ())
+            collected.append(
+                f"raster {raster_id!r}: its compact manifest record exceeded the "
+                f"{MAX_RASTER_RECORD_BYTES}-byte per-record cap, so the {dropped} "
+                f"oldest step(s) of its time axis were dropped (oldest step served "
+                f"now: {kept[0]!r} of {len(kept)}); every step still advertised is "
+                "still servable"
+            )
+
+
 def _raster_center(bounds: Sequence[float], minzoom: int, maxzoom: int) -> list[float]:
     lon = (bounds[0] + bounds[2]) / 2
     lat = (bounds[1] + bounds[3]) / 2
@@ -1349,7 +1501,14 @@ def build_raster_tilejson(
     arrived by any other route can recover the publisher URL the service
     read -- exactly what the key means on a vector tileset's own TileJSON
     (§8). Omitted entirely, never written ``null``, for a record with no
-    such href."""
+    such href.
+
+    ``steps``/``default_step`` are carried, in that order, only when the
+    record has a time axis (``record["steps"]`` truthy) -- the whole step
+    list in one document is what makes animating through steps one fetch
+    instead of N, and is why no per-step TileJSON route exists: that
+    route would land in the shared edge function, which has 17 B of
+    headroom (task-5 brief)."""
     minzoom = record["minzoom"]
     maxzoom = record["maxzoom"]
     bounds = list(record.get("bounds") or DEFAULT_RASTER_BOUNDS)
@@ -1368,6 +1527,10 @@ def build_raster_tilejson(
     source = raster_lookup_href(record)
     if source is not None:
         doc["portolan:source"] = source
+    steps = record.get("steps")
+    if steps:
+        doc["steps"] = list(steps)
+        doc["default_step"] = record.get("default_step")
     return doc
 
 
@@ -1476,9 +1639,15 @@ def _bounded_json_list(
 
 
 def _drop_mosaic_payload(full: Mapping[str, Any], raster_id: str | None) -> None:
-    """Remove one record's built ``mosaic`` payload, once its own documents
+    """Remove one record's built mosaic payload(s), once its own documents
     have been written (the 2026-12-30 sync failure -- see the mosaic loop in
     ``write_documents``).
+
+    BOTH payload fields: a plain record's ``mosaic`` and a temporal one's
+    ``step_mosaics``, which is up to ``rasters.MAX_STEPS_PER_RASTER`` whole
+    spatial mosaics on ONE record -- so leaving it behind would put a single
+    stepped collection past the peak this function exists to bound, never
+    mind a run of them.
 
     A no-op for ``None`` (nothing written yet), for a ``full`` or record
     that is not mutable, and for a record that has no payload -- so a caller
@@ -1494,6 +1663,7 @@ def _drop_mosaic_payload(full: Mapping[str, Any], raster_id: str | None) -> None
     record = rasters.get(raster_id)
     if isinstance(record, dict):
         record.pop("mosaic", None)
+        record.pop("step_mosaics", None)
 
 
 def write_documents(
@@ -1697,7 +1867,8 @@ def write_documents(
         # as soon as its own documents are bytes (the 2026-12-30 sync
         # failure). ``mosaics.iter_documents_for`` yields per record rather
         # than returning the whole run's documents at once; this loop then
-        # removes ``record["mosaic"]``, whose ONLY reader it is. Two things
+        # removes ``record["mosaic"]``/``record["step_mosaics"]``, whose
+        # ONLY reader it is. Two things
         # follow, and the run that died needed both:
         #
         #   * this step holds one record's item index at a time instead of

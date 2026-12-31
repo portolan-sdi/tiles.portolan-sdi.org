@@ -5,7 +5,7 @@ I/O, no manifest loader (task 6's problem)."""
 
 from __future__ import annotations
 
-from portolan_raster_data.resolve import Resolution, resolve, resolve_preset
+from portolan_raster_data.resolve import Resolution, resolve, resolve_preset, resolve_step
 
 
 def _manifest(rasters):
@@ -145,3 +145,158 @@ def test_resolution_carries_the_record_asset_and_preset():
     assert resolution.record is record
     assert resolution.asset_or_variable == "dem"
     assert resolution.preset == {}
+
+
+# --- task 7: resolving one step of a temporal record (contracts.md §18's
+#     compact "t"). Pure, exactly as every test above: no I/O, and never a
+#     third manifest lookup -- `resolve_step` is handed the record the
+#     two-lookup rule already produced.
+
+
+def _stepped_mosaic(**overrides):
+    # The one shape sync ever writes (contracts.md §6/§18): the record's
+    # own read URL is the DEFAULT step's document, never a bare root.
+    record = {
+        "u": "raster/cat/col/2025.Q4/mosaic.json",
+        "k": "cog-mosaic",
+        "t": {"s": ["2025.Q3", "2025.Q4"], "d": "2025.Q4"},
+        "p": {"natural": {}},
+    }
+    record.update(overrides)
+    return record
+
+
+def test_a_known_step_swaps_the_read_url_and_leaves_the_kind_alone():
+    record = _stepped_mosaic()
+    swapped = resolve_step(record, "2025.Q3")
+    assert swapped["u"] == "raster/cat/col/2025.Q3/mosaic.json"
+    assert swapped["k"] == "cog-mosaic"
+    # Everything else the render path and the zoom gates read is the
+    # record's own, unchanged -- only "u" moves.
+    assert swapped["p"] == {"natural": {}}
+    assert swapped["t"] == record["t"]
+    # Never mutated in place: the manifest store's own document is shared
+    # across every concurrent request in the process.
+    assert record["u"] == "raster/cat/col/2025.Q4/mosaic.json"
+
+
+def test_the_default_step_resolves_to_the_record_s_own_document():
+    # The default step's document IS the record's read URL, so naming the
+    # default is the identity -- never a second nesting under it.
+    swapped = resolve_step(_stepped_mosaic(), "2025.Q4")
+    assert swapped["u"] == "raster/cat/col/2025.Q4/mosaic.json"
+
+
+def test_a_bare_root_read_url_refuses_every_step():
+    # Review round 1, R11. A stepped record NEVER has a bare root read URL
+    # -- §6: sync "publishes no document at its bare root key" for one --
+    # so appending the step to a root would name a document that cannot
+    # exist. Worse, the old append fallback misfired whenever "d" happened
+    # to equal the record's own last ID segment (u =
+    # "raster/cat/col/mosaic.json", d = "col" produced
+    # "raster/cat/{step}/mosaic.json", a different raster entirely).
+    # Refusing is a 404, which is honest; inventing a URL is not.
+    assert resolve_step(_stepped_mosaic(u="raster/cat/col/mosaic.json"), "2025.Q3") is None
+    # Requiring the WHOLE `/{t.d}/mosaic.json` tail is what removes that
+    # misfire: a "u" is only ever read as the default step's document
+    # when it actually ends in that step's own segment, so there is no
+    # root-shaped URL left for a collection segment to be mistaken for a
+    # step in.
+    assert resolve_step(_stepped_mosaic(u="raster/cat/col/mosaic/visual.json"), "2025.Q3") is None
+
+
+def test_a_read_url_naming_some_other_step_refuses():
+    # Only the DEFAULT step's own document is a shape this can derive the
+    # rest of the axis from: a "u" nested under any other step would make
+    # every derived URL one segment too deep.
+    record = _stepped_mosaic(u="raster/cat/col/2025.Q3/mosaic.json")
+    assert resolve_step(record, "2025.Q3") is None
+
+
+def test_a_series_step_url_comes_from_the_manifest_s_own_map():
+    record = {
+        "u": "https://example.com/latest.tif",
+        "k": "cog",
+        "t": {
+            "s": ["2024", "2025"],
+            "d": "2025",
+            "m": {
+                "2024": "https://example.com/2024.tif",
+                "2025": "https://example.com/latest.tif",
+            },
+        },
+        "p": {"natural": {}},
+    }
+    swapped = resolve_step(record, "2024")
+    # A series' per-step URL is never derived -- each one is a declared
+    # item href, and only "m" knows it.
+    assert swapped["u"] == "https://example.com/2024.tif"
+    assert swapped["k"] == "cog"
+
+
+def test_a_series_step_the_url_map_does_not_hold_is_none():
+    record = {
+        "u": "https://example.com/latest.tif",
+        "k": "cog",
+        "t": {"s": ["2024", "2025"], "d": "2025", "m": {"2025": "https://example.com/latest.tif"}},
+        "p": {},
+    }
+    # Listed in "s" but missing from "m": a malformed record, never a
+    # URL derived from a "cog" record's own "u" (which names no
+    # mosaic.json to slot a step into).
+    assert resolve_step(record, "2024") is None
+
+
+def test_an_unknown_step_is_none_not_an_exception():
+    record = _stepped_mosaic()
+    assert resolve_step(record, "1999-01") is None
+    assert resolve_step(record, "") is None
+    assert resolve_step(record, "2025") is None  # a prefix of a real step, never a match
+
+
+def test_a_record_with_no_time_axis_has_no_step_at_all():
+    record = {"u": "raster/cat/col/2025.Q4/mosaic.json", "k": "cog-mosaic", "p": {"natural": {}}}
+    assert resolve_step(record, "2025.Q4") is None
+    # Nor does a malformed "t" resolve anything.
+    assert resolve_step({**record, "t": None}, "2025.Q4") is None
+    assert resolve_step({**record, "t": {"s": "2025.Q4"}}, "2025.Q4") is None
+
+
+def test_a_stepped_record_whose_url_is_not_a_mosaic_document_is_none():
+    # The derivation is defined only against a "u" that ends in
+    # `/{t.d}/mosaic.json` (contracts.md §18): with neither "m" nor that
+    # shape there is no URL to build, and this builds none.
+    record = _stepped_mosaic(u="raster/cat/col/2025.Q4/items.json")
+    assert resolve_step(record, "2025.Q3") is None
+
+
+def test_the_step_written_into_the_url_is_the_manifest_s_own_label():
+    record = _stepped_mosaic()
+    swapped = resolve_step(record, "2025.Q3")
+    assert swapped is not None
+    # §17: nothing request-derived ever reaches a URL -- membership in
+    # the record's own "s" is checked before any string is built, so the
+    # only label that can land in "u" is one the manifest lists.
+    labels = record["t"]["s"]
+    assert any(swapped["u"].endswith(f"/{label}/mosaic.json") for label in labels)
+
+
+def test_the_real_shape_sync_writes_resolves_every_step_including_the_default():
+    # The read URL of a STEPPED mosaic is the DEFAULT step's own document
+    # (`manifest.py`: `read_url = mosaics.step_document_key(raster_id,
+    # default_step)`; pinned sync-side by
+    # `test_a_quarterly_collection_records_its_steps_newest_last`) -- the
+    # bare `raster/{id}/mosaic.json` root is never published for such a
+    # record. So the step segment is REPLACED, never appended twice.
+    record = {
+        "u": "raster/synthcat/grid/mosaic/visual/2025.Q4/mosaic.json",
+        "k": "cog-mosaic",
+        "t": {"s": ["2025.Q3", "2025.Q4"], "d": "2025.Q4"},
+        "p": {"natural": {}},
+    }
+    assert (
+        resolve_step(record, "2025.Q3")["u"]
+        == "raster/synthcat/grid/mosaic/visual/2025.Q3/mosaic.json"
+    )
+    # Asking for the default by name is the identity, not a second nesting.
+    assert resolve_step(record, "2025.Q4")["u"] == record["u"]

@@ -104,6 +104,7 @@ from urllib.parse import urljoin, urlsplit
 
 import duckdb
 
+from .ids import is_valid_segment
 from .models import Catalog, Collection
 from .probe import MAX_WEB_MERCATOR_LAT as _MAX_WEB_MERCATOR_LAT
 from .probe import zoom_from_gsd
@@ -292,6 +293,34 @@ ITEM_LINK_REL = "item"
 GSD_COLUMN = "gsd"
 PROJ_TRANSFORM_COLUMN = "proj:transform"
 PROJ_CODE_COLUMN = "proj:code"
+
+#: The timestamp columns a stac-geoparquet mirror may carry, in the order
+#: a reader should prefer them. A real mirror carries some subset: a
+#: collection with no time axis at all carries none of them, which is
+#: exactly what ``_present_columns`` is asked to detect (naming an absent
+#: column in a ``SELECT`` would fail the whole query, the same trap the
+#: resolution columns above spring).
+#:
+#: Defined HERE, beside the only SQL that reads it, rather than in
+#: ``temporal`` -- which owns the classification rules and imports this
+#: module, so the dependency can only run one way. ``temporal``
+#: re-exports it under the same name.
+TEMPORAL_COLUMNS = ("datetime", "start_datetime", "end_datetime")
+
+#: How many characters of a rendered timestamp a MONTH label keeps:
+#: ``"2000-01-15 12:00:00+00"[:7] == "2000-01"``. Month is the
+#: granularity a step label normalises to when the publisher declares no
+#: partition value to take it from (the design's "Step labels"), and the
+#: truncation is done in SQL rather than with ``strftime`` because the
+#: rendered string is already what every other temporal query here casts
+#: to -- see ``_set_utc`` for why the rendering is pinned to UTC.
+_MONTH_LABEL_LENGTH = 7
+
+#: How many distinct step labels one summary warning names before it
+#: elides the rest -- the same budget, and the same reason, as
+#: ``_MAX_REPORTED_HOSTS``: a 264-step collection is real and §8's
+#: warning budget is not the place to echo every label of one.
+_MAX_REPORTED_STEPS = 5
 
 #: How many distinct refused hostnames one allowlist summary warning
 #: names before it elides the rest -- a hostile items.parquet can name a
@@ -713,6 +742,47 @@ def _connect(url: str) -> duckdb.DuckDBPyConnection:
     return connection
 
 
+def _set_utc(connection: duckdb.DuckDBPyConnection) -> None:
+    """Pin this connection's timestamp rendering to UTC.
+
+    **Load-bearing, and measured.** A stac-geoparquet mirror writes its
+    ``datetime``/``start_datetime`` as ``timestamp[us, tz=UTC]``, and
+    DuckDB renders a ``TIMESTAMPTZ`` in the SESSION's time zone, which
+    defaults to the machine's. Without this, ``CAST(ts AS VARCHAR)`` of
+    ``2000-01-31T23:30:00Z`` reads ``2000-02-01 00:30:00+01`` on a
+    machine in CET -- so the month label derived from it
+    (``_MONTH_LABEL_LENGTH``) would be ``2000-02`` here and ``2000-01``
+    on the CI runner, and a step label published in a URL would depend on
+    where the sync ran.
+
+    The cast itself is what every temporal query in this module and in
+    ``temporal`` uses in place of a raw timestamp aggregate (DuckDB
+    raises ``ModuleNotFoundError: pytz`` on one in this environment), so
+    pinning the rendering is what makes those strings mean the same thing
+    everywhere.
+
+    A ``duckdb.Error`` here propagates to the caller's own guard, which
+    turns it into that collection's warning: a label nobody can place in
+    time is worse than no time axis at all.
+    """
+    connection.execute("SET TimeZone='UTC'")
+
+
+def _coalesced_time(present: Sequence[str]) -> str:
+    """``coalesce()`` over whichever of ``TEMPORAL_COLUMNS`` this mirror
+    carries, rendered as text -- the one timestamp expression every
+    step-label query here reads. ``present`` must be ``_present_columns``'
+    answer and must not be empty."""
+    columns = ", ".join(_quoted_ident(name) for name in present)
+    return f"CAST(coalesce({columns}) AS VARCHAR)"
+
+
+def _named_steps(labels: Sequence[str]) -> str:
+    """Up to ``_MAX_REPORTED_STEPS`` labels for one summary warning."""
+    reported = ", ".join(repr(label) for label in labels[:_MAX_REPORTED_STEPS])
+    return reported + (", ..." if len(labels) > _MAX_REPORTED_STEPS else "")
+
+
 def _present_columns(
     connection: duckdb.DuckDBPyConnection, url_literal: str, wanted: Sequence[str]
 ) -> tuple[str, ...]:
@@ -979,6 +1049,30 @@ class BudgetCandidate:
     item_count: int | None
     #: One of ``ADMIT_OPTED_IN``/``ADMIT_SERVING``/``ADMIT_NEW``.
     tier: int = ADMIT_NEW
+    #: How many PASSES over that mirror building this candidate will make
+    #: -- 1 for every plain mosaic and every time series (one scan), and
+    #: for a STEPPED mosaic one per planned step plus one for the
+    #: fall-through plain build, since each step is its own
+    #: ``WHERE``-filtered scan of the same table (the temporal-raster
+    #: design, task 3). The budget charges ``item_count * scan_count``:
+    #: without this a 400-step mirror of a million rows would do 400
+    #: scans the budget had priced as one.
+    scan_count: int = 1
+    #: The largest SINGLE mosaic this candidate will build, when its
+    #: steps are separate TABLES and ``item_count`` is therefore their
+    #: SUM (a partition-per-file catalog, R9). ``None`` -- every other
+    #: candidate -- means ``item_count`` is itself one mosaic's worth.
+    #: Only the ``MAX_MOSAIC_ITEMS`` ceiling reads this; the charge is
+    #: always ``item_count``, which is what the run actually pays.
+    largest_items: int | None = None
+    #: What the PLAIN fall-back over this candidate's own MIRROR would
+    #: cost, when that is not ``item_count`` -- again the
+    #: partition-per-file case, whose ``item_count`` is the sum over
+    #: separate step tables while the fall-back reads the one mirror.
+    #: ``None`` -- every other candidate -- means ``item_count``. Read
+    #: only by the degrade-to-plain rule below, and deliberately NOT
+    #: ``largest_items``: the largest step need not be the mirror.
+    plain_items: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -989,6 +1083,11 @@ class BudgetDecision:
     item_count: int | None
     #: Whether this run builds it.
     admitted: bool
+    #: Admitted, but as a PLAIN mosaic only: its stepped build costs more
+    #: than the whole run budget, so no run could ever afford it, while
+    #: the one plain pass over its mirror fits. The caller drops the time
+    #: axis for this candidate (``manifest._build_mosaics``).
+    plain_only: bool = False
 
 
 def admit_within_budget(
@@ -1035,37 +1134,95 @@ def admit_within_budget(
     deferring it -- would turn one transient mirror failure into a
     silently missing dataset. ``mosaic_for`` runs its own ``count(*)``
     and reports the failure itself.
+
+    **A candidate is charged per PASS over its mirror**
+    (``BudgetCandidate.scan_count``, task 3): ``item_count * scan_count``.
+    A stepped mosaic reads the same table once per step, so pricing it as
+    one scan would let a 400-step mirror do 400 of them against a budget
+    that saw one. The ``MAX_MOSAIC_ITEMS`` refusal above deliberately
+    stays on ONE MOSAIC's items -- that ceiling is about how many items
+    one mosaic may hold, and a stepped mirror's steps each hold a
+    fraction of the table, so inflating it there would refuse a
+    collection no step of which is oversized at all. A candidate whose
+    steps are separate TABLES says which number that is with
+    ``largest_items``, since its ``item_count`` is their sum (R9).
+
+    **A stepped charge past the WHOLE budget degrades to PLAIN rather
+    than deferring forever** (task 3's deferred minor, R9). A charge over
+    ``budget`` cannot fit any run -- every run gets the same budget -- so
+    calling it "deferred to a later run" was untrue every run, and the
+    collection was silently never served. When the single plain pass over
+    the same mirror DOES fit, the candidate is admitted charged
+    ``plain_items``, with ``plain_only`` set so the caller builds it
+    without a time axis, and the warning says exactly that. BOTH stepped
+    shapes reach this: one table scanned per step (charge over
+    ``item_count``) and separate step tables (``item_count`` already their
+    sum, charge equal to it) -- which is why the test is against
+    ``plain_items`` and not against ``item_count``.
     """
     order = sorted(
         range(len(priced)),
         key=lambda i: (priced[i].tier, priced[i].item_count or 0, priced[i].key),
     )
     admitted: set[int] = set()
+    plain_only: set[int] = set()
     spent = 0
-    deferred: list[tuple[str, int]] = []
-    oversized: list[tuple[str, int]] = []
+    deferred: list[tuple[str, int, int]] = []
+    degraded: list[tuple[str, int, int, int]] = []
+    oversized: list[tuple[str, int, bool]] = []
     for index in order:
         candidate = priced[index]
         count = candidate.item_count
         if count is None:
             admitted.add(index)
             continue
-        if count > MAX_MOSAIC_ITEMS:
-            oversized.append((candidate.key, count))
+        # One MOSAIC's items, which is ``item_count`` for every candidate
+        # whose steps share one table and ``largest_items`` for one whose
+        # steps are separate tables.
+        largest = count if candidate.largest_items is None else candidate.largest_items
+        if largest > MAX_MOSAIC_ITEMS:
+            oversized.append((candidate.key, largest, candidate.largest_items is not None))
             continue
         if candidate.tier in _BUDGET_EXEMPT_TIERS:
             # Exempt, not merely preferred: see _BUDGET_EXEMPT_TIERS.
             admitted.add(index)
             continue
-        if spent + count > budget:
-            deferred.append((candidate.key, count))
+        # Per PASS over the mirror, not per mirror: a stepped mosaic
+        # scans the same table once per step (``scan_count``).
+        charge = count * max(1, candidate.scan_count)
+        # What the PLAIN fall-back costs instead -- ``item_count`` when
+        # the steps share this candidate's one mirror, and the mirror's
+        # OWN count when they are separate tables and ``item_count`` is
+        # their sum. Never ``largest_items``: the largest step need not
+        # be the mirror, and it is the mirror the fall-back reads.
+        plain_items = count if candidate.plain_items is None else candidate.plain_items
+        degrade = charge > budget >= plain_items
+        if degrade:
+            charge = plain_items
+        if spent + charge > budget:
+            # Named with the charge it would really have made, degraded
+            # or not: a deferral is about what this run could not fit.
+            deferred.append((candidate.key, count, charge))
             continue
-        spent += count
+        spent += charge
         admitted.add(index)
+        if degrade:
+            plain_only.add(index)
+            degraded.append(
+                (
+                    candidate.key,
+                    count * max(1, candidate.scan_count),
+                    plain_items,
+                    max(1, candidate.scan_count),
+                )
+            )
 
     decisions = [
         BudgetDecision(
-            key=candidate.key, item_count=candidate.item_count, admitted=index in admitted
+            key=candidate.key,
+            item_count=candidate.item_count,
+            admitted=index in admitted,
+            plain_only=index in plain_only,
         )
         for index, candidate in enumerate(priced)
     ]
@@ -1073,10 +1230,29 @@ def admit_within_budget(
     # Finding 2: refused outright, not postponed -- so its own wording,
     # never a deferral line (it will not fit a LATER run either), and
     # never silence. In key order, like the deferral list below.
-    for key, count in sorted(oversized):
+    for key, count, per_step in sorted(oversized):
+        # Whose items: a candidate whose steps are separate tables is
+        # refused on the LARGEST of them, and naming it "its {count}
+        # items" would read as the whole collection's.
+        whose = "its largest step's" if per_step else "its"
         warnings.append(
-            f"mosaic {key!r} refused: its {count} items exceed MAX_MOSAIC_ITEMS "
+            f"mosaic {key!r} refused: {whose} {count} items exceed MAX_MOSAIC_ITEMS "
             f"({MAX_MOSAIC_ITEMS}); no later run will build it either"
+        )
+    # Admitted, so never a deferral line -- and named, because a
+    # collection quietly losing its time axis is exactly the silence #50's
+    # rule for a cap forbids.
+    for key, full_charge, plain_items, scans in sorted(degraded):
+        # Steps that are separate TABLES make one scan each, so naming a
+        # scan count there would be noise; one table scanned N times is
+        # the case where it is the whole explanation.
+        passes = f" ({full_charge // scans} over {scans} scan(s))" if scans > 1 else ""
+        warnings.append(
+            f"mosaic {key!r} is served as ONE plain mosaic with no time axis: building "
+            f"its steps would read {full_charge} items{passes}, past the whole run's "
+            f"mosaic item budget ({budget}, MAX_MOSAIC_ITEMS_PER_RUN), which no later "
+            f"run would fit either; the one pass over its whole mirror ({plain_items} "
+            f"items) fits and is what was built"
         )
     if deferred:
         # Named individually, never as a bare count (#50's own rule for a
@@ -1084,9 +1260,19 @@ def admit_within_budget(
         # deferred"), and in key order rather than admission order so the
         # list reads like the manifest does. ``guard``'s per-kind warning
         # ceiling bounds the list itself.
-        for key, count in sorted(deferred):
+        for key, count, charge in sorted(deferred):
+            # The charge is named only when it EXCEEDS the item count --
+            # i.e. only for a stepped candidate, whose steps are each
+            # their own scan of the same mirror. Otherwise this line stays
+            # what every run has printed since #50. Strictly greater, not
+            # merely different: a candidate degraded to plain above and
+            # then deferred anyway carries ``charge == plain_items``,
+            # BELOW its own count, and integer division printed that as
+            # "over 0 scan(s)" (review finding M2). The degrade already
+            # has a warning line of its own naming both numbers.
+            scans = f" over {charge // count} scan(s)" if count and charge > count else ""
             warnings.append(
-                f"mosaic {key!r} deferred to a later run: its {count} items do not fit "
+                f"mosaic {key!r} deferred to a later run: its {count} items{scans} do not fit "
                 f"this run's remaining mosaic item budget ({spent} of "
                 f"{budget} spent, MAX_MOSAIC_ITEMS_PER_RUN)"
             )
@@ -1106,6 +1292,8 @@ def mosaic_for(
     denied_hosts: AbstractSet[str] = frozenset(),
     allowed_hosts: AbstractSet[str] | None = None,
     item_bases_by_id: Mapping[str, str] | None = None,
+    step: str | None = None,
+    step_column: str | None = None,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Build one MosaicJSON-shaped document for ``asset_key`` of every
     item in ``items_url``'s table (task-17 brief).
@@ -1168,6 +1356,28 @@ def mosaic_for(
     extra query and no extra request: the columns ride along on the
     ``ORDER BY id`` scan this function already runs.
 
+    **One time step** (the temporal-raster design's "What a temporal
+    record carries"). ``step`` and ``step_column`` together restrict the
+    scan to one partition value -- ``WHERE "quarter" = '2025.Q4'`` --
+    which is how a ``STEPPED`` collection builds one complete spatial
+    mosaic per step out of ONE mirror: the partition value is a COLUMN of
+    the table this function was given, so no other file is fetched and
+    nothing but the ``WHERE`` changes. The filter is applied to the
+    ``count(*)`` as well as to the scan, so ``max_items`` prices the step
+    actually being built rather than every step at once.
+
+    ``step`` is publisher data and is quoted as a LITERAL
+    (``_quoted_literal``), never interpolated: a value carrying a quote
+    matches nothing and raises nothing. ``step_column`` is quoted as an
+    IDENTIFIER, and it comes from the collection's own
+    ``partition:keys``.
+
+    ``step`` without ``step_column`` is REFUSED with a warning rather
+    than silently ignored: ignoring it would publish every step's items
+    as that one step's mosaic, which is a wrong document rather than a
+    missing one. ``step_column`` without ``step`` filters nothing --
+    there is no value to filter on -- and is the no-step path exactly.
+
     A document actually built is never checked against contracts.md §8's
     byte cap here -- that happens for free at write time, through the
     same bounded writer every other generated document already goes
@@ -1176,6 +1386,21 @@ def mosaic_for(
     """
     warnings: list[str] = []
     url_literal = _quoted_literal(items_url)
+    # Named in every warning below, so an operator reading a failed run
+    # can tell WHICH step of a 264-step collection failed. Empty when
+    # there is no step, which keeps the no-step path's warnings byte for
+    # byte what they were.
+    step_note = f" step {step!r}" if step is not None else ""
+    if step is not None and step_column is None:
+        warnings.append(
+            f"mosaic for {items_url!r} asset {asset_key!r}{step_note} refused: a step "
+            "needs the partition column to filter on (step_column); building it without "
+            "one would publish every step's items as this step's mosaic"
+        )
+        return None, warnings
+    where = ""
+    if step is not None and step_column is not None:
+        where = f"WHERE {_quoted_ident(step_column)} = {_quoted_literal(step)}"
 
     try:
         # #39: opening the connection is inside the guard too. Auto-
@@ -1186,7 +1411,7 @@ def mosaic_for(
         # it.
         connection = _connect(items_url)
         count = connection.execute(
-            f"SELECT count(*) FROM read_parquet({url_literal})"
+            f"SELECT count(*) FROM read_parquet({url_literal}) {where}"
         ).fetchone()[0]
     except duckdb.Error as exc:
         warnings.append(f"mosaic for {items_url!r}: could not read item count: {exc}")
@@ -1194,7 +1419,7 @@ def mosaic_for(
 
     if count > max_items:
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r} refused: {count} items "
+            f"mosaic for {items_url!r} asset {asset_key!r}{step_note} refused: {count} items "
             f"exceeds MAX_MOSAIC_ITEMS ({max_items})"
         )
         return None, warnings
@@ -1213,12 +1438,14 @@ def mosaic_for(
             SELECT id, bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax,
                    assets.{asset_ident}.href{gsd_select}
             FROM read_parquet({url_literal})
+            {where}
             ORDER BY id
             """
         ).fetchall()
     except duckdb.Error as exc:
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}: could not read items table: {exc}"
+            f"mosaic for {items_url!r} asset {asset_key!r}{step_note}: could not read "
+            f"items table: {exc}"
         )
         return None, warnings
 
@@ -1335,7 +1562,7 @@ def mosaic_for(
         # are both allowed", so a relative one is legal and the missing
         # piece is the collection's own rel="item" links.
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}: {unresolved} item href(s) "
+            f"mosaic for {items_url!r} asset {asset_key!r}{step_note}: {unresolved} item href(s) "
             f"skipped -- relative (e.g. {unresolved_example!r}) with no resolvable "
             "base: the collection has no rel=\"item\" link naming the item's own "
             "location, so where the asset lives cannot be known. Relative hrefs are "
@@ -1344,7 +1571,7 @@ def mosaic_for(
         )
     if denied:
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}: {denied} item href(s) "
+            f"mosaic for {items_url!r} asset {asset_key!r}{step_note}: {denied} item href(s) "
             "skipped (not https, or a denied host)"
         )
     if not_allowed:
@@ -1355,15 +1582,15 @@ def mosaic_for(
         # which would read as a host whose name is the empty string.
         named = f"{', '.join(reported)}{suffix}" if reported else "no hostname at all"
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}: {not_allowed} item href(s) "
+            f"mosaic for {items_url!r} asset {asset_key!r}{step_note}: {not_allowed} item href(s) "
             f"skipped (host not in the mosaic host allowlist: {named}) -- "
             "add it under overrides.yaml's mosaic_hosts to allow it"
         )
 
     if used == 0 or item_bbox is None:
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}: no item carries that "
-            "asset; skipped"
+            f"mosaic for {items_url!r} asset {asset_key!r}{step_note}: no item carries "
+            "that asset; skipped"
         )
         return None, warnings
 
@@ -1379,6 +1606,382 @@ def mosaic_for(
         "item_count": used,
     }
     return document, warnings
+
+
+def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str], list[str]]:
+    """``(labels oldest-first, warnings)`` -- the time steps the item
+    table at ``items_url`` actually has (the temporal-raster design's
+    "Step labels").
+
+    **One table, one column.** ``items_url`` is the ONE mirror the record
+    holds, and a partitioned collection's steps are a COLUMN of it, not
+    other files: nothing here fetches a sibling partition. ``classify``
+    cannot tell a whole-collection mirror from one partition's, so the
+    caller owns passing the right URL and this reads whatever it is
+    given.
+
+    Where a label comes from, in order:
+
+    1. ``partition_key``'s own value, when the collection declares the
+       key and the table carries it (``quarter=2025.Q4`` -> ``2025.Q4``).
+       The publisher's own name for the step is the best label there is,
+       and it is the one their directory layout already publishes. A
+       HIVE-partitioned mirror -- ``quarter=*/items.parquet``, which is
+       the real Sentinel-2 shape -- carries the key as a column DuckDB
+       derives from the path, so reading it as a column covers both a
+       mirror that stores the key and one that only names it in a
+       directory. Against ONE partition's parquet the key is usually
+       neither, which is warned about and falls through to rule 2.
+    2. ``datetime``/``start_datetime``/``end_datetime`` normalised to
+       MONTH (``2000-01``), when no partition value exists. Month is the
+       granularity the design fixes for a derived label.
+    3. Neither available -> no labels, and a warning. A collection with
+       no time column cannot have a time axis.
+
+    **Oldest first** is the contract (``default_step`` is the LAST
+    label), and it is ordered by the step's own earliest timestamp, never
+    by the label's spelling: a publisher's partition names need not sort
+    chronologically (``autumn`` before ``winter`` alphabetically, after
+    it in a year). The label's own order is the tiebreak, and the only
+    order available when the table carries no timestamp at all.
+
+    Two classes of label are DROPPED with a warning rather than
+    published:
+
+    * one that is not already a legal path segment
+      (``ids.is_valid_segment``, which is the one home of that character
+      set: a segment is legal exactly when it is a fixed point of
+      ``sanitize_segment``). A label is a URL segment
+      (``/raster/{id}/{preset}/{step}/...``) and a WMTS ``<Value>``, and
+      it is REFUSED rather than renamed: the renamed segment names a step
+      the publisher's own data does not have, so a client reading the
+      label back out of the TileJSON would ask for a step the engine
+      cannot find, and the publisher would have no way to tell why.
+      (``2025.Q4``, the headline case, is already legal.)
+    * one with no row a mosaic could place -- every row's ``id`` or
+      ``bbox`` NULL (REVIEW FOCUS 3). Advertising such a step would make
+      the engine 404 on a step the TileJSON promised. A step whose rows
+      exist but whose hrefs are all refused (the host allowlist) cannot
+      be seen from here, which has no asset key: that step drops out
+      where its own ``mosaic_for`` comes back ``None`` and no per-step
+      payload is recorded.
+
+    Failure is a warning and ``([], warnings)``, never an exception, for
+    the reason ``count_items`` documents: this runs inside the mosaic
+    scan pool with no guard around the worker.
+    """
+    warnings: list[str] = []
+    url_literal = _quoted_literal(items_url)
+    try:
+        connection = _connect(items_url)
+        _set_utc(connection)
+        present = _present_columns(connection, url_literal, TEMPORAL_COLUMNS)
+        key = (
+            _present_columns(connection, url_literal, (partition_key,))
+            if partition_key is not None
+            else ()
+        )
+        if not key and not present:
+            return [], [
+                f"steps for {items_url!r}: no time column "
+                f"({', '.join(TEMPORAL_COLUMNS)}) and no partition column to take a "
+                "step label from"
+            ]
+        if partition_key is not None and not key:
+            # The collection declares the key and this table does not
+            # carry it, so the labels below are derived from the
+            # timestamp instead. Worth saying: against ONE partition's
+            # own parquet that is a month label for what the publisher
+            # calls a quarter, and the fix is to point this at the
+            # collection's partition glob (where DuckDB exposes the hive
+            # key as a column) rather than at one partition.
+            warnings.append(
+                f"steps for {items_url!r}: partition key {partition_key!r} is not a "
+                "column of this table; step labels come from the timestamp instead"
+            )
+        label_select = (
+            f"CAST({_quoted_ident(key[0])} AS VARCHAR)"
+            if key
+            else f"substr({_coalesced_time(present)}, 1, {_MONTH_LABEL_LENGTH})"
+        )
+        # The step's own earliest timestamp; the label itself when the
+        # table carries no timestamp at all (a partition column alone).
+        order_select = f"min({_coalesced_time(present)})" if present else label_select
+        rows = connection.execute(
+            f"""
+            SELECT {label_select} AS label,
+                   count(*) FILTER (
+                       WHERE id IS NOT NULL
+                         AND bbox.xmin IS NOT NULL AND bbox.ymin IS NOT NULL
+                         AND bbox.xmax IS NOT NULL AND bbox.ymax IS NOT NULL
+                   ) AS placeable,
+                   {order_select} AS earliest
+            FROM read_parquet({url_literal})
+            GROUP BY label
+            ORDER BY earliest NULLS LAST, label
+            """
+        ).fetchall()
+    except duckdb.Error as exc:
+        return [], [f"steps for {items_url!r}: could not read the step labels: {exc}"]
+    except Exception as exc:  # noqa: BLE001 - no guard in the pool; see count_items.
+        logger.exception("unexpected error reading step labels from %s", items_url)
+        return [], [
+            f"steps for {items_url!r}: could not read the step labels: unexpected "
+            f"{type(exc).__name__} while reading it"
+        ]
+
+    labels: list[str] = []
+    unlabelled = 0
+    renamed: list[str] = []
+    empty: list[str] = []
+    for label, placeable, _earliest in rows:
+        if not isinstance(label, str) or not label:
+            # A NULL partition value or a NULL timestamp: a row that is
+            # in no step at all. Counted, never guessed into one.
+            unlabelled += 1
+            continue
+        if not is_valid_segment(label):
+            renamed.append(label)
+            continue
+        if not placeable:
+            empty.append(label)
+            continue
+        labels.append(label)
+
+    if unlabelled:
+        warnings.append(
+            f"steps for {items_url!r}: {unlabelled} group(s) of rows carry no step "
+            "label at all (a NULL partition value or timestamp) and are in no step"
+        )
+    if renamed:
+        warnings.append(
+            f"steps for {items_url!r}: step label(s) {_named_steps(renamed)} dropped -- "
+            "a label is a URL path segment and these carry characters it cannot, so "
+            "serving them would advertise a step under a name the data does not use"
+        )
+    if empty:
+        warnings.append(
+            f"steps for {items_url!r}: step label(s) {_named_steps(empty)} dropped -- "
+            "no item in them carries both an id and a bbox, so the step has no mosaic "
+            "to serve"
+        )
+    return labels, warnings
+
+
+def series_steps(
+    items_url: str,
+    asset_key: str,
+    *,
+    max_items: int = MAX_MOSAIC_ITEMS,
+    denied_hosts: AbstractSet[str] = frozenset(),
+    allowed_hosts: AbstractSet[str] | None = None,
+    item_bases_by_id: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, Any], list[str]]:
+    """``(label -> that step's own asset href, meta, warnings)`` for a
+    ``temporal.Shape.SERIES`` -- one footprint, one item per step.
+
+    **No quadkey index at all**, which is the design's headline saving:
+    one item per step has nothing to index, and building one anyway is
+    where 45.8 MB of ``openlandmap-ecodatacube`` document bytes went. The
+    record points at the publisher's own COG per step, so each step's
+    "mosaic" is one href.
+
+    ``meta`` carries the document header that index would have carried --
+    ``bounds``, ``minzoom``, ``maxzoom`` -- computed exactly as
+    ``mosaic_for`` computes them (``mosaic_minzoom`` of the first
+    surviving row's bbox, ``mosaic_maxzoom`` of the finest
+    ``zoom_for_gsd`` any surviving row resolves at), from the same
+    columns, in the same single scan. The record's own zoom range must
+    not change just because the collection stopped paying for an index.
+    ``{}`` when no step survives.
+
+    Labels are ``step_labels``' rule 2 -- the timestamp normalised to
+    MONTH -- and face the same ``ids.is_valid_segment`` gate for the same
+    reason. There is no partition value to prefer here: a collection with
+    a temporal partition key classifies as ``STEPPED``, not ``SERIES``.
+    The first item of a month wins, oldest first.
+
+    **The same href gate as a mosaic** (``mosaic_for``'s I1). A series'
+    per-step href becomes the record's own ``read_url``, so it reaches
+    GDAL exactly as a mosaic item's does -- ``denied_hosts``,
+    ``allowed_hosts`` and ``item_bases_by_id`` mean what they mean there,
+    with the same defaults, and a refused row is folded into one summary
+    warning rather than one per row.
+
+    **``max_items`` is the same refusal ``mosaic_for`` makes, for the same
+    reason, and it is not optional here.** This scan ``fetchall``s the
+    whole table, and the path is reachable with no count taken anywhere
+    before it: ``temporal.declared_shape`` short-circuits ``classify``
+    with no SQL at all, so a publisher who DECLARES a temporal dimension
+    on a 51-million-row mirror arrives here directly, and an INFERRED
+    series only needs ``distinct_bbox == 1``. A series is *expected* to
+    be one item per step -- a few hundred rows -- so a table over the
+    ceiling is not a series at all, and reading it into memory is the
+    2026-12-30 OOM again. Refused as ``({}, {}, [warning])``.
+    """
+    warnings: list[str] = []
+    url_literal = _quoted_literal(items_url)
+    asset_ident = _quoted_ident(asset_key)
+    try:
+        connection = _connect(items_url)
+        _set_utc(connection)
+        count = connection.execute(
+            f"SELECT count(*) FROM read_parquet({url_literal})"
+        ).fetchone()[0]
+        if count > max_items:
+            return (
+                {},
+                {},
+                [
+                    f"series for {items_url!r} asset {asset_key!r} refused: {count} items "
+                    f"exceeds MAX_MOSAIC_ITEMS ({max_items}); a time series of single "
+                    "rasters does not have that many items"
+                ],
+            )
+        present = _present_columns(connection, url_literal, TEMPORAL_COLUMNS)
+        if not present:
+            return (
+                {},
+                {},
+                [
+                    f"series for {items_url!r} asset {asset_key!r}: no time column "
+                    f"({', '.join(TEMPORAL_COLUMNS)}); it has no steps to serve"
+                ],
+            )
+        gsd_columns = _present_columns(
+            connection,
+            url_literal,
+            (GSD_COLUMN, PROJ_TRANSFORM_COLUMN, PROJ_CODE_COLUMN),
+        )
+        gsd_select = "".join(f", {_quoted_ident(name)}" for name in gsd_columns)
+        gsd_at = {name: 8 + offset for offset, name in enumerate(gsd_columns)}
+        rows = connection.execute(
+            f"""
+            SELECT id, bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax,
+                   assets.{asset_ident}.href,
+                   substr({_coalesced_time(present)}, 1, {_MONTH_LABEL_LENGTH}) AS label,
+                   {_coalesced_time(present)} AS step_at{gsd_select}
+            FROM read_parquet({url_literal})
+            ORDER BY step_at, id
+            """
+        ).fetchall()
+    except duckdb.Error as exc:
+        return {}, {}, [
+            f"series for {items_url!r} asset {asset_key!r}: could not read items table: {exc}"
+        ]
+    except Exception as exc:  # noqa: BLE001 - no guard in the pool; see count_items.
+        logger.exception("unexpected error reading the series at %s", items_url)
+        return {}, {}, [
+            f"series for {items_url!r} asset {asset_key!r}: could not read items table: "
+            f"unexpected {type(exc).__name__} while reading it"
+        ]
+
+    steps: dict[str, str] = {}
+    item_bbox: list[float] | None = None
+    gsd_zoom: int | None = None
+    denied = 0
+    not_allowed = 0
+    unresolved = 0
+    renamed: list[str] = []
+    collided: list[str] = []
+    refused_hosts: set[str] = set()
+    for row in rows:
+        item_id, xmin, ymin, xmax, ymax, href, label = row[:7]
+        if (
+            href is None
+            or item_id is None
+            or label is None
+            or xmin is None
+            or ymin is None
+            or xmax is None
+            or ymax is None
+        ):
+            continue
+        if not is_valid_segment(label):
+            if label not in renamed:
+                renamed.append(label)
+            continue
+        row_bbox = [float(xmin), float(ymin), float(xmax), float(ymax)]
+        resolved = _resolve_item_href(items_url, item_id, href, item_bases_by_id)
+        if resolved is None:
+            unresolved += 1
+            continue
+        if not _is_https(resolved) or _denied_host_reason(resolved, denied_hosts) is not None:
+            denied += 1
+            continue
+        if allowed_hosts is not None:
+            host = _hostname(resolved)
+            if host is None or host not in allowed_hosts:
+                not_allowed += 1
+                if host is not None:
+                    refused_hosts.add(host)
+                continue
+        if label in steps:
+            # More than one item in one month: not the SERIES shape, so
+            # the oldest wins and the rest are named rather than silently
+            # dropped -- a publisher whose series is finer than monthly
+            # needs to know this is where their items went.
+            if label not in collided:
+                collided.append(label)
+            continue
+        steps[label] = resolved
+        if item_bbox is None:
+            item_bbox = row_bbox
+        row_gsd, row_crs = _row_gsd(
+            row[gsd_at[GSD_COLUMN]] if GSD_COLUMN in gsd_at else None,
+            row[gsd_at[PROJ_TRANSFORM_COLUMN]] if PROJ_TRANSFORM_COLUMN in gsd_at else None,
+            row[gsd_at[PROJ_CODE_COLUMN]] if PROJ_CODE_COLUMN in gsd_at else None,
+        )
+        row_zoom = zoom_for_gsd(row_gsd, row_crs, (row_bbox[1] + row_bbox[3]) / 2.0)
+        if row_zoom is not None:
+            gsd_zoom = row_zoom if gsd_zoom is None else max(gsd_zoom, row_zoom)
+
+    if unresolved:
+        warnings.append(
+            f"series for {items_url!r} asset {asset_key!r}: {unresolved} step href(s) "
+            "skipped -- relative with no resolvable base (see the collection's "
+            'rel="item" links)'
+        )
+    if denied:
+        warnings.append(
+            f"series for {items_url!r} asset {asset_key!r}: {denied} step href(s) "
+            "skipped (not https, or a denied host)"
+        )
+    if not_allowed:
+        reported = sorted(refused_hosts)[:_MAX_REPORTED_HOSTS]
+        suffix = ", ..." if len(refused_hosts) > _MAX_REPORTED_HOSTS else ""
+        named = f"{', '.join(reported)}{suffix}" if reported else "no hostname at all"
+        warnings.append(
+            f"series for {items_url!r} asset {asset_key!r}: {not_allowed} step href(s) "
+            f"skipped (host not in the mosaic host allowlist: {named}) -- "
+            "add it under overrides.yaml's mosaic_hosts to allow it"
+        )
+    if renamed:
+        warnings.append(
+            f"series for {items_url!r} asset {asset_key!r}: step label(s) "
+            f"{_named_steps(renamed)} dropped -- a label is a URL path segment and "
+            "these carry characters it cannot"
+        )
+    if collided:
+        warnings.append(
+            f"series for {items_url!r} asset {asset_key!r}: step label(s) "
+            f"{_named_steps(collided)} have more than one item; the oldest item of "
+            "each serves that step and the rest are not served"
+        )
+    if not steps or item_bbox is None:
+        warnings.append(
+            f"series for {items_url!r} asset {asset_key!r}: no item carries that "
+            "asset at a usable step; skipped"
+        )
+        return {}, {}, warnings
+
+    minzoom = mosaic_minzoom(item_bbox)
+    meta = {
+        "bounds": item_bbox,
+        "minzoom": minzoom,
+        "maxzoom": mosaic_maxzoom(gsd_zoom, minzoom),
+    }
+    return steps, meta, warnings
 
 
 def root_document_key(raster_id: str) -> str:
@@ -1402,6 +2005,20 @@ def shard_document_key(raster_id: str, prefix: str) -> str:
     a quadkey prefix: base-4 digits only, so it needs no escaping in a
     key and no case convention (unlike ``lookup/{prefix}.json``'s hex)."""
     return f"raster/{raster_id}/mosaic/{prefix}.json"
+
+
+def step_document_key(raster_id: str, step: str) -> str:
+    """``raster/{raster ID}/{step}/mosaic.json`` -- one time step's own
+    ROOT document key, which is that step's own ``read_url``.
+
+    Exactly ``root_document_key`` of the raster id with the step as one
+    more path segment, so a step's shards derive from it with
+    ``shard_document_key`` on the same string -- the engine derives a
+    shard's location from the root URL it already holds and from nothing
+    else (``shard_document_key``), and a step is just another root. The
+    step is sanitized before it ever gets here (``ids.is_valid_segment``), so
+    it is a legal single URL segment."""
+    return root_document_key(f"{raster_id}/{step}")
 
 
 def _shards_at(
@@ -1539,8 +2156,10 @@ def iter_documents_for(
     (contracts.md §8/§18), for every ``full["rasters"]`` record of kind
     ``cog-mosaic`` that carries a built ``mosaic`` payload
     (``manifest._attach_raster_mosaics`` attaches it before this ever
-    runs) -- yielded ``(raster id, key, document)``, ONE RECORD AT A TIME,
-    in ``(raster id, key)`` order.
+    runs) -- yielded ``(raster id, key, document)``, ONE PAYLOAD AT A
+    TIME, in ``(raster id, step label, key)`` order (a plain record has
+    one unlabelled payload, so that is ``(raster id, key)`` for every
+    record this service published before time steps existed).
 
     Two kinds of key per record since #42 (#36 G5): the small root
     document at ``root_document_key`` -- which is the record's own
@@ -1548,6 +2167,11 @@ def iter_documents_for(
     shard per quadkey prefix at ``shard_document_key``. A record whose
     payload cannot be sharded (``shard_mosaic``'s malformed-input case)
     still publishes its single pre-#42 document at the root key alone.
+
+    A TEMPORAL record publishes that same pair once per time step, one
+    path segment deeper, and a pure time series publishes nothing at all
+    -- see ``_mosaic_payloads``, which is the only place that branch
+    lives.
 
     **Lazy per record, and that is the point** (the 2026-12-30 sync
     failure). This used to be ``documents_for``: one dict holding every
@@ -1575,15 +2199,56 @@ def iter_documents_for(
         record = rasters[raster_id]
         if not isinstance(record, Mapping) or record.get("kind") != "cog-mosaic":
             continue
-        mosaic = record.get("mosaic")
-        if not isinstance(mosaic, Mapping):
-            continue
-        root, shards = shard_mosaic(mosaic)
-        documents = {root_document_key(raster_id): root}
-        for prefix, shard in shards.items():
-            documents[shard_document_key(raster_id, prefix)] = shard
-        for key in sorted(documents):
-            yield raster_id, key, documents[key]
+        for id_for_key, payload in _mosaic_payloads(raster_id, record):
+            # One payload's documents at a time, for the same reason the
+            # whole function is lazy: a 264-step record's steps are each
+            # a whole global mosaic, so holding every step's sharded tree
+            # before yielding the first would put the run right back
+            # where the 2026-12-30 failure found it -- peak memory
+            # scaling with a COUNT rather than with one index.
+            root, shards = shard_mosaic(payload)
+            documents = {root_document_key(id_for_key): root}
+            for prefix, shard in shards.items():
+                documents[shard_document_key(id_for_key, prefix)] = shard
+            for key in sorted(documents):
+                yield raster_id, key, documents[key]
+
+
+def _mosaic_payloads(
+    raster_id: str, record: Mapping[str, Any]
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """``(the id every key of this payload derives from, the payload)``
+    for each mosaic one record publishes -- one for a plain record, one
+    PER STEP for a stepped one, none for a series.
+
+    A stepped record carries ``step_mosaics`` -- ``{step label: the
+    payload ``mosaic_for`` built for that step}`` -- in place of the
+    single ``mosaic`` a plain record carries, and each step's keys derive
+    from ``{raster id}/{step}``: its root is ``step_document_key`` and its
+    shards are ``shard_document_key`` of the same string, so a step is
+    exactly a plain record one path segment deeper and the engine's own
+    root-to-shard derivation is unchanged. Steps are walked in label
+    order, so a record's documents come out deterministically; the
+    caller's sort over the whole record orders the keys themselves.
+
+    ``step_mosaics`` WINS over ``mosaic`` when a record somehow carries
+    both: the per-step documents are the ones a stepped record's
+    ``read_url``s name, and publishing the whole-collection payload at
+    the root as well would serve every step's items as the default step.
+
+    A series carries neither -- its steps are the publisher's own COGs
+    (``series_steps``), named by the record's ``step_urls`` -- so it
+    publishes no mosaic document at all, which is the design's whole
+    saving."""
+    step_mosaics = record.get("step_mosaics")
+    if isinstance(step_mosaics, Mapping):
+        return [
+            (f"{raster_id}/{step}", payload)
+            for step, payload in sorted(step_mosaics.items())
+            if isinstance(step, str) and step and isinstance(payload, Mapping)
+        ]
+    mosaic = record.get("mosaic")
+    return [(raster_id, mosaic)] if isinstance(mosaic, Mapping) else []
 
 
 def documents_for(full: Mapping[str, Any]) -> dict[str, dict[str, Any]]:

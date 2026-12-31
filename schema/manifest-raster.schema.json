@@ -40,12 +40,30 @@
           "items": { "$ref": "#/$defs/level" }
         },
         "o": { "$ref": "#/$defs/overview" },
+        "t": { "$ref": "#/$defs/time_axis" },
         "p": {
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/preset" }
         }
       },
       "additionalProperties": true
+    },
+    "time_axis": {
+      "type": "object",
+      "required": ["s", "d"],
+      "properties": {
+        "s": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1
+        },
+        "d": { "type": "string" },
+        "m": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      },
+      "additionalProperties": false
     },
     "overview": {
       "type": "object",

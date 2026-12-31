@@ -1052,6 +1052,24 @@ def test_write_pages_writes_llms_txt(built_pages):
     assert "reading-portolan" in text
 
 
+def test_llms_txt_documents_the_optional_raster_step_segment(built_pages):
+    # The temporal-raster branch's one new public affordance: an agent
+    # that cannot see the step segment here will never find it, since no
+    # route listing shows it and a stepless URL serves the newest step
+    # silently.
+    out_dir, _full, _gateway = built_pages
+    text = (out_dir / "llms.txt").read_text()
+    assert "/raster/{raster_id}/{preset}/{step}/{z}/{x}/{y}.png" in text
+    # Discoverable rather than guessed: TileJSON's own step list, and the
+    # WMTS TIME dimension that carries the same labels.
+    assert "`steps`" in text and "`default_step`" in text
+    assert "`TIME` dimension" in text
+    # And the one behaviour that reads as a bug when it is not: an older
+    # step is empty below the overview switch zoom (contracts.md §17's
+    # ruling R10).
+    assert "non-default step returns `204`" in text
+
+
 def test_llms_txt_is_not_html(built_pages):
     out_dir, _full, _gateway = built_pages
     text = (out_dir / "llms.txt").read_text()

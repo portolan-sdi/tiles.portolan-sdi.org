@@ -553,12 +553,19 @@ def _raster_item_links(raster_id: str, record: Mapping[str, Any]) -> list[dict[s
     ``documents.raster_tile_url`` directly (never ``wmts.raster_resource_url``,
     which renames the placeholders to WMTS's own ``{TileMatrix}``/
     ``{TileCol}``/``{TileRow}`` spelling) -- reshaped to OGC API - Tiles'
-    lowercase-initial ``{tileMatrix}``/``{tileCol}``/``{tileRow}`` instead."""
+    lowercase-initial ``{tileMatrix}``/``{tileCol}``/``{tileRow}`` instead.
+
+    A temporal record (task-8 brief, mirroring ``wmts.raster_resource_url``'s
+    own ``{TIME}``) gains a literal ``{datetime}`` placeholder in the step
+    slot, so the one templated href a client already has also covers every
+    declared step, not just the default one -- a non-temporal record's href
+    is unchanged, byte-identical to before this change."""
+    temporal = bool(record.get("steps"))
     links = []
     for preset_id in sorted(record["presets"]):
-        href = documents.raster_tile_url(raster_id, preset_id).format(
-            z="{tileMatrix}", x="{tileCol}", y="{tileRow}"
-        )
+        href = documents.raster_tile_url(
+            raster_id, preset_id, step="{datetime}" if temporal else None
+        ).format(z="{tileMatrix}", x="{tileCol}", y="{tileRow}", datetime="{datetime}")
         links.append(
             {
                 "rel": "item",
@@ -590,7 +597,17 @@ def _raster_collection_entry(
     """The collection-resource shape for one raster record (contracts.md
     §16): same fields as ``_collection_entry``, but ``bounds`` comes from
     ``wmts.raster_header`` (the record's own ``bounds``, world-extent
-    fallback) rather than a tileset's ``header``."""
+    fallback) rather than a tileset's ``header``.
+
+    Deliberately carries no ``extent.temporal`` for a temporal record
+    (task-8 review, R13): a declared step label like ``"2025.Q4"`` is a
+    publisher partition, not a verified RFC 3339 date-time, and
+    ``extent.temporal.interval`` is a position strict OGC API clients parse
+    as one -- advertising a pseudo-date there risks breaking them for no
+    gain, since the step list is already discoverable through the WMTS
+    ``<Dimension>`` and this record's own ``{datetime}``-templated item
+    link. Add a true interval once a record carries real per-step
+    instants, not before."""
     header = wmts.raster_header(record)
     bbox = [float(v) for v in header["bounds"]]
     title = sanitize.display_text(

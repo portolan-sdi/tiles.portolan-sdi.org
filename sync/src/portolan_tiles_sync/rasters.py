@@ -55,6 +55,18 @@ MAX_RASTERS_PER_CATALOG = 1000
 #: it is duplicated rather than imported).
 MAX_RASTER_ZOOM = 22
 
+#: How many time steps one raster record may carry (the temporal-raster
+#: design's "What a temporal record carries": the step list is bounded
+#: like every other list in a manifest record). A cap on COUNT, not bytes,
+#: exactly like ``MAX_RASTERS_PER_CATALOG`` above -- but it also bounds
+#: WORK, since each step of a stepped mosaic is its own scan and its own
+#: sharded document tree. ``openlandmap-ecodatacube``'s longest measured
+#: series is 264 steps, so 400 leaves real headroom while refusing the
+#: pathological case. Truncation keeps the NEWEST steps: a client asking
+#: for no step gets ``default_step``, so the recent end is the end that
+#: is actually served.
+MAX_STEPS_PER_RASTER = 400
+
 #: contracts.md §1 "Preset and asset-key grammar (phase 3)": an asset key
 #: in a ``/raster`` path obeys the same character class as a preset id.
 _ASSET_KEY_DISALLOWED = re.compile(r"[^A-Za-z0-9._~:@-]")
@@ -407,6 +419,15 @@ def _build_record(
         "fail_count": 0,
         "fail_reason": None,
         "warnings": [],
+        # The time axis, seeded empty here and filled (for the one record
+        # kind that can have one) by ``manifest._attach_raster_mosaics``
+        # -- see ``mosaic_record`` for what the three fields mean. Seeded
+        # rather than conditional so EVERY raster record answers "do you
+        # have a time axis" with the same three keys, which is what lets
+        # the compact serializer and the schema treat them uniformly.
+        "steps": None,
+        "default_step": None,
+        "step_urls": None,
     }
     if isinstance(probe, CogProbe):
         # fix round 1, I1: maxzoom from the COG's real ground resolution
@@ -641,6 +662,27 @@ def mosaic_record(
         "overview_href": None,
         "overview_preset": None,
         "presets": {},
+        # The time axis (the temporal-raster design's "What a temporal
+        # record carries"), seeded empty here and filled by
+        # ``manifest._attach_raster_mosaics`` once the collection's shape
+        # is known (``temporal.classify``):
+        #
+        # - ``steps``: the labels this record serves, OLDEST FIRST, capped
+        #   at ``MAX_STEPS_PER_RASTER``. ``None`` means no time axis, which
+        #   is every record this service published before steps existed.
+        # - ``default_step``: the LAST of ``steps`` -- what a request with
+        #   no step segment serves.
+        # - ``step_urls``: ``{label: that step's own read URL}``, set ONLY
+        #   for a time SERIES, whose per-step URLs are the publisher's own
+        #   arbitrary COG hrefs and so cannot be derived from anything.
+        #   ``None`` for a stepped mosaic, whose per-step document key IS
+        #   derivable -- ``mosaics.step_document_key``, computed as though
+        #   ``{raster id}/{step}`` were itself a plain record's whole id
+        #   (NOT the record's own root with a segment appended: a stepped
+        #   record publishes no document at its bare root key, R12).
+        "steps": None,
+        "default_step": None,
+        "step_urls": None,
     }
 
 

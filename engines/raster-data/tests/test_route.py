@@ -56,6 +56,24 @@ def test_parses_an_asset_tile():
     )
 
 
+def test_a_step_segment_is_offered_as_a_candidate_without_being_assumed():
+    # task 6 (contracts.md §17's two-lookup rule): the one right-anchored
+    # reading already carries everything a step-bearing path needs. This
+    # does not assert the path *is* a step -- that distinction is Task 7's
+    # resolve.py, picking by lookup -- only that the candidate step reads
+    # out of the same preset/prefix_segments fields as any other path.
+    parsed = parse_raster_path("/raster/cat/col/natural/2025.Q4/8/1/2.png")
+    assert parsed is not None and parsed.kind == "tile"
+    assert parsed.preset == "2025.Q4"
+    assert parsed.prefix_segments == ("cat", "col", "natural")
+
+
+def test_a_path_with_no_step_parses_exactly_as_it_does_today():
+    parsed = parse_raster_path("/raster/cat/col/natural/8/1/2.png")
+    assert parsed is not None
+    assert parsed.preset == "natural" and parsed.prefix_segments == ("cat", "col")
+
+
 def test_parses_tilejson_and_info():
     tilejson = parse_raster_path("/raster/wb-fwi/fwi-rp10/fwi/tilejson.json")
     assert tilejson == RasterPath(

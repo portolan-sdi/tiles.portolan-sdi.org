@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import math
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urljoin as _urljoin
@@ -63,13 +64,30 @@ def _sql_literal(value: object) -> str:
     return repr(value)
 
 
+#: The DuckDB type a stac-geoparquet mirror's
+#: ``datetime``/``start_datetime``/``end_datetime`` columns read back as:
+#: stac-geoparquet writes them as ``timestamp[us, tz=UTC]``, which is a
+#: TIMESTAMPTZ here -- the type whose aggregates need
+#: ``temporal.classify``'s ``CAST(... AS VARCHAR)``.
+_TEMPORAL_COLUMN_TYPE = "TIMESTAMP WITH TIME ZONE"
+
+
 def _write_items_parquet(
-    path: Path, rows: list[dict], *, resolution_columns: tuple[str, ...] = ()
+    path: Path,
+    rows: list[dict],
+    *,
+    resolution_columns: tuple[str, ...] = (),
+    temporal_columns: tuple[str, ...] = (),
+    extra_columns: Mapping[str, str] | None = None,
 ) -> None:
     """``rows`` -- each ``{"id": ..., "bbox": (xmin, ymin, xmax, ymax),
     "assets": {key: href_or_None, ...}}`` -- written as a parquet file
     shaped like a real registry items table (measured live, see module
     docstring).
+
+    A row's ``"bbox"`` may be ``None`` for a NULL bbox struct -- the shape
+    a row that no mosaic can place has, and the one
+    ``mosaics.step_labels`` has to recognise as a step with nothing in it.
 
     ``resolution_columns`` (#36 G3) names which of
     ``gsd``/``proj:transform``/``proj:code`` the table carries at all --
@@ -77,12 +95,25 @@ def _write_items_parquet(
     column absent from the table is exactly what ``mosaics.
     _present_columns`` has to detect, since naming it in the scan's own
     SELECT would fail the whole scan). Each row may then carry that key,
-    or omit it for a NULL."""
+    or omit it for a NULL.
+
+    ``temporal_columns`` names which of ``temporal.TEMPORAL_COLUMNS`` the
+    table carries, on the same opt-in terms and for the same reason --
+    a collection with no time axis at all has none of them, which is
+    what ``temporal.classify`` has to detect. Each row may carry that key
+    as an ISO 8601 string (cast to the column's timestamp type on
+    insert), or omit it for a NULL.
+
+    ``extra_columns`` is any further ``{name: DuckDB type}`` the table
+    carries -- a publisher's own partition-key column
+    (``{"quarter": "VARCHAR"}``), which no constant here can enumerate
+    because the publisher names it."""
     asset_keys = sorted({key for row in rows for key in row["assets"]})
     asset_fields = ", ".join(f"{key} STRUCT(href VARCHAR)" for key in asset_keys)
-    extra_fields = "".join(
-        f', "{name}" {_RESOLUTION_COLUMN_TYPES[name]}' for name in resolution_columns
-    )
+    declared = [(name, _RESOLUTION_COLUMN_TYPES[name]) for name in resolution_columns]
+    declared += [(name, _TEMPORAL_COLUMN_TYPE) for name in temporal_columns]
+    declared += list((extra_columns or {}).items())
+    extra_fields = "".join(f', "{name}" {type_}' for name, type_ in declared)
     connection = duckdb.connect()
     connection.execute(
         f"""
@@ -94,18 +125,18 @@ def _write_items_parquet(
         """
     )
     for row in rows:
-        xmin, ymin, xmax, ymax = row["bbox"]
+        if row["bbox"] is None:
+            bbox_value = "NULL"
+        else:
+            xmin, ymin, xmax, ymax = row["bbox"]
+            bbox_value = f"{{xmin: {xmin}, ymin: {ymin}, xmax: {xmax}, ymax: {ymax}}}"
         asset_values = ", ".join(
             f"{key}: " + (f"{{href: '{row['assets'][key]}'}}" if row["assets"][key] else "NULL")
             for key in asset_keys
         )
-        extra_values = "".join(
-            f", {_sql_literal(row.get(name))}" for name in resolution_columns
-        )
+        extra_values = "".join(f", {_sql_literal(row.get(name))}" for name, _ in declared)
         connection.execute(
-            "INSERT INTO items VALUES (?, "
-            f"{{xmin: {xmin}, ymin: {ymin}, xmax: {xmax}, ymax: {ymax}}}, "
-            f"{{{asset_values}}}{extra_values})",
+            f"INSERT INTO items VALUES (?, {bbox_value}, {{{asset_values}}}{extra_values})",
             [row["id"]],
         )
     connection.execute(f"COPY items TO '{path.as_posix()}' (FORMAT PARQUET)")
@@ -2360,6 +2391,157 @@ def test_admit_within_budget_defers_what_does_not_fit_and_names_each_one():
     )
 
 
+def test_a_stepped_candidate_too_big_for_the_whole_budget_degrades_to_plain():
+    """Task 3's deferred minor, now in scope: a stepped candidate whose
+    ``count x scan_count`` exceeds the WHOLE budget used to be "deferred
+    to a later run" every run forever -- no later run has a bigger budget,
+    so the line was simply untrue. When the plain pass alone fits, the
+    candidate is DEGRADED to it instead, and told so."""
+    decisions, warnings = mosaics.admit_within_budget(
+        [
+            mosaics.BudgetCandidate(
+                key="stepped", item_count=40, tier=mosaics.ADMIT_NEW, scan_count=4
+            )
+        ],
+        budget=100,
+    )
+
+    # 40 x 4 = 160 is past the whole budget; one pass over 40 is not.
+    assert [(d.key, d.admitted, d.plain_only) for d in decisions] == [("stepped", True, True)]
+    assert any("plain mosaic" in w and "no later run" in w for w in warnings), warnings
+    assert not any("deferred to a later run" in w for w in warnings), warnings
+
+
+def test_a_per_file_stepped_candidate_degrades_on_its_mirrors_own_count():
+    """Review of R9, important 1: per-URL steps have ``scan_count`` 1, so
+    their charge IS ``item_count`` (the sum over separate step tables) and
+    the degrade cannot be tested against it. The plain fall-back reads the
+    MIRROR, so ``plain_items`` is what decides -- 1,000 items of steps
+    past a budget of 100, falling back to the mirror's own 30."""
+    decisions, warnings = mosaics.admit_within_budget(
+        [
+            mosaics.BudgetCandidate(
+                key="quarterly",
+                item_count=1_000,
+                largest_items=400,
+                plain_items=30,
+                tier=mosaics.ADMIT_NEW,
+                scan_count=1,
+            )
+        ],
+        budget=100,
+    )
+
+    assert [(d.key, d.admitted, d.plain_only) for d in decisions] == [("quarterly", True, True)]
+    assert not any("deferred to a later run" in w for w in warnings), warnings
+    # The mirror's own count is what was charged and what the line names,
+    # and no scan count is named: each step table is read once.
+    assert any(
+        "ONE plain mosaic" in w and "1000 items" in w and "(30 items)" in w and "scan(s)" not in w
+        for w in warnings
+    ), warnings
+
+
+def test_a_degraded_then_deferred_candidate_names_no_scan_count():
+    """Review finding M2: a candidate that degrades to plain and STILL
+    does not fit carries ``charge == plain_items``, which is BELOW its own
+    item count -- and ``charge // count`` printed that as "over 0
+    scan(s)". The degrade line already names both numbers, so the
+    deferral line simply says nothing about scans."""
+    decisions, warnings = mosaics.admit_within_budget(
+        [
+            mosaics.BudgetCandidate(
+                key="a-filler", item_count=100, tier=mosaics.ADMIT_NEW, scan_count=1
+            ),
+            mosaics.BudgetCandidate(
+                key="b-quarterly",
+                item_count=1_000,
+                largest_items=400,
+                plain_items=30,
+                tier=mosaics.ADMIT_NEW,
+                scan_count=1,
+            ),
+        ],
+        budget=100,
+    )
+
+    assert [(d.key, d.admitted) for d in decisions] == [("a-filler", True), ("b-quarterly", False)]
+    deferral = [w for w in warnings if "deferred to a later run" in w]
+    assert len(deferral) == 1, warnings
+    assert "over 0 scan(s)" not in deferral[0]
+    assert "scan(s)" not in deferral[0], deferral[0]
+    assert "its 1000 items do not fit" in deferral[0]
+
+
+def test_a_candidate_whose_largest_step_is_oversized_is_refused_on_that_step():
+    """The ceiling's boundary: ``largest_items`` past ``MAX_MOSAIC_ITEMS``
+    is refused outright, and the refusal names the largest STEP's count --
+    the number that broke the ceiling -- not the sum the run would pay."""
+    decisions, warnings = mosaics.admit_within_budget(
+        [
+            mosaics.BudgetCandidate(
+                key="quarterly",
+                item_count=mosaics.MAX_MOSAIC_ITEMS * 3,
+                largest_items=mosaics.MAX_MOSAIC_ITEMS + 1,
+                plain_items=10,
+                tier=mosaics.ADMIT_NEW,
+            )
+        ],
+        budget=mosaics.MAX_MOSAIC_ITEMS * 10,
+    )
+
+    assert [(d.key, d.admitted) for d in decisions] == [("quarterly", False)]
+    assert warnings == [
+        f"mosaic 'quarterly' refused: its largest step's {mosaics.MAX_MOSAIC_ITEMS + 1} "
+        f"items exceed MAX_MOSAIC_ITEMS ({mosaics.MAX_MOSAIC_ITEMS}); no later run will "
+        "build it either"
+    ]
+
+
+def test_a_stepped_candidate_that_fits_a_later_run_is_still_deferred_not_degraded():
+    """The degrade is only for a charge no run could ever fit. One that
+    merely does not fit what is LEFT of this run keeps its honest
+    deferral, because the next run really will build it stepped: 50 items
+    over two scans is 100, which a whole budget of 100 fits and the 90
+    left after the first candidate does not."""
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(("first", 10, mosaics.ADMIT_NEW))
+        + [
+            mosaics.BudgetCandidate(
+                key="stepped", item_count=50, tier=mosaics.ADMIT_NEW, scan_count=2
+            )
+        ],
+        budget=100,
+    )
+
+    assert [(d.key, d.admitted) for d in decisions] == [("first", True), ("stepped", False)]
+    assert any("'stepped' deferred to a later run" in w for w in warnings), warnings
+    assert all(not d.plain_only for d in decisions)
+
+
+def test_the_item_ceiling_reads_one_mosaic_not_the_sum_of_separate_step_tables():
+    """``MAX_MOSAIC_ITEMS`` is about how many items ONE mosaic may hold.
+    A partition-per-file candidate's ``item_count`` is the SUM over its
+    step tables (what the run pays), so the ceiling reads
+    ``largest_items`` instead -- otherwise a catalog no step of which is
+    oversized would be refused outright, which is R9's headline case at
+    36 quarters of 29,738 items."""
+    decisions, warnings = mosaics.admit_within_budget(
+        [
+            mosaics.BudgetCandidate(
+                key="quarterly",
+                item_count=mosaics.MAX_MOSAIC_ITEMS + 100,
+                largest_items=10,
+                tier=mosaics.ADMIT_SERVING,
+            )
+        ],
+        budget=10,
+    )
+
+    assert [(d.key, d.admitted) for d in decisions] == [("quarterly", True)]
+    assert warnings == []
+
+
 def test_admit_within_budget_keeps_the_callers_order_in_its_decisions():
     """Admission is reordered internally (tier, then size); the decisions
     are not -- the caller zips them against its own target list."""
@@ -3225,3 +3407,420 @@ def test_documents_for_still_returns_every_document_as_one_mapping():
     assert mosaics.documents_for(full) == {
         key: document for _raster_id, key, document in mosaics.iter_documents_for(full)
     }
+
+
+# ---------------------------------------------------------------------------
+# Time steps: per-step mosaics, and no quadkey index for a pure series
+# (docs/superpowers/specs/2026-12-30-temporal-raster-support-design.md)
+#
+# Two shapes, two mechanisms. A STEPPED collection is a spatial mosaic per
+# partition, so each step gets its own ``mosaic_for`` scan filtered to that
+# partition's value and its own document under ``step_document_key``. A pure
+# SERIES is one item per step, so it gets no quadkey index at all -- which
+# is where the design's 45.8 MB of openlandmap index bytes go away.
+# ---------------------------------------------------------------------------
+
+
+#: One footprint, repeated -- the series shape (openlandmap's LST).
+_SERIES_BBOX = (5.0, 45.0, 6.0, 46.0)
+
+
+def _series_rows(*, months: int = 3) -> list[dict]:
+    """``months`` items at ONE footprint, one per month, newest last --
+    ``temporal.Shape.SERIES``' own shape."""
+    return [
+        {
+            "id": f"lst_2000_{month:02d}",
+            "bbox": _SERIES_BBOX,
+            "assets": {"data": f"https://example.com/lst/2000{month:02d}/lst.tif"},
+            "start_datetime": f"2000-{month:02d}-15T12:00:00Z",
+        }
+        for month in range(1, months + 1)
+    ]
+
+
+def _quarter_rows(
+    quarters: tuple[tuple[str, str], ...] = (
+        ("2025.Q3", "2025-07-01T00:00:00Z"),
+        ("2025.Q4", "2025-10-01T00:00:00Z"),
+    ),
+) -> list[dict]:
+    """Two footprints per quarter under a ``quarter`` partition column --
+    ``temporal.Shape.STEPPED``' own shape (the Sentinel-2 quarterly
+    cloudless mosaics, in miniature)."""
+    rows: list[dict] = []
+    for label, when in quarters:
+        for index, bbox in enumerate(((5.0, 45.0, 6.0, 46.0), (6.0, 45.0, 7.0, 46.0))):
+            rows.append(
+                {
+                    "id": f"{label}-{index}",
+                    "bbox": bbox,
+                    "assets": {"visual": f"https://example.com/{label}/{index}.tif"},
+                    "start_datetime": when,
+                    "quarter": label,
+                }
+            )
+    return rows
+
+
+def _quarter_rows_with_one_empty() -> list[dict]:
+    """``2025.Q4`` is a real step; ``2025.Q3`` has rows but not one a
+    mosaic can place (a NULL bbox is exactly what ``mosaic_for`` skips),
+    so it must not be advertised as a step the engine can serve."""
+    rows = [row for row in _quarter_rows() if row["quarter"] == "2025.Q4"]
+    rows += [
+        {
+            "id": f"2025.Q3-{index}",
+            "bbox": None,
+            "assets": {"visual": f"https://example.com/2025.Q3/{index}.tif"},
+            "start_datetime": "2025-07-01T00:00:00Z",
+            "quarter": "2025.Q3",
+        }
+        for index in range(2)
+    ]
+    return rows
+
+
+def test_series_steps_returns_one_href_per_label_and_builds_no_tiles(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=3), temporal_columns=("start_datetime",))
+    steps, meta, warnings = mosaics.series_steps(str(items), "data")
+    assert warnings == []
+    assert set(meta) >= {"bounds", "minzoom", "maxzoom"}
+    assert list(steps) == ["2000-01", "2000-02", "2000-03"]
+    assert all(href.endswith(".tif") for href in steps.values())
+
+
+def test_series_steps_carries_the_same_meta_mosaic_for_would_have(tmp_path: Path):
+    """``meta`` is the mosaic document's own header, minus the index: the
+    record's ``bounds``/``minzoom``/``maxzoom`` must not change just
+    because the collection stopped paying for a quadkey index."""
+    items = tmp_path / "items.parquet"
+    rows = _series_rows(months=2)
+    _write_items_parquet(
+        items, rows, temporal_columns=("start_datetime",), resolution_columns=("gsd",)
+    )
+    _, meta, _ = mosaics.series_steps(str(items), "data")
+    document, _ = mosaics.mosaic_for(str(items), "data", None)
+    assert meta["bounds"] == document["bounds"]
+    assert meta["minzoom"] == document["minzoom"]
+    assert meta["maxzoom"] == document["maxzoom"]
+    assert "tiles" not in meta and "items" not in meta
+
+
+def test_series_steps_applies_the_same_href_gate_as_a_mosaic(tmp_path: Path):
+    """A series' per-step href becomes the record's own ``read_url``, so
+    it reaches GDAL exactly as a mosaic item's does -- an ``http://`` row
+    must be refused here too, not served because this path is new."""
+    items = tmp_path / "items.parquet"
+    rows = _series_rows(months=2)
+    rows[0]["assets"]["data"] = "http://example.com/lst/200001/lst.tif"
+    _write_items_parquet(items, rows, temporal_columns=("start_datetime",))
+    steps, _, warnings = mosaics.series_steps(str(items), "data")
+    assert list(steps) == ["2000-02"]
+    assert any("denied host" in w for w in warnings)
+
+
+def test_series_steps_reports_a_collection_with_no_time_column_at_all(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=2))
+    steps, meta, warnings = mosaics.series_steps(str(items), "data")
+    assert steps == {}
+    assert meta == {}
+    assert any("no time column" in w for w in warnings)
+
+
+def test_step_labels_prefer_the_partition_value_over_the_timestamp(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    labels, _ = mosaics.step_labels(str(items), partition_key="quarter")
+    assert labels == ["2025.Q3", "2025.Q4"]
+
+
+def test_step_labels_order_partition_values_by_time_not_by_name(tmp_path: Path):
+    """"Oldest first" is the contract (``default_step`` is the LAST
+    label), and a publisher's own partition names need not sort that way --
+    ``autumn`` precedes ``winter`` alphabetically and follows it here."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(
+            quarters=(("winter", "2025-01-01T00:00:00Z"), ("autumn", "2025-10-01T00:00:00Z"))
+        ),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    labels, warnings = mosaics.step_labels(str(items), partition_key="quarter")
+    assert labels == ["winter", "autumn"]
+    assert warnings == []
+
+
+def test_step_labels_fall_back_to_the_month_when_there_is_no_partition_key(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=3), temporal_columns=("start_datetime",))
+    labels, warnings = mosaics.step_labels(str(items), partition_key=None)
+    assert labels == ["2000-01", "2000-02", "2000-03"]
+    assert warnings == []
+
+
+def test_step_labels_refuse_a_label_that_would_be_renamed_in_a_url(tmp_path: Path):
+    """A label is a URL path segment, so it faces ``ids.sanitize_segment``'s
+    own character set. A value that sanitizes to something DIFFERENT is
+    dropped with a warning rather than silently renamed: the renamed
+    segment is not a step the publisher's data has, and a client reading
+    the label back would ask for a step nothing serves."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(
+            quarters=(("2025/Q3", "2025-07-01T00:00:00Z"), ("2025.Q4", "2025-10-01T00:00:00Z"))
+        ),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    labels, warnings = mosaics.step_labels(str(items), partition_key="quarter")
+    assert labels == ["2025.Q4"]
+    assert any("2025/Q3" in w for w in warnings)
+
+
+def test_step_document_key_nests_the_step_under_the_raster_id():
+    assert (
+        mosaics.step_document_key("cat/col/mosaic/visual", "2025.Q4")
+        == "raster/cat/col/mosaic/visual/2025.Q4/mosaic.json"
+    )
+
+
+# REVIEW FOCUS 3
+def test_a_step_whose_mosaic_is_empty_is_left_out_of_the_labels(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows_with_one_empty(),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    labels, warnings = mosaics.step_labels(str(items), partition_key="quarter")
+    assert "2025.Q3" not in labels
+    assert any("2025.Q3" in w for w in warnings)
+
+
+def test_mosaic_for_a_step_holds_only_that_steps_items(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    document, warnings = mosaics.mosaic_for(
+        str(items), "visual", None, step="2025.Q4", step_column="quarter"
+    )
+    assert warnings == []
+    assert _all_hrefs(document) == {
+        "https://example.com/2025.Q4/0.tif",
+        "https://example.com/2025.Q4/1.tif",
+    }
+    assert document["item_count"] == 2
+
+
+def test_a_step_value_with_a_quote_cannot_escape_the_filter(tmp_path: Path):
+    """The step comes from publisher data and goes into SQL, so it is
+    quoted as a LITERAL (never f-string interpolated): a value carrying a
+    quote matches nothing and raises nothing."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    document, warnings = mosaics.mosaic_for(
+        str(items), "visual", None, step="' OR 1=1 --", step_column="quarter"
+    )
+    assert document is None
+    assert any("no item carries that asset" in w for w in warnings)
+
+
+def test_mosaic_for_refuses_a_step_with_no_column_to_filter_on(tmp_path: Path):
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    document, warnings = mosaics.mosaic_for(str(items), "visual", None, step="2025.Q4")
+    assert document is None
+    assert any("step_column" in w for w in warnings)
+
+
+def test_a_stepped_record_publishes_one_document_tree_per_step():
+    """A stepped record's per-step payloads each publish exactly where a
+    plain record's single payload does, one level deeper: the root at
+    ``step_document_key`` (which is the step's own ``read_url``) and its
+    shards derived from that root the same way the engine derives them."""
+    full = {
+        "rasters": {
+            "cat/col/mosaic/visual": {
+                "kind": "cog-mosaic",
+                "step_mosaics": {
+                    "2025.Q3": _naip_shaped_mosaic(4),
+                    "2025.Q4": _naip_shaped_mosaic(4),
+                },
+            }
+        }
+    }
+    documents = mosaics.documents_for(full)
+    q3_root = mosaics.step_document_key("cat/col/mosaic/visual", "2025.Q3")
+    q4_root = mosaics.step_document_key("cat/col/mosaic/visual", "2025.Q4")
+    assert q3_root in documents
+    assert q4_root in documents
+    assert mosaics.root_document_key("cat/col/mosaic/visual") not in documents
+    assert all(key.startswith("raster/cat/col/mosaic/visual/2025.Q") for key in documents)
+    # Every other key is one step's shard, derived from that step's own
+    # root exactly as ``shard_document_key`` derives a plain record's.
+    for root in (q3_root, q4_root):
+        prefix_base = root.removesuffix(".json") + "/"
+        shards = [key for key in documents if key.startswith(prefix_base)]
+        assert shards == sorted(
+            f"{prefix_base}{prefix}.json" for prefix in documents[root]["shards"]
+        )
+
+
+def test_a_series_record_publishes_no_mosaic_document_at_all():
+    """The design's whole saving: a pure series serves its steps from the
+    publisher's own COGs, so there is no quadkey index to publish.
+
+    The record is ``kind: "cog-mosaic"`` deliberately, so the ruling is
+    exercised in ``_mosaic_payloads`` rather than vacuously satisfied by
+    the kind filter that runs before it -- a series record carrying
+    ``step_urls`` and NEITHER ``mosaic`` nor ``step_mosaics`` is the shape
+    whose branch this pins."""
+    full = {
+        "rasters": {
+            "cat/col/lst": {
+                "kind": "cog-mosaic",
+                "steps": ["2000-01", "2000-02"],
+                "step_urls": {
+                    "2000-01": "https://example.com/lst/200001/lst.tif",
+                    "2000-02": "https://example.com/lst/200002/lst.tif",
+                },
+            }
+        }
+    }
+    assert mosaics._mosaic_payloads("cat/col/lst", full["rasters"]["cat/col/lst"]) == []
+    assert mosaics.documents_for(full) == {}
+
+
+def test_a_series_record_publishes_nothing_through_the_cog_kind_either():
+    """And the kind a series record actually carries (its ``read_url`` is
+    one COG, so it serves through the plain ``cog`` path) publishes
+    nothing either."""
+    full = {
+        "rasters": {
+            "cat/col/lst": {
+                "kind": "cog",
+                "steps": ["2000-01"],
+                "step_urls": {"2000-01": "https://example.com/lst/200001/lst.tif"},
+            }
+        }
+    }
+    assert mosaics.documents_for(full) == {}
+
+
+def test_step_labels_read_a_hive_partitioned_mirror_through_the_glob(tmp_path: Path):
+    """The real Sentinel-2 shape: the quarter is a DIRECTORY
+    (``quarter=2025.Q4/items.parquet``) and not a column of any one file.
+    Pointed at the collection's own partition glob, DuckDB derives the
+    hive key as a column, so the same column read covers both -- and the
+    per-step ``mosaic_for`` filter then works against the same glob."""
+    for label, when in (("2025.Q3", "2025-07-01T00:00:00Z"), ("2025.Q4", "2025-10-01T00:00:00Z")):
+        partition = tmp_path / f"quarter={label}"
+        partition.mkdir()
+        # No ``quarter`` COLUMN anywhere: the directory name is the only
+        # place the quarter is written, exactly as the real mirror has it.
+        _write_items_parquet(
+            partition / "items.parquet",
+            _quarter_rows(quarters=((label, when),)),
+            temporal_columns=("start_datetime",),
+        )
+    glob = str(tmp_path / "quarter=*" / "items.parquet")
+    labels, warnings = mosaics.step_labels(glob, partition_key="quarter")
+    assert labels == ["2025.Q3", "2025.Q4"]
+    assert warnings == []
+    document, _ = mosaics.mosaic_for(glob, "visual", None, step="2025.Q4", step_column="quarter")
+    assert _all_hrefs(document) == {
+        "https://example.com/2025.Q4/0.tif",
+        "https://example.com/2025.Q4/1.tif",
+    }
+
+
+def test_step_labels_warn_when_the_declared_partition_key_is_not_a_column(tmp_path: Path):
+    """One partition's own parquet usually carries neither the key nor
+    the directory, so the labels fall back to the month -- a quarterly
+    collection silently labelled by month is worth a warning."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _quarter_rows(), temporal_columns=("start_datetime",))
+    labels, warnings = mosaics.step_labels(str(items), partition_key="quarter")
+    assert labels == ["2025-07", "2025-10"]
+    assert any("'quarter' is not a column" in w for w in warnings)
+
+
+def test_a_stepped_records_steps_are_sharded_one_step_at_a_time(monkeypatch):
+    """The 2026-12-30 memory failure, one level down: each step of a
+    264-step record is a whole global mosaic, so taking the first
+    document must not have sharded every step of the record either."""
+    full = {
+        "rasters": {
+            "cat/col/mosaic/visual": {
+                "kind": "cog-mosaic",
+                "step_mosaics": {
+                    f"2025.Q{quarter}": _naip_shaped_mosaic(40) for quarter in range(1, 5)
+                },
+            }
+        }
+    }
+    sharded: list[str] = []
+    real_shard_mosaic = mosaics.shard_mosaic
+
+    def counting_shard_mosaic(mosaic):
+        sharded.append("called")
+        return real_shard_mosaic(mosaic)
+
+    monkeypatch.setattr(mosaics, "shard_mosaic", counting_shard_mosaic)
+
+    next(mosaics.iter_documents_for(full))
+    assert len(sharded) == 1, (
+        f"taking one document sharded {len(sharded)} of the record's steps, expected 1"
+    )
+
+
+def test_series_steps_refuses_a_table_too_large_to_read(tmp_path: Path):
+    """``series_steps`` reads the whole table into memory, and it is
+    reachable with NO count taken before it (``temporal.declared_shape``
+    short-circuits ``classify`` with no SQL at all, so a declared
+    temporal dimension on a huge mirror lands here directly). A table
+    over the ceiling is not a series of single rasters, and reading it is
+    the 2026-12-30 OOM again -- so it is refused exactly as
+    ``mosaic_for`` refuses one."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=3), temporal_columns=("start_datetime",))
+    steps, meta, warnings = mosaics.series_steps(str(items), "data", max_items=2)
+    assert steps == {}
+    assert meta == {}
+    assert any("3 items exceeds MAX_MOSAIC_ITEMS (2)" in w for w in warnings)
+
+
+def test_series_steps_builds_a_table_at_exactly_the_ceiling(tmp_path: Path):
+    """The ceiling is inclusive, the same way ``mosaic_for``'s is
+    (``count > max_items``): a series of exactly the limit still builds."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=3), temporal_columns=("start_datetime",))
+    steps, _, warnings = mosaics.series_steps(str(items), "data", max_items=3)
+    assert list(steps) == ["2000-01", "2000-02", "2000-03"]
+    assert warnings == []

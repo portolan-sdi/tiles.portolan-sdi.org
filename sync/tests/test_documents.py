@@ -1523,3 +1523,91 @@ def test_write_documents_drops_every_steps_payload_from_the_record(tmp_path):
     assert record["steps"] == ["2025.Q3", "2025.Q4"]
     assert record["default_step"] == "2025.Q4"
     assert "trimet.example.org/data/2025.Q4/39.tif" not in siteio.json_body(full)
+
+
+# --- task-9 brief: the end-to-end build proof ---------------------------------
+#
+# Every other test above exercises one module's own unit (mosaics.py's
+# document shape, wmts.py's <Dimension>, ogcapi.py's {datetime} link) in
+# isolation. This one drives the real site-building entry point --
+# ``documents.write_documents``, the same function ``cli.py``'s ``build``
+# subcommand calls -- against a temporal raster record that carries BOTH a
+# time axis AND at least one preset (the earlier stepped-mosaic fixture
+# above carries no preset, so it never reaches the WMTS/OGC/manifest code
+# paths at all), and inspects the real OUTPUT TREE those four contracts
+# promise: per-step mosaic documents, a TileJSON naming ``steps``/
+# ``default_step``, a WMTS capabilities document carrying the ``TIME``
+# ``<Dimension>``, and ``manifest/raster.json``'s compact ``"t"``. This is
+# the reproducible stand-in for running the real CLI against the live
+# registry (``scripts/e2e-local.sh``, which needs the network and is
+# deliberately not run in CI).
+
+
+def _full_and_gateway_with_one_renderable_stepped_mosaic() -> tuple[dict, dict]:
+    full, gateway = _full_and_gateway_with_one_stepped_mosaic()
+    record = full["rasters"]["trimet/aerial/mosaic/image"]
+    record["presets"] = {"natural": {}}
+    return full, gateway
+
+
+def test_build_end_to_end_proves_the_temporal_raster_contract(tmp_path):
+    full, gateway = _full_and_gateway_with_one_renderable_stepped_mosaic()
+
+    result = documents.write_documents(tmp_path, full, gateway)
+    assert not result.warnings, f"unexpected warnings: {result.warnings}"
+
+    raster_id = "trimet/aerial/mosaic/image"
+
+    # 1. A per-step mosaic document at raster/{id}/{step}/mosaic.json, one
+    #    per declared step, oldest and newest alike -- and nothing at the
+    #    bare root, which a stepped record never publishes (contracts.md §6).
+    for step in ("2025.Q3", "2025.Q4"):
+        step_path = tmp_path / f"raster/{raster_id}/{step}/mosaic.json"
+        assert step_path.exists(), f"missing {step_path}"
+        json.loads(step_path.read_bytes())  # must parse
+    assert not (tmp_path / f"raster/{raster_id}/mosaic.json").exists()
+
+    # 2. The preset's TileJSON carries steps/default_step, oldest-first,
+    #    the same labels the record itself declares (contracts.md §8/§18).
+    tilejson_path = tmp_path / f"raster/{raster_id}/natural/tilejson.json"
+    assert tilejson_path.exists(), f"missing {tilejson_path}"
+    tilejson_doc = json.loads(tilejson_path.read_bytes())
+    assert tilejson_doc["steps"] == ["2025.Q3", "2025.Q4"]
+    assert tilejson_doc["default_step"] == "2025.Q4"
+
+    # 3. manifest/raster.json carries the compact time axis, "t": {"s":
+    #    steps, "d": default_step} (contracts.md §18).
+    raster_manifest_path = tmp_path / "manifest/raster.json"
+    assert raster_manifest_path.exists()
+    raster_manifest_doc = json.loads(raster_manifest_path.read_bytes())
+    compact_record = raster_manifest_doc["rasters"][raster_id]
+    assert compact_record["t"] == {"s": ["2025.Q3", "2025.Q4"], "d": "2025.Q4"}
+
+    # 4. The catalog's WMTS capabilities document advertises the TIME
+    #    dimension and a {TIME}-templated ResourceURL (contracts.md §15,
+    #    Task 8).
+    wmts_path = tmp_path / "wmts/trimet/1.0.0/WMTSCapabilities.xml"
+    assert wmts_path.exists()
+    wmts_xml = wmts_path.read_text()
+    assert "<ows:Identifier>TIME</ows:Identifier>" in wmts_xml
+    assert "<Default>2025.Q4</Default>" in wmts_xml
+    assert "<Value>2025.Q3</Value>" in wmts_xml
+    assert "<Value>2025.Q4</Value>" in wmts_xml
+    assert f"/raster/{raster_id}/natural/{{TIME}}/{{TileMatrix}}" in wmts_xml
+
+    # 5. The catalog's OGC API - Tiles collection deliberately carries NO
+    #    extent.temporal (R13); its tileset document's templated item
+    #    links carry a {datetime} placeholder in the step slot instead
+    #    (contracts.md §16, Task 8).
+    ogc_collection_path = tmp_path / f"ogc/trimet/collections/{raster_id}/index.json"
+    assert ogc_collection_path.exists()
+    ogc_collection_doc = json.loads(ogc_collection_path.read_bytes())
+    assert "temporal" not in ogc_collection_doc["extent"]
+
+    ogc_tileset_path = (
+        tmp_path / f"ogc/trimet/collections/{raster_id}/tiles/WebMercatorQuad/index.json"
+    )
+    assert ogc_tileset_path.exists()
+    ogc_tileset_doc = json.loads(ogc_tileset_path.read_bytes())
+    item_hrefs = [link["href"] for link in ogc_tileset_doc["links"]]
+    assert any("{datetime}" in href for href in item_hrefs), item_hrefs

@@ -24,7 +24,7 @@ from pathlib import Path
 for _var in ("PROJ_DATA", "PROJ_LIB", "GDAL_DATA", "GDAL_DRIVER_PATH"):
     os.environ.pop(_var, None)
 
-import pytest
+import pytest  # noqa: E402 -- load-bearing: must follow the env-var pops above
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from make_fixtures import (  # noqa: E402

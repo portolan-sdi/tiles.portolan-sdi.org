@@ -74,8 +74,19 @@ MAX_MOSAIC_ASSETS_PER_TILE = 8
 #: (a shard is at most ``mosaics.MOSAIC_SHARD_TARGET_BYTES``, 4 MiB, and
 #: a container only ever touches the prefixes its own requests land in),
 #: and still far smaller than ``cache.ReaderCache``'s per-dataset
-#: population. Eviction stays "oldest fetch first", which for shards
-#: approximates "coldest prefix first".
+#: population. Eviction is true LRU (least-recently-USED, not
+#: least-recently-fetched -- see ``MosaicCache``), so a hot entry (e.g.
+#: a temporal record's default-step root, hit on every request) survives
+#: a cold one that merely happened to be fetched more recently.
+#:
+#: Deliberately kept BELOW ``sync``'s own
+#: ``documents.MAX_STEPS_PER_RASTER`` (400, a single raster record's own
+#: cap on distinct step documents): a wide stepped record can expose up
+#: to 400 root documents alone, before counting a single shard, so this
+#: bound is sized to still exercise eviction rather than to fit every
+#: step of the widest record at once. Raising it needs real memory
+#: measurements this change does not make; guessing a larger number is
+#: worse than leaving it.
 DEFAULT_MOSAIC_CACHE_SIZE = 256
 
 #: How long a cached mosaic document is trusted before the next request
@@ -158,7 +169,18 @@ class MosaicCache:
     #42 the population is root documents AND shards, each keyed by its
     own URL and each with its own copy of that rule -- a shard whose
     refresh fails keeps serving while its root refreshes fine, and vice
-    versa."""
+    versa.
+
+    Eviction is LRU by USE, not by fetch time: ``_fetched_at`` tracks
+    only "when was this URL last FETCHED" (the TTL check below), while a
+    separate ``_last_used`` mapping tracks "when was this URL last
+    RETURNED to a caller" (a fresh hit, a fresh fetch, or a stale-copy
+    fallback that actually returned a document) and is what eviction
+    picks the minimum of. Conflating the two would make a hot entry that
+    is hit constantly but fetched only once (the common case for a
+    nightly-refreshed document) look exactly as evictable as a cold one
+    that happened to be fetched moments ago -- which is the bug this
+    class used to have."""
 
     def __init__(
         self,
@@ -173,6 +195,13 @@ class MosaicCache:
         self._lock = Lock()
         self._docs: dict[str, Mapping[str, Any]] = {}
         self._fetched_at: dict[str, float] = {}
+        #: "Last USED" (a hit, a fresh fetch, or a stale-copy fallback
+        #: that returned a document), kept separate from ``_fetched_at``
+        #: so TTL ("last fetched") and eviction ("last used") never
+        #: conflate -- see the class docstring. Always popped alongside
+        #: ``_docs``/``_fetched_at`` on eviction, so it can never outgrow
+        #: ``_maxsize`` either.
+        self._last_used: dict[str, float] = {}
         #: Fetch ATTEMPTS (not successes), the same role ``cache.
         #: ReaderCache.opens`` plays for datasets: the "no shard fetch at
         #: all" tests assert on this, and a failed attempt counts --
@@ -185,6 +214,8 @@ class MosaicCache:
             fetched_at = self._fetched_at.get(url, 0.0)
         now = time.monotonic()
         if cached is not None and (now - fetched_at) < self._ttl_s:
+            with self._lock:
+                self._last_used[url] = now
             return cached
 
         try:
@@ -199,16 +230,24 @@ class MosaicCache:
             # request over a transient refresh error -- same rule as
             # ``ManifestStore.refresh``. Still re-tries every call while
             # stale, deliberately: there is no background refresh loop
-            # for a mosaic document, only this on-demand one.
+            # for a mosaic document, only this on-demand one. Counts as
+            # a use for recency too, but only when a document is
+            # actually handed back -- a URL that has never loaded
+            # successfully (``cached is None``) touches no dict here.
+            if cached is not None:
+                with self._lock:
+                    self._last_used[url] = now
             return cached
 
         with self._lock:
             self._docs[url] = parsed
             self._fetched_at[url] = now
+            self._last_used[url] = now
             if len(self._docs) > self._maxsize:
-                oldest_url = min(self._fetched_at, key=self._fetched_at.get)
+                oldest_url = min(self._last_used, key=self._last_used.get)
                 self._docs.pop(oldest_url, None)
                 self._fetched_at.pop(oldest_url, None)
+                self._last_used.pop(oldest_url, None)
         return parsed
 
 

@@ -1479,6 +1479,30 @@ def test_a_scene_archive_gets_no_mosaic_record_at_all(tmp_path):
     assert any("scene" in w.lower() for w in result.warnings)
 
 
+def test_a_scene_archive_is_never_priced_against_the_run_budget(tmp_path, monkeypatch):
+    """Review finding I4: a SCENES candidate builds nothing, so pricing it
+    cost a ``count(*)`` over a possibly-huge third-party mirror AND
+    charged those items against ``MAX_MOSAIC_ITEMS_PER_RUN``, where they
+    could defer a candidate that really would have been built. It drops
+    out of the candidate set before pricing; only the decline warning,
+    which comes from the plan, survives."""
+    priced: list[list[str]] = []
+    real = manifest._count_mirrors
+
+    def spy(urls, *, warnings):
+        priced.append(list(urls))
+        return real(urls, warnings=warnings)
+
+    monkeypatch.setattr(manifest, "_count_mirrors", spy)
+    result = _run(_prepare_scene_archive(tmp_path))
+
+    assert priced, "the pricing phase should still have run"
+    assert all(not urls for urls in priced), priced
+    # The decline is still said, once, and no budget line names it.
+    assert any("scene archive" in w for w in result.warnings), result.warnings
+    assert not any("scenes" in w and "deferred" in w for w in result.warnings), result.warnings
+
+
 def test_a_step_label_equal_to_a_preset_id_is_refused_at_build(tmp_path):
     """REVIEW FOCUS 1: a step label that is also one of the record's own
     preset ids makes ``/raster/{id}/{segment}/...`` ambiguous, so the

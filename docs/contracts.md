@@ -675,9 +675,9 @@ record rather than branching on `kind` first.
   be derived from nothing. `null` on a stepped mosaic, whose per-step
   document key *is* derivable: `raster/{raster ID}/{step}/mosaic.json`
   (`mosaics.step_document_key`) — `root_document_key` computed as though
-  `{raster ID}/{step}` were the record's own id, exactly a plain record
-  one path segment deeper, with that step's shards derived from it
-  exactly as a plain mosaic's are from its root. This is **not** "the
+  `{raster ID}/{step}` were itself a plain record's whole id, with that
+  step's shards derived from it exactly as a plain mosaic's are from its
+  root. This is **not** "the
   record's actual root document key with a segment appended": a stepped
   mosaic publishes no document at its own bare root key at all (below),
   so there is no root key to deepen.
@@ -1023,7 +1023,15 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   value of its `step_urls`, since each is itself a declared per-step item
   href. Never keyed: a STEPPED mosaic's per-step overview COGs -- STAC
   never declares those, so no client can ever discover one to look up,
-  and keying them would only bloat the shards for nothing.
+  and keying them would only bloat the shards for nothing. Nor are the
+  per-step `items.parquet` URLs of a **partition-per-file** STEPPED
+  record (one parquet per partition, the steps being separate item
+  mirrors rather than values of one column): a stepped record's
+  `step_urls` is `null` by §6, so those URLs exist only in the build's own
+  plan and never reach the record at all. Only the ONE mirror the record
+  was discovered through -- its `items_url`, keyed as its primary href
+  above -- resolves. So `step_urls` is the lookup's only per-step source,
+  and it belongs to a SERIES alone.
   Each value is a LIST of typed entries, sorted by `id`, never bare id
   strings: `id` (the raster ID), `kind`, `asset_key` (present when the
   record has one -- load-bearing for a mosaic, since one item mirror
@@ -1955,6 +1963,28 @@ default segment** — which makes naming the default step the identity — and
 a `"u"` that does not end in `/{default}/mosaic.json` (naming `"d"`, the
 record's own compact `default_step`) resolves to no step at all (a 404,
 never an invented URL).
+
+**The per-record byte bound, and how a time axis meets it (ruling R14).**
+One compact record is capped at `documents.MAX_RASTER_RECORD_BYTES`
+(65,536) so that no single record can make `manifest/raster.json` itself
+unwritable against §8's per-document limit. A time **series** is the shape
+that reaches it: `"m"` carries one publisher href per step, so a few
+hundred steps of real-world URL lengths is past the cap on the url map
+alone. Such a record is **trimmed, never skipped**
+(`documents.trim_raster_time_axes`, run on the FULL record before
+`full.json`, the per-preset TileJSONs (§8), WMTS (§15) and OGC (§16) are
+written from it, so that all four and the engine see one axis): steps are
+dropped from the **oldest** end, `steps` and `step_urls` in lockstep,
+until the compact form fits — so everything still advertised is still
+servable. `default_step` is the newest step (§6) and therefore never
+moves, nor does the `read_url` that names it. One warning names the
+record and how many steps were dropped. Skipping the record instead was
+the bug this rule fixes: the compact record vanished while the full one
+stayed, and TileJSON, WMTS and OGC went on advertising a record and an
+axis the engine had never loaded — advertise-then-404. An axis of one step
+is never trimmed away (the record's own `read_url` names it); a record
+still over the cap at one step is skipped by `build_raster_manifest` with
+its own warning, the backstop this rule does not replace.
 
 **Raster ID collisions.** Task 3's `collisions()` (Review Focus 3) detects
 two independent cases, both resolved before any document is written,

@@ -1885,10 +1885,21 @@ class _TimeAxisPlan:
         return len(self.labels) + 1 if self.labels else 1
 
     def mirror_urls(self) -> tuple[str, ...]:
-        """Every URL this plan's build will READ, beyond the mirror it was
-        planned for -- the per-step tables of a partition-per-file
-        catalog, which the pricing phase has to see because each is a
-        whole table of its own."""
+        """Every per-step table this plan's build will READ -- the
+        separate parquet files of a partition-per-file catalog, which the
+        pricing phase has to see because each is a whole table of its own.
+        ``()`` for every other plan, whose steps are filters over one
+        mirror rather than tables.
+
+        This INCLUDES the mirror the plan was planned for, and that
+        inclusion is load-bearing rather than incidental: the mirror holds
+        one of the partitions, so its own label is always in the axis and
+        its own URL always in ``step_urls``. ``_priced`` relies on exactly
+        that when it sets ``plain_items = counts.get(items_url)`` -- the
+        mirror is priced here along with its siblings, so the
+        degrade-to-plain fall-back has a count to read without a pricing
+        pass of its own. Returning only the OTHER tables would leave
+        ``plain_items`` ``None`` on every partition-per-file candidate."""
         return tuple((self.step_urls or {}).values())
 
 
@@ -2586,6 +2597,20 @@ def _attach_raster_mosaics(
     # repeating them per candidate would print each up to nine times.
     for key in sorted(plans):
         warnings.extend(plans[key].warnings)
+    # A SCENES candidate builds NOTHING (``_build_one_mosaic`` returns an
+    # empty outcome for it, and the decline is already warned about from
+    # the plan above), so it drops out of the candidate set HERE -- before
+    # pricing. Otherwise its mirror was counted with a ``count(*)`` over a
+    # possibly-huge third-party table, and that count was charged against
+    # ``MAX_MOSAIC_ITEMS_PER_RUN``, where it could defer a candidate that
+    # would really have been built. Both costs for a build that was never
+    # going to happen (review finding I4).
+    resolved = [
+        entry
+        for entry in resolved
+        if plans[_plan_key(entry[0].collection, entry[1])].shape
+        is not temporal_mod.Shape.SCENES
+    ]
 
     # ---- Phase 2b (parallel): price every distinct mirror -- and every
     # per-step table a plan derived, each of which is a whole table this
@@ -3714,6 +3739,20 @@ async def prepare_manifests(
         )
         for excluded_id in excluded_raster_ids:
             raster_records.pop(excluded_id, None)
+        # Ruling R14: a record whose COMPACT form would blow
+        # ``MAX_RASTER_RECORD_BYTES`` loses steps from the oldest end here,
+        # on the FULL record -- before full.json, TileJSON, WMTS and OGC are
+        # all written from it -- rather than being skipped from
+        # manifest/raster.json alone while those four go on advertising it.
+        #
+        # Imported HERE, not at module scope: ``styles`` imports this
+        # module and ``documents`` imports ``styles``, so a top-level
+        # ``from . import documents`` closes that loop and breaks every
+        # import of ``basemaps``.
+        from . import documents as documents_mod
+
+        raster_trim_warnings: list[str] = []
+        documents_mod.trim_raster_time_axes(raster_records, warnings=raster_trim_warnings)
         # After the collision pop, not before (review of this PR, finding
         # 2): a record Task 3's collision detector removes is not written
         # either, so counting it as written while it is on its way out
@@ -3728,6 +3767,7 @@ async def prepare_manifests(
                 *raster_record_warnings,
                 *raster_mosaic_warnings,
                 *raster_preset_warnings,
+                *raster_trim_warnings,
                 *collision_warnings,
             ],
         )

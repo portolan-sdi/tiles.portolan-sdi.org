@@ -1261,11 +1261,16 @@ def admit_within_budget(
         # list reads like the manifest does. ``guard``'s per-kind warning
         # ceiling bounds the list itself.
         for key, count, charge in sorted(deferred):
-            # The charge is named only when it differs from the item
-            # count -- i.e. only for a stepped candidate, whose steps are
-            # each their own scan of the same mirror. Otherwise this line
-            # stays what every run has printed since #50.
-            scans = f" over {charge // count} scan(s)" if count and charge != count else ""
+            # The charge is named only when it EXCEEDS the item count --
+            # i.e. only for a stepped candidate, whose steps are each
+            # their own scan of the same mirror. Otherwise this line stays
+            # what every run has printed since #50. Strictly greater, not
+            # merely different: a candidate degraded to plain above and
+            # then deferred anyway carries ``charge == plain_items``,
+            # BELOW its own count, and integer division printed that as
+            # "over 0 scan(s)" (review finding M2). The degrade already
+            # has a warning line of its own naming both numbers.
+            scans = f" over {charge // count} scan(s)" if count and charge > count else ""
             warnings.append(
                 f"mosaic {key!r} deferred to a later run: its {count} items{scans} do not fit "
                 f"this run's remaining mosaic item budget ({spent} of "

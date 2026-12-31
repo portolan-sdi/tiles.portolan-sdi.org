@@ -171,6 +171,77 @@ def test_a_series_compacts_its_per_step_hrefs():
     }
 
 
+def _long_href_series(count: int) -> tuple[list[str], dict]:
+    """A SERIES whose ``step_urls`` alone blows the per-record cap: real
+    publisher COG hrefs run to a couple of hundred characters, so a few
+    hundred steps of them is past 64 KiB on the url map alone."""
+    labels = [f"{2000 + index // 12}-{index % 12 + 1:02d}" for index in range(count)]
+    padding = "deeply/nested/publisher/prefix" * 7
+    step_urls = {label: f"https://publisher.example.com/{padding}/{label}.tif" for label in labels}
+    return labels, step_urls
+
+
+def test_a_long_href_series_over_the_cap_is_trimmed_from_the_oldest_end():
+    """Ruling R14: a record whose compact form exceeds
+    ``MAX_RASTER_RECORD_BYTES`` loses its OLDEST steps until it fits,
+    rather than being skipped from manifest/raster.json while TileJSON,
+    WMTS and OGC go on advertising it (advertise-then-404)."""
+    labels, step_urls = _long_href_series(400)
+    record = _series_record(steps=labels, default_step=labels[-1], step_urls=step_urls)
+    # The premise: untrimmed, this record really is over the cap.
+    before = len(json.dumps(documents._compact_raster_record(record)).encode("utf-8"))
+    assert before > documents.MAX_RASTER_RECORD_BYTES
+
+    warnings: list[str] = []
+    documents.trim_raster_time_axes({"synthcat/lst/mosaic/lst": record}, warnings=warnings)
+
+    compact = documents._compact_raster_record(record)
+    assert len(json.dumps(compact).encode("utf-8")) <= documents.MAX_RASTER_RECORD_BYTES
+    kept = record["steps"]
+    assert 1 < len(kept) < len(labels)
+    # The NEWEST end survives, and with it ``default_step`` and the
+    # ``read_url`` that names it -- neither moves.
+    assert kept == labels[-len(kept) :]
+    assert record["default_step"] == labels[-1]
+    assert record["read_url"] == step_urls[labels[-1]]
+    # Lockstep: everything advertised is still servable, and nothing
+    # servable is left unadvertised.
+    assert list(record["step_urls"]) == kept
+    assert compact["t"]["s"] == kept
+    assert list(compact["t"]["m"]) == kept
+    assert compact["t"]["d"] == labels[-1]
+    assert len(warnings) == 1, warnings
+    assert f"the {len(labels) - len(kept)} oldest step(s)" in warnings[0]
+    assert "synthcat/lst/mosaic/lst" in warnings[0]
+
+
+def test_a_trimmed_series_is_then_written_to_the_manifest_not_skipped():
+    """The point of trimming rather than skipping: the record survives
+    into manifest/raster.json, so the engine can serve every step the
+    other documents advertise."""
+    labels, step_urls = _long_href_series(400)
+    record = _series_record(steps=labels, default_step=labels[-1], step_urls=step_urls)
+    full, _gateway = _full_with_rasters({"synthcat/lst/mosaic/lst": record})
+    warnings: list[str] = []
+    documents.trim_raster_time_axes(full["rasters"], warnings=warnings)
+
+    manifest = documents.build_raster_manifest(full, NOW_ISO, warnings=warnings)
+
+    assert "synthcat/lst/mosaic/lst" in manifest["rasters"]
+    assert not any("per-record cap" in w and "skipped" in w for w in warnings), warnings
+
+
+def test_a_record_within_the_cap_is_left_alone_with_no_warning():
+    labels, step_urls = _long_href_series(3)
+    record = _series_record(steps=labels, default_step=labels[-1], step_urls=step_urls)
+    warnings: list[str] = []
+    documents.trim_raster_time_axes({"r": record}, warnings=warnings)
+
+    assert record["steps"] == labels
+    assert list(record["step_urls"]) == labels
+    assert warnings == []
+
+
 def test_a_record_with_no_time_axis_has_no_t_key():
     assert "t" not in documents._compact_raster_record(_raster_record())
 

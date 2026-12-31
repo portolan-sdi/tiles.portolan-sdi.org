@@ -366,6 +366,13 @@ def test_an_illegal_declared_label_is_warned_and_dropped():
 
     assert list(urls) == ["2025.Q3", "2025.Q4"]
     assert any("'../etc'" in w and "legal URL segment" in w for w in warnings), warnings
+    # Review finding M6: the JSON number ``7`` is dropped for being a
+    # non-string, not for its characters, and says so -- "7 is not a legal
+    # URL segment" reads as a lie about the cause.
+    numeric = [w for w in warnings if "7" in w and "not strings" in w]
+    assert numeric, warnings
+    assert "JSON numbers?" in numeric[0]
+    assert "legal URL segment" not in numeric[0]
 
 
 def test_a_declaration_that_omits_the_mirrors_own_partition_still_serves_it():

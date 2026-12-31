@@ -261,13 +261,35 @@ def step_url_overrides(
     values = declared.get("values")
     labels: list[str] = []
     if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
+        # Two reasons a declared value is dropped, reported separately
+        # (review finding M6): a JSON number -- ``"values": [2020, 2021]``,
+        # which a publisher writes naturally and which ``is_valid_segment``
+        # refuses for being a non-string, not for its characters -- is a
+        # different mistake from a string with an illegal character in it,
+        # and one warning for both read as though ``2020`` were an illegal
+        # URL segment. Both are still DROPPED: a step label is matched
+        # against the partition's own label strings, and coercing ``2020``
+        # to ``"2020"`` would be guessing at how the publisher spelled it
+        # (``2020`` vs ``2020.0`` vs ``year=2020``).
+        non_strings: list[str] = []
         dropped: list[str] = []
         for value in values:
+            if not isinstance(value, str):
+                non_strings.append(repr(value))
+                continue
             if not ids.is_valid_segment(value):
                 dropped.append(repr(value))
                 continue
             if value not in labels:
                 labels.append(value)
+        if non_strings:
+            warnings.append(
+                f"steps for {items_url!r}: {len(non_strings)} declared step value(s) "
+                f"({', '.join(non_strings[:5])}"
+                f"{', ...' if len(non_strings) > 5 else ''}) are not strings (JSON "
+                "numbers?) -- step labels must be the partition's own label strings, so "
+                "these are not served as steps"
+            )
         if dropped:
             warnings.append(
                 f"steps for {items_url!r}: declared step label(s) "

@@ -20,7 +20,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1405,6 +1405,71 @@ def build_raster_manifest(
 MAX_RASTER_RECORD_BYTES = 65_536
 
 DEFAULT_RASTER_BOUNDS = (-180.0, -85.05112878, 180.0, 85.05112878)
+
+
+def trim_raster_time_axes(
+    rasters: Mapping[str, Any], *, warnings: list[str] | None = None
+) -> None:
+    """Ruling R14, applied IN PLACE to ``full["rasters"]``: shorten any
+    record whose COMPACT form (``_compact_raster_record``) would exceed
+    ``MAX_RASTER_RECORD_BYTES`` until it fits, by dropping steps from the
+    OLDEST end of its time axis.
+
+    Why here and not in ``build_raster_manifest``: a record over that cap
+    used to be skipped from ``manifest/raster.json`` alone, while the FULL
+    record it was compacted from stayed in ``full.json`` -- so TileJSON
+    (``build_raster_tilejson``), WMTS (§15) and OGC (§16) all went on
+    advertising a record, and a whole step axis, the engine had never
+    loaded. That is advertise-then-404, the design's core taboo. Trimming
+    the full record, before any document is written from it, keeps every
+    reader looking at one axis.
+
+    A long-href time SERIES is the shape that reaches the cap: its
+    ``step_urls`` map carries one publisher URL per step, so ~300 hrefs of
+    ~200 characters is already past 64 KiB. Trimming from the oldest end
+    is what keeps the record coherent: ``default_step`` is the NEWEST step
+    (§6), so it -- and ``read_url``, which names it -- never move, and
+    ``step_urls`` is trimmed in lockstep with ``steps`` so that everything
+    still advertised is still servable.
+
+    One step is never dropped: an axis of one is left alone even if it
+    still does not fit, because the record's own ``read_url`` names it.
+    Such a record is then skipped by ``build_raster_manifest``'s cap check,
+    which is the backstop this function does not replace."""
+    collected = warnings if warnings is not None else []
+    for raster_id, record in sorted(rasters.items()):
+        if not isinstance(record, MutableMapping) or not record.get("steps"):
+            continue
+        dropped = 0
+        while True:
+            try:
+                size = len(json.dumps(_compact_raster_record(record)).encode("utf-8"))
+            except Exception:  # noqa: BLE001 - a malformed record is
+                # ``build_raster_manifest``'s own warning to make, once,
+                # rather than this function's to make twice.
+                break
+            if size <= MAX_RASTER_RECORD_BYTES:
+                break
+            steps = list(record.get("steps") or ())
+            if len(steps) <= 1:
+                break
+            oldest = steps.pop(0)
+            record["steps"] = steps
+            step_urls = record.get("step_urls")
+            if isinstance(step_urls, Mapping):
+                record["step_urls"] = {
+                    label: url for label, url in step_urls.items() if label != oldest
+                }
+            dropped += 1
+        if dropped:
+            kept = list(record.get("steps") or ())
+            collected.append(
+                f"raster {raster_id!r}: its compact manifest record exceeded the "
+                f"{MAX_RASTER_RECORD_BYTES}-byte per-record cap, so the {dropped} "
+                f"oldest step(s) of its time axis were dropped (oldest step served "
+                f"now: {kept[0]!r} of {len(kept)}); every step still advertised is "
+                "still servable"
+            )
 
 
 def _raster_center(bounds: Sequence[float], minzoom: int, maxzoom: int) -> list[float]:

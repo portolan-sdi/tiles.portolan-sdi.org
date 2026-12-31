@@ -2442,6 +2442,37 @@ def test_a_per_file_stepped_candidate_degrades_on_its_mirrors_own_count():
     ), warnings
 
 
+def test_a_degraded_then_deferred_candidate_names_no_scan_count():
+    """Review finding M2: a candidate that degrades to plain and STILL
+    does not fit carries ``charge == plain_items``, which is BELOW its own
+    item count -- and ``charge // count`` printed that as "over 0
+    scan(s)". The degrade line already names both numbers, so the
+    deferral line simply says nothing about scans."""
+    decisions, warnings = mosaics.admit_within_budget(
+        [
+            mosaics.BudgetCandidate(
+                key="a-filler", item_count=100, tier=mosaics.ADMIT_NEW, scan_count=1
+            ),
+            mosaics.BudgetCandidate(
+                key="b-quarterly",
+                item_count=1_000,
+                largest_items=400,
+                plain_items=30,
+                tier=mosaics.ADMIT_NEW,
+                scan_count=1,
+            ),
+        ],
+        budget=100,
+    )
+
+    assert [(d.key, d.admitted) for d in decisions] == [("a-filler", True), ("b-quarterly", False)]
+    deferral = [w for w in warnings if "deferred to a later run" in w]
+    assert len(deferral) == 1, warnings
+    assert "over 0 scan(s)" not in deferral[0]
+    assert "scan(s)" not in deferral[0], deferral[0]
+    assert "its 1000 items do not fit" in deferral[0]
+
+
 def test_a_candidate_whose_largest_step_is_oversized_is_refused_on_that_step():
     """The ceiling's boundary: ``largest_items`` past ``MAX_MOSAIC_ITEMS``
     is refused outright, and the refusal names the largest STEP's count --

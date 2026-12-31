@@ -676,8 +676,10 @@ def mosaic_record(
         #   for a time SERIES, whose per-step URLs are the publisher's own
         #   arbitrary COG hrefs and so cannot be derived from anything.
         #   ``None`` for a stepped mosaic, whose per-step document key IS
-        #   derivable -- ``mosaics.step_document_key``, the record's own
-        #   root one path segment deeper.
+        #   derivable -- ``mosaics.step_document_key``, computed as though
+        #   ``{raster id}/{step}`` were itself a plain record's whole id
+        #   (NOT the record's own root with a segment appended: a stepped
+        #   record publishes no document at its bare root key, R12).
         "steps": None,
         "default_step": None,
         "step_urls": None,

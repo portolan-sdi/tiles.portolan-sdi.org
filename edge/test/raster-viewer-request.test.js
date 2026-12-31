@@ -90,6 +90,23 @@ test('the viewer query string is removed on /raster', () => {
   return expectForward('GET', '/raster/a/b/p/4/8/5.png', '/raster/a/b/p/4/8/5.png', { x: { value: '1' } });
 });
 
+// --- Step-bearing temporal tile paths (task 6) -------------------------------
+// No code change in raster-viewer-request.js backs this: idSegs =
+// segs.slice(0, n - 4) already accepts any prefix of >= 2 valid segments, so
+// a step segment immediately before {z}/{x}/{y} forwards unchanged today.
+// This pins that behaviour so a later grammar tightening cannot silently
+// break temporal tiles.
+
+test('a step-segment raster tile path is forwarded unchanged', () => {
+  return expectForward('GET', '/raster/cat/col/natural/2025-Q4/8/1/2.png',
+                             '/raster/cat/col/natural/2025-Q4/8/1/2.png', {});
+});
+
+test('a step-segment raster tile path still has its query string discarded', () => {
+  return expectForward('GET', '/raster/cat/col/natural/2025-Q4/8/1/2.png',
+                             '/raster/cat/col/natural/2025-Q4/8/1/2.png', { v: { value: '3' } });
+});
+
 // --- Table of route acceptances and rejections --------------------------------
 
 for (const [description, uri, expected] of CASES) {

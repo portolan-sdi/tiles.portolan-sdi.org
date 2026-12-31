@@ -697,6 +697,40 @@ def test_raster_tilejson_omits_portolan_source_when_there_is_no_such_href():
     assert "portolan:source" not in doc
 
 
+def test_raster_tilejson_omits_steps_when_the_record_has_no_time_axis():
+    record = _raster_record(presets={"fwi": {}})
+    doc = documents.build_raster_tilejson("unosat/fwi-rp10", "fwi", record)
+    assert "steps" not in doc
+    assert "default_step" not in doc
+
+
+def test_raster_tilejson_carries_the_step_list_so_one_fetch_is_enough(tmp_path):
+    # Task 5 brief: the whole step list in one TileJSON is what makes
+    # animating through steps one fetch instead of N, and is why no
+    # per-step TileJSON route exists (that would cost edge byte budget).
+    mosaic = {
+        "quadkey_zoom": 8,
+        "minzoom": 8,
+        "maxzoom": 22,
+        "bounds": [-180.0, -85.0, 180.0, 85.0],
+        "items": ["https://example.com/a.tif"],
+        "tiles": {"03032000": [0]},
+        "item_count": 1,
+    }
+    record = _mosaic_record(
+        mosaic=mosaic,
+        steps=["2025.Q3", "2025.Q4"],
+        default_step="2025.Q4",
+        presets={"natural": {}},
+    )
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: record})
+    documents.write_documents(tmp_path, full, gateway)
+
+    doc = json.loads((tmp_path / f"raster/{_MOSAIC_RASTER_ID}/natural/tilejson.json").read_text())
+    assert doc["steps"] == ["2025.Q3", "2025.Q4"]
+    assert doc["default_step"] == "2025.Q4"
+
+
 # ---------------------------------------------------------------------------
 # lookup.json / lookup/{prefix}.json raster branch (issue #41, #36 G4)
 # ---------------------------------------------------------------------------
@@ -738,6 +772,57 @@ def test_raster_lookup_href_ignores_a_non_string_href():
     record = _raster_record(presets={"fwi": {}})
     record["href"] = {"nested": "dict"}
     assert documents.raster_lookup_href(record) is None
+
+
+# ---------------------------------------------------------------------------
+# raster_lookup_hrefs -- every href a client can discover in STAC
+# (task-5 brief; closes contracts.md §6's "keys it under both" promise)
+# ---------------------------------------------------------------------------
+
+
+def test_raster_lookup_hrefs_of_a_plain_cog_is_just_its_own_href():
+    record = _raster_record(presets={"fwi": {}})
+    assert documents.raster_lookup_hrefs(record) == [_COG_HREF]
+
+
+def test_the_declared_overview_href_is_keyed_into_the_lookup():
+    record = _overview_mosaic_record()  # overview_href set
+    hrefs = documents.raster_lookup_hrefs(record)
+    assert record["overview_href"] in hrefs
+    assert record["items_url"] in hrefs
+
+
+def test_a_mosaic_with_no_overview_has_no_overview_href_to_key():
+    record = _mosaic_record(mosaic={"minzoom": 8, "maxzoom": 22, "bounds": None})
+    hrefs = documents.raster_lookup_hrefs(record)
+    assert hrefs == [_ITEMS_URL]
+
+
+def test_a_series_keys_every_steps_item_href():
+    record = _series_record(
+        steps=["2000-01", "2000-02"],
+        default_step="2000-02",
+        step_urls={
+            "2000-01": "https://ex.com/jan.tif",
+            "2000-02": "https://ex.com/feb.tif",
+        },
+    )
+    hrefs = documents.raster_lookup_hrefs(record)
+    assert {"https://ex.com/jan.tif", "https://ex.com/feb.tif"} <= set(hrefs)
+    # contracts.md §6's "one exception": a series is identified by TWO
+    # hrefs -- its own href (the default step's COG) and its items_url
+    # (the mirror) -- and both must be keyed.
+    assert record["href"] in hrefs
+    assert record["items_url"] in hrefs
+
+
+def test_a_step_overview_href_resolves_to_the_raster_through_the_shards(tmp_path):
+    record = _overview_mosaic_record()
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: record})
+    shards = documents.build_lookup_shards(full, gateway, NOW_ISO)
+    prefix = documents.href_shard_prefix(record["overview_href"])
+    entries = shards[prefix]["by_raster_href"][record["overview_href"]]
+    assert entries[0]["id"] == _MOSAIC_RASTER_ID
 
 
 def test_build_lookup_raster_branch_keys_a_cog_by_its_publisher_href():

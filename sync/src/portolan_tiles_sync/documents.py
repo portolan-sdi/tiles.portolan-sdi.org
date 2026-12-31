@@ -432,6 +432,60 @@ def raster_lookup_href(record: Mapping[str, Any]) -> str | None:
     return href if isinstance(href, str) and href else None
 
 
+def raster_lookup_hrefs(record: Mapping[str, Any]) -> list[str]:
+    """Every href a client can discover IN STAC that this record serves
+    tiles for -- the full set ``_by_raster_href_map`` keys the record
+    under. This is the fix for the actual gap issue #41's widget hit
+    (``cng-map-widgets``, 2026-12-15: nine scene hrefs checked, all
+    absent): it resolves a collection-level overview COG by href against
+    ``lookup/{shard}.json``, and until now only ``items_url``/``href``
+    (``raster_lookup_href``, kept above unchanged) were ever keyed, so a
+    declared overview COG was invisible to that check and the widget fell
+    back to client-rendering the full-resolution asset.
+
+    The set, in order, de-duplicated:
+
+    - ``raster_lookup_href(record)`` -- the record's own primary href,
+      unchanged from before this task (``href`` for ``cog``/``zarr``,
+      ``items_url`` for ``cog-mosaic``).
+    - ``record["items_url"]`` when set, even when it was not already the
+      primary href above -- the one case that adds it is a time SERIES
+      (``kind: "cog"`` with its own ``items_url``, contracts.md §6's "one
+      exception": identified by *two* hrefs, its ``href`` and its item
+      mirror). This closes §6's own promise -- "``by_raster_href`` keys
+      it under both" -- which this task makes true in code.
+    - ``record["overview_href"]`` when set: the collection-level overview
+      COG declared in STAC (contracts.md §18's ``_compact_overview``'s
+      ``"u"``) -- the href the widget actually needed.
+    - For a time SERIES, every value of ``record["step_urls"]``: each one
+      a declared per-step item href. ``rasters.MAX_STEPS_PER_RASTER``
+      already bounds how many ``step_urls`` can ever hold, so this never
+      needs its own cap.
+
+    Deliberately NOT keyed: a STEPPED mosaic's per-step overview COGs.
+    Nothing in STAC declares those hrefs -- only the collection-level
+    overview is a declared asset -- so no client can ever discover one to
+    look up; keying them would only bloat the shards for nothing.
+
+    Never raises on a malformed ``step_urls``/``overview_href`` value --
+    skipped, not fatal (contracts.md §8's "one bad record costs only
+    itself")."""
+    hrefs: list[str] = []
+
+    def _add(value: Any) -> None:
+        if isinstance(value, str) and value and value not in hrefs:
+            hrefs.append(value)
+
+    _add(raster_lookup_href(record))
+    _add(record.get("items_url"))
+    _add(record.get("overview_href"))
+    step_urls = record.get("step_urls")
+    if isinstance(step_urls, Mapping):
+        for value in step_urls.values():
+            _add(value)
+    return hrefs
+
+
 def _raster_lookup_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
     """One ``by_raster_href`` value: a typed entry, never a bare id string,
     so it can never be mistaken for one of ``by_href``'s own tileset IDs
@@ -462,9 +516,12 @@ def _raster_lookup_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str,
 
 def _by_raster_href_map(full: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
     """``by_raster_href`` (issue #41, #36 G4): the raster branch of the
-    lookup documents, keyed on the hrefs a client actually holds
-    (``raster_lookup_href``) and valued with typed entries
-    (``_raster_lookup_entry``).
+    lookup documents, keyed on every href a client can discover in STAC
+    for the record (``raster_lookup_hrefs`` -- an ``items_url``, a
+    declared ``overview_href``, and for a time SERIES every ``step_urls``
+    value, in addition to the record's own primary href) and valued with
+    typed entries (``_raster_lookup_entry``), the same one entry object
+    under each of that record's hrefs.
 
     Only RENDERABLE records appear (``renderable_rasters``, defined below
     with the other raster builders -- the same function
@@ -482,10 +539,12 @@ def _by_raster_href_map(full: Mapping[str, Any]) -> dict[str, list[dict[str, Any
     emptying out under a partial build."""
     by_raster_href: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for raster_id, record in renderable_rasters(full).items():
-        key = raster_lookup_href(record)
-        if key is None:
+        hrefs = raster_lookup_hrefs(record)
+        if not hrefs:
             continue
-        by_raster_href[key].append(_raster_lookup_entry(raster_id, record))
+        entry = _raster_lookup_entry(raster_id, record)
+        for href in hrefs:
+            by_raster_href[href].append(entry)
     return {
         href: sorted(entries, key=lambda entry: entry["id"])
         for href, entries in by_raster_href.items()
@@ -1362,7 +1421,14 @@ def build_raster_tilejson(
     arrived by any other route can recover the publisher URL the service
     read -- exactly what the key means on a vector tileset's own TileJSON
     (§8). Omitted entirely, never written ``null``, for a record with no
-    such href."""
+    such href.
+
+    ``steps``/``default_step`` are carried, in that order, only when the
+    record has a time axis (``record["steps"]`` truthy) -- the whole step
+    list in one document is what makes animating through steps one fetch
+    instead of N, and is why no per-step TileJSON route exists: that
+    route would land in the shared edge function, which has 17 B of
+    headroom (task-5 brief)."""
     minzoom = record["minzoom"]
     maxzoom = record["maxzoom"]
     bounds = list(record.get("bounds") or DEFAULT_RASTER_BOUNDS)
@@ -1381,6 +1447,10 @@ def build_raster_tilejson(
     source = raster_lookup_href(record)
     if source is not None:
         doc["portolan:source"] = source
+    steps = record.get("steps")
+    if steps:
+        doc["steps"] = list(steps)
+        doc["default_step"] = record.get("default_step")
     return doc
 
 

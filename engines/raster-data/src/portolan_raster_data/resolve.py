@@ -120,16 +120,19 @@ def resolve_step(record: RasterRecord, candidate_step: str) -> RasterRecord | No
       ``test_a_quarterly_collection_records_its_steps_newest_last``). So
       the derivation REPLACES that trailing ``{t.d}`` segment -- which
       makes asking for the default step the identity, as it must be. A
-      ``"u"`` that is a bare root (``.../mosaic.json`` with no step
-      segment) is still accepted, with the step appended, so the shape
-      §18's prose describes resolves too.
+      ``"u"`` that does **not** end in ``/{t.d}/mosaic.json`` resolves to
+      no step at all (review round 1, R11): §6 says sync "publishes no
+      document at its bare root key" for a stepped record, so appending
+      the step to a bare root would name a document that cannot exist --
+      and would misfire outright when ``t.d`` happens to equal the
+      record's own last ID segment.
 
-    Nothing request-derived ever reaches the returned URL (§17): the
-    label written into it is the record's own, out of ``t.s``, and a
-    candidate that is not in ``t.s`` returns ``None`` before any string
-    is built. The record is never mutated -- the manifest document is
-    shared by every concurrent request in the process -- so the swap is
-    always a fresh mapping."""
+    Nothing request-derived ever reaches the returned URL (§17): a
+    candidate that is not a member of ``t.s`` returns ``None`` before any
+    string is built, so the only label that can land in ``"u"`` is one
+    the manifest itself lists. The record is never mutated -- the
+    manifest document is shared by every concurrent request in the
+    process -- so the swap is always a fresh mapping."""
     axis = record.get("t")
     if not isinstance(axis, Mapping):
         return None
@@ -137,9 +140,9 @@ def resolve_step(record: RasterRecord, candidate_step: str) -> RasterRecord | No
     if not isinstance(steps, Sequence) or isinstance(steps, str):
         return None
 
-    step = next((s for s in steps if isinstance(s, str) and s == candidate_step), None)
-    if step is None:
+    if not isinstance(candidate_step, str) or candidate_step not in steps:
         return None
+    step = candidate_step
 
     step_urls = axis.get("m")
     if isinstance(step_urls, Mapping):
@@ -150,16 +153,16 @@ def resolve_step(record: RasterRecord, candidate_step: str) -> RasterRecord | No
         return {**record, "u": url} if isinstance(url, str) and url else None
 
     read_url = record.get("u")
-    # Whole segments, never a bare suffix match: a ".../notmosaic.json"
-    # URL names no mosaic document at all, and splicing a step into the
-    # middle of a file name would invent a URL that describes nothing.
-    if not isinstance(read_url, str) or not read_url.endswith("/" + _MOSAIC_DOCUMENT):
-        return None
-    base = read_url[: -len(_MOSAIC_DOCUMENT)]
     default = axis.get("d")
-    if isinstance(default, str) and default and base.endswith(f"/{default}/"):
-        # The real shape sync writes: strip the default step's own
-        # segment, so every step -- the default included -- is one
-        # segment under the same root.
-        base = base[: -len(f"{default}/")]
-    return {**record, "u": base + step + "/" + _MOSAIC_DOCUMENT}
+    if not isinstance(read_url, str) or not isinstance(default, str) or not default:
+        return None
+    # Whole segments, never a bare suffix match: the ONE shape a stepped
+    # record's "u" ever has is the default step's own document, so that
+    # whole trailing `/{t.d}/mosaic.json` must be there to be replaced.
+    # Anything else -- a bare root, a ".../notmosaic.json", a "u" whose
+    # last segment is some other step -- names no document this engine
+    # can derive the rest of the axis from, and resolves to nothing.
+    default_tail = f"/{default}/{_MOSAIC_DOCUMENT}"
+    if not read_url.endswith(default_tail):
+        return None
+    return {**record, "u": read_url[: -len(default_tail)] + f"/{step}/{_MOSAIC_DOCUMENT}"}

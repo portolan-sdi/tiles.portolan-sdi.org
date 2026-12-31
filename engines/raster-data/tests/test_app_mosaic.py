@@ -955,3 +955,66 @@ def test_naming_the_default_step_serves_the_record_s_own_document(tmp_path: Path
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "image/png"
     app.state.cache.close_all()
+
+
+# --- review round 1, R10: a step and the overview fallback. The overview
+#     COG is ONE date's pixels (sync declares a single collection-level
+#     overview; nothing in STAC declares a per-step one, §18), so it may
+#     stand in for the DEFAULT step -- which is exactly what the step-less
+#     URL already serves -- and for no other step.
+
+
+def _stepped_overview_app(tmp_path: Path, steps: list[str], **overrides):
+    step_rgb = tmp_path / "step.tif"
+    write_rgb_cog(step_rgb)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    return _overview_app(
+        tmp_path,
+        presets={"natural": {"i": [1, 2, 3]}},
+        steps=steps,
+        step_docs={step: _mosaic_doc(quadkey, [str(step_rgb)]) for step in steps[:-1]},
+        **overrides,
+    )
+
+
+def test_the_default_step_below_the_floor_is_byte_identical_to_no_step(tmp_path: Path):
+    # R10's first half: the step-less URL IS the default step (its "u" is
+    # that step's own document), so naming the default must behave exactly
+    # like omitting it -- at every zoom, overview substitution included.
+    app = _stepped_overview_app(tmp_path, ["2025.Q3", "2025.Q4"])
+    client = TestClient(app)
+
+    stepless = client.get(f"/raster/{MOSAIC_ID}/natural/{OVERVIEW_Z}/{OVERVIEW_X}/{OVERVIEW_Y}.png")
+    default_step = client.get(
+        f"/raster/{MOSAIC_ID}/natural/2025.Q4/{OVERVIEW_Z}/{OVERVIEW_X}/{OVERVIEW_Y}.png"
+    )
+    assert stepless.status_code == 200
+    assert default_step.status_code == 200
+    assert default_step.content == stepless.content
+    app.state.cache.close_all()
+
+
+def test_a_non_default_step_below_the_floor_is_204_never_another_date(tmp_path: Path):
+    # R10's second half, and the bug it came from: with the substitution
+    # left in place, EVERY step's low-zoom tile returned the one overview
+    # COG's pixels -- byte-identical quarters, under a confident 200. The
+    # engine's standard no-data answer is the honest one.
+    app = _stepped_overview_app(tmp_path, ["2025.Q3", "2025.Q4"])
+    client = TestClient(app)
+
+    below = client.get(
+        f"/raster/{MOSAIC_ID}/natural/2025.Q3/{OVERVIEW_Z}/{OVERVIEW_X}/{OVERVIEW_Y}.png"
+    )
+    assert below.status_code == 204
+    assert below.content == b""
+    # Nothing was opened or fetched for it: the suppression happens where
+    # the substitution would have, before the render path.
+    assert app.state.cache.opens == 0
+    assert app.state.mosaic_cache.fetches == 0
+
+    # The same step at a zoom the index itself serves is a real tile --
+    # the suppression is the overview fallback's, not the step's.
+    renderable = client.get(_step_request_path("natural", "2025.Q3"))
+    assert renderable.status_code == 200
+    assert renderable.headers["content-type"] == "image/png"
+    app.state.cache.close_all()

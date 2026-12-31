@@ -1741,6 +1741,27 @@ is a 404 below the switch zoom exactly as above it. A record with no `"o"`
 keeps §18's hard floor exactly as before — the fallback is strictly
 additive, and the rule is never "resample whatever the mosaic itself has".
 
+**A step and the overview fallback (Task 7 review, R10).** A step-bearing
+tile path (§2) resolves against the record's compact `"t"` (§18): the step
+is the segment immediately before `{z}/{x}/{y}`, and raster-data tries the
+step-less reading first, so no existing URL costs an extra manifest lookup.
+Three rules govern what a resolved step then renders. (a) The **default**
+step is the step-less URL — that URL's own document already *is* the
+default step's — so naming it behaves identically at every zoom, overview
+substitution included. (b) Any **other** step **suppresses** the overview
+substitution: the collection's overview COG is one date's pixels (nothing
+in STAC declares a per-step overview, §18), so below the switch zoom such a
+request answers **204**, never another date's pixels under a 200. (c) A
+known step whose derived document carries no coverage for the tile answers
+204, like any other empty mosaic read; a derived document that does not
+load **at all** is the table's "dataset read error" 502, exactly as a
+step-less record's missing root document is — the manifest advertised a
+step whose document is absent, which is an upstream inconsistency worth
+seeing, not a silent empty tile. An
+**unknown** step, a step on a record with no `"t"`, and a path with no step
+reading at all are each a 404 with the fixed body (never the step label:
+this section's "never request-derived text" rule applies unchanged).
+
 **Zoom ceiling (#40, issue #36 G3).** Above a `cog-mosaic` record's own
 `maxzoom` — derived from the items' real ground sample distance (§18) —
 raster-data answers 204 without opening anything. Over-zoom there is not a
@@ -1768,7 +1789,7 @@ parameters.
 | tile outside the dataset's bounds, or wholly nodata | 204 | empty | same (the gateway's rule, §4) |
 | zoom below the record's `minzoom` | 204 | empty | same (kind-agnostic, fix round 1, I4: a hard floor for COG and Zarr alike, never an over-zoom-out fallback for either — §18. The one documented exception is a `cog-mosaic` record carrying an overview COG, above: that is a *different dataset*, not a resampled one) |
 | zoom above a `cog-mosaic` record's `maxzoom` | 204 | empty | same (#40, issue #36 G3 — mosaic records only; see "Zoom ceiling" above) |
-| path not matching §2, `z > 22`, bad coordinates, unsupported extension, unknown raster ID, unknown preset | 404 | short JSON | `public, max-age=300` |
+| path not matching §2, `z > 22`, bad coordinates, unsupported extension, unknown raster ID, unknown preset, unknown step (Task 7, above) | 404 | short JSON | `public, max-age=300` |
 | dataset read error, render error, read exceeding `TILE_TIMEOUT_S` (25), image over `MAX_IMAGE_BYTES` (4 MiB) | 502 | short JSON | `no-store` |
 | manifest not yet loaded | 503 | short JSON | `no-store` |
 
@@ -1881,8 +1902,16 @@ and the same default), and `"m"` is `step_urls` — present only on a time
 **SERIES** (whose record is `kind: "cog"`, per §6's one exception), and
 omitted on a stepped `cog-mosaic`, whose per-step URL raster-data derives
 from the record's own `"u"` instead of a url map (`mosaics.
-step_document_key`, one path segment deeper than the root document key
-"u" already names).
+step_document_key`). Precisely (Task 7 review, R12 — the looser earlier
+wording, "one path segment deeper than the root document key `"u"` already
+names", read as though `"u"` were a bare root and cost a task a wrong
+derivation): a stepped record's `"u"` is **the default step's own
+document**, `raster/{id}/{default}/mosaic.json`, because §6 publishes no
+document at such a record's bare root key. So raster-data derives a
+requested step's document by **substituting the step for that trailing
+default segment** — which makes naming the default step the identity — and
+a `"u"` that does not end in `/{"d"}/mosaic.json` resolves to no step at
+all (a 404, never an invented URL).
 
 **Raster ID collisions.** Task 3's `collisions()` (Review Focus 3) detects
 two independent cases, both resolved before any document is written,

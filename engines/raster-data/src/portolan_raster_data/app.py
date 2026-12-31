@@ -684,6 +684,10 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         record, asset_or_step_preset = resolved
 
         compact_preset = resolve_preset(record, parsed.preset)
+        # Review round 1, R10: whether a step OTHER than the record's own
+        # default resolved -- the one case §17's overview fallback must
+        # not apply to (see the overview gate below).
+        non_default_step = False
         if compact_preset is None:
             # Task 7: the no-step reading above is always tried first and
             # always costs the same two manifest lookups it did before,
@@ -706,6 +710,9 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
             # `"p"`), so every gate below -- and the renderer -- behaves
             # exactly as it does for a step-less request.
             record, compact_preset = step_target
+            axis = record.get("t")
+            default_step = axis.get("d") if isinstance(axis, Mapping) else None
+            non_default_step = parsed.preset != default_step
 
         zmin, zmax = record.get("z") or [0, 22]
         if parsed.z < zmin:
@@ -730,6 +737,19 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         # poisoning, the error table) identical for both datasets.
         overview_target = _overview_target(record, compact_preset, parsed.z)
         if overview_target is not None:
+            if non_default_step:
+                # Review round 1, R10. The collection's overview COG is ONE
+                # date's pixels -- sync declares a single collection-level
+                # overview and nothing in STAC declares a per-step one
+                # (§18). The step-less URL already IS the default step (its
+                # "u" is that step's own document), so substituting the
+                # overview for a DEFAULT-step request answers exactly what
+                # the step-less request answers, at every zoom. For any
+                # OTHER step it would answer a different date's pixels
+                # under a confident 200 -- every step of a quarterly
+                # mosaic byte-identical below the switch zoom. §17's
+                # standard no-data answer instead.
+                return _empty_204(start)
             record, compact_preset = overview_target
 
         # §18's minzoom floor, enforced a second time at the level-ladder

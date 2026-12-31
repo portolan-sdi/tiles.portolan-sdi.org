@@ -497,15 +497,24 @@ def raster_header(record: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def raster_resource_url(raster_id: str, preset_id: str) -> str:
+def raster_resource_url(raster_id: str, preset_id: str, *, temporal: bool = False) -> str:
     """The ``ResourceURL`` template for one raster record's one preset
     (contracts.md §15): ``documents.raster_tile_url``'s own template, with
     its ``{z}``/``{x}``/``{y}`` placeholders renamed to WMTS's own
     ``{TileMatrix}``/``{TileCol}``/``{TileRow}`` -- column before row, the
     same reshape ``_raster_resource_url`` already applies for a raster
-    PMTiles tileset's ``/vector/...`` route."""
-    template = documents.raster_tile_url(raster_id, preset_id)
-    return template.format(z="{TileMatrix}", x="{TileCol}", y="{TileRow}")
+    PMTiles tileset's ``/vector/...`` route.
+
+    ``temporal`` (task-8 brief) puts the literal ``{TIME}`` placeholder in
+    the step slot instead of leaving it out: this service is RESTful-WMTS
+    only (no KVP ``TIME=``, ``capabilities_xml``'s own docstring), so a
+    temporal layer's one ``ResourceURL`` per preset is the only place a
+    client can substitute a step at all, and ``<Dimension>``
+    (``_layer_record_for_raster``) advertises exactly that placeholder."""
+    template = documents.raster_tile_url(
+        raster_id, preset_id, step="{TIME}" if temporal else None
+    )
+    return template.format(z="{TileMatrix}", x="{TileCol}", y="{TileRow}", TIME="{TIME}")
 
 
 def raster_exclusion_reason(
@@ -571,8 +580,11 @@ def _layer_record_for_raster(
         {"id": preset_id, "is_default": index == 0, "format": _RENDERED_STYLE_FORMAT}
         for index, preset_id in enumerate(preset_ids)
     ]
+    steps = record.get("steps")
+    temporal = bool(steps)
     resource_urls = {
-        preset_id: raster_resource_url(raster_id, preset_id) for preset_id in preset_ids
+        preset_id: raster_resource_url(raster_id, preset_id, temporal=temporal)
+        for preset_id in preset_ids
     }
 
     header = raster_header(record)
@@ -594,6 +606,14 @@ def _layer_record_for_raster(
         "styles": styles,
         "resource_urls": resource_urls,
     }
+    if temporal:
+        # Task 3's own ordering/default invariant (contracts.md §18:
+        # ``default_step`` is the last of ``steps``) is trusted, not
+        # reverified here -- ``record.get("default_step")`` is carried
+        # verbatim as WMTS's own ``<Default>``.
+        layer["dimensions"] = [
+            {"identifier": "TIME", "default": record.get("default_step"), "values": list(steps)}
+        ]
     return layer, None
 
 
@@ -727,9 +747,14 @@ def _add_layer(contents: ET.Element, record: Mapping[str, Any]) -> None:
     1.1's ``DatasetDescriptionSummaryBaseType`` (which ``LayerType``
     extends) requires -- confirmed against the live schema (fix round 1,
     C1): ``Title*, Abstract*, WGS84BoundingBox*, Identifier``, then WMTS's
-    own ``Style+, Format+, TileMatrixSetLink+, ResourceURL*``.
+    own ``Style+, Format+, Dimension*, TileMatrixSetLink+, ResourceURL*``.
     ``WGS84BoundingBox`` MUST precede ``Identifier``; the original
-    implementation had that backwards."""
+    implementation had that backwards. ``Dimension`` sits between
+    ``Format`` and ``TileMatrixSetLink`` -- WMTS 1.0.0's own ``LayerType``
+    schema fixes that position (task-8 brief), and this file has already
+    gotten element order wrong once (the ``WGS84BoundingBox``/
+    ``Identifier`` bug above), so it is placed exactly there and nowhere
+    more convenient."""
     layer = ET.SubElement(contents, _qn(NS_WMTS, "Layer"))
     _add_text_element(layer, NS_OWS, "Title", record["title"])
     _add_text_element(layer, NS_OWS, "Abstract", record["abstract"])
@@ -760,6 +785,17 @@ def _add_layer(contents: ET.Element, record: Mapping[str, Any]) -> None:
             seen_formats.append(style_format)
     for style_format in seen_formats:
         _add_text_element(layer, NS_WMTS, "Format", style_format)
+
+    # task-8 brief: one <Dimension> per entry of the layer record's own
+    # optional "dimensions" (today, at most one -- TIME), omitted entirely
+    # for a layer with no time axis, so a non-temporal layer's XML is
+    # byte-identical to before this change.
+    for dimension in record.get("dimensions") or []:
+        dimension_el = ET.SubElement(layer, _qn(NS_WMTS, "Dimension"))
+        _add_text_element(dimension_el, NS_OWS, "Identifier", dimension["identifier"])
+        _add_text_element(dimension_el, NS_WMTS, "Default", dimension["default"])
+        for value in dimension["values"]:
+            _add_text_element(dimension_el, NS_WMTS, "Value", value)
 
     for matrix_set_id in MATRIX_SET_IDS:
         link = ET.SubElement(layer, _qn(NS_WMTS, "TileMatrixSetLink"))

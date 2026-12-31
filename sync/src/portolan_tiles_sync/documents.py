@@ -276,16 +276,31 @@ def rendered_tile_url(catalog: str, collection_path_str: str, style_id: str) -> 
     )
 
 
-def raster_tile_url(raster_id: str, preset_id: str) -> str:
-    """contracts.md §2/§18, task-15 brief: the raster tile XYZ URL for one
-    raster record's own preset -- used in that preset's own TileJSON
-    ``tiles[]`` entry (``build_raster_tilejson``). ``{z}``/``{x}``/``{y}``
-    are left as literal placeholders for the client, exactly like
-    ``unversioned_tiles_url`` leaves them for a vector tileset. A raster
-    preset carries no version token (unlike issue #18's versioned
-    ``tiles_url``) -- there is only ever this one template, never a
-    versioned twin."""
-    return f"{PUBLIC_BASE}/raster/{raster_id}/{preset_id}/{{z}}/{{x}}/{{y}}.png"
+def raster_tile_url(raster_id: str, preset_id: str, step: str | None = None) -> str:
+    """contracts.md §2/§17/§18, task-15/task-8 briefs: the raster tile XYZ
+    URL for one raster record's own preset -- used in that preset's own
+    TileJSON ``tiles[]`` entry (``build_raster_tilejson``), and reshaped
+    by both WMTS's ``ResourceURL`` (``wmts.raster_resource_url``) and OGC
+    API's templated item link (``ogcapi._raster_item_links``). This is
+    the single source of that template for all three -- a caller reshapes
+    only its own ``{z}``/``{x}``/``{y}`` placeholder spelling, never the
+    route shape itself. ``{z}``/``{x}``/``{y}`` are left as literal
+    placeholders for the client, exactly like ``unversioned_tiles_url``
+    leaves them for a vector tileset. A raster preset carries no version
+    token (unlike issue #18's versioned ``tiles_url``) -- there is only
+    ever this one template, never a versioned twin.
+
+    ``step`` is the optional segment between the preset and ``{z}/{x}/{y}``
+    (contracts.md §17: "the segment immediately before ``{z}/{x}/{y}``"),
+    omitted entirely when ``None`` -- the step-less URL a non-temporal
+    record, or a default-step request, always uses, byte-identical at
+    every zoom (Task 7 review, R10). A caller advertising the time AXIS
+    itself, rather than one fixed step, passes its own placeholder text
+    (WMTS's ``"{TIME}"``, OGC's ``"{datetime}"``) as ``step`` -- this
+    function never knows or cares which kind of placeholder it is, only
+    where it sits in the path."""
+    segment = f"/{step}" if step is not None else ""
+    return f"{PUBLIC_BASE}/raster/{raster_id}/{preset_id}{segment}/{{z}}/{{x}}/{{y}}.png"
 
 
 def raster_tilejson_url(raster_id: str, preset_id: str) -> str:

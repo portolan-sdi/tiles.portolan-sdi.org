@@ -114,10 +114,15 @@ def _raster(
     status: str = "ok",
     title: str | None = "A Raster",
     description: str | None = "A raster description.",
+    steps: list[str] | None = None,
+    default_step: str | None = None,
 ) -> dict[str, Any]:
     """A ``full["rasters"]`` entry (contracts.md §18) -- mirrors
     ``test_wmts.py``'s own ``_raster`` fixture builder exactly, since both
-    modules read the identical manifest shape."""
+    modules read the identical manifest shape. ``steps``/``default_step``
+    (Task 3, task-8 brief) default to ``None``, exactly like a real
+    non-temporal record's manifest fields, so every existing call site is
+    unchanged."""
     return {
         "catalog": catalog,
         "collection_id": collection_id,
@@ -148,6 +153,8 @@ def _raster(
         "fail_reason": None,
         "warnings": [],
         "presets": presets if presets is not None else {"natural": {"bidx": [1, 2, 3]}},
+        "steps": steps,
+        "default_step": default_step,
     }
 
 
@@ -664,6 +671,54 @@ def test_ogc_raster_collection_has_dataType_map_and_one_png_item_link_per_preset
         "https://tiles.portolan-sdi.org/raster/trimet/imagery/natural/"
         "{tileMatrix}/{tileCol}/{tileRow}.png",
     }
+
+
+def test_a_temporal_raster_item_link_carries_a_datetime_placeholder() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                presets={"natural": {"bidx": [1, 2, 3]}},
+                steps=["2025.Q3", "2025.Q4"],
+                default_step="2025.Q4",
+            )
+        },
+    )
+    doc = ogcapi.raster_tileset_document(full, "trimet/imagery")
+    hrefs = {link["href"] for link in doc["links"]}
+    assert hrefs == {
+        "https://tiles.portolan-sdi.org/raster/trimet/imagery/natural/{datetime}/"
+        "{tileMatrix}/{tileCol}/{tileRow}.png"
+    }
+
+
+def test_a_temporal_raster_collection_advertises_a_datetime_extent() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                presets={"natural": {"bidx": [1, 2, 3]}},
+                steps=["2025.Q3", "2025.Q4"],
+                default_step="2025.Q4",
+            )
+        },
+    )
+    docs = ogcapi.documents_for(full)
+    collection_doc = docs["ogc/trimet/collections/trimet/imagery/index.json"]
+    assert collection_doc["extent"]["temporal"] == {"interval": [["2025.Q3", "2025.Q4"]]}
+
+
+def test_a_non_temporal_raster_collection_has_no_temporal_extent() -> None:
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={"trimet/imagery": _raster()},
+    )
+    docs = ogcapi.documents_for(full)
+    collection_doc = docs["ogc/trimet/collections/trimet/imagery/index.json"]
+    assert "temporal" not in collection_doc["extent"]
 
 
 def test_ogc_raster_collection_has_no_mvt_item_link() -> None:

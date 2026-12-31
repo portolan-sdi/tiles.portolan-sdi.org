@@ -553,12 +553,19 @@ def _raster_item_links(raster_id: str, record: Mapping[str, Any]) -> list[dict[s
     ``documents.raster_tile_url`` directly (never ``wmts.raster_resource_url``,
     which renames the placeholders to WMTS's own ``{TileMatrix}``/
     ``{TileCol}``/``{TileRow}`` spelling) -- reshaped to OGC API - Tiles'
-    lowercase-initial ``{tileMatrix}``/``{tileCol}``/``{tileRow}`` instead."""
+    lowercase-initial ``{tileMatrix}``/``{tileCol}``/``{tileRow}`` instead.
+
+    A temporal record (task-8 brief, mirroring ``wmts.raster_resource_url``'s
+    own ``{TIME}``) gains a literal ``{datetime}`` placeholder in the step
+    slot, so the one templated href a client already has also covers every
+    declared step, not just the default one -- a non-temporal record's href
+    is unchanged, byte-identical to before this change."""
+    temporal = bool(record.get("steps"))
     links = []
     for preset_id in sorted(record["presets"]):
-        href = documents.raster_tile_url(raster_id, preset_id).format(
-            z="{tileMatrix}", x="{tileCol}", y="{tileRow}"
-        )
+        href = documents.raster_tile_url(
+            raster_id, preset_id, step="{datetime}" if temporal else None
+        ).format(z="{tileMatrix}", x="{tileCol}", y="{tileRow}", datetime="{datetime}")
         links.append(
             {
                 "rel": "item",
@@ -590,7 +597,19 @@ def _raster_collection_entry(
     """The collection-resource shape for one raster record (contracts.md
     §16): same fields as ``_collection_entry``, but ``bounds`` comes from
     ``wmts.raster_header`` (the record's own ``bounds``, world-extent
-    fallback) rather than a tileset's ``header``."""
+    fallback) rather than a tileset's ``header``.
+
+    ``extent.temporal`` (task-8 brief: "``datetime`` extent on a temporal
+    raster collection") is added only for a record with a time axis
+    (Task 3's ``steps``), carrying the record's own first/last step labels
+    verbatim -- the same labels WMTS's ``<Value>`` and this record's own
+    URLs already use. These are NOT guaranteed RFC 3339 timestamps (a
+    declared step label like ``"2025.Q4"`` is a publisher partition, not a
+    parsed date, `docs/superpowers/specs/.../design.md`'s "Step labels"),
+    so this is a deliberately honest extension rather than a claim of full
+    OGC API Common temporal-extent conformance -- no conformance class
+    declares it. Omitted entirely for a non-temporal record, so its
+    ``extent`` is unchanged."""
     header = wmts.raster_header(record)
     bbox = [float(v) for v in header["bounds"]]
     title = sanitize.display_text(
@@ -604,12 +623,16 @@ def _raster_collection_entry(
         byte_limit=sanitize.MAX_DESCRIPTION_JSON_BYTES,
         preserve_newlines=True,
     )
+    extent: dict[str, Any] = {"spatial": {"bbox": [bbox], "crs": CRS84}}
+    steps = record.get("steps")
+    if steps:
+        extent["temporal"] = {"interval": [[steps[0], steps[-1]]]}
     base = f"{PUBLIC_BASE}/ogc/{catalog}/collections/{encoded_collection_id(raster_id)}"
     return {
         "id": collection_id(raster_id),
         "title": title,
         "description": description,
-        "extent": {"spatial": {"bbox": [bbox], "crs": CRS84}},
+        "extent": extent,
         "crs": [CRS_3857],
         "links": [
             {"rel": "self", "type": "application/json", "title": title, "href": base},

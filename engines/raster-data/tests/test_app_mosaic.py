@@ -78,9 +78,32 @@ def _make_app(
     tile_timeout_s: int | None = None,
     zooms: list[int] | None = None,
     overview: dict | None = None,
+    steps: list[str] | None = None,
+    default_step: str | None = None,
+    step_docs: dict[str, dict] | None = None,
 ):
     mosaic_path = tmp_path / "mosaic.json"
     mosaic_path.write_text(json.dumps(mosaic_doc))
+
+    # Task 7: sync writes a stepped mosaic's per-step documents at
+    # `raster/{id}/{step}/mosaic.json`, and the RECORD's own read URL is
+    # the DEFAULT step's document among them -- the bare root is never
+    # published for such a record (`manifest.py`'s stepped branch; sync's
+    # `test_a_quarterly_collection_records_its_steps_newest_last`). The
+    # fixture lays out exactly that: `mosaic_doc` IS the default step's
+    # document, each other step gets its own, and the engine's derivation
+    # from "u" has to land on these files.
+    for step, doc in (step_docs or {}).items():
+        step_dir = tmp_path / step
+        step_dir.mkdir(parents=True, exist_ok=True)
+        (step_dir / "mosaic.json").write_text(json.dumps(doc))
+    if steps is not None:
+        default_dir = tmp_path / (default_step or steps[-1])
+        default_dir.mkdir(parents=True, exist_ok=True)
+        default_path = default_dir / "mosaic.json"
+        if not default_path.exists():
+            default_path.write_text(json.dumps(mosaic_doc))
+        mosaic_path = default_path
 
     record: dict = {
         "u": mosaic_url or f"file://{mosaic_path}",
@@ -95,6 +118,10 @@ def _make_app(
         # COG's URL, the zoom the engine switches to the item mosaic at,
         # and optionally the neutral preset to render it with.
         record["o"] = overview
+    if steps is not None:
+        # contracts.md §18's compact "t": a STEPPED mosaic carries "s"/"d"
+        # and no "m" -- its per-step URLs are derived from "u".
+        record["t"] = {"s": steps, "d": default_step or steps[-1]}
     manifest_doc = {
         "schema": 1,
         "generated": "2026-12-07T00:00:00Z",
@@ -766,3 +793,165 @@ def test_resolve_hrefs_is_none_when_the_root_itself_never_loads():
 
     cache = MosaicCache(fetch=fetch)
     assert resolve_hrefs(cache, "raster/a/b/mosaic.json", 1, 1, 8) is None
+
+
+# --- task 7: serving one step of a stepped mosaic (contracts.md §17's
+#     two-lookup rule, §18's compact "t"). The step is the segment
+#     immediately before {z}/{x}/{y}; route.py parses it into the preset
+#     slot with the real preset as the last prefix segment (task 6), and
+#     the resolve re-interprets it without a third manifest lookup.
+
+
+def _step_request_path(preset: str, step: str, *, x: int = REQUEST_X) -> str:
+    return f"/raster/{MOSAIC_ID}/{preset}/{step}/{REQUEST_Z}/{x}/{REQUEST_Y}.png"
+
+
+def test_a_step_segment_on_a_non_temporal_layer_is_404(tmp_path: Path):
+    # REVIEW FOCUS 5. The record carries no "t" at all, so "2025.Q4" is
+    # not a step and "default" is not a preset -- there is no reading of
+    # this path that resolves, and it must not fall through to rendering
+    # the undated mosaic as though the step had been honoured.
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    app = _make_app(tmp_path, _mosaic_doc(quadkey, [str(rgb_path)]))
+    client = TestClient(app)
+
+    resp = client.get(_step_request_path("default", "2025.Q4"))
+    assert resp.status_code == 404
+    assert resp.json() == {"error": "not found"}
+    # Nothing was opened: the 404 happens entirely in the resolve.
+    assert app.state.cache.opens == 0
+    app.state.cache.close_all()
+
+
+def test_an_unknown_step_is_404_with_the_fixed_body_naming_nothing(tmp_path: Path):
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    app = _make_app(
+        tmp_path,
+        _mosaic_doc(quadkey, [str(rgb_path)]),
+        presets={"natural": {"i": [1, 2, 3]}},
+        steps=["2025.Q4"],
+    )
+    client = TestClient(app)
+
+    resp = client.get(_step_request_path("natural", "1999-01"))
+    assert resp.status_code == 404
+    assert resp.json() == {"error": "not found"}
+    # §17: never request-derived text -- not the step, not the preset,
+    # not the raster ID.
+    assert "1999-01" not in resp.text
+    assert app.state.cache.opens == 0
+    app.state.cache.close_all()
+
+
+def test_an_unknown_preset_with_a_known_step_is_still_404(tmp_path: Path):
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    app = _make_app(
+        tmp_path,
+        _mosaic_doc(quadkey, [str(rgb_path)]),
+        presets={"natural": {"i": [1, 2, 3]}},
+        steps=["2025.Q4"],
+        step_docs={"2025.Q4": _mosaic_doc(quadkey, [str(rgb_path)])},
+    )
+    client = TestClient(app)
+
+    # A real step, but the segment before it names no preset of this
+    # record: the step reading needs BOTH halves to resolve.
+    resp = client.get(_step_request_path("nope", "2025.Q4"))
+    assert resp.status_code == 404
+    assert resp.json() == {"error": "not found"}
+    app.state.cache.close_all()
+
+
+def test_a_known_step_renders_that_step_s_own_mosaic_document(tmp_path: Path):
+    """The proof the swap actually reaches the per-step document: the ROOT
+    document names a quadkey the request tile does not fall in (so the
+    same request without a step is a 204), and only the step document
+    covers it."""
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    other_quadkey = quadkey_for_tile(EMPTY_REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    assert other_quadkey != quadkey
+
+    app = _make_app(
+        tmp_path,
+        _mosaic_doc(other_quadkey, [str(rgb_path)]),
+        presets={"natural": {"i": [1, 2, 3]}},
+        steps=["2025.Q3", "2025.Q4"],
+        step_docs={"2025.Q3": _mosaic_doc(quadkey, [str(rgb_path)])},
+    )
+    client = TestClient(app)
+
+    # Baseline: without a step, the root document has nothing here.
+    assert client.get(_request_path(preset="natural")).status_code == 204
+
+    resp = client.get(_step_request_path("natural", "2025.Q3"))
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert int(resp.headers["content-length"]) == len(resp.content)
+    app.state.cache.close_all()
+
+
+def test_a_step_request_costs_no_extra_manifest_lookup(tmp_path: Path):
+    """contracts.md §17's two-lookup rule: re-reading a path as a step
+    re-uses the record the two lookups already produced -- it never goes
+    back to the manifest for a third."""
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    app = _make_app(
+        tmp_path,
+        _mosaic_doc(quadkey, [str(rgb_path)]),
+        presets={"natural": {"i": [1, 2, 3]}},
+        steps=["2025.Q3"],
+        step_docs={"2025.Q3": _mosaic_doc(quadkey, [str(rgb_path)])},
+    )
+
+    lookups: list[str] = []
+    document = app.state.manifest_store.get()
+    rasters = dict(document["rasters"])
+
+    class CountingRasters(dict):
+        def get(self, key, default=None):
+            lookups.append(key)
+            return super().get(key, default)
+
+        def __contains__(self, key):  # pragma: no cover - defensive
+            lookups.append(key)
+            return super().__contains__(key)
+
+    app.state.manifest_store._manifest = {**document, "rasters": CountingRasters(rasters)}
+
+    resp = TestClient(app).get(_step_request_path("natural", "2025.Q3"))
+    assert resp.status_code == 200
+    # Exactly the same two keys a step-less request asks for, in the same
+    # order: the full prefix, then the prefix minus its last segment.
+    assert lookups == [f"{MOSAIC_ID}/natural", MOSAIC_ID]
+    app.state.cache.close_all()
+
+
+def test_naming_the_default_step_serves_the_record_s_own_document(tmp_path: Path):
+    """The record's read URL IS the default step's document, so asking for
+    the default step by name must land back on it -- never one segment
+    deeper (which would 204 on a document that does not exist)."""
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    app = _make_app(
+        tmp_path,
+        _mosaic_doc(quadkey, [str(rgb_path)]),
+        presets={"natural": {"i": [1, 2, 3]}},
+        steps=["2025.Q3", "2025.Q4"],
+    )
+    client = TestClient(app)
+
+    resp = client.get(_step_request_path("natural", "2025.Q4"))
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    app.state.cache.close_all()

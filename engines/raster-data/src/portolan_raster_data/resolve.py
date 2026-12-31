@@ -88,3 +88,78 @@ def resolve_preset(record: RasterRecord, preset_id: str) -> Mapping[str, Any] | 
     if not isinstance(presets, Mapping) or preset_id not in presets:
         return None
     return presets[preset_id]
+
+
+#: contracts.md §18: every mosaic document key -- a root one, and one
+#: step's own (``mosaics.step_document_key``, sync-side) -- ends in
+#: exactly this final segment; a step is one segment above it.
+_MOSAIC_DOCUMENT = "mosaic.json"
+
+
+def resolve_step(record: RasterRecord, candidate_step: str) -> RasterRecord | None:
+    """The record to render ``candidate_step`` with -- the record's own,
+    with ``"u"`` swapped for that step's read URL -- or ``None`` when
+    ``candidate_step`` is not one of the record's steps (contracts.md
+    §18's compact ``"t"``). A record with no ``"t"`` has no step at all,
+    so every candidate is ``None`` for it.
+
+    Two shapes, exactly as §18 defines them:
+
+    * a time **SERIES** (``kind: "cog"``) carries ``t.m``, a map of step
+      label to that step's declared item href -- the URL is read out of
+      it, never derived;
+    * a **STEPPED** mosaic carries no ``t.m`` -- its per-step document is
+      derived from the record's own ``"u"``, the only thing the engine
+      has (it holds the record, never the raster ID). That ``"u"`` is
+      **the default step's own document**, not a bare root:
+      ``manifest.py``'s stepped-mosaic branch sets ``read_url =
+      mosaics.step_document_key(raster_id, default_step)``, i.e.
+      ``raster/{id}/{t.d}/mosaic.json``, because the bare
+      ``raster/{id}/mosaic.json`` root is never published for a stepped
+      mosaic (pinned by sync's own
+      ``test_a_quarterly_collection_records_its_steps_newest_last``). So
+      the derivation REPLACES that trailing ``{t.d}`` segment -- which
+      makes asking for the default step the identity, as it must be. A
+      ``"u"`` that is a bare root (``.../mosaic.json`` with no step
+      segment) is still accepted, with the step appended, so the shape
+      §18's prose describes resolves too.
+
+    Nothing request-derived ever reaches the returned URL (§17): the
+    label written into it is the record's own, out of ``t.s``, and a
+    candidate that is not in ``t.s`` returns ``None`` before any string
+    is built. The record is never mutated -- the manifest document is
+    shared by every concurrent request in the process -- so the swap is
+    always a fresh mapping."""
+    axis = record.get("t")
+    if not isinstance(axis, Mapping):
+        return None
+    steps = axis.get("s")
+    if not isinstance(steps, Sequence) or isinstance(steps, str):
+        return None
+
+    step = next((s for s in steps if isinstance(s, str) and s == candidate_step), None)
+    if step is None:
+        return None
+
+    step_urls = axis.get("m")
+    if isinstance(step_urls, Mapping):
+        url = step_urls.get(step)
+        # Listed in "s" but missing from "m" is a malformed series record
+        # (sync writes the two together): never fall through to the
+        # mosaic derivation, which a series' own "u" cannot support.
+        return {**record, "u": url} if isinstance(url, str) and url else None
+
+    read_url = record.get("u")
+    # Whole segments, never a bare suffix match: a ".../notmosaic.json"
+    # URL names no mosaic document at all, and splicing a step into the
+    # middle of a file name would invent a URL that describes nothing.
+    if not isinstance(read_url, str) or not read_url.endswith("/" + _MOSAIC_DOCUMENT):
+        return None
+    base = read_url[: -len(_MOSAIC_DOCUMENT)]
+    default = axis.get("d")
+    if isinstance(default, str) and default and base.endswith(f"/{default}/"):
+        # The real shape sync writes: strip the default step's own
+        # segment, so every step -- the default included -- is one
+        # segment under the same root.
+        base = base[: -len(f"{default}/")]
+    return {**record, "u": base + step + "/" + _MOSAIC_DOCUMENT}

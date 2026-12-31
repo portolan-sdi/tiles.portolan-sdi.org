@@ -132,3 +132,115 @@ def test_read_text_times_out_clearly_rather_than_hanging(monkeypatch):
     with _server(delay_seconds=0.5) as url:
         with pytest.raises(OSError, match=r"timed out|could not fetch"):
             read_text(url)
+
+
+# --- retrying a transient read (2026-12-31 sync failure) -------------------
+#
+# The registry document is on the critical path of a ~35-minute run, and one
+# malformed or unavailable response used to fail the whole job. These cover
+# what is retried, what deliberately is NOT, and that a persistent failure
+# still reads the same as it did before the retry existed.
+
+
+class _ScriptedHandler(http.server.BaseHTTPRequestHandler):
+    """Serves ``responses`` in order, one per request, repeating the last.
+
+    Each entry is ``(status, body, headers)``. ``attempts`` counts requests,
+    so a test can assert that something was NOT retried.
+    """
+
+    responses: list = []
+    attempts = 0
+
+    def log_message(self, format, *args):  # noqa: A002 - quiet test output
+        pass
+
+    def do_GET(self):  # noqa: N802
+        index = min(type(self).attempts, len(self.responses) - 1)
+        type(self).attempts += 1
+        status, body, headers = self.responses[index]
+        self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@contextmanager
+def _scripted_server(responses):
+    handler_cls = type(
+        "_ConfiguredScripted", (_ScriptedHandler,), {"responses": responses, "attempts": 0}
+    )
+    server = http.server.HTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/x.json", handler_cls
+    finally:
+        server.shutdown()
+        thread.join()
+
+
+@pytest.fixture
+def _no_backoff(monkeypatch):
+    monkeypatch.setattr(textio, "RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+
+
+_OK = (200, b"catalogs text", {"Content-Type": "text/plain; charset=utf-8"})
+
+
+def test_read_text_retries_a_server_error_then_succeeds(_no_backoff):
+    with _scripted_server([(503, b"nope", None), _OK]) as (url, handler):
+        assert read_text(url) == "catalogs text"
+        assert handler.attempts == 2
+
+
+def test_read_text_retries_a_429_then_succeeds(_no_backoff):
+    with _scripted_server([(429, b"slow down", None), _OK]) as (url, handler):
+        assert read_text(url) == "catalogs text"
+        assert handler.attempts == 2
+
+
+def test_read_text_retries_a_body_that_is_not_utf8_then_succeeds(_no_backoff):
+    """The real 2026-12-31 failure: a body whose byte 15 is 0xb5."""
+    bad = b'{"type":"Catalo\xb5' + b"\x00" * 8
+    with _scripted_server([(200, bad, None), _OK]) as (url, handler):
+        assert read_text(url) == "catalogs text"
+        assert handler.attempts == 2
+
+
+def test_read_text_gives_up_after_max_attempts(_no_backoff):
+    with _scripted_server([(503, b"nope", None)]) as (url, handler):
+        with pytest.raises(OSError, match=r"HTTP 503"):
+            read_text(url)
+        assert handler.attempts == textio.MAX_ATTEMPTS
+
+
+def test_read_text_does_not_retry_a_404(_no_backoff):
+    """A 4xx is the registry's considered answer; retrying only delays it."""
+    with _scripted_server([(404, b"gone", None)]) as (url, handler):
+        with pytest.raises(OSError, match=r"HTTP 404"):
+            read_text(url)
+        assert handler.attempts == 1
+
+
+def test_read_text_does_not_retry_the_size_cap(monkeypatch, _no_backoff):
+    """Deterministic: the same request would be refused the same way."""
+    monkeypatch.setattr(textio, "MAX_TEXT_BYTES", 4)
+    with _scripted_server([(200, b"far too long", None)]) as (url, handler):
+        with pytest.raises(OSError, match=r"larger than the 4-byte limit"):
+            read_text(url)
+        assert handler.attempts == 1
+
+
+def test_read_text_names_the_encoding_and_first_bytes_when_it_never_decodes(_no_backoff):
+    """So the next occurrence is diagnosable instead of a guess."""
+    bad = b'{"type":"Catalo\xb5' + b"\x00" * 8
+    with _scripted_server([(200, bad, {"Content-Encoding": "gzip"})]) as (url, handler):
+        with pytest.raises(OSError) as excinfo:
+            read_text(url)
+        message = str(excinfo.value)
+        assert "not UTF-8 text" in message
+        assert "Content-Encoding: gzip" in message
+        assert r"\xb5" in message
+        assert handler.attempts == textio.MAX_ATTEMPTS

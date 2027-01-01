@@ -2487,6 +2487,13 @@ def _shards_at(
     §8), carried verbatim onto every shard this call creates that holds a
     band group -- never re-derived from one shard's own ``items`` dict,
     since a client holding only a shard has nowhere else to learn it."""
+    # ``band_keys`` is either ``None`` (flat ``items``) or a non-empty
+    # tuple: ``shard_mosaic`` never calls this with an empty-dict
+    # ``items`` (its own gate returns unsharded, never reaching here, for
+    # an empty or otherwise malformed band-group ``items``), so the
+    # ``else: length = 0`` branch below is unreachable by construction --
+    # kept only because a directly-called, hand-built ``items == {}``
+    # must not raise ``IndexError`` on ``band_keys[0]``.
     band_keys = tuple(items) if isinstance(items, Mapping) else None
     if band_keys is None:
         length = len(items)
@@ -2616,6 +2623,14 @@ def shard_mosaic(
             or len({len(value) for value in items.values()}) != 1
         ):
             return dict(mosaic), {}
+        # The mosaic's OWN declared order wins over ``items``' dict key
+        # order (the ``list(items)`` fallback is defensive only -- every
+        # document ``mosaic_for`` builds always sets ``assets``). The two
+        # are never required to agree: every lookup below is by band key
+        # NAME, never by position in the ``items`` dict, so a caller
+        # whose ``items`` dict iterates in a different order than its own
+        # declared ``assets`` still gets the declared order published,
+        # correctly.
         declared = mosaic.get("assets")
         assets = list(declared) if isinstance(declared, list) and declared else list(items)
     elif not isinstance(items, list):

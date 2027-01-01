@@ -1590,12 +1590,19 @@ def test_a_payload_with_odd_key_or_href_types_cannot_raise_out_of_the_step():
 
 _single_asset_mosaic = _naip_shaped_mosaic
 
-# Captured (2027-01-01) from ``mosaics.shard_mosaic(_naip_shaped_mosaic(29_738))``
-# against the pre-task-5 code, before ``_shards_at``/``shard_mosaic`` learned
-# about band groups at all -- the oracle for "a single-asset mosaic shards
-# exactly as before", not a number chosen to make the test pass.
+# Captured (2027-01-01) from
+# ``mosaics.shard_mosaic(_naip_shaped_mosaic(29_738), target_bytes=4096)``
+# against the pre-task-5 code (commit df7cec6, before ``_shards_at``/
+# ``shard_mosaic`` learned about band groups at all) -- the oracle for "a
+# single-asset mosaic shards exactly as before", not a number chosen to
+# make the test pass. ``target_bytes=4096`` is deliberate, not the default
+# ``MOSAIC_SHARD_TARGET_BYTES`` (4 MiB): at the default this fixture lands
+# in exactly ONE shard, which would let the flat path silently regress to
+# never actually crossing a shard boundary while still reading as a
+# byte-for-byte check -- review finding, task 5. At 4096 it lands in 129
+# shards (``prefix_len`` maxed out at ``quadkey_zoom``, 8).
 _EXPECTED_SINGLE_ASSET_SHARDING_SHA256 = (
-    "cc22d9bd4c8b8c1891d68b4b644048d3773c1cc0ab0874753ab3a4c93c45897d"
+    "c19c706d24008d54e827815fe0c95d4638210d1b68071ee2cb31863e1629b40d"
 )
 
 
@@ -1648,13 +1655,18 @@ def _band_group_mosaic(
 def test_a_single_asset_mosaic_shards_exactly_as_before():
     """The 101 live mosaics regression constraint: teaching ``shard_mosaic``/
     ``_shards_at`` about band groups must not change one byte of a flat
-    (single-asset) mosaic's sharded output."""
+    (single-asset) mosaic's sharded output. ``target_bytes=4096`` forces a
+    REAL multi-shard split (129 shards) rather than the single shard the
+    default target gives this fixture -- a one-shard split could pass this
+    SHA-256 check even with a broken cross-shard slice, since there would
+    be no shard boundary for the breakage to show up at."""
     import hashlib
 
     from portolan_tiles_sync.siteio import compact_json_body
 
     mosaic = _single_asset_mosaic(29_738)
-    root, shards = mosaics.shard_mosaic(mosaic)
+    root, shards = mosaics.shard_mosaic(mosaic, target_bytes=4096)
+    assert root["shard_count"] > 1, "fixture must actually cross a shard boundary"
     assert "assets" not in root
     for shard in shards.values():
         assert set(shard) == {"quadkey_zoom", "items", "tiles"}
@@ -1699,9 +1711,14 @@ def test_a_sharded_band_group_resolves_byte_for_byte_the_same_band_hrefs():
     EVERY quadkey and EVERY band, the shard now owning that quadkey
     resolves the identical href list, in the identical order, as the
     unsharded payload -- the shared index used to slice every band array
-    really does stay shared across the split."""
-    mosaic = _band_group_mosaic(3_000)
-    root, shards = mosaics.shard_mosaic(mosaic)
+    really does stay shared across the split. ``target_bytes=4096`` forces
+    a genuine multi-shard split (86 shards at this item count) -- at the
+    default target this fixture lands in one shard, where the per-quadkey
+    walk below would never actually cross a shard boundary and could pass
+    even with a broken cross-shard slice (review finding, task 5)."""
+    mosaic = _band_group_mosaic(5_000)
+    root, shards = mosaics.shard_mosaic(mosaic, target_bytes=4096)
+    assert root["shard_count"] > 1, "fixture must actually cross a shard boundary"
     prefix_len = root["prefix_len"]
     assert mosaic["tiles"], "fixture must index at least one quadkey"
     for quadkey, indices in mosaic["tiles"].items():

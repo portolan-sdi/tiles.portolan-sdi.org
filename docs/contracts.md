@@ -971,12 +971,19 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   has an overview**: `minzoom` is ONE scalar shared by every step the
   record advertises, and TileJSON, WMTS `<TileMatrixSetLimits>` and OGC
   `tileMatrixSetLimits` each have room for exactly one -- none has a
-  per-step floor to spend. The `minzoom: 0` such a record advertises is
-  true of its DEFAULT step only: R10 (§17, "A step and the overview
-  fallback") makes every OTHER step answer 204 below the mosaic's own
-  item floor rather than that one date's overview pixels under a 200. So
-  a client that builds a time slider from `steps` and honours `minzoom`
-  gets empty tiles for the non-default steps between 0 and that floor.
+  per-step floor to spend. Since issue #108 the non-default steps are no
+  longer uniformly empty below it: the build resolves an overview per
+  step where the publisher's Items each declare one, writes them to the
+  compact record's `o.s` (§18), and R10(b) (§17, "A step and the
+  overview fallback") then serves each step its OWN overview below the
+  mosaic's item floor. So `minzoom: 0` is true of the default step and
+  of every other step the build resolved an overview for. What stays a
+  limitation is that the scalar cannot say WHICH: a step the build
+  resolved none for -- an Item declaring no overview, an Item that could
+  not be read, an overview whose own probe failed -- still answers 204
+  between z0 and the record's own floor while the advertised `minzoom`
+  claims 0, so a client that builds a time slider from `steps` and
+  honours `minzoom` can still get empty tiles for those steps.
   The scalar is kept at 0 deliberately: the engine ENFORCES the
   advertised floor before it considers the overview at all
   (`app.py`'s `if parsed.z < zmin` gate precedes `_overview_target`), so
@@ -984,11 +991,13 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   step-less URL, the common path -- getting its overview, trading a
   wrong advertisement for a real loss of coverage. `sentinel-2-quarterly-
   cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02` is a live record
-  both multi-step and overviewed (task-11): `minzoom: 0` is true only of
-  whichever quarter is `default_step` when a step-less request renders
-  it, and every OTHER quarter 204s between z0 and the record's own
-  floor, exactly as above -- this is the known limitation actually
-  reached in production, not a hypothetical.
+  both multi-step and overviewed (task-11): its quarters are published
+  one Item each, and the default step's overview is already resolved from
+  that Item's own `overview`-role COG, so each OTHER quarter declaring
+  the same asset gets its own `o.s` entry and `minzoom: 0` becomes true
+  of it too. This is the production case the per-step map was built for;
+  what the limitation above now covers is a quarter whose own overview
+  the build could not resolve or probe.
   `bounds` is the record's own `bounds` when it has one, else
   web-mercator's full extent (`DEFAULT_RASTER_BOUNDS`), and `center` is
   derived from `bounds` and the zoom pair, the only derived numbers in the
@@ -2144,8 +2153,17 @@ record budget is tighter without them.
 `cog-mosaic` record that has an overview fallback, and is
 `{"u": the overview COG's own URL, "z": the zoom raster-data switches from
 the overview to the item mosaic at, "p": the compact preset to render the
-overview with instead of the request's own}`. `"p"` is omitted when the
-record's own presets apply to the overview unchanged (the rule below). `"z"`
+overview with instead of the request's own, "s": a STEPPED mosaic's per-step
+overview map}`. `"p"` is omitted when the
+record's own presets apply to the overview unchanged (the rule below).
+`"s"` (issue #108) maps a step label to THAT step's own overview URL, and is
+present only on a record whose time axis has at least one non-default step
+the build resolved and probed an overview for — omitted entirely, never
+written `{}`, exactly as `"p"` and `"t"` are. `"u"` is the DEFAULT step's
+own overview (the dataset a step-less URL renders, R10(a)), so the default
+step never appears in `"s"`; `"z"` and `"p"` are shared by every step. A
+non-default step with no `"s"` entry answers R10(b)'s 204 below the switch
+zoom rather than the default step's pixels. `"z"`
 is the item index's own `minzoom` — which is *not* the record's `"z"[0]`
 for such a record: with an overview behind it, the record's own `minzoom`
 is **0** (§18's kind-agnostic meaning, "the lowest zoom this record serves
@@ -2531,8 +2549,10 @@ nothing at all below its floor (§17's 204) and pure upsampling above its
 items' real resolution. Both ends are now real. Three fields on the
 `full.json` record carry it — `mosaic_minzoom` (the item index's own
 floor, which `minzoom` used to be and which is now where the engine
-switches datasets), `overview_href` and `overview_preset` — and §18's
-compact `"o"` above is their serialized form.
+switches datasets), `overview_href` and `overview_preset` — plus, on a
+STEPPED item-level mosaic, a fourth: `step_overview_hrefs`, the
+non-default steps' own overviews keyed by step label (issue #108, §18's
+`o.s`). §18's compact `"o"` above is their serialized form.
 
 *The overview dataset.* `mosaics.overview_asset_href` resolves the
 collection's own overview COG by **role** (`overview`) and media type

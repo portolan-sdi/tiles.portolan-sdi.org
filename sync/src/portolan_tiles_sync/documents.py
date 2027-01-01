@@ -477,10 +477,19 @@ def raster_lookup_hrefs(record: Mapping[str, Any]) -> list[str]:
       already bounds how many ``step_urls`` can ever hold, so this never
       needs its own cap.
 
-    Deliberately NOT keyed: a STEPPED mosaic's per-step overview COGs.
-    Nothing in STAC declares those hrefs -- only the collection-level
-    overview is a declared asset -- so no client can ever discover one to
-    look up; keying them would only bloat the shards for nothing.
+    Deliberately NOT keyed: a STEPPED mosaic's per-step overview COGs
+    (``record["step_overview_hrefs"]``, the compact ``o.s`` -- issue
+    #108). These ARE declared assets, one per Item, so the original
+    reason given here ("nothing in STAC declares those hrefs") stopped
+    being true once the build started resolving them; the reason that
+    survives is the shard budget. ``by_raster_href`` exists so a client
+    holding ONE href -- the collection's own item mirror, or the overview
+    the browser widget was about to render -- can find the record. The
+    default step's overview is keyed above and answers that for the
+    dataset a step-less request renders, which is the only one a client
+    holding a collection reaches for. Keying the rest would add up to
+    ``rasters.MAX_STEPS_PER_RASTER`` extra keys per stepped record to a
+    document under §6's hard byte cap, to answer a lookup no client makes.
 
     Never raises on a malformed ``step_urls``/``overview_href`` value --
     skipped, not fatal (contracts.md §8's "one bad record costs only
@@ -1293,7 +1302,16 @@ def _compact_overview(record: Mapping[str, Any]) -> dict[str, Any] | None:
     of the request's own}``. ``"p"`` is omitted when the record's own
     presets apply to the overview unchanged -- ``manifest.
     _attach_mosaic_overviews`` decides that from the two probes, never
-    the engine at request time."""
+    the engine at request time.
+
+    ``"s"`` (issue #108) is a STEPPED mosaic's per-step map, step label
+    -> that step's OWN overview URL, for every non-default step the
+    build resolved and probed one for. ``"u"`` stays the DEFAULT step's,
+    which is what a step-less request renders (R10(a)), and ``"z"``/
+    ``"p"`` stay shared across steps. Omitted entirely -- never
+    ``{}`` -- when there is no such step, the same presence-gated rule
+    ``"p"`` and ``"t"`` follow; a non-default step with no entry answers
+    R10(b)'s 204 rather than the default step's pixels."""
     href = record.get("overview_href")
     if not isinstance(href, str) or not href:
         return None
@@ -1304,6 +1322,15 @@ def _compact_overview(record: Mapping[str, Any]) -> dict[str, Any] | None:
     preset = record.get("overview_preset")
     if isinstance(preset, Mapping):
         out["p"] = compact_preset(preset)
+    step_hrefs = record.get("step_overview_hrefs")
+    if isinstance(step_hrefs, Mapping):
+        per_step = {
+            step: href
+            for step, href in step_hrefs.items()
+            if isinstance(step, str) and isinstance(href, str) and href
+        }
+        if per_step:
+            out["s"] = per_step
     return out
 
 

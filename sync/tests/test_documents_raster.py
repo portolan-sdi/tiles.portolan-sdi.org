@@ -1393,6 +1393,59 @@ def test_a_record_without_an_overview_has_no_o_key_at_all(tmp_path):
     assert "o" not in manifest["rasters"]["unosat/fwi-rp10"]
 
 
+_STEP_OVERVIEWS = {
+    "2025.Q3": "https://publisher.example.com/2025.Q3/overview.tif",
+    "2025.Q4": "https://publisher.example.com/2025.Q4/overview.tif",
+}
+
+
+def test_the_compact_overview_carries_the_per_step_map(tmp_path):
+    # Issue #108: ``o.u`` stays the DEFAULT step's own overview and
+    # ``o.s`` carries every OTHER step the build resolved one for, so the
+    # engine can serve a non-default step's own pixels below the switch
+    # zoom instead of 204ing (contracts.md R10(b)).
+    record = _overview_mosaic_record()
+    record["steps"] = ["2025.Q3", "2025.Q4", "2026.Q1"]
+    record["default_step"] = "2026.Q1"
+    record["step_overview_hrefs"] = dict(_STEP_OVERVIEWS)
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: record})
+    documents.write_documents(tmp_path, full, gateway)
+
+    manifest = json.loads((tmp_path / "manifest/raster.json").read_text())
+    compact = manifest["rasters"][_MOSAIC_RASTER_ID]
+    assert compact["o"]["u"] == _OVERVIEW_URL
+    assert compact["o"]["s"] == _STEP_OVERVIEWS
+    # The default step is NOT repeated in the map -- ``o.u`` is already
+    # its answer, and the engine only ever looks ``o.s`` up for a step
+    # that is not the default.
+    assert "2026.Q1" not in compact["o"]["s"]
+    jsonschema.validate(manifest, json.loads(SCHEMA_PATH.read_text()))
+
+
+def test_the_compact_overview_omits_an_empty_per_step_map(tmp_path):
+    # Never ``"s": {}`` -- the presence-gated rule §18 states for every
+    # key in this shape, the same one ``"p"`` and ``"t"`` already follow.
+    record = _overview_mosaic_record()
+    record["steps"] = ["2025.Q4", "2026.Q1"]
+    record["default_step"] = "2026.Q1"
+    record["step_overview_hrefs"] = {}
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: record})
+    documents.write_documents(tmp_path, full, gateway)
+
+    manifest = json.loads((tmp_path / "manifest/raster.json").read_text())
+    assert "s" not in manifest["rasters"][_MOSAIC_RASTER_ID]["o"]
+
+
+def test_a_record_with_no_time_axis_carries_no_per_step_overview_map(tmp_path):
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: _overview_mosaic_record()})
+    documents.write_documents(tmp_path, full, gateway)
+
+    manifest = json.loads((tmp_path / "manifest/raster.json").read_text())
+    compact = manifest["rasters"][_MOSAIC_RASTER_ID]
+    assert "t" not in compact
+    assert "s" not in compact["o"]
+
+
 def test_the_overview_tilejson_advertises_the_whole_range(tmp_path):
     # §8's static per-preset TileJSON reads the record's own minzoom, so
     # the overview's reach shows up in every document built from it --

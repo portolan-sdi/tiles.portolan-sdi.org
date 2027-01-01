@@ -1963,14 +1963,19 @@ step-less reading first, so no existing URL costs an extra manifest lookup.
 Three rules govern what a resolved step then renders. (a) The **default**
 step is the step-less URL — that URL's own document already *is* the
 default step's — so naming it behaves identically at every zoom, overview
-substitution included. (b) Any **other** step **suppresses** the overview
-substitution: the record's overview COG is the `default_step`'s own
-pixels (one date's, whether resolved from the collection, §18, or —
-task-11 — from that step's own Item), and the build only ever resolves
-that one; consuming the OTHER steps' own declared overviews, when a
-publisher's STAC declares one per step, is a follow-up, not something
-STAC is incapable of. So below the switch zoom a non-default step's
-request answers **204**, never another date's pixels under a 200. (c) A
+substitution included. (b) Any **other** step is served **its own**
+overview or none at all. Where the publisher's Items each declare an
+overview, the build resolves one per step and writes them to the compact
+record's `o.s` (§18), and below the switch zoom that step's request
+renders that step's own pixels. Where the build resolved none for a step
+— a collection declaring only the one collection-level overview, an Item
+that could not be read, an Item declaring no overview — the request
+answers **204**. What a non-default step must never get is the DEFAULT
+step's overview: that is one date's pixels answering for another under a
+confident 200, which would make every quarter of a quarterly mosaic
+byte-identical below the switch zoom. (Issue #108 closed the gap this
+rule originally described, when the build resolved only the default
+step's overview and every other step therefore answered 204.) (c) A
 known step whose derived document carries no coverage for the tile answers
 204, like any other empty mosaic read; a derived document that does not
 load **at all** is the table's "dataset read error" 502, exactly as a

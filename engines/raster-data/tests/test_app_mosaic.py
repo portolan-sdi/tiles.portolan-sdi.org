@@ -1161,6 +1161,64 @@ def test_a_non_default_step_below_the_floor_is_204_never_another_date(tmp_path: 
     app.state.cache.close_all()
 
 
+# --- issue #108: per-step overviews. R10(b)'s 204 was honest about what
+#     the build resolved, not about what STAC offers -- every quarter of
+#     the sentinel-2 collection declares its own overview.tif. Where the
+#     build publishes one per step, the substitution is that step's own
+#     pixels; where it does not, R10(b) stands exactly as before.
+
+
+def test_a_non_default_step_below_the_floor_renders_its_own_overview(tmp_path: Path):
+    """The gap #108 closes. Falsifiable against the default quarter's
+    overview, which is a different colour here: serving the wrong date's
+    pixels under a 200 is the failure R10 exists to prevent, so "a 200"
+    alone is not enough to assert."""
+    past = tmp_path / "overview-2025.Q3.tif"
+    write_rgb_cog(past, values=(20, 40, 60))
+    app = _stepped_overview_app(
+        tmp_path, ["2025.Q3", "2025.Q4"], overview={"s": {"2025.Q3": str(past)}}
+    )
+    client = TestClient(app)
+
+    below = client.get(
+        f"/raster/{MOSAIC_ID}/natural/2025.Q3/{OVERVIEW_Z}/{OVERVIEW_X}/{OVERVIEW_Y}.png"
+    )
+    default = client.get(
+        f"/raster/{MOSAIC_ID}/natural/2025.Q4/{OVERVIEW_Z}/{OVERVIEW_X}/{OVERVIEW_Y}.png"
+    )
+    assert below.status_code == 200
+    assert below.headers["content-type"] == "image/png"
+    assert default.status_code == 200
+    assert below.content != default.content
+    # Read as an ordinary single COG under its own ReaderCache key, never
+    # through the mosaic index -- the same swap the default step gets.
+    assert app.state.mosaic_cache.fetches == 0
+    app.state.cache.close_all()
+
+
+def test_a_step_the_build_published_no_overview_for_is_still_204(tmp_path: Path):
+    """R10(b)'s residue, unchanged: per-step overviews exist only where
+    the publisher's own Items declare them, so a step with none must
+    still answer 204 rather than fall back to the default quarter's
+    pixels."""
+    past = tmp_path / "overview-2025.Q3.tif"
+    write_rgb_cog(past, values=(20, 40, 60))
+    app = _stepped_overview_app(
+        tmp_path,
+        ["2025.Q2", "2025.Q3", "2025.Q4"],
+        overview={"s": {"2025.Q3": str(past)}},
+    )
+    client = TestClient(app)
+
+    resp = client.get(
+        f"/raster/{MOSAIC_ID}/natural/2025.Q2/{OVERVIEW_Z}/{OVERVIEW_X}/{OVERVIEW_Y}.png"
+    )
+    assert resp.status_code == 204
+    assert resp.content == b""
+    assert app.state.cache.opens == 0
+    app.state.cache.close_all()
+
+
 # ---------------------------------------------------------------------------
 # Task 8 (multi-asset RGB mosaics): the engine resolves ITEM GROUPS.
 #

@@ -44,7 +44,11 @@ def tile_bounds(z: int, x: int, y: int) -> tuple[float, float, float, float]:
 
 
 def write_rgb_cog(
-    path: Path, *, size: int = 256, tile: tuple[int, int, int] = (TILE_Z, TILE_X, TILE_Y)
+    path: Path,
+    *,
+    size: int = 256,
+    tile: tuple[int, int, int] = (TILE_Z, TILE_X, TILE_Y),
+    values: tuple[int, int, int] = (120, 140, 160),
 ) -> None:
     """A 3-band uint8 COG, valid data everywhere, covering ``tile`` exactly
     (default ``TILE``) -- the "natural" preset (bidx [1, 2, 3]) fixture.
@@ -55,9 +59,11 @@ def write_rgb_cog(
     left, bottom, right, top = tile_bounds(*tile)
     transform = from_bounds(left, bottom, right, top, size, size)
     data = np.zeros((3, size, size), dtype="uint8")
-    data[0] = 120
-    data[1] = 140
-    data[2] = 160
+    # ``values`` is overridable (issue #108) so a caller can write two
+    # COGs that are byte-distinguishable through the render path -- what
+    # proves a per-step overview served THAT step's pixels and not some
+    # other date's.
+    data[0], data[1], data[2] = values
     with rasterio.open(
         path,
         "w",

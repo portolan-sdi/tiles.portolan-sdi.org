@@ -1849,11 +1849,32 @@ order) — and a document whose arrays are ragged, whose `assets` is
 absent, repeats a band key, or does not name arrays the document
 carries, or which crosses the two shapes answers 204 (the "loaded, no
 coverage" row), never an error and never a group whose bands belong to
-different items. **Until the render path can composite a band group, a
-resolved group of more than one band also answers 204**, before any
-dataset is opened: publishing a group is a data-only edit, and reading
-one band of it would answer 200 with a plausible single-band picture,
-which is worse than no picture. Three
+different items. A resolved group of more than one band is then
+**stacked**: each band's href is read on its own (its own `ReaderCache`
+entry, keyed by its own URL, read serially — no inner concurrency, for
+the same reason `threads=1` adds none across items), and the N
+single-band reads become ONE N-band image whose mask is the **union** of
+the bands' invalidity, so **a pixel is valid only where every band is
+valid**. Two-thirds of a colour is not a colour: leaving the per-band
+masks independent would let first-wins treat such a pixel as covered and
+paint it from whichever bands happened to read, where unioning makes the
+stacked item honestly not-covering there and hands the pixel to the next
+item. A constituent that does not answer with exactly one band (a
+multi-band COG, or a preset whose `bidx` selects several bands out of
+one) fails the whole **item**, not the tile: a two-band stack rendered as
+RGB would silently recolour the world, and a four-band one is not the
+group the document declared either. Everything else is unchanged by the
+width — `mosaic_reader` sees one item per entry either way, so first-wins
+across items, the per-asset failure rule (a 404 or a timeout on ANY band
+drops that item and the tile degrades to the items after it) and timeout
+poisoning (every href of every candidate group) all apply to the stacked
+image exactly as they do to a single-band one.
+
+A mosaic read — single-asset or band group — receives the resolved
+preset's **read-time** arguments (`nodata`, `bidx`, `resampling`), passed
+to every constituent read exactly as a single-dataset record's are passed
+to its one read. This is what makes a declared fill (Sentinel-2 L2A's
+`-32768`) transparent rather than black. Three
 outcomes, layered onto
 the table below: the root document, or the one shard this tile needs, was
 never fetched successfully (no "last good copy" exists yet) → 502, the

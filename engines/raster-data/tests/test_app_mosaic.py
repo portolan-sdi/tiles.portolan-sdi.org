@@ -31,6 +31,7 @@ from make_fixtures import (  # noqa: E402
     TILE_Z,
     write_nodata_cog,
     write_rgb_cog,
+    write_single_band_cog,
 )
 
 from portolan_raster_data.app import create_app  # noqa: E402
@@ -336,6 +337,26 @@ def test_a_cog_mosaic_tile_renders_real_pixels_through_a_preset(tmp_path: Path):
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "image/png"
     assert int(resp.headers["content-length"]) == len(resp.content)
+
+    # Task 9: the preset's READ-time arguments now reach a mosaic's
+    # constituent reads too (they reached the single-asset path only
+    # before), so this preset's own ``"i"`` is no longer inert here. Asserted
+    # on the image rather than the PNG: a 3-band and a 1-band read both
+    # encode to a plausible PNG, so only the band count can tell them apart.
+    from portolan_raster_data import app as app_module
+
+    for bidx, bands in (([1, 2, 3], 3), ([1], 1)):
+        image, _colormap = app_module._render_mosaic_tile(
+            app.state.cache,
+            app.state.mosaic_cache,
+            {"u": f"file://{tmp_path / 'mosaic.json'}", "k": "cog-mosaic"},
+            {"i": bidx},
+            REQUEST_Z,
+            REQUEST_X,
+            REQUEST_Y,
+            {},
+        )
+        assert image.array.shape[0] == bands
     app.state.cache.close_all()
 
 
@@ -1397,19 +1418,14 @@ def test_a_timed_out_mosaic_read_poisons_every_href_of_every_group():
     }
 
 
-def test_a_band_group_tile_is_204_until_task_9_can_stack_it(tmp_path: Path):
-    """Review round 1, Important 1: publishing a band group is a DATA-only
-    edit (an ``assets:`` list in ``sources/overrides.yaml``), so the render
-    path can meet a multi-band group before Task 9 teaches it to stack
-    one. Reading the first band alone would answer 200 with a plausible
-    RED-ONLY tile -- a wrong picture under a confident status, the worst
-    of the available answers. Until Task 9 lands, a multi-band group is
-    simply not renderable: the same 204 any other uncoverable tile gets,
-    and nothing opened."""
-    # REAL COGs, each covering the requested tile exactly: reading the
-    # first band alone would genuinely succeed here, so this test fails
-    # for the right reason (a wrong 200) without the gate, not because a
-    # fabricated path happened not to open.
+def test_a_band_group_tile_renders_every_band_of_every_item(tmp_path: Path):
+    """The Task-8 gate's successor (it answered 204 for any group wider
+    than one band, deliberately, until a stack existed). Publishing a band
+    group is a DATA-only edit (an ``assets:`` list in ``sources/
+    overrides.yaml``), so the render path meets one with no code change --
+    and now composites it: every band of every candidate item is read and
+    stacked, never the first band alone under a confident 200."""
+    # REAL COGs, each covering the requested tile exactly.
     quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
     items: dict[str, list[str]] = {}
     for key in GROUP_ASSETS:
@@ -1423,22 +1439,24 @@ def test_a_band_group_tile_is_204_until_task_9_can_stack_it(tmp_path: Path):
     doc["assets"] = list(GROUP_ASSETS)
     doc["items"] = items
     doc["tiles"] = {quadkey: [0, 1]}
-    app = _make_app(tmp_path, doc, dataset_cache_size=16)
+    app = _make_app(tmp_path, doc, dataset_cache_size=16, presets={"default": {"i": [1]}})
     client = TestClient(app)
 
     resp = client.get(_request_path())
-    assert resp.status_code == 204
-    assert resp.content == b""
-    # The documents WERE read and the groups WERE resolved -- this is the
-    # render gate, not a resolution failure -- but no COG was opened.
-    assert app.state.mosaic_cache.fetches == 1
-    assert app.state.cache.opens == 0
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert len(resp.content) > 0
+    # First-wins across ITEMS still holds: item "a" covers the tile wholly,
+    # so item "b" is never opened -- three opens, one per band of the one
+    # item that answered, never six.
+    assert app.state.cache.opens == 3
     app.state.cache.close_all()
 
 
-def test_a_single_asset_mosaic_still_renders_after_the_band_group_gate(tmp_path: Path):
-    """The gate above is on GROUP WIDTH, never on the document shape: a
-    1-tuple is exactly as renderable as it was before groups existed."""
+def test_a_single_asset_mosaic_still_renders_through_the_group_path(tmp_path: Path):
+    """The stacking branch is on GROUP WIDTH, never on the document shape:
+    a 1-tuple (every mosaic this service has published) is read exactly as
+    it was before groups existed -- one open, one read, no stack."""
     rgb_path = tmp_path / "a.tif"
     write_rgb_cog(rgb_path)
     quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
@@ -1449,3 +1467,171 @@ def test_a_single_asset_mosaic_still_renders_after_the_band_group_gate(tmp_path:
     assert resp.status_code == 200
     assert app.state.cache.opens == 1
     app.state.cache.close_all()
+
+
+# ---------------------------------------------------------------------------
+# Task 9: stacking a band group, and the preset's read-time arguments
+#
+# A band group's constituents are SINGLE-BAND COGs (one per band of one
+# item), so rendering one means reading N of them and stacking the reads
+# into one N-band image whose mask is the UNION of their invalidity -- a
+# pixel is valid only where EVERY band is. Everything the single-asset
+# path already does (first-wins across items, §17's per-item failure
+# degradation, timeout poisoning) then applies to that stacked image
+# unchanged, because from ``mosaic_reader``'s point of view one item is
+# still one read.
+# ---------------------------------------------------------------------------
+
+
+def _group_items(tmp_path: Path, groups: list[tuple[str, ...]]) -> dict:
+    """A band-group document over ``groups`` (one href tuple per item, in
+    ``GROUP_ASSETS`` order), in sync's own real shape."""
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    doc = _mosaic_doc(quadkey, [])
+    doc["assets"] = list(GROUP_ASSETS)
+    doc["items"] = {
+        key: [group[band] for group in groups] for band, key in enumerate(GROUP_ASSETS)
+    }
+    doc["tiles"] = {quadkey: list(range(len(groups)))}
+    doc["item_count"] = len(groups)
+    return doc
+
+
+def _good_group(
+    tmp_path: Path,
+    *,
+    name: str = "a",
+    values: tuple[int, int, int] = (10, 20, 30),
+    nodata: int | None = -32768,
+) -> tuple[str, ...]:
+    """One renderable item: three real single-band int16 COGs, each
+    covering the requested tile exactly, in ``GROUP_ASSETS`` band order."""
+    hrefs = []
+    for key, value in zip(GROUP_ASSETS, values, strict=True):
+        path = tmp_path / f"{name}_{key}.tif"
+        write_single_band_cog(path, value=value, nodata=nodata)
+        hrefs.append(str(path))
+    return tuple(hrefs)
+
+
+def _request_mosaic_tile(tmp_path: Path, *, groups: list[tuple[str, ...]], preset=None):
+    """A real request against a band-group mosaic over ``groups``."""
+    app = _make_app(
+        tmp_path,
+        _group_items(tmp_path, groups),
+        dataset_cache_size=32,
+        presets={"default": preset if preset is not None else {}},
+    )
+    try:
+        return TestClient(app).get(_request_path())
+    finally:
+        app.state.cache.close_all()
+
+
+def _read_mosaic_tile(tmp_path: Path, *, bands: list[tuple[int, str]], preset=None):
+    """The stacked ``ImageData`` for a one-item band group whose bands hold
+    ``bands``' values -- the render branch called directly, so a test can
+    assert on the PIXELS and the MASK rather than on PNG bytes.
+
+    Each fixture COG declares **no** nodata of its own: a file-declared
+    ``-32768`` is masked by rio-tiler from the dataset's own metadata, so a
+    nodata test over one would pass whether or not the preset ever reached
+    the read (``write_single_band_cog``'s own docstring)."""
+    from portolan_raster_data import app as app_module
+
+    assert [key for _value, key in bands] == GROUP_ASSETS
+    group = _good_group(tmp_path, values=tuple(value for value, _key in bands), nodata=None)
+    app = _make_app(tmp_path, _group_items(tmp_path, [group]), dataset_cache_size=32)
+    record = {"u": f"file://{tmp_path / 'mosaic.json'}", "k": "cog-mosaic"}
+    try:
+        image, _colormap = app_module._render_mosaic_tile(
+            app.state.cache,
+            app.state.mosaic_cache,
+            record,
+            preset if preset is not None else {},
+            REQUEST_Z,
+            REQUEST_X,
+            REQUEST_Y,
+            {},
+        )
+        return image
+    finally:
+        app.state.cache.close_all()
+
+
+def test_three_single_band_cogs_stack_into_one_rgb_tile(tmp_path: Path):
+    """The whole point: three one-band reads become ONE three-band image,
+    in the document's own declared band order -- never three images, and
+    never the first band alone."""
+    image = _read_mosaic_tile(tmp_path, bands=[(10, "B04"), (20, "B03"), (30, "B02")])
+    assert image.array.shape[0] == 3
+    assert [int(image.array[b].compressed()[0]) for b in range(3)] == [10, 20, 30]
+
+
+def test_a_preset_nodata_reaches_the_constituent_reads(tmp_path: Path):
+    """Spec call 3. ``_render_mosaic_tile`` took no preset at all before
+    this task, so ``_part_args``' ``nodata``/``indexes``/``resampling_method``
+    reached the single-asset path only -- and Sentinel-2's own ``-32768``
+    fill rendered as black pixels, not as transparency."""
+    image = _read_mosaic_tile(
+        tmp_path,
+        bands=[(-32768, "B04"), (20, "B03"), (30, "B02")],
+        preset={"d": -32768, "r": [[0, 2500]]},
+    )
+    assert bool(image.array.mask[0].all())
+
+
+def test_a_pixel_is_valid_only_where_every_band_is_valid(tmp_path: Path):
+    """Spec call 3's other half: the mask is the UNION of the bands'
+    invalidity. One band's fill makes the pixel invalid in every band, so
+    the stacked item is not "covering" there at all -- which is what lets
+    first-wins hand the pixel to the next item instead of painting a
+    two-thirds-complete colour."""
+    image = _read_mosaic_tile(
+        tmp_path,
+        bands=[(-32768, "B04"), (20, "B03"), (30, "B02")],
+        preset={"d": -32768},
+    )
+    assert bool(image.array.mask.all())
+
+
+def test_a_wholly_nodata_band_group_is_204_not_a_black_tile(tmp_path: Path):
+    """The request-level consequence of the rule above: a group whose red
+    band is all fill answers the same 204 a wholly-nodata single COG does
+    (§17's table), never a confident 200 over black."""
+    group = _good_group(tmp_path, values=(-32768, 20, 30), nodata=None)
+    resp = _request_mosaic_tile(tmp_path, groups=[group], preset={"d": -32768})
+    assert resp.status_code == 204
+    assert resp.content == b""
+
+
+def test_an_item_whose_band_cannot_be_read_degrades_to_the_remaining_items(tmp_path: Path):
+    """§17's per-asset failure rule, at GROUP granularity: a timeout or a
+    404 on ANY band poisons the whole item (a two-thirds item is not an
+    item), and the tile still renders from the items after it -- listed
+    FIRST here, so a path that aborted the tile over one bad group could
+    not pass by accident."""
+    broken = tuple(str(tmp_path / name) for name in ("missing.tif", "also_missing.tif", "x.tif"))
+    resp = _request_mosaic_tile(tmp_path, groups=[broken, _good_group(tmp_path)])
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert len(resp.content) > 0
+
+
+def test_a_group_that_cannot_produce_every_band_is_never_rendered_short(tmp_path: Path):
+    """A 2-band image rendered as RGB would silently recolour the world, and
+    a 4-band one is not the group the document declared either. A
+    constituent that does not answer with exactly ONE band fails the whole
+    item, so the only group here leaves nothing renderable: 204, never a
+    200 over a mis-banded stack."""
+    group = list(_good_group(tmp_path))
+    # A real, readable, tile-covering COG -- with THREE bands, so a stack
+    # that merely concatenated whatever each read returned would answer
+    # 200 with five bands in RGB order nobody declared.
+    wrong_width = tmp_path / "a_B03_rgb.tif"
+    write_rgb_cog(wrong_width)
+    group[1] = str(wrong_width)
+
+    resp = _request_mosaic_tile(tmp_path, groups=[tuple(group)])
+    assert resp.status_code == 204
+    assert resp.content == b""

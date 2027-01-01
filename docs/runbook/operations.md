@@ -880,7 +880,8 @@ bounded, not eliminated. A `cog-mosaic` record is a special case
 (`app.py`'s `_poison_timed_out_entries`): the mosaic record's own key
 (`record["u"]`, the `mosaic.json` URL) is never itself inserted into
 `ReaderCache` -- only each constituent item's own `(href, None, None)`
-key is, inside `_render_mosaic_tile`'s `_read_one` -- so poisoning the
+key is, inside `_render_mosaic_tile`'s `_read_band` (one per BAND of one
+item, for a band group) -- so poisoning the
 mosaic record's key would be a true no-op, leaving the real stuck
 constituent reader (and the lock a worker thread may still hold inside
 it) to survive indefinitely, with every later request for a quadkey

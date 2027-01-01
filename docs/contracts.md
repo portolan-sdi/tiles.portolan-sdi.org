@@ -917,12 +917,19 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   route says. Exact shape (issue #41, #36 G4 -- this bullet previously
   named the document without saying what is in it):
   `{"tilejson":"3.0.0","name","tiles":["{PUBLIC_BASE}/raster/{raster ID}/{preset}/{z}/{x}/{y}.png"],"minzoom","maxzoom","bounds":[w,s,e,n],"center":[lon,lat,zoom],"tileSize":256,"attribution","scheme":"xyz"}`,
-  plus `portolan:source` when the record has one. Everything a MapLibre
-  `{type: "raster"}` source needs and nothing more: `tileSize` is **always
-  the integer 256**, stating §17's own fixed tile size in the one document
-  a raster source is built from (a vector TileJSON has no such field, and
-  a raster one has no `vector_layers` -- §18's "no presets, no tiles, no
-  TileJSON" means a document only ever exists for a servable preset).
+  plus `portolan:source` when the record has one, plus `steps` and
+  `default_step` (§6's time axis, `documents.build_raster_tilejson`) when
+  the record has one -- `steps` oldest first, `default_step` the last of
+  them -- both omitted entirely, never written `null`, on a record with no
+  time axis (finding 5, 2027-01-01 adversarial review: this bullet's own
+  "and nothing more" previously read as exhaustive without naming them;
+  it is not a correction of behavior, only of this sentence). Everything
+  else a MapLibre `{type: "raster"}` source needs and nothing more:
+  `tileSize` is **always the integer 256**, stating §17's own fixed tile
+  size in the one document a raster source is built from (a vector
+  TileJSON has no such field, and a raster one has no `vector_layers` --
+  §18's "no presets, no tiles, no TileJSON" means a document only ever
+  exists for a servable preset).
   `minzoom`/`maxzoom` are the record's own (§18: `minzoom` is a hard
   floor, so a client that honours it never asks for the 204 below it --
   which is also why a mosaic with an overview fallback advertises

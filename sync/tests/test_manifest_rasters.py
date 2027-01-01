@@ -2023,3 +2023,47 @@ def test_a_hive_glob_mirror_still_serves_its_steps_through_the_column(tmp_path):
     assert not any("not served as steps" in w for w in result.warnings), result.warnings
     assert not any("not a legal URL segment" in w for w in result.warnings), result.warnings
     jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+
+# ---------------------------------------------------------------------------
+# _refuse_colliding_step_axes (review finding P3-l)
+# ---------------------------------------------------------------------------
+
+
+def _colliding_record(payload: dict) -> dict:
+    """A stepped mosaic one of whose step labels is also one of its own
+    preset ids -- the shape ``_refuse_colliding_step_axes`` collapses."""
+    return {
+        "presets": {"visual": {}},
+        "steps": ["2025.Q3", "visual"],
+        "default_step": "visual",
+        "step_mosaics": {"2025.Q3": dict(payload), "visual": dict(payload)},
+        "bounds": [0.0, 1.0, 2.0, 3.0],
+        "minzoom": 5,
+        "maxzoom": 12,
+        "overview_href": None,
+    }
+
+
+def test_a_collapsed_step_axis_takes_the_surviving_payloads_bounds():
+    payload = {"minzoom": 8, "maxzoom": 12, "bounds": [10.0, 11.0, 12.0, 13.0]}
+    records = {"synthcat/grid/mosaic/visual": _colliding_record(payload)}
+    warnings: list[str] = []
+    manifest._refuse_colliding_step_axes(records, warnings=warnings)
+
+    record = records["synthcat/grid/mosaic/visual"]
+    assert record["steps"] is None
+    assert record["bounds"] == [10.0, 11.0, 12.0, 13.0]
+    assert len(warnings) == 1, warnings
+
+
+def test_a_collapsed_step_axis_keeps_its_bounds_when_the_payload_has_none():
+    """P3-l: a mosaic payload may carry no ``bounds``; writing ``None``
+    over the record's own would hand every downstream reader a null where
+    every other path guarantees a list."""
+    payload = {"minzoom": 8, "maxzoom": 12}
+    records = {"synthcat/grid/mosaic/visual": _colliding_record(payload)}
+    warnings: list[str] = []
+    manifest._refuse_colliding_step_axes(records, warnings=warnings)
+
+    assert records["synthcat/grid/mosaic/visual"]["bounds"] == [0.0, 1.0, 2.0, 3.0]

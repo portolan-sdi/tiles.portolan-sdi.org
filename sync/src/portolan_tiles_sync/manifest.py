@@ -3412,7 +3412,13 @@ def _refuse_colliding_step_axes(
                 # own 0 when ``_attach_mosaic_overviews`` (which ran
                 # before this) found one -- that is #36 G3's rule, and
                 # only ``mosaic_minzoom`` is the index's own floor.
-                record["bounds"] = payload.get("bounds")
+                # Only when the payload HAS one (review finding P3-l): a
+                # payload without ``bounds`` must not write ``None`` over
+                # the record's own, which every other path guarantees is a
+                # list once a record has been built.
+                payload_bounds = payload.get("bounds")
+                if payload_bounds is not None:
+                    record["bounds"] = payload_bounds
                 record["maxzoom"] = payload["maxzoom"]
                 record["mosaic_minzoom"] = payload["minzoom"]
                 if record.get("overview_href") is None:

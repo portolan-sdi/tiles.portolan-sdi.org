@@ -2268,13 +2268,22 @@ same way `deny.yaml`'s own unmatched entries are.
   **item-level** form, for a collection whose real unit of publication is
   a period (`sentinel-2-quarterly-cloudless-mosaics`' quarters): each
   period's own `items.parquet` and overview COG are declared on that
-  period's **Item**, not on the collection. The item id is one segment and
-  sits before the literal `mosaic` segment; the longest matching
+  period's **Item**, not on the collection. The item id is one segment,
+  sits before the literal `mosaic` segment, and must already satisfy this
+  section's own segment grammar — `ids.is_valid_segment` and at most
+  `rasters.MAX_ASSET_KEY_LENGTH` (64) characters, checked before any
+  lookup or request, because that segment reaches the raster ID and so
+  every URL the catalog index advertises. (An id is never *sanitized*
+  into shape here: `mosaics.item_hrefs` keys items by their JSON's
+  filename stem, so a hive-named `quarter=2025.Q4.json` offers the stem
+  `quarter=2025`, which is refused with a warning rather than silently
+  renamed to something the publisher does not link.) The longest matching
   collection path wins, so one collection cannot claim another's ids.
   Such a target scans the mirror that Item declares
   (`mosaics.item_mirror_assets` — role `collection-mirror` with the
-  parquet type first, then `mosaics.ITEMS_ASSET_KEYS` by key, then the key
-  `data` *carrying* the parquet type), never the collection's, which for
+  parquet type first, then `mosaics.ITEMS_ASSET_KEYS` or the key `data`,
+  every one of those key fallbacks *requiring* the parquet type, unlike a
+  collection's key-only fallback), never the collection's, which for
   this shape holds some other period's table or none. The **same** Item's
   overview COG (role `overview`, an `image/tiff` type) is read from that
   one document at the same time and carried on the target, so attaching a
@@ -2284,12 +2293,18 @@ same way `deny.yaml`'s own unmatched entries are.
 
 **An Item document is fetched only for an item id an override names.**
 Detection reads the collection JSON the crawl already holds and nothing
-else; the item-level form adds exactly one `rel="item"` lookup
-(`mosaics.item_hrefs`) and one GET per such id, through the same
-https-only, timeout, size-capped reader as the crawl
-(`manifest._fetch_item_document`). An id whose item the collection does
-not link is skipped before any request; an unreachable, non-mapping, or
-mirror-less Item is skipped with a warning and costs that id alone (§8).
+else; the item-level form adds one `rel="item"` lookup
+(`mosaics.item_hrefs`) and **one GET per Item named by at least one
+override id**, through the same https-only, timeout, size-capped reader
+as the crawl (`manifest._fetch_item_document`). Both the link map and the
+document are memoized for the length of one `_mosaic_targets` call
+(`manifest._ItemDocuments`), so two band groups on one quarter are two
+records and one request, and a failed read is not retried — never across
+runs, since a publisher may have changed the document. An id whose item
+the collection does not link, or whose item segment is not a legal one,
+is skipped before any request; an unreachable, non-mapping, or
+mirror-less Item is skipped with a warning and costs that id alone, each
+id getting its own warning (§8).
 
 An override's `assets:` (the ordered band group) is checked against the
 collection's declared `item_assets` **before**

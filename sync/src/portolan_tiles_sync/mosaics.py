@@ -262,13 +262,14 @@ MOSAIC_QUADKEY_ZOOM = 8
 ITEMS_ASSET_KEYS = ("geoparquet-items", "items", "quads")
 
 #: The one extra key ``item_mirror_assets`` accepts for an ITEM's own
-#: mirror, and only when it carries ``MIRROR_TYPE``:
-#: ``sentinel-2-quarterly-cloudless-mosaics`` keys each quarter's
+#: mirror: ``sentinel-2-quarterly-cloudless-mosaics`` keys each quarter's
 #: ``items.parquet`` ``data`` and roles it ``["data"]``, so neither the
 #: spec role nor ``ITEMS_ASSET_KEYS`` claims it. Deliberately NOT in
 #: ``ITEMS_ASSET_KEYS``: ``data`` is what most collections key their one
-#: COLLECTION-level raster asset, and a key-only match there would point
-#: the items scan at a GeoTIFF.
+#: COLLECTION-level raster asset, whose key fallback is key-only, so a
+#: match there would point the items scan at a GeoTIFF. Every item-level
+#: key fallback, this one included, additionally requires
+#: ``MIRROR_TYPE``.
 ITEM_MIRROR_FALLBACK_KEY = "data"
 
 #: ``portolan-spec`` ``formats.md`` ("Item mirror") makes exactly this
@@ -430,10 +431,22 @@ def items_asset_href(collection_original: Mapping[str, Any]) -> str | None:
     return _mirror_href(collection_original, ITEMS_ASSET_KEYS)
 
 
-def _mirror_href(document: Mapping[str, Any], keys: Sequence[str]) -> str | None:
+def _mirror_href(
+    document: Mapping[str, Any], keys: Sequence[str], *, typed_keys: bool = False
+) -> str | None:
     """``items_asset_href``'s resolution, parameterized by the key
     fallback so an ITEM's own mirror (``item_mirror_assets``) resolves by
-    the same rules against a different key list."""
+    the same rules against a different key list.
+
+    ``typed_keys`` makes the KEY fallback require ``MIRROR_TYPE`` too.
+    Off for a collection (``items_asset_href``), whose key-only fallback
+    is load-bearing and must stay byte-for-byte what it was: 3 of the 5
+    catalogs surveyed for #36 key their mirror correctly and role it
+    wrongly, and one declares no media type at all. On for an Item, which
+    no catalog has ever resolved this way, so requiring the type costs
+    nothing and stops an ``items``/``quads``/``data`` key that points at a
+    COG from aiming the DuckDB scan at a GeoTIFF.
+    """
     assets = document.get("assets")
     if not isinstance(assets, Mapping):
         return None
@@ -444,7 +457,10 @@ def _mirror_href(document: Mapping[str, Any], keys: Sequence[str]) -> str | None
     if by_role:
         return _asset_href(assets[by_role[0]])
     for key in keys:
-        href = _asset_href(assets.get(key))
+        asset = assets.get(key)
+        if typed_keys and not _is_parquet_asset(asset):
+            continue
+        href = _asset_href(asset)
         if href is not None:
             return href
     return None
@@ -517,25 +533,27 @@ def item_mirror_assets(
 
     The mirror resolves by the same rules as a collection's
     (``_mirror_href``: role ``collection-mirror`` with the parquet type
-    first, whatever its key, then ``ITEMS_ASSET_KEYS`` by key), with one
-    extra fallback: the key ``data`` **carrying the parquet media type**.
-    ``sentinel-2-quarterly-cloudless-mosaics`` roles its quarter mirror
-    ``["data"]`` and keys it ``data``, so nothing above claims it. The
-    type is required for that key alone because ``data`` names no format
-    the way ``geoparquet-items`` does -- without it, an Item whose
-    ``data`` asset is a thumbnail or a COG would point the DuckDB scan at
-    something that is not an items table at all.
+    first, whatever its key, then ``ITEMS_ASSET_KEYS`` by key), with two
+    differences, both item-only:
+
+    - the key ``ITEM_MIRROR_FALLBACK_KEY`` (``data``) is accepted too.
+      ``sentinel-2-quarterly-cloudless-mosaics`` roles its quarter mirror
+      ``["data"]`` and keys it ``data``, so nothing above claims it;
+    - **every** key fallback requires the parquet media type
+      (``_mirror_href``'s ``typed_keys``). A collection's key-only
+      fallback exists because real catalogs key their mirror right and
+      role it wrong; no Item has ever been resolved this way, so
+      requiring the type costs nothing and stops an ``items``/``quads``/
+      ``data`` key that points at a thumbnail or a COG from aiming the
+      DuckDB scan at something that is not an items table at all.
 
     The overview resolves through ``overview_asset_href`` unchanged: it
     reads only ``assets``, and role ``overview`` plus an ``image/tiff``
     type means the same thing on an Item as on a Collection.
     """
-    mirror = _mirror_href(item_document, ITEMS_ASSET_KEYS)
-    if mirror is None:
-        assets = item_document.get("assets")
-        candidate = assets.get(ITEM_MIRROR_FALLBACK_KEY) if isinstance(assets, Mapping) else None
-        if _is_parquet_asset(candidate):
-            mirror = _asset_href(candidate)
+    mirror = _mirror_href(
+        item_document, (*ITEMS_ASSET_KEYS, ITEM_MIRROR_FALLBACK_KEY), typed_keys=True
+    )
     overview = overview_asset_href(item_document)
     return (
         urljoin(item_href, mirror) if mirror is not None else None,

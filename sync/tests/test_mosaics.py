@@ -2988,6 +2988,30 @@ def test_item_mirror_assets_passes_an_absolute_href_through_unjoined():
     )
 
 
+def test_item_mirror_assets_requires_the_parquet_type_on_every_key_fallback():
+    """Review finding 4. An ITEM's ``items``/``quads``/``data`` key
+    pointing at a COG must not aim the DuckDB scan at a GeoTIFF. The
+    COLLECTION-level fallback (``items_asset_href``) stays key-only and
+    untouched -- three real registry catalogs key their mirror correctly
+    and role it wrongly, and one of them declares no type at all."""
+    for key in ("geoparquet-items", "items", "quads", "data"):
+        doc = {
+            "assets": {
+                key: {
+                    "href": "./scene.tif",
+                    "type": "image/tiff; application=geotiff",
+                    "roles": ["data"],
+                }
+            }
+        }
+        assert mosaics.item_mirror_assets(doc, "https://e.com/q/2025.Q4.json")[0] is None, key
+        # The same key with the parquet type IS the mirror.
+        doc["assets"][key]["type"] = "application/vnd.apache.parquet"
+        assert mosaics.item_mirror_assets(doc, "https://e.com/q/2025.Q4.json")[0] == (
+            "https://e.com/q/scene.tif"
+        ), key
+
+
 def test_item_mirror_assets_is_empty_for_an_item_with_no_usable_asset():
     assert mosaics.item_mirror_assets({}, "https://e.com/q/2025.Q4.json") == (None, None)
     assert mosaics.item_mirror_assets({"assets": "nope"}, "https://e.com/a.json") == (None, None)

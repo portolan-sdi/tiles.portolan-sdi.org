@@ -1711,6 +1711,57 @@ def _fetch_item_document(item_href: str) -> Mapping[str, Any]:
     return json.loads(read_text(item_href))
 
 
+#: §18's own raster-ID segment bound, the one ``rasters.
+#: sanitize_asset_key`` already enforces on an asset segment, applied to
+#: an override's ITEM segment too (review finding 1). ``ids.
+#: is_valid_segment`` alone allows 200 characters -- §1's bound for a
+#: collection-path segment, which is not this one.
+_MAX_ID_SEGMENT_LENGTH = rasters_mod.MAX_ASSET_KEY_LENGTH
+
+
+class _ItemDocuments:
+    """Every Item document and ``rel="item"`` link map ONE
+    ``_mosaic_targets`` call needs, each read at most once (review
+    finding 3).
+
+    Two band groups on the same quarter are two raster ids and one Item:
+    without this the document was fetched once per id. A FAILURE is
+    memoized too, so a 404 on a quarter three overrides name costs one
+    request -- each id still gets its own warning, because each id is
+    skipped on its own.
+
+    Deliberately per call, not per process: a later run must re-read a
+    document the publisher may have changed.
+    """
+
+    __slots__ = ("_documents", "_fetch", "_links")
+
+    def __init__(self, fetch_item: Callable[[str], Mapping[str, Any]]) -> None:
+        self._fetch = fetch_item
+        self._links: dict[str, dict[str, str]] = {}
+        self._documents: dict[str, Any] = {}
+
+    def href_for(self, collection: Collection, item_id: str) -> str | None:
+        """That Item's own absolute JSON href, from the collection JSON
+        the crawl already holds -- no request, ever."""
+        links = self._links.get(collection.href)
+        if links is None:
+            links = mosaics_mod.item_hrefs(collection.original, collection.href)
+            self._links[collection.href] = links
+        return links.get(item_id)
+
+    def document(self, item_href: str) -> Any:
+        """The Item document at ``item_href``, or the exception reading it
+        raised -- the caller reports that rather than re-raising it
+        (contracts.md §8)."""
+        if item_href not in self._documents:
+            try:
+                self._documents[item_href] = self._fetch(item_href)
+            except Exception as error:  # noqa: BLE001 -- reported, never raised
+                self._documents[item_href] = error
+        return self._documents[item_href]
+
+
 def _override_band_group_keys(
     raster_id: str,
     asset_segment: str,
@@ -1763,7 +1814,7 @@ def _override_mosaic_target(
     entry: sources_mod.RasterOverrideEntry,
     by_prefix: Mapping[str, Collection],
     *,
-    fetch_item: Callable[[str], Mapping[str, Any]],
+    items: _ItemDocuments,
     warnings: list[str],
 ) -> _MosaicTarget | None:
     """The target one ``mosaic: true`` override proposes, or ``None``
@@ -1776,8 +1827,9 @@ def _override_mosaic_target(
        collection's own mirror is scanned for the id's last segment;
     2. ``{catalog}/{collection path}/{item id}/mosaic/{asset segment}``
        -- the item-level form (task-3 brief). The collection's own
-       ``rel="item"`` links say where that Item is, ONE document is
-       fetched, and the mirror it declares
+       ``rel="item"`` links say where that Item is, its document is read
+       (once per Item per run, whatever it is named by --
+       ``_ItemDocuments``), and the mirror it declares
        (``mosaics.item_mirror_assets``) is what the target scans -- never
        the collection's, which for this shape holds a different quarter
        or nothing at all.
@@ -1813,12 +1865,30 @@ def _override_mosaic_target(
         if "/" in item_id or "/" in asset_segment:
             continue
         collection = by_prefix[prefix]
+        # §1/§18's own segment grammar, on the segment that reaches the
+        # raster ID and therefore every URL the catalog index advertises
+        # (review finding 1). ``mosaics.item_hrefs`` keys by the item
+        # JSON's filename STEM, so a hive-named ``quarter=2025.Q4.json``
+        # yields the stem ``quarter=2025`` -- an override author copying
+        # the publisher's own stems would otherwise publish a record whose
+        # segment carries ``=``, and the edge refuses every one of its
+        # URLs before origin is consulted. Checked before the link lookup
+        # and the fetch: no request is worth making for an id that cannot
+        # be served.
+        if not ids.is_valid_segment(item_id) or len(item_id) > _MAX_ID_SEGMENT_LENGTH:
+            warnings.append(
+                f"overrides.yaml: mosaic raster id {override_id!r} names item "
+                f"{item_id!r}, which is not a legal raster-ID segment "
+                f"(§18's [A-Za-z0-9._~:@-] grammar, at most "
+                f"{_MAX_ID_SEGMENT_LENGTH} characters); skipped"
+            )
+            return None
         asset_keys = _override_band_group_keys(
             override_id, asset_segment, collection, entry, warnings
         )
         if asset_keys is None:
             return None
-        item_href = mosaics_mod.item_hrefs(collection.original, collection.href).get(item_id)
+        item_href = items.href_for(collection, item_id)
         if item_href is None:
             warnings.append(
                 f"overrides.yaml: mosaic raster id {override_id!r} names item "
@@ -1829,12 +1899,11 @@ def _override_mosaic_target(
         # contracts.md §8: this is a publisher-supplied document fetched
         # over the network, so one unreachable or malformed Item costs its
         # own id and nothing else.
-        try:
-            document = fetch_item(item_href)
-        except Exception as error:  # noqa: BLE001 -- reported, never raised
+        document = items.document(item_href)
+        if isinstance(document, Exception):
             warnings.append(
                 f"overrides.yaml: mosaic raster id {override_id!r}: could not read "
-                f"item {item_href!r}: {error}; skipped"
+                f"item {item_href!r}: {document}; skipped"
             )
             return None
         if not isinstance(document, Mapping):
@@ -1896,9 +1965,10 @@ def _mosaic_targets(
       ``{catalog}/{collection path}/{item id}/mosaic/{asset segment}`` --
       for a collection that declares each period's own mirror on that
       period's Item rather than on itself; see
-      ``_override_mosaic_target``. ``fetch_item`` reads that one
-      document, and is called for nothing else: a run whose overrides
-      name no Item makes no item request at all;
+      ``_override_mosaic_target``. ``fetch_item`` reads those documents,
+      once per Item however many ids name it, and is called for nothing
+      else: a run whose overrides name no Item makes no item request at
+      all;
     - **``overrides.yaml``'s ``mosaic: false``** -- suppresses one id,
       whichever proposer found it. A suppressor that matches nothing
       this run is reported, the same way ``sources.apply_deny`` reports
@@ -1952,6 +2022,7 @@ def _mosaic_targets(
         f"{collection.catalog}/{ids.collection_path(collection.id)}": collection
         for collection in run_collections
     }
+    items = _ItemDocuments(fetch_item)
     for override_id in sorted(
         override_id for override_id, entry in raster_overrides.items() if entry.mosaic is True
     ):
@@ -1961,7 +2032,7 @@ def _mosaic_targets(
             override_id,
             raster_overrides[override_id],
             by_prefix,
-            fetch_item=fetch_item,
+            items=items,
             warnings=warnings,
         )
         if target is not None:
@@ -2565,6 +2636,14 @@ def _attach_raster_mosaics(
     ``{catalog}/{collection path}/mosaic/{asset key}``, built from that
     collection's own items-table asset (``mosaics.items_asset_href``) --
     mutates ``raster_records`` in place, adding one entry per mosaic.
+
+    Both of those last two clauses have an exception since the task-3
+    brief: an ITEM-level override id reads
+    ``{catalog}/{collection path}/{item id}/mosaic/{asset segment}``, and
+    such a target arrives carrying the items-table url it will scan
+    (``_MosaicTarget.items_href``, that Item's own mirror), so phase 1
+    resolves the collection's mirror only for the targets that did not
+    bring one.
 
     Returns the two href maps the one extra probe batch after this needs
     (``_MosaicProbeHrefs``): the representative item COG per mosaic (#36

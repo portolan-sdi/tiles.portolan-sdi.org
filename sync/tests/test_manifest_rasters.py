@@ -1081,6 +1081,111 @@ def test_an_item_level_override_is_dropped_when_the_segment_is_not_the_band_grou
     assert any("'B04-B03-B02'" in warning and "'rgb'" in warning for warning in warnings), warnings
 
 
+def test_an_item_level_override_refuses_an_item_id_outside_the_segment_grammar():
+    """Review finding 1. ``item_hrefs`` keys by the item JSON's filename
+    stem, so a hive-named file ``quarter=2025.Q4.json`` yields the stem
+    ``quarter=2025`` -- an override author copying the publisher's own
+    stems would otherwise build a raster id carrying ``=``, outside §18's
+    ``^[A-Za-z0-9._~:@-]{1,64}$``, and the edge would refuse every URL the
+    catalog index then advertises."""
+    fetched: list[str] = []
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection(item_ids=("quarter=2025",))],
+        {
+            "s2/mosaics/quarter=2025/mosaic/B04-B03-B02": _band_group_override(
+                ("B04", "B03", "B02")
+            )
+        },
+        warnings=warnings,
+        fetch_item=fetched.append,
+    )
+
+    assert targets == []
+    # Refused on the id alone: no link lookup, no request.
+    assert fetched == []
+    assert any(
+        "'quarter=2025'" in warning and "segment" in warning for warning in warnings
+    ), warnings
+
+
+def test_an_item_level_override_refuses_an_over_long_item_id():
+    long_id = "q" * 65
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection(item_ids=(long_id,))],
+        {f"s2/mosaics/{long_id}/mosaic/B04-B03-B02": _band_group_override(("B04", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=lambda href: _ITEM_MIRROR_DOC,
+    )
+
+    assert targets == []
+    assert any("segment" in warning for warning in warnings), warnings
+
+
+def test_two_band_groups_on_one_quarter_fetch_that_item_once():
+    """Review finding 3: the Item document and the collection's own
+    ``rel="item"`` map are memoized per ``_mosaic_targets`` call, so N
+    band groups on one quarter cost one GET, not N."""
+    fetched: list[str] = []
+
+    def fetch_item(href: str):
+        fetched.append(href)
+        return _ITEM_MIRROR_DOC
+
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {
+            "s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(
+                ("B04", "B03", "B02")
+            ),
+            "s2/mosaics/2025.Q4/mosaic/B03-B04-B02": _band_group_override(
+                ("B03", "B04", "B02")
+            ),
+        },
+        warnings=warnings,
+        fetch_item=fetch_item,
+    )
+
+    assert [target.raster_id for target in targets] == [
+        "s2/mosaics/2025.Q4/mosaic/B03-B04-B02",
+        "s2/mosaics/2025.Q4/mosaic/B04-B03-B02",
+    ]
+    assert warnings == []
+    assert fetched == ["https://example.com/s2/mosaics/quarter=2025.Q4/2025.Q4.json"]
+
+
+def test_an_item_whose_read_failed_is_not_retried_for_a_second_band_group():
+    """The memo remembers a FAILURE too: a 404 on one quarter costs one
+    request however many groups name it, and each id still gets its own
+    warning."""
+    fetched: list[str] = []
+
+    def fetch_item(href: str):
+        fetched.append(href)
+        raise OSError("not found")
+
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {
+            "s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(
+                ("B04", "B03", "B02")
+            ),
+            "s2/mosaics/2025.Q4/mosaic/B03-B04-B02": _band_group_override(
+                ("B03", "B04", "B02")
+            ),
+        },
+        warnings=warnings,
+        fetch_item=fetch_item,
+    )
+
+    assert targets == []
+    assert len(fetched) == 1
+    assert len([w for w in warnings if "not found" in w]) == 2, warnings
+
+
 def test_an_item_level_override_naming_an_unlinked_item_warns_and_fetches_nothing():
     fetched: list[str] = []
     warnings: list[str] = []

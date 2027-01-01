@@ -3254,6 +3254,30 @@ def _attach_raster_mosaics(
             items = mosaic_doc.get("items")
             if isinstance(items, list) and items and isinstance(items[0], str):
                 probe_hrefs.representatives[raster_id] = items[0]
+            elif isinstance(items, Mapping) and items:
+                # A band group: ``items`` is ``{band key: [href, ...]}``,
+                # never a flat list, so the check above never matches --
+                # the representative here is the FIRST BAND's first
+                # href, in the mosaic DOCUMENT's own declared band order
+                # (its ``assets`` key, set by ``mosaics.mosaic_for``
+                # whenever there is more than one band -- never the
+                # record's ``asset_keys``, which is the override's own
+                # spelling and may not even agree on order). A group of
+                # exactly one key never reaches this branch: ``mosaic_for``
+                # keeps ``items`` a flat list for that case (the 101 live
+                # mosaics' own byte-for-byte shape), which the branch
+                # above already handles.
+                band_order = mosaic_doc.get("assets")
+                band_keys = (
+                    band_order if isinstance(band_order, list) and band_order else list(items)
+                )
+                first_hrefs = items.get(band_keys[0]) if band_keys else None
+                if (
+                    isinstance(first_hrefs, list)
+                    and first_hrefs
+                    and isinstance(first_hrefs[0], str)
+                ):
+                    probe_hrefs.representatives[raster_id] = first_hrefs[0]
             # #36 G3: the overview COG, gated exactly like a
             # collection-level COG asset -- ``rasters._cog_skip_reason``
             # itself, not a copy of its two checks, so an ``http://`` or

@@ -2465,7 +2465,12 @@ OGC collection". The ladder now runs against the `CogProbe` of ONE
 `mosaic.json`'s own `items` (so, the `ORDER BY id` scan's first surviving
 row — as deterministic as the document itself), probed in its own
 `probe.probe_many_rasters` batch after the mosaic documents exist, sharing
-this run's one `Limiter` and wall-clock deadline. One item is assumed
+this run's one `Limiter` and wall-clock deadline. For a **band group**
+— `items` a dict of per-band arrays rather than a flat list — the
+representative is the FIRST BAND's first href instead: `items[assets[0]][0]`,
+read from the mosaic DOCUMENT's own declared `assets` (band order), never
+the record's own `asset_keys`, which is the `overrides.yaml` entry's
+spelling and is not guaranteed to agree on order. One item is assumed
 representative of a uniform scene grid; a missing or failed probe falls
 back to `_NEUTRAL_MOSAIC_PROBE` (the pre-#39 behaviour), and rungs 1 and 2
 (`overrides.yaml`, then the collection's own `renders`) still outrank
@@ -2532,15 +2537,18 @@ properties — §17's "a named preset, never a query string"):
 
 - **same shape → same preset.** When the overview's probe reports the
   same `band_count`, `dtype` and `nodata` as the mosaic's own
-  representative item COG (the one G2b already probes), every preset
-  parameter (`bidx`, `rescale`, `colormap`, `nodata`) means the same
-  thing on both datasets, and raster-data renders the overview with
-  whichever preset the request named. `nodata` is part of the test
-  because a preset's own `nodata` is a pixel VALUE: an override tuned to
-  the items would punch holes in an overview that uses a different
-  sentinel, or paint that sentinel as data. `overview_preset` stays
-  `null` and `"o"` carries no `"p"`, so a colormapped DEM or land-cover
-  mosaic looks the same above and below the switch zoom.
+  representative item COG (the one G2b already probes — for a band
+  group, the FIRST BAND's first href, never a whole-group probe, so a
+  multi-band overview is compared against a single-band item and
+  practically never matches), every preset parameter (`bidx`, `rescale`,
+  `colormap`, `nodata`) means the same thing on both datasets, and
+  raster-data renders the overview with whichever preset the request
+  named. `nodata` is part of the test because a preset's own `nodata` is
+  a pixel VALUE: an override tuned to the items would punch holes in an
+  overview that uses a different sentinel, or paint that sentinel as
+  data. `overview_preset` stays `null` and `"o"` carries no `"p"`, so a
+  colormapped DEM or land-cover mosaic looks the same above and below the
+  switch zoom.
 - **different shape → one neutral treatment.** Otherwise the record
   carries a single preset derived from the overview's OWN probe through
   this ladder's existing `rgb` rung (point 5: `natural`, `bidx [1, 2,

@@ -1434,6 +1434,60 @@ def test_a_band_group_record_takes_its_overview_from_its_own_item(tmp_path, monk
     assert record["minzoom"] == 0
 
 
+def test_a_band_group_representative_probe_is_attempted_and_warns_when_it_fails(
+    tmp_path, monkeypatch
+):
+    """Review finding: ``manifest.py``'s representative-probe wiring
+    (#36 G2b) only ever set ``probe_hrefs.representatives[raster_id]``
+    when ``mosaic_doc["items"]`` was a flat list of strings; for a band
+    group ``items`` is a dict, so the representative was silently never
+    set at all. Two consequences this guards against: (1) the
+    "representative item could not be probed" warning could never fire
+    for a band group, and (2) the overview shape comparison below ran
+    with ``representative_probe=None`` always, never a real probe.
+
+    The representative is now the first band's first href -- the
+    document's own ``assets`` order (``B04`` here), never the record's
+    ``asset_keys`` -- which this fixture's transport does not serve (only
+    the overview is), so the probe must fail and the warning must fire.
+
+    The sentinel-2-shaped case itself must NOT change its published
+    shape: a failed probe is not a ``CogProbe``, so ``same_shape`` is
+    still False and the record still takes the neutral-overview branch
+    (``overview_preset`` the derived ``natural``/``bidx [1, 2, 3]``
+    preset, ``overview_href`` and ``minzoom`` unchanged from before this
+    fix -- see ``test_a_band_group_record_takes_its_overview_from_its_own_item``
+    above for the pre-existing assertions this one does not disturb)."""
+    fixture = _item_level_overview_fixture(tmp_path)
+    _patch_item_fetch(monkeypatch, {fixture["item_href"]: fixture["item_document"]})
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    raster_id = "s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    assert raster_id in result.full["rasters"], result.warnings
+    record = result.full["rasters"][raster_id]
+
+    assert any(
+        "representative item" in warning
+        and "0-B04.tif" in warning
+        and "could not be probed" in warning
+        for warning in result.warnings
+    ), result.warnings
+
+    # Unchanged by this fix: still the neutral-overview branch.
+    assert record["overview_href"] == fixture["overview_href"]
+    assert record["overview_preset"] is not None
+    assert record["overview_preset"]["bidx"] == [1, 2, 3]
+    assert record["minzoom"] == 0
+
+
 def test_the_overview_switch_zoom_equals_the_records_raised_floor(tmp_path, monkeypatch):
     from portolan_tiles_sync import documents
 

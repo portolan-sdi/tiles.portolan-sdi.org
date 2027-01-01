@@ -1015,11 +1015,11 @@ def test_a_band_group_earns_nothing_from_a_metadata_rung(caplog):
     ``default`` preset and then 502'd on every tile forever. The safe
     documented outcome is no presets at all, so that is what a group with
     no override gets."""
+    stats = {"minimum": 0, "maximum": 2500}
     original = {
         "item_assets": {
-            "B04": {"type": _COG_TYPE, "bands": _bands(1, statistics={"minimum": 0, "maximum": 2500})},
-            "B03": {"type": _COG_TYPE, "bands": _bands(1, statistics={"minimum": 0, "maximum": 2500})},
-            "B02": {"type": _COG_TYPE, "bands": _bands(1, statistics={"minimum": 0, "maximum": 2500})},
+            key: {"type": _COG_TYPE, "bands": _bands(1, statistics=stats)}
+            for key in ("B04", "B03", "B02")
         }
     }
     group = ["B04", "B03", "B02"]
@@ -1070,3 +1070,24 @@ def test_a_one_key_group_is_not_treated_as_a_band_group():
     )
     assert found, reasons
     assert presets.no_rung_can_match(original, ["data"]) is None
+
+
+def test_first_asset_key_resolves_to_the_first_key_not_any_other():
+    """``_first_asset_key`` is the normalizer behind this branch's own
+    documented CRITICAL fix (a band group's ``list`` asset_key used to
+    raise ``TypeError: unhashable type: 'list'`` and silently empty the
+    record's presets).
+
+    Its "FIRST key" contract was unpinned: returning the group's LAST key
+    instead survived the whole suite. Since the band-group gate in
+    ``presets_for`` that contract is no longer load-bearing for rung
+    selection, but the helper is still the one place a group is narrowed
+    to a single validation entry, so its meaning is pinned here directly
+    rather than inferred from a caller."""
+    assert presets._first_asset_key(["B04", "B03", "B02"]) == "B04"
+    assert presets._first_asset_key(("B04", "B03", "B02")) == "B04"
+    # A bare string and None pass straight through, unchanged.
+    assert presets._first_asset_key("data") == "data"
+    assert presets._first_asset_key(None) is None
+    # An empty sequence has no first key, and must not raise.
+    assert presets._first_asset_key([]) is None

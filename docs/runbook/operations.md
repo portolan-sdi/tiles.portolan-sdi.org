@@ -760,8 +760,15 @@ mosaic 'some-catalog/some/collection/mosaic/data' deferred to a later run:
 its 412903 items do not fit this run's remaining mosaic item budget
 (1994550 of 2000000 spent, MAX_MOSAIC_ITEMS_PER_RUN)
 mosaic item budget: 933 mosaic(s) built with 1994550 of 2000000 items;
-350 deferred
+350 deferred; 2 budget-exempt mosaic(s) scanned a further 1012755 items
 ```
+
+The trailing **`budget-exempt`** clause appears only when a run built an
+exempt mosaic (the two tiers below). Those items are scanned every run but
+are deliberately not charged against the budget, so they are reported
+beside `spent`, never inside it -- read the two numbers added together as
+the run's real scan volume. A single wide stepped record can dominate that
+second figure on its own.
 
 **This is expected, not a failure.** Since #46 a collection no longer
 needs an `overrides.yaml` entry to be mosaiced -- `mosaics.
@@ -813,6 +820,56 @@ land in **7** quadkeys at `MOSAIC_QUADKEY_ZOOM`, and the engine reads at
 most 8 of a quadkey's items per tile, `contracts.md` §17). Narrowing
 which collections qualify is tracked on issue #36, not solved by a bigger
 number here.
+
+## A band-group (multi-asset RGB) record serves blank or wrong colour
+
+A band group is one record whose items carry a separate COG per band
+(`assets: [B04, B03, B02]` in `sources/overrides.yaml`). One tile is N
+ranged reads per item, stacked into one N-band image.
+
+**Diagnose from the raster-data logs first.** Both per-item failures are
+caught inside `mosaic_reader`'s own per-candidate loop -- the item is
+dropped and the tile degrades to the items after it, which is correct --
+so they appear ONLY as these lines, never as a non-200 status:
+
+```
+band group not stackable, item dropped from this tile: 3 single-band reads
+declared, [3, 1, 1] bands read (.../B04.tif, .../B03.tif, .../B02.tif)
+band group read failed, item dropped from this tile: <error> (...)
+mosaic tile 11/330/790: 37 items cover this quadkey, reading the first 8
+(MAX_MOSAIC_ITEMS_PER_TILE)
+```
+
+- *not stackable* -- a constituent did not answer with exactly one band.
+  Usually a publisher replaced a single-band COG with a multi-band one, or
+  a preset's `bidx` selects several bands out of one. The item is skipped
+  whole; serving the bands that did read would change which band is which.
+- *read failed* -- one band 404'd, timed out or is unreadable. Check that
+  band's href directly.
+- *items cover this quadkey* -- the 8-item cap thinned coverage. Expected
+  for dense collections; only act if a tile looks patchy.
+
+**Wrong colour, not blank, is almost always the preset.** `color_formula:
+"gamma rgb G"` is `value ** (1.0 / G)`, so **G above 1 brightens and G
+below 1 darkens** -- the reciprocal of the exponent a publisher documents.
+A mosaic that is visibly darker or lighter than its own overview at the
+zoom where the two meet is this, inverted. Compare a tile either side of
+the record's `minzoom` before changing anything.
+
+**Rollback.** There is no code rollback for a bad band group -- the record
+is data:
+
+1. Edit its `sources/overrides.yaml` entry (fix `color_formula`,
+   `rescale`, `nodata`, or the `assets` order) and force a sync.
+2. To unpublish it entirely, set `mosaic: false` on that id, or delete the
+   entry if the id is not auto-detectable. One sync run removes it; raster
+   records are rebuilt from scratch each run with no retirement grace
+   period.
+3. **An auto-detected mosaic has no entry to delete.** For a record
+   proposed by `mosaics.candidates_for` rather than typed by an admin, the
+   only lever is to ADD a `mosaic: false` entry -- which unpublishes the
+   whole record, not one region of it. Deleting nothing and reverting code
+   does not help, because the record was never declared in this repo.
 
 ## A Zarr tile is slow or OOMs
 

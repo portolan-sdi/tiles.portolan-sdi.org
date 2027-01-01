@@ -861,9 +861,18 @@ def quadkeys_for_bbox(bbox: Sequence[float], zoom: int) -> list[str]:
     """Every quadkey at ``zoom`` whose tile overlaps ``bbox`` (west,
     south, east, north) -- a short list for one of this phase's grid
     items (a 1 degree DEM tile or a 5 degree land-cover tile is rarely
-    more than a couple of ``MOSAIC_QUADKEY_ZOOM`` tiles wide). An item
-    crossing the antimeridian is not handled -- none of this phase's
-    three target collections' items do."""
+    more than a couple of ``MOSAIC_QUADKEY_ZOOM`` tiles wide).
+
+    An item crossing the antimeridian is not handled HERE, and such an
+    item never reaches this function: ``mosaic_for`` drops a row whose
+    ``xmin > xmax`` with a counted warning before asking for its quadkeys,
+    precisely because naively swapping the corners here indexed the item
+    across the whole globe and poisoned every tile's first-wins composite.
+    This docstring used to say no target collection had such items, which
+    stopped being true when a fourth (the sentinel-2 quarterly mosaics)
+    was added -- the collection whose Alaska/Aleutians items are exactly
+    why that gate exists. Splitting such an item at the seam, rather than
+    dropping it, is #109."""
     west, south, east, north = bbox
     x0, x1 = _tile_x(west, zoom), _tile_x(east, zoom)
     if x0 > x1:

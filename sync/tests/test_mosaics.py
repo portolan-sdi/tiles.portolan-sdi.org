@@ -4661,3 +4661,81 @@ def test_series_steps_builds_a_table_at_exactly_the_ceiling(tmp_path: Path):
     steps, _, warnings = mosaics.series_steps(str(items), "data", max_items=3)
     assert list(steps) == ["2000-01", "2000-02", "2000-03"]
     assert warnings == []
+
+
+# ---------------------------------------------------------------------------
+# Review of #111: three invariants the suite described but did not pin -- each
+# of these fails against a one-line mutation of the production code that the
+# rest of the suite accepts.
+# ---------------------------------------------------------------------------
+
+
+def test_de_duplication_keys_on_the_whole_band_tuple_not_one_band(tmp_path: Path):
+    """Two items that share their RED band but differ elsewhere are two
+    items; two that share every band are one.
+
+    The mutation this catches: keying the de-dup on ``group[0]`` instead of
+    the whole ``group`` tuple. The whole suite stayed green under it,
+    because no fixture had a first-band collision -- and the consequence
+    would be one item's red served beside another's green and blue, which
+    is the precise failure the band-group design exists to prevent."""
+    path = tmp_path / "items.parquet"
+    shared_red = "https://example.com/shared_B04.tif"
+    _write_items_parquet(
+        path,
+        [
+            {
+                "id": "a",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"B04": shared_red, "B03": "https://example.com/a_B03.tif",
+                           "B02": "https://example.com/a_B02.tif"},
+            },
+            # Same red, DIFFERENT green/blue -- a distinct item.
+            {
+                "id": "b",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"B04": shared_red, "B03": "https://example.com/b_B03.tif",
+                           "B02": "https://example.com/b_B02.tif"},
+            },
+            # Every band identical to "a" -- the SAME item, de-duplicated.
+            {
+                "id": "c",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"B04": shared_red, "B03": "https://example.com/a_B03.tif",
+                           "B02": "https://example.com/a_B02.tif"},
+            },
+        ],
+    )
+    document, _warnings = mosaics.mosaic_for(str(path), ["B04", "B03", "B02"], None)
+    assert document is not None
+    # TWO distinct items, not one (which is what collapsing on red alone
+    # would give) and not three. ``item_count`` counts ROWS SCANNED, which
+    # is what the budget prices, so the band arrays are the evidence here.
+    assert len(document["items"]["B04"]) == 2
+    assert document["item_count"] == 3
+    assert document["items"]["B04"] == [shared_red, shared_red]
+    assert document["items"]["B03"] == [
+        "https://example.com/a_B03.tif",
+        "https://example.com/b_B03.tif",
+    ]
+    # Every band array stays the same length, whatever the de-dup did.
+    assert len({len(array) for array in document["items"].values()}) == 1
+
+
+def test_a_band_group_segment_is_refused_exactly_at_the_length_limit(tmp_path: Path):
+    """The boundary itself, not a join 19 characters past it: mutating the
+    bound by one (``> MAX_ASSET_KEY_LENGTH + 1``) survived the suite
+    because nothing sat at 64/65."""
+    declared = {"a" * 30, "b" * 33, "c" * 34}
+    at_limit = ("a" * 30, "b" * 33)  # 30 + 1 + 33 = 64
+    over_limit = ("a" * 30, "c" * 34)  # 30 + 1 + 34 = 65
+    assert len("-".join(at_limit)) == mosaics.MAX_ASSET_KEY_LENGTH
+    assert len("-".join(over_limit)) == mosaics.MAX_ASSET_KEY_LENGTH + 1
+
+    segment, warnings = mosaics.band_group_segment(at_limit, declared)
+    assert segment == "-".join(at_limit)
+    assert warnings == []
+
+    segment, warnings = mosaics.band_group_segment(over_limit, declared)
+    assert segment is None
+    assert any(str(mosaics.MAX_ASSET_KEY_LENGTH) in warning for warning in warnings)

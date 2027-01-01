@@ -314,7 +314,10 @@ def _poison_timed_out_entries(
     A ``cog-mosaic`` record is never itself a ``ReaderCache`` key (task
     17 review round 1, Important 2): only each CONSTITUENT item href is,
     under its own ``(href, None, None)`` key, inside
-    ``_render_mosaic_tile``'s own ``_read_one``. Poisoning
+    ``_render_mosaic_tile``'s own ``_read_band`` (``_read_one`` is the
+    per-ITEM wrapper above it, which calls ``_read_band`` once per band of
+    a group -- this docstring named the wrapper before task 8 split the
+    two, and `docs/runbook/operations.md` names ``_read_band``). Poisoning
     ``_cache_key_for(record, ...)`` (``record["u"]``, the mosaic.json
     URL) for a mosaic record would be a true no-op -- that key is never
     inserted into ``cache`` at all -- leaving the real stuck constituent
@@ -867,7 +870,9 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         # §17's "Zoom ceiling" (#36 G3): above a mosaic's own GSD-derived
         # maxzoom there is no information left to read -- every tile up
         # there is a pure upsample costing up to
-        # MAX_MOSAIC_ITEMS_PER_TILE ranged reads into third-party COGs.
+        # MAX_MOSAIC_ITEMS_PER_TILE ITEMS' worth of ranged reads into
+        # third-party COGs -- up to 24 of them for a three-band group,
+        # since one item is one read per band (contracts.md 17).
         # Mosaic records only: a single-dataset COG record's maxzoom is
         # advertised but not enforced (§17's table says so explicitly),
         # and a Zarr record's own level ladder already refuses below and

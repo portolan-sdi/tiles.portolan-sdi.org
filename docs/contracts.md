@@ -2005,11 +2005,22 @@ Task 8/10's job, not a change to this table.
 - Tile size is **256×256**; `info`'s self-links are built from
   `PUBLIC_BASE`, never from the function URL host (`docs/plan.md`
   component 5, and the Phase 3 check's "no `lambda-url` hostnames").
-- The dataset cache is a **bounded LRU** of `DATASET_CACHE_SIZE` (default 8)
+- The dataset cache is a **bounded LRU** of `DATASET_CACHE_SIZE`
+  (default 32 — one band-group tile opens up to
+  `MAX_MOSAIC_ITEMS_PER_TILE` x 3 = 24 readers, and at the former 8 such a
+  tile evicted its own readers as it opened them; review of #111)
   open readers, never rio-tiler's or titiler's own unbounded cache; it is
   keyed by `(read_url, group, sel)` and evicts on both count and a byte
   estimate.
 - raster-data holds the raster manifest only, and emits no `X-Portolan-Build`.
+- **A raster 5xx can be replayed from CloudFront's error cache for up to
+  5 s**, whatever `Cache-Control: no-store` says, exactly as 4 records for
+  the gateway: `errorResponses` maps `500/502/503/504` to a 5 s TTL at the
+  DISTRIBUTION level, so it covers every origin behind it, raster-data
+  included. A tile that 502s once can therefore answer 502 to other
+  requesters for the same path for those 5 s (review of #111 -- the
+  mechanism predates this change; only its absence from this section
+  did).
 
 **Latency honesty (Task 1 R3/R5).** This phase's binding bound is the Phase
 3 check's hard ceiling, `TILE_TIMEOUT_S` (25 s): every advertised tile must
@@ -2296,7 +2307,7 @@ that bare id), for the large grid catalogs whose collection-level asset is
 a national/continental overview rather than per-item COGs.
 `copernicus-dem/glo-30-2024-1`, `glc-fcs30d` and `gwl-fcs30d` get item-level
 mosaics this phase. NAIP (`nthh-data-publications`, 245,554 items) does
-**not**: it is refused by `mosaics.MAX_MOSAIC_ITEMS` (50,000) before a
+**not**: it is refused by `mosaics.MAX_MOSAIC_ITEMS` before a
 document is even built — NAIP serves its collection's own national
 overview COG only (`kind: "cog"`), with item-level NAIP depth an explicit
 opt-in follow-up for a later phase.
@@ -2386,9 +2397,11 @@ same way `deny.yaml`'s own unmatched entries are.
   lookup or request, because that segment reaches the raster ID and so
   every URL the catalog index advertises. (An id is never *sanitized*
   into shape here: `mosaics.item_hrefs` keys items by their JSON's
-  filename stem, so a hive-named `quarter=2025.Q4.json` offers the stem
-  `quarter=2025`, which is refused with a warning rather than silently
-  renamed to something the publisher does not link.) The longest matching
+  filename stem — `name.rsplit(".", 1)[0]`, the LAST dot only — so a
+  hive-named `quarter=2025.Q4.json` offers the stem `quarter=2025.Q4`,
+  which is refused with a warning (the `=` is outside
+  `ids.is_valid_segment`) rather than silently renamed to something the
+  publisher does not link.) The longest matching
   collection path wins, so one collection cannot claim another's ids.
   The item id in the override's own id names this target's **anchor**
   Item only — it never moves once declared — while the record's derived
@@ -2742,7 +2755,7 @@ key, plus a sibling `assets` naming the band order:
   `portolan-spec` requires absolute — so the warning names the missing
   item links, never a spec violation.
 - **Href gate (final review, I1).** `items.parquet` is third-party,
-  publisher-supplied data, up to `MAX_MOSAIC_ITEMS` (50,000) rows of it
+  publisher-supplied data, up to `MAX_MOSAIC_ITEMS` (1,000,000) rows of it
   per collection — the single most attacker-influenced input this phase
   reads. Every RESOLVED href (after the join above — including one a
   hostile row forged as an absolute URL specifically to override
@@ -2756,8 +2769,8 @@ key, plus a sibling `assets` naming the band order:
   `_cog_skip_reason`'s one-warning-per-asset, skipped mosaic rows are
   folded into ONE summary warning per `mosaic_for` call (`"N item
   href(s) skipped (not https, or a denied host)"`) — a handful of
-  collection-level assets can afford one warning each, but up to 50,000
-  attacker-controlled parquet rows cannot. If every row for an asset key
+  collection-level assets can afford one warning each, but up to
+  `MAX_MOSAIC_ITEMS` attacker-controlled parquet rows cannot. If every row for an asset key
   is skipped this way, `mosaic_for` returns `None` with that same "no
   item carries that asset" warning used for an all-null asset key.
 - `tiles`: one entry per quadkey (at `quadkey_zoom`) any surviving

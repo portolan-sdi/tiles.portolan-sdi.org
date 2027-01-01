@@ -322,6 +322,22 @@ _MONTH_LABEL_LENGTH = 7
 #: warning budget is not the place to echo every label of one.
 _MAX_REPORTED_STEPS = 5
 
+#: How many characters of one step label ``step_labels`` reads out of the
+#: table at all -- one past ``ids.sanitize_segment``'s 200-character
+#: ceiling, so a label that had to be cut still fails ``is_valid_segment``
+#: and is dropped rather than served under a name the publisher's data
+#: does not use. A partition value is a third-party string of any length.
+_MAX_STEP_LABEL_LENGTH = 201
+
+#: How far past ``rasters.MAX_STEPS_PER_RASTER`` a table's DISTINCT label
+#: count may go before ``step_labels`` refuses to read its labels at all.
+#: A small multiple, not an equality: a collection a little over the cap
+#: is served (its newest ``MAX_STEPS_PER_RASTER`` steps) and is a shape
+#: the design expects, while one several times past it is a catalog whose
+#: "steps" are not a time axis -- and reading one row per distinct label
+#: out of such a table is the 2026-12-30 OOM again.
+_STEP_LABEL_CEILING_FACTOR = 4
+
 #: How many distinct refused hostnames one allowlist summary warning
 #: names before it elides the rest -- a hostile items.parquet can name a
 #: different host on every one of its ``MAX_MOSAIC_ITEMS`` rows, and §8's
@@ -1618,7 +1634,9 @@ def mosaic_for(
     return document, warnings
 
 
-def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str], list[str]]:
+def step_labels(
+    items_url: str, *, partition_key: str | None, max_steps: int
+) -> tuple[list[str], list[str]]:
     """``(labels oldest-first, warnings)`` -- the time steps the item
     table at ``items_url`` actually has (the temporal-raster design's
     "Step labels").
@@ -1680,6 +1698,18 @@ def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str]
       where its own ``mosaic_for`` comes back ``None`` and no per-step
       payload is recorded.
 
+    **``max_steps`` is a refusal, not a cap.** The group-by below reads
+    one row per DISTINCT label, so it is as unbounded as the publisher's
+    partition column -- and no count has been taken anywhere before it
+    when the axis was DECLARED (``temporal.classify`` short-circuits on a
+    declaration and issues no SQL). A table whose distinct-label count
+    runs past ``_STEP_LABEL_CEILING_FACTOR`` times ``max_steps`` has no
+    axis this service would serve anyway, so it is refused with a warning
+    and ``([], warnings)`` -- no axis, a plain mosaic, never a crash.
+    ``max_steps`` is passed in rather than read here for the reason
+    ``manifest._capped_steps`` documents: every caller reads
+    ``rasters.MAX_STEPS_PER_RASTER`` once per run at its own call site.
+
     Failure is a warning and ``([], warnings)``, never an exception, for
     the reason ``count_items`` documents: this runs inside the mosaic
     scan pool with no guard around the worker.
@@ -1714,10 +1744,42 @@ def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str]
                 "column of this table; step labels come from the timestamp instead"
             )
         label_select = (
-            f"CAST({_quoted_ident(key[0])} AS VARCHAR)"
+            # Cut in SQL, never in Python: a partition value is a
+            # third-party string of any length, it is read once per
+            # distinct value, and it is reported in warnings that land in
+            # ``full.json``. One character past the longest legal segment
+            # (``ids.sanitize_segment``'s 200), so a label that needed
+            # cutting still fails ``is_valid_segment`` below and is
+            # dropped rather than served under a shortened name.
+            f"substr(CAST({_quoted_ident(key[0])} AS VARCHAR), 1, {_MAX_STEP_LABEL_LENGTH})"
             if key
             else _month_label_expr(present)
         )
+        # The cheap guard the group-by below cannot do for itself: it
+        # reads one row per DISTINCT label, and nothing upstream has
+        # counted anything (a DECLARED ``partition:strategy: temporal``
+        # short-circuits ``temporal.classify``, so no inference
+        # aggregate runs either). A label count a small multiple past
+        # the cap cannot yield an axis this service would serve anyway
+        # -- ``_capped_steps`` keeps the newest ``max_steps`` -- so the
+        # whole table is refused here, while the count is still one
+        # bounded aggregate instead of millions of rows in memory. Same
+        # guard, same reason, as ``mosaic_for``'s and ``series_steps``'
+        # own count refusals (the 2026-12-30 OOM).
+        ceiling = max_steps * _STEP_LABEL_CEILING_FACTOR
+        distinct_labels = int(
+            connection.execute(
+                f"SELECT count(DISTINCT {label_select}) FROM read_parquet({url_literal})"
+            ).fetchone()[0]
+        )
+        if distinct_labels > ceiling:
+            return [], [
+                *warnings,
+                f"steps for {items_url!r}: {distinct_labels} distinct step label(s) is "
+                f"more than {_STEP_LABEL_CEILING_FACTOR}x MAX_STEPS_PER_RASTER "
+                f"({max_steps}); the step labels are not read and the collection is "
+                "served as a plain mosaic with no time axis",
+            ]
         # The step's own earliest timestamp; the label itself when the
         # table carries no timestamp at all (a partition column alone).
         order_select = f"min({_coalesced_time(present)})" if present else label_select

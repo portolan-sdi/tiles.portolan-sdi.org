@@ -1977,7 +1977,9 @@ def _plan_time_axis(
 
     labels: list[str] = []
     if step_column is not None:
-        labels, label_warnings = mosaics_mod.step_labels(items_url, partition_key=step_column)
+        labels, label_warnings = mosaics_mod.step_labels(
+            items_url, partition_key=step_column, max_steps=max_steps
+        )
         warnings.extend(label_warnings)
         if len(labels) > 1:
             labels, cap_warnings = _capped_steps(labels, items_url, max_steps=max_steps)

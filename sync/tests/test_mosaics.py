@@ -432,6 +432,66 @@ def test_mosaic_minzoom_comes_from_the_items_resolution():
     assert huge == mosaics.MOSAIC_QUADKEY_ZOOM
 
 
+def test_mosaic_minzoom_floor_kwarg_raises_the_clamp():
+    """Task-6 brief: ``floor`` replaces the hardcoded
+    ``MOSAIC_QUADKEY_ZOOM`` clamp, defaulting to it so every existing call
+    site is unchanged."""
+    # Same huge bbox as above, but a record whose own floor is 10 clamps
+    # there instead of at the global constant.
+    assert mosaics.mosaic_minzoom([-180.0, -85.0, 180.0, 85.0], floor=10) == 10
+    # The default is untouched.
+    assert (
+        mosaics.mosaic_minzoom([-180.0, -85.0, 180.0, 85.0])
+        == mosaics.MOSAIC_QUADKEY_ZOOM
+    )
+
+
+# ---------------------------------------------------------------------------
+# Task 6: a per-record quadkey floor, threaded through mosaic_for
+# ---------------------------------------------------------------------------
+
+
+def _global_bbox_parquet(path: Path) -> Path:
+    """One item whose bbox spans the whole globe -- ``mosaic_minzoom``'s
+    own "huge" case (see ``test_mosaic_minzoom_comes_from_the_items_
+    resolution`` above): the zoom its own resolution would compute is
+    always below any floor this suite uses, so the document's
+    ``minzoom`` is decided by the floor alone, never by the bbox math
+    this test is not about."""
+    items_url = path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {
+                "id": "a",
+                "bbox": (-180.0, -85.0, 180.0, 85.0),
+                "assets": {"B04": "https://example.com/a.tif"},
+            }
+        ],
+    )
+    return items_url
+
+
+def test_a_global_bbox_item_serves_from_the_records_own_floor(tmp_path: Path):
+    document, _ = mosaics.mosaic_for(
+        str(_global_bbox_parquet(tmp_path)), ["B04"], None, quadkey_zoom=10
+    )
+    assert document is not None
+    assert document["quadkey_zoom"] == 10
+    assert document["minzoom"] == 10
+
+
+def test_the_default_floor_is_unchanged_at_eight(tmp_path: Path):
+    document, _ = mosaics.mosaic_for(str(_global_bbox_parquet(tmp_path)), ["B04"], None)
+    assert document is not None
+    assert (document["quadkey_zoom"], document["minzoom"]) == (8, 8)
+
+
+def test_the_global_constant_is_still_eight():
+    # Review Focus 5: nothing about the 101 existing mosaics may move.
+    assert mosaics.MOSAIC_QUADKEY_ZOOM == 8
+
+
 # ---------------------------------------------------------------------------
 # #36 G3: the collection's own overview COG, and the GSD-derived maxzoom
 # ---------------------------------------------------------------------------
@@ -1435,6 +1495,64 @@ def test_every_shard_carries_the_quadkey_zoom_it_is_indexed_at():
     for shard in shards.values():
         assert shard["quadkey_zoom"] == root["quadkey_zoom"]
         assert set(shard) == {"quadkey_zoom", "items", "tiles"}
+
+
+def _naip_shaped_mosaic_at(item_count: int, quadkey_zoom: int) -> dict:
+    """``_naip_shaped_mosaic``, indexed at ``quadkey_zoom`` instead of the
+    global ``MOSAIC_QUADKEY_ZOOM`` -- the document shape a record whose
+    ``quadkey_zoom`` override raises its own floor (task-6 brief) would
+    actually produce. ``tiles`` is rebuilt at ``quadkey_zoom`` rather than
+    relabeled, since a quadkey string's own digits depend on the zoom it
+    was computed at."""
+    west, south, north = -125.0, 24.5, 49.0
+    columns = int(59 / _NAIP_QUAD_DEGREES)
+    items: list[str] = []
+    tiles: dict[str, list[int]] = {}
+    index = 0
+    while len(items) < item_count:
+        x0 = west + (index % columns) * _NAIP_QUAD_DEGREES
+        y0 = south + (index // columns) * _NAIP_QUAD_DEGREES
+        if y0 > north:
+            break
+        items.append(
+            "https://data.source.coop/nthh/naip/mo/2024/30cm/rgb/"
+            f"{int((x0 + 180) * 100):05d}/m_{int((y0 + 90) * 1000):07d}_ne_15_030_20240621.tif"
+        )
+        for key in mosaics.quadkeys_for_bbox(
+            [x0, y0, x0 + _NAIP_QUAD_DEGREES, y0 + _NAIP_QUAD_DEGREES],
+            quadkey_zoom,
+        ):
+            tiles.setdefault(key, []).append(len(items) - 1)
+        index += 1
+    return {
+        "quadkey_zoom": quadkey_zoom,
+        "minzoom": 12,
+        "maxzoom": 22,
+        "bounds": [west, south, -66.0, north],
+        "items": items,
+        "tiles": {key: tiles[key] for key in sorted(tiles)},
+        "item_count": len(items),
+    }
+
+
+def test_a_quadkey_zoom_10_document_shards_consistently():
+    """Controller ruling: sharding keys ``prefix_len`` off the document's
+    OWN ``quadkey_zoom`` (``shard_mosaic`` already reads
+    ``mosaic.get("quadkey_zoom")``), so a record whose floor is raised to
+    10 must shard -- with no second plumb -- exactly as consistently as
+    the default-floor case: every quadkey resolves the identical href
+    list after the split, and the root names the raised floor."""
+    mosaic = _naip_shaped_mosaic_at(5_000, 10)
+    root, shards = mosaics.shard_mosaic(mosaic, target_bytes=4096)
+    assert root["quadkey_zoom"] == 10
+    assert root["shard_count"] > 1, "fixture must actually cross a shard boundary"
+    assert root["prefix_len"] <= 10
+    prefix_len = root["prefix_len"]
+    assert mosaic["tiles"], "fixture must index at least one quadkey"
+    for quadkey, indices in mosaic["tiles"].items():
+        shard = shards[quadkey[:prefix_len]]
+        assert shard["quadkey_zoom"] == 10
+        assert _hrefs_from_shard(shard, quadkey) == [mosaic["items"][i] for i in indices]
 
 
 def test_a_small_mosaic_needs_only_the_shortest_prefix():

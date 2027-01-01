@@ -1659,6 +1659,83 @@ def test_per_catalog_build_log_counts_each_mirror_once(tmp_path, caplog):
 
 
 # ---------------------------------------------------------------------------
+# Task 6: a target's own ``quadkey_zoom`` override reaches the built document
+#
+# ``_MosaicTarget.quadkey_zoom`` was already carried verbatim from
+# ``overrides.yaml`` by task 3 (see ``test_an_item_level_override_id_
+# resolves_to_its_collection_and_band_group`` above) but nothing read it --
+# this is that later task.
+# ---------------------------------------------------------------------------
+
+
+def test_a_targets_quadkey_zoom_override_reaches_the_built_document(tmp_path):
+    collection = _mosaic_collection(catalog="cat", collection_id="col", asset_keys=("data",))
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": "a",
+                "bbox": (-180.0, -85.0, 180.0, 85.0),
+                "assets": {"data": "https://example.com/a.tif"},
+            }
+        ],
+    )
+    target = manifest._MosaicTarget(
+        raster_id="cat/col/mosaic/data",
+        collection=collection,
+        asset_keys=("data",),
+        source="overrides.yaml",
+        quadkey_zoom=10,
+    )
+
+    outcomes = manifest._build_mosaics(
+        [(target, str(items_path), None)],
+        denied_hosts=frozenset(),
+        allowed_item_hosts=None,
+    )
+
+    document = outcomes[target.raster_id].document
+    assert document is not None
+    assert document["quadkey_zoom"] == 10
+    assert document["minzoom"] == 10
+
+
+def test_a_target_with_no_override_keeps_the_global_floor(tmp_path):
+    """The other half of the controller ruling: untouched records stay
+    byte-for-byte today's behavior."""
+    collection = _mosaic_collection(catalog="cat", collection_id="col", asset_keys=("data",))
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": "a",
+                "bbox": (-180.0, -85.0, 180.0, 85.0),
+                "assets": {"data": "https://example.com/a.tif"},
+            }
+        ],
+    )
+    target = manifest._MosaicTarget(
+        raster_id="cat/col/mosaic/data",
+        collection=collection,
+        asset_keys=("data",),
+        source="collection",
+    )
+
+    outcomes = manifest._build_mosaics(
+        [(target, str(items_path), None)],
+        denied_hosts=frozenset(),
+        allowed_item_hosts=None,
+    )
+
+    document = outcomes[target.raster_id].document
+    assert document is not None
+    assert document["quadkey_zoom"] == 8
+    assert document["minzoom"] == 8
+
+
+# ---------------------------------------------------------------------------
 # Task 3 (temporal rasters): the record carries its time axis
 # ---------------------------------------------------------------------------
 

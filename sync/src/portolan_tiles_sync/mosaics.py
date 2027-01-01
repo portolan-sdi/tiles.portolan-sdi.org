@@ -748,22 +748,28 @@ def collection_bbox(collection_original: Mapping[str, Any]) -> list[float] | Non
         return None
 
 
-def mosaic_minzoom(bbox: Sequence[float]) -> int:
+def mosaic_minzoom(bbox: Sequence[float], *, floor: int = MOSAIC_QUADKEY_ZOOM) -> int:
     """The zoom whose WebMercator tile span most closely matches one
     item's own bbox span (task-17 brief: "``MOSAIC_MIN_ZOOM`` (from the
     items' resolution)") -- the only resolution proxy available from a
     query that reads an item's ``bbox`` and nothing about its raster
     itself (no pixel size, no shape). Clamped to never go below
-    ``MOSAIC_QUADKEY_ZOOM`` (serving any coarser than the index's own
-    zoom would need the descendant-quadkey union this module and the
-    engine do not implement) and never above ``rasters.MAX_RASTER_ZOOM``.
+    ``floor`` (serving any coarser than the index's own zoom would need
+    the descendant-quadkey union this module and the engine do not
+    implement) and never above ``rasters.MAX_RASTER_ZOOM``.
+
+    ``floor`` defaults to ``MOSAIC_QUADKEY_ZOOM`` -- the global index zoom
+    every mosaic used before task 6 -- so every call site that predates a
+    per-record floor keeps its own behavior byte for byte. A caller that
+    passes a record's own ``quadkey_zoom`` override instead raises the
+    clamp for that one record only; the global constant never moves.
     """
     west, south, east, north = bbox
     span = max(east - west, north - south)
     if span <= 0:
-        return MOSAIC_QUADKEY_ZOOM
+        return floor
     zoom = round(math.log2(360.0 / span))
-    return max(MOSAIC_QUADKEY_ZOOM, min(MAX_RASTER_ZOOM, zoom))
+    return max(floor, min(MAX_RASTER_ZOOM, zoom))
 
 
 def zoom_for_gsd(gsd: float | None, crs: str | None, latitude: float) -> int | None:
@@ -1508,9 +1514,20 @@ def mosaic_for(
     item_bases_by_id: Mapping[str, str] | None = None,
     step: str | None = None,
     step_column: str | None = None,
+    quadkey_zoom: int = MOSAIC_QUADKEY_ZOOM,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Build one MosaicJSON-shaped document for ``asset_keys`` of every
     item in ``items_url``'s table (task-17 brief).
+
+    ``quadkey_zoom`` (task-6 brief) is this record's OWN quadkey index
+    floor, keyword-only and defaulting to the global
+    ``MOSAIC_QUADKEY_ZOOM`` so every caller that predates it keeps today's
+    document byte for byte. It becomes the document's own
+    ``"quadkey_zoom"`` field (what the engine's ``resolve_hrefs`` reads to
+    index and serve this one record -- never a global the engine assumes)
+    and the floor ``mosaic_minzoom`` clamps this record's own ``minzoom``
+    to. Raising it for one record never touches another's: the global
+    constant this default comes from is never reassigned.
 
     ``asset_keys`` is a BAND GROUP in composite order (task-4 brief):
     one key for every mosaic that predates band groups, several for an
@@ -1861,7 +1878,7 @@ def mosaic_for(
             group_index[group] = index
             for key, band_href in zip(keys, group, strict=True):
                 items_by_key[key].append(band_href)
-        for quadkey_at_zoom in quadkeys_for_bbox(row_bbox, MOSAIC_QUADKEY_ZOOM):
+        for quadkey_at_zoom in quadkeys_for_bbox(row_bbox, quadkey_zoom):
             tiles.setdefault(quadkey_at_zoom, []).append(index)
         used += 1
         # #36 G3, after every gate above: a row this mosaic does not
@@ -1933,10 +1950,10 @@ def mosaic_for(
         )
         return None, warnings
 
-    minzoom = mosaic_minzoom(item_bbox)
+    minzoom = mosaic_minzoom(item_bbox, floor=quadkey_zoom)
     document_bounds = list(bbox) if bbox else item_bbox
     document: dict[str, Any] = {
-        "quadkey_zoom": MOSAIC_QUADKEY_ZOOM,
+        "quadkey_zoom": quadkey_zoom,
         "minzoom": minzoom,
         "maxzoom": mosaic_maxzoom(gsd_zoom, minzoom),
         "bounds": document_bounds,

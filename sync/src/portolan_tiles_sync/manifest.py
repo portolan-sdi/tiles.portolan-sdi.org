@@ -2406,6 +2406,16 @@ def _build_one_mosaic(
         # states the same rule).
         "max_items": mosaics_mod.MAX_MOSAIC_ITEMS,
     }
+    # Task 6: this target's own quadkey floor, carried verbatim from
+    # ``overrides.yaml`` (``_MosaicTarget.quadkey_zoom``) since task 3 but
+    # never read until now. ``None`` (every auto-detected target, and any
+    # override that does not set one) means the global default -- not
+    # passed to ``series_steps`` via ``gates`` above, since a SERIES shape
+    # builds no quadkey index at all (its own docstring) and has no such
+    # keyword.
+    quadkey_zoom = (
+        target.quadkey_zoom if target.quadkey_zoom is not None else mosaics_mod.MOSAIC_QUADKEY_ZOOM
+    )
     # The plan's own warnings are reported once per (collection, mirror)
     # by the planning phase itself, never here: one plan serves every
     # candidate asset key of that mirror, so repeating them per candidate
@@ -2463,6 +2473,7 @@ def _build_one_mosaic(
                     bbox,
                     **step_filter,
                     **gates,
+                    quadkey_zoom=quadkey_zoom,
                 )
                 warnings.extend(step_warnings)
                 if payload is not None:
@@ -2493,7 +2504,7 @@ def _build_one_mosaic(
             )
 
     document, build_warnings = mosaics_mod.mosaic_for(
-        items_url, target.asset_keys, bbox, **gates
+        items_url, target.asset_keys, bbox, **gates, quadkey_zoom=quadkey_zoom
     )
     warnings.extend(build_warnings)
     return _MosaicOutcome(document=document, warnings=warnings)

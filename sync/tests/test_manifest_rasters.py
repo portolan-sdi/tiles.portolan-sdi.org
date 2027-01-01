@@ -1065,6 +1065,23 @@ def test_an_override_naming_an_undeclared_band_warns_and_drops_the_group():
     assert any("B4" in warning for warning in warnings), warnings
 
 
+def test_an_override_repeating_a_band_warns_and_drops_the_group():
+    """A duplicate key is a typo, not a band order: the scan would emit
+    one href array of three times the items and an ``assets`` list
+    claiming three bands, a shape contracts.md §8 says cannot exist.
+    Reported HERE, where the raster id that carries the typo is known."""
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/B04-B04-B02": _band_group_override(("B04", "B04", "B02"))},
+        warnings=warnings,
+        fetch_item=lambda href: _ITEM_MIRROR_DOC,
+    )
+
+    assert targets == []
+    assert any("'B04'" in warning and "repeat" in warning for warning in warnings), warnings
+
+
 def test_an_item_level_override_is_dropped_when_the_segment_is_not_the_band_group():
     """The id's last segment must BE what ``band_group_segment``
     synthesizes: a mismatch would publish the group's tiles at a path the

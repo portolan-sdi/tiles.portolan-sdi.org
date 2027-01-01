@@ -1782,6 +1782,19 @@ def _override_band_group_keys(
     """
     if entry.assets is None:
         return (asset_segment,)
+    repeated = sorted({key for key in entry.assets if list(entry.assets).count(key) > 1})
+    if repeated:
+        # A repeat is a typo, never a band order: a group's href arrays
+        # are KEYED by the asset key (contracts.md §8), so the same key
+        # twice is one array of twice the items under an ``assets`` list
+        # claiming two bands. ``mosaic_for`` refuses it too, but reported
+        # here the warning can name the raster id that carries the typo.
+        warnings.append(
+            f"overrides.yaml: mosaic raster id {raster_id!r}: asset(s) "
+            f"{', '.join(repr(key) for key in repeated)} repeat in assets "
+            f"{list(entry.assets)!r}; band group dropped"
+        )
+        return None
     declared = collection.original.get("item_assets")
     declared_keys = set(declared) if isinstance(declared, Mapping) else set()
     missing = [key for key in entry.assets if key not in declared_keys]

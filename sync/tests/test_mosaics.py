@@ -780,8 +780,12 @@ def _two_band_parquet(path: Path) -> Path:
 
 
 def _parquet_with_missing_hem(path: Path) -> Path:
-    """The same two items, but the second carries no ``hem`` href at all
-    -- the row a band group must drop from EVERY band array."""
+    """Three items, the MIDDLE one carrying no ``hem`` href at all -- the
+    row a band group must drop from EVERY band array.
+
+    Deliberately the middle one: a naive implementation that appends to
+    only the bands a row HAS still produces equal-length arrays when the
+    short row is last, and mis-aligns every later item when it is not."""
     items_url = path / "items.parquet"
     _write_items_parquet(
         items_url,
@@ -798,6 +802,14 @@ def _parquet_with_missing_hem(path: Path) -> Path:
                 "id": "b",
                 "bbox": (1.0, 0.0, 2.0, 1.0),
                 "assets": {"dem": "https://example.com/b/b_DEM.tif", "hem": None},
+            },
+            {
+                "id": "c",
+                "bbox": (2.0, 0.0, 3.0, 1.0),
+                "assets": {
+                    "dem": "https://example.com/c/c_DEM.tif",
+                    "hem": "https://example.com/c/c_HEM.tif",
+                },
             },
         ],
     )
@@ -852,8 +864,33 @@ def test_an_item_missing_one_band_is_dropped_from_every_band_array(tmp_path: Pat
         str(_parquet_with_missing_hem(tmp_path)), ["dem", "hem"], None
     )
     assert len(document["items"]["dem"]) == len(document["items"]["hem"])
-    assert document["item_count"] == 1
+    assert document["item_count"] == 2
     assert any("hem" in w for w in warnings)
+    # Equal lengths alone prove nothing -- the middle item was the short
+    # one, so every index must still name ONE item in both bands.
+    for indices in document["tiles"].values():
+        for index in indices:
+            dem = document["items"]["dem"][index]
+            hem = document["items"]["hem"][index]
+            assert dem.rsplit("/", 1)[-1].removesuffix("_DEM.tif") == (
+                hem.rsplit("/", 1)[-1].removesuffix("_HEM.tif")
+            ), (dem, hem)
+    # And "b" is in neither band, not merely absent from "hem".
+    assert not any("b_DEM" in href for href in document["items"]["dem"])
+
+
+def test_a_band_group_repeating_a_key_is_refused(tmp_path: Path):
+    """``["dem", "dem"]`` has no honest document: ``items`` is keyed by
+    the asset key, so the repeat collapses to ONE array of twice the
+    hrefs while ``assets`` claims two bands -- contracts.md §8 says the
+    arrays are parallel and equal in length, and that shape is not."""
+    document, warnings = mosaics.mosaic_for(
+        str(_two_band_parquet(tmp_path)), ["dem", "hem", "dem"], None
+    )
+    assert document is None
+    assert len(warnings) == 1
+    assert "'dem'" in warnings[0]
+    assert "repeat" in warnings[0]
 
 
 def test_antimeridian_rows_are_dropped_with_one_counted_warning(tmp_path: Path):

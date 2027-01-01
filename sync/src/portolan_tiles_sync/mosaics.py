@@ -1649,6 +1649,22 @@ def mosaic_for(
     if not keys:
         warnings.append(f"mosaic for {items_url!r}{step_note} refused: no asset key to scan for")
         return None, warnings
+    if len(set(keys)) != len(keys):
+        # There is no honest document for a repeated key: ``items`` is
+        # KEYED by the asset key, so the repeat collapses into one array
+        # holding the same item twice, while ``assets`` claims two bands
+        # -- contracts.md §8's arrays are parallel and equal in length,
+        # and that shape is neither. Refused rather than de-duplicated:
+        # dropping the repeat would silently publish a two-band group
+        # under a three-band id.
+        repeated = sorted({key for key in keys if keys.count(key) > 1})
+        warnings.append(
+            f"mosaic for {items_url!r} asset group {list(keys)!r}{step_note} refused: "
+            f"asset key(s) {', '.join(repr(key) for key in repeated)} repeat, and a "
+            "band group's href arrays are keyed by the asset key, so a repeat has no "
+            "document shape at all"
+        )
+        return None, warnings
     # One key renders exactly as it did before band groups, so every
     # warning of a single-asset mosaic is byte for byte what it was; a
     # group says so and names its whole band order.
@@ -1843,8 +1859,8 @@ def mosaic_for(
         if index is None:
             index = len(items_by_key[keys[0]])
             group_index[group] = index
-            for key, resolved in zip(keys, group, strict=True):
-                items_by_key[key].append(resolved)
+            for key, band_href in zip(keys, group, strict=True):
+                items_by_key[key].append(band_href)
         for quadkey_at_zoom in quadkeys_for_bbox(row_bbox, MOSAIC_QUADKEY_ZOOM):
             tiles.setdefault(quadkey_at_zoom, []).append(index)
         used += 1

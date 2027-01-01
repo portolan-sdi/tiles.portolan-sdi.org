@@ -2519,6 +2519,9 @@ key, plus a sibling `assets` naming the band order:
   FIRST-APPEARANCE order under
   `SELECT id, bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax,
   assets.{asset_key}.href FROM read_parquet({items_url}) ORDER BY id`
+  (one such `assets.{asset_key}.href` column per key of a band group, in
+  the group's own order, on this same single statement — see the
+  `assets` bullet below)
   — walk those `id`-sorted rows once; append a row's resolved href
   string to `items` only the FIRST time that exact string is seen (a
   `dict[str, int]` of resolved href → its own index in `items` is the
@@ -2546,7 +2549,15 @@ key, plus a sibling `assets` naming the band order:
   resolved href matches), so `items[assets[n]][i]` is band `n` of item
   `i` for every `n`. `assets` is omitted entirely for a group of one,
   whose `items` stays the flat array — byte for byte what the live
-  single-asset mosaics already hold. (`mosaics.shard_mosaic`'s root is
+  single-asset mosaics already hold. A group that **repeats** a key is
+  refused outright, with a warning naming the repeat, at both layers:
+  where the override is read (`manifest._override_band_group_keys`, so
+  the warning can name the raster id carrying the typo) and in
+  `mosaic_for` itself. Keying the arrays by the asset key means a repeat
+  collapses into one array holding the item twice under an `assets` list
+  claiming two bands — not a shape this section permits — and
+  de-duplicating it silently instead would publish a two-band group
+  under a three-band id. (`mosaics.shard_mosaic`'s root is
   an explicit allowlist and does not carry `assets`, so a band-group
   payload is not publishable until it does.)
 - Href resolution — the one step a client cannot skip or substitute

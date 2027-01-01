@@ -20,7 +20,12 @@
       "properties": {
         "u": { "type": "string" },
         "k": { "enum": ["cog", "zarr", "cog-mosaic"] },
-        "a": { "type": "string" },
+        "a": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+          ]
+        },
         "v": { "type": "string" },
         "c": { "type": "string" },
         "b": {

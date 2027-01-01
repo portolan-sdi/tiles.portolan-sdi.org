@@ -978,7 +978,12 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   `MAX_DOCUMENT_BYTES` (8 MiB) apply to them unchanged: one unreadable COG,
   one oversized mosaic, or one raster record with a write error costs only
   its own document.
-- `lookup.json`: `{"schema":1,"generated":"…","by_href":{"<publisher archive URL>":["<tileset ID>", …]},"by_raster_href":{"<publisher COG/Zarr or item-mirror URL>":[{"id":"<raster ID>","kind":"cog|zarr|cog-mosaic","asset_key":"…","presets":["<preset id>", …]}, …]},"by_collection":{"<catalog>|<original collection id>":["<tileset ID>", …]}}`.
+- `lookup.json`: `{"schema":1,"generated":"…","by_href":{"<publisher archive URL>":["<tileset ID>", …]},"by_raster_href":{"<publisher COG/Zarr or item-mirror URL>":[{"id":"<raster ID>","kind":"cog|zarr|cog-mosaic","asset_key":"…"|["…", …],"presets":["<preset id>", …]}, …]},"by_collection":{"<catalog>|<original collection id>":["<tileset ID>", …]}}`.
+  `asset_key` is a bare string for every record that predates band
+  groups (task-7 brief) and an ORDERED `list[str]` -- the band order,
+  verbatim from `mosaics.band_group_segment`'s own input -- for a band
+  group; a client tells the two apart by the JSON type, never by
+  re-parsing the raster ID's own joined segment.
   `by_href` is keyed on the tileset record's `href` field: the absolute
   URL `crawl._resolve` produced (`urllib.parse.urljoin` of a relative
   STAC asset href against its collection's own href), then
@@ -1065,12 +1070,25 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   was discovered through -- its `items_url`, keyed as its primary href
   above -- resolves. So `step_urls` is the lookup's only per-step source,
   and it belongs to a SERIES alone.
+  **A band group (task-7 brief) is ALSO keyed under its collection's own
+  href.** A band group's raster ID ends in a synthesized segment
+  (`mosaics.band_group_segment`, e.g. `B04-B03-B02`) that names no real
+  STAC asset key, so -- unlike a single-asset mosaic, whose item-mirror
+  URL is discoverable from the collection's own `collection-mirror`
+  asset the ordinary way -- there is nothing in STAC naming this
+  record's mirror AS this record's. The collection's own href (spec call
+  5) is the one handle a client holding only the collection (never the
+  raster ID, never the mirror) can still resolve the record through.
+  Every single-asset mosaic keeps exactly the hrefs it already had.
   Each value is a LIST of typed entries, sorted by `id`, never bare id
   strings: `id` (the raster ID), `kind`, `asset_key` (present when the
   record has one -- load-bearing for a mosaic, since one item mirror
   carries one mosaic per COG item asset key, and informational for a
-  plain COG; omitted entirely, never `null`, when the record has none)
-  and `presets`, the preset ids that record publishes. `presets` is the
+  plain COG; omitted entirely, never `null`, when the record has none;
+  an ORDERED `list[str]`, never re-joined into a string, for a band
+  group -- the only way a client can tell apart several band-group
+  records that share one mirror/collection href) and `presets`, the
+  preset ids that record publishes. `presets` is the
   part a client cannot derive: a raster TileJSON URL names a preset
   (`/raster/{raster ID}/{preset}/tilejson.json`) where a vector one does
   not, so a resolver that stopped at the raster ID would leave the client
@@ -1983,6 +2001,15 @@ documents the public edge forwards either. Shape:
 "p": {preset id: compact preset}}}}`, short keys for size as §3 does. Budget: **≤ 2 MB uncompressed for 1,000
 raster records** (measured in Task 3 step 5; 600 records is the expected
 Phase 3 number).
+
+**`"a"` is polymorphic (task-7 brief).** For every record that predates
+band groups it is `asset_key` verbatim, a bare string. For a band-group
+record it is the ordered `list[str]` of the group's asset keys, in the
+same composite order (`mosaics.mosaic_for`'s own `asset_keys`) the
+mosaic document's root `assets` array names -- reused rather than given
+its own short key, since it costs no manifest bytes beyond what the key
+already held for a single asset, and a reader already has to branch on
+its JSON type to read `items`/`assets` the same way.
 
 **Compact preset shape (fix round 1, I1).** Each value of `"p"` above is a
 single-letter-keyed object, exhaustively: `"i"` bidx (the band-index list),

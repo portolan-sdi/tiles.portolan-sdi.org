@@ -594,7 +594,7 @@ def mosaic_record(
     catalog: str,
     collection_id: str,
     collection_href: str,
-    asset_key: str,
+    asset_keys: Sequence[str],
     title: str | None,
     description: str | None,
     license: str | None,
@@ -634,8 +634,20 @@ def mosaic_record(
     becomes 0 for a record that has an overview to render below the
     mosaic, while ``mosaic_minzoom`` is where the item index's own floor
     (and so the zoom the engine switches datasets at) lives. With no
-    overview the two are equal and nothing about this record changes."""
+    overview the two are equal and nothing about this record changes.
+
+    ``asset_keys`` (task-7 brief) is the band order a group composites in
+    (task-4 brief's ``mosaic_for``), one entry for every mosaic that
+    predates band groups. The record's own ``"asset_key"`` is
+    polymorphic, exactly as contracts.md §18 now documents it: a single
+    key stays the bare ``str`` every one of the 101 live mosaics already
+    has (``len(asset_keys) == 1``), and a real group becomes the ordered
+    ``list[str]`` verbatim -- never re-sorted, never re-derived from the
+    raster ID's own joined segment (``mosaics.band_group_segment`` is the
+    one place that join happens)."""
     first_seen = (previous_record or {}).get("first_seen") or now
+    keys = tuple(asset_keys)
+    asset_key: str | list[str] = keys[0] if len(keys) == 1 else list(keys)
     return {
         "catalog": catalog,
         "collection_id": collection_id,

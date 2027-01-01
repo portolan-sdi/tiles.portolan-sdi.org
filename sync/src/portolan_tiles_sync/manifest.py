@@ -3046,7 +3046,6 @@ def _attach_raster_mosaics(
         raster_id = target.raster_id
         with guard.item_guard("raster mosaic", raster_id, warnings):
             collection = target.collection
-            asset_key = target.asset_key
             outcome = outcomes[raster_id]
             # Finding 5: a candidate whose mirror could not be PRICED is
             # admitted free of charge (``admit_within_budget``) and
@@ -3082,7 +3081,7 @@ def _attach_raster_mosaics(
                 catalog=collection.catalog,
                 collection_id=collection.id,
                 collection_href=collection.href,
-                asset_key=asset_key,
+                asset_keys=target.asset_keys,
                 title=collection.title,
                 description=collection.description,
                 license=collection.license,

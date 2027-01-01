@@ -845,7 +845,7 @@ def test_mosaic_record_starts_with_no_items_url_and_no_href():
         catalog="synthcat",
         collection_id="grid",
         collection_href="https://example.com/grid/collection.json",
-        asset_key="dem",
+        asset_keys=("dem",),
         title="Grid",
         description=None,
         license="CC0-1.0",
@@ -856,6 +856,43 @@ def test_mosaic_record_starts_with_no_items_url_and_no_href():
     assert record["items_url"] is None
     assert record["href"] is None
     assert record["kind"] == "cog-mosaic"
+
+
+def test_a_single_asset_mosaic_record_keeps_a_bare_string():
+    # Task-7 brief: byte-for-byte what every one of the 101 live mosaics
+    # already has -- a group of one band is not a band group.
+    record = rasters.mosaic_record(
+        catalog="synthcat",
+        collection_id="grid",
+        collection_href="https://example.com/grid/collection.json",
+        asset_keys=("dem",),
+        title="Grid",
+        description=None,
+        license="CC0-1.0",
+        attribution=None,
+        previous_record=None,
+        now="2026-12-07T12:00:00Z",
+    )
+    assert record["asset_key"] == "dem"
+
+
+def test_a_band_group_record_carries_the_ordered_key_list():
+    # Task-7 brief: ``asset_keys`` is the band order a group composites
+    # in (task-4 brief), and the record's own ``asset_key`` carries that
+    # order verbatim -- never re-sorted, never re-derived.
+    record = rasters.mosaic_record(
+        catalog="s2",
+        collection_id="mosaics",
+        collection_href="https://example.com/s2/collection.json",
+        asset_keys=("B04", "B03", "B02"),
+        title=None,
+        description=None,
+        license=None,
+        attribution=None,
+        previous_record=None,
+        now="2026-12-07T12:00:00Z",
+    )
+    assert record["asset_key"] == ["B04", "B03", "B02"]
 
 
 if __name__ == "__main__":

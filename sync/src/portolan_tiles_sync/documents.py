@@ -484,7 +484,18 @@ def raster_lookup_hrefs(record: Mapping[str, Any]) -> list[str]:
 
     Never raises on a malformed ``step_urls``/``overview_href`` value --
     skipped, not fatal (contracts.md §8's "one bad record costs only
-    itself")."""
+    itself").
+
+    **A band group also keys its collection href (task-7 brief, spec
+    call 5).** A band group's raster ID ends in a synthesized segment
+    (``mosaics.band_group_segment``, e.g. ``B04-B03-B02``) that is no
+    real STAC asset key -- so unlike a single-asset mosaic, nothing in
+    the collection's own metadata names this record's item-mirror URL as
+    ITS asset. The collection's own href is the one handle a client (the
+    browser, holding only the collection it is looking at) can still
+    resolve the record through. Gated on ``asset_key`` being a ``list``
+    -- every single-asset mosaic, the 101 live today, keeps exactly the
+    hrefs it already had."""
     hrefs: list[str] = []
 
     def _add(value: Any) -> None:
@@ -498,6 +509,8 @@ def raster_lookup_hrefs(record: Mapping[str, Any]) -> list[str]:
     if isinstance(step_urls, Mapping):
         for value in step_urls.values():
             _add(value)
+    if record.get("kind") == "cog-mosaic" and isinstance(record.get("asset_key"), list):
+        _add(record.get("collection_href"))
     return hrefs
 
 
@@ -516,11 +529,16 @@ def _raster_lookup_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str,
     is carried when the record has one -- load-bearing for a mosaic (one
     item mirror, one mosaic per COG item asset key), informational for a
     plain COG, omitted entirely for a record whose key is ``None`` (a Zarr
-    record addressed by variable), never written ``null``."""
+    record addressed by variable), never written ``null``. For a band
+    group (task-7 brief) it is the ordered ``list[str]`` verbatim, not
+    re-joined into a string -- the entry is how a client distinguishes
+    several band-group records that share one mirror/collection href."""
     entry: dict[str, Any] = {"id": raster_id, "kind": record.get("kind")}
     asset_key = record.get("asset_key")
     if isinstance(asset_key, str) and asset_key:
         entry["asset_key"] = asset_key
+    elif isinstance(asset_key, list) and asset_key:
+        entry["asset_key"] = list(asset_key)
     entry["presets"] = sanitize.bounded_id_list(
         sorted((record.get("presets") or {}).keys()),
         count_limit=MAX_PRESET_IDS_IN_LOOKUP_ENTRY,
@@ -1299,7 +1317,14 @@ def _compact_raster_record(record: Mapping[str, Any]) -> dict[str, Any]:
     default_step}``, plus ``"m": step_urls`` only for a time SERIES --
     and is omitted entirely from a record with no time axis (``steps``
     is ``None``/empty), exactly as ``"o"`` is omitted from a record with
-    no overview fallback."""
+    no overview fallback.
+
+    ``"a"`` is ``record["asset_key"]`` verbatim (task-7 brief): already
+    polymorphic by the time it gets here -- a bare ``str`` for the single
+    key every pre-band-group mosaic has, an ordered ``list[str]`` for a
+    band group (``rasters.mosaic_record``) -- so no branch is needed
+    here; the ``if asset_key:`` guard below is truthy for either a
+    non-empty string or a non-empty list alike."""
     out: dict[str, Any] = {
         "u": record["read_url"],
         "k": record["kind"],

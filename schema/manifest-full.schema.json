@@ -168,7 +168,13 @@
         "title": { "type": ["string", "null"] },
         "description": { "type": ["string", "null"] },
         "kind": { "enum": ["cog", "zarr", "cog-mosaic"] },
-        "asset_key": { "type": ["string", "null"] },
+        "asset_key": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            { "type": "null" }
+          ]
+        },
         "variable": { "type": ["string", "null"] },
         "href": { "type": ["string", "null"] },
         "items_url": { "type": ["string", "null"] },

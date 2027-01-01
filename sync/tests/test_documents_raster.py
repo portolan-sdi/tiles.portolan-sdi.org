@@ -30,7 +30,7 @@ def _raster_record(
     catalog: str = "unosat",
     collection_id: str = "fwi-rp10",
     kind: str = "cog",
-    asset_key: str | None = "fwi",
+    asset_key: str | list[str] | None = "fwi",
     variable: str | None = None,
     crs: str | None = "EPSG:3857",
     bounds: list[float] | None = (-180.0, -85.0, 180.0, 85.0),
@@ -381,6 +381,22 @@ def test_a_record_with_no_time_axis_has_no_t_key():
     assert "t" not in documents._compact_raster_record(_raster_record())
 
 
+def test_the_compact_record_carries_the_band_order_in_a():
+    # Task-7 brief: "a" is deliberately reused rather than given its own
+    # short key (spec §6), and costs no manifest bytes beyond what the
+    # key already held for a single asset.
+    record = _mosaic_record(
+        mosaic={"minzoom": 8, "maxzoom": 22, "bounds": None},
+        asset_key=["B04", "B03", "B02"],
+    )
+    assert documents._compact_raster_record(record)["a"] == ["B04", "B03", "B02"]
+
+
+def test_a_single_asset_records_compact_a_is_still_a_bare_string():
+    record = _mosaic_record(mosaic={"minzoom": 8, "maxzoom": 22, "bounds": None})
+    assert documents._compact_raster_record(record)["a"] == "data"
+
+
 def test_a_record_whose_only_preset_compacts_to_empty_dict_still_serializes_with_it(
     tmp_path,
 ):
@@ -464,6 +480,22 @@ def test_manifest_raster_json_validates_against_its_schema(tmp_path):
     documents.write_documents(tmp_path, full, gateway)
 
     manifest = json.loads((tmp_path / "manifest" / "raster.json").read_text())
+    schema = json.loads(SCHEMA_PATH.read_text())
+    jsonschema.validate(manifest, schema)
+
+
+def test_a_band_group_records_manifest_raster_json_validates_against_its_schema(tmp_path):
+    # Task-7 brief: "a" is polymorphic (§18 as amended) -- the schema must
+    # accept the ordered list a band group writes, not just a bare string.
+    record = _mosaic_record(
+        mosaic={"minzoom": 8, "maxzoom": 22, "bounds": None},
+        asset_key=["B04", "B03", "B02"],
+    )
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: record})
+    documents.write_documents(tmp_path, full, gateway)
+
+    manifest = json.loads((tmp_path / "manifest" / "raster.json").read_text())
+    assert manifest["rasters"][_MOSAIC_RASTER_ID]["a"] == ["B04", "B03", "B02"]
     schema = json.loads(SCHEMA_PATH.read_text())
     jsonschema.validate(manifest, schema)
 
@@ -729,7 +761,7 @@ _ITEMS_URL = "https://publisher.example.com/glo-30-2024-1/items.parquet"
 def _mosaic_record(
     *,
     mosaic: dict,
-    asset_key: str = "data",
+    asset_key: str | list[str] = "data",
     items_url: str | None = _ITEMS_URL,
     presets: dict | None = None,
     raster_id: str | None = None,
@@ -1028,6 +1060,30 @@ def test_a_mosaic_with_no_overview_has_no_overview_href_to_key():
     assert hrefs == [_ITEMS_URL]
 
 
+def test_a_band_group_record_is_reachable_from_both_the_mirror_and_the_collection():
+    # Spec call 5: the browser holds the collection URL, and
+    # "B04-B03-B02" (the raster ID's own synthesized segment) is no
+    # asset key it knows -- so the collection href has to be keyed too.
+    record = _mosaic_record(
+        mosaic={"minzoom": 8, "maxzoom": 22, "bounds": None},
+        asset_key=["B04", "B03", "B02"],
+    )
+    hrefs = documents.raster_lookup_hrefs(record)
+    assert record["items_url"] in hrefs
+    assert record["collection_href"] in hrefs
+
+
+def test_a_single_asset_mosaic_does_not_key_its_collection_href():
+    # The 101-live-mosaics byte-for-byte constraint: a single-asset
+    # mosaic's collection href is set on every fixture here (it is a
+    # real field on every mosaic record) but must NOT become a new
+    # lookup key -- only a band group earns the second handle.
+    record = _mosaic_record(mosaic={"minzoom": 8, "maxzoom": 22, "bounds": None})
+    assert record["collection_href"]
+    hrefs = documents.raster_lookup_hrefs(record)
+    assert record["collection_href"] not in hrefs
+
+
 def test_a_series_keys_every_steps_item_href():
     record = _series_record(
         steps=["2000-01", "2000-02"],
@@ -1053,6 +1109,20 @@ def test_a_step_overview_href_resolves_to_the_raster_through_the_shards(tmp_path
     prefix = documents.href_shard_prefix(record["overview_href"])
     entries = shards[prefix]["by_raster_href"][record["overview_href"]]
     assert entries[0]["id"] == _MOSAIC_RASTER_ID
+
+
+def test_a_band_group_is_reachable_through_the_shards_by_both_hrefs():
+    record = _mosaic_record(
+        mosaic={"minzoom": 8, "maxzoom": 22, "bounds": None},
+        asset_key=["B04", "B03", "B02"],
+        raster_id="s2/mosaics/mosaic/B04-B03-B02",
+    )
+    full, gateway = _full_with_rasters({"s2/mosaics/mosaic/B04-B03-B02": record})
+    doc = documents.build_lookup(full, gateway, NOW_ISO)
+    by_mirror = doc["by_raster_href"][record["items_url"]]
+    by_collection = doc["by_raster_href"][record["collection_href"]]
+    assert by_mirror == by_collection
+    assert by_mirror[0]["asset_key"] == ["B04", "B03", "B02"]
 
 
 def test_build_lookup_raster_branch_keys_a_cog_by_its_publisher_href():

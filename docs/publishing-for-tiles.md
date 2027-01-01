@@ -149,7 +149,10 @@ exact segment this service will put in a URL, and the exact value your
 partition key holds. The last entry becomes the default step, so a list in the
 wrong order makes the wrong date the default. Strings, not JSON numbers:
 `[2020, 2021]` is dropped with a warning, because nothing can tell whether
-your partitions are spelled `2020` or `2020.0`.
+your partitions are spelled `2020` or `2020.0`. The partition your mirror URL
+itself names is served whether or not `values` lists it, inserted in sorted
+position among your declared labels — so a mirror pointing at an older
+partition than the ones you declare does not become the default step.
 
 What each shape gets:
 
@@ -162,13 +165,17 @@ What each shape gets:
 - **One derived step.** An axis of one step is no axis: it is served as a
   plain mosaic, with a warning saying so.
 - **A scene archive** (many footprints at many timestamps inside one temporal
-  partition): **declined**, with a warning. There is no single correct
-  composite of overlapping scenes at different dates, and first-wins would
-  publish an arbitrary patchwork. Scene search belongs to a client reading
-  the collection's own STAC-GeoParquet. The one thing that still draws for
-  such a collection is a collection-level `overview` COG served through the
-  preset path above — "show something" comes from there, never from the
-  mosaic.
+  partition): **declined**, with a warning. A mirror that carries the
+  partition key as a column — the whole-collection glob,
+  `.../quarter=*/items.parquet` — is judged one partition at a time, so a glob
+  holding every quarter of a stepped mosaic is a stepped mosaic, not a scene
+  archive; only a partition that itself spans several dates is one. There is
+  no single correct composite of overlapping scenes at different dates, and
+  first-wins would publish an arbitrary patchwork. Scene search belongs to a
+  client reading the collection's own STAC-GeoParquet. The one thing that
+  still draws for such a collection is a collection-level `overview` COG
+  served through the preset path above — "show something" comes from there,
+  never from the mosaic.
 
 Keep publishing item-level `datetime`, or `start_datetime` and `end_datetime`,
 either way. `datetime: null` with a start/end pair is correct for an item
@@ -187,8 +194,10 @@ In rough order of how often each one bites:
   both routes.
 - **A 2-band asset with no `renders`.** See above.
 - **A scene archive.** Many footprints at many timestamps inside one temporal
-  partition: no mosaic is built, with a warning saying why (above). A
-  collection-level `overview` COG is what still draws.
+  partition — a whole-collection glob is judged per partition, so only a
+  partition that itself spans several dates counts: no mosaic is built, with a
+  warning saying why (above). A collection-level `overview` COG is what still
+  draws.
 - **`http://` hrefs.** Refused, not downgraded. Serve over HTTPS.
 - **Per-catalog ceiling.** One catalog may hold at most 1000 raster records.
   Past that, its remaining mosaic candidates are dropped with a warning. A

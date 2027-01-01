@@ -22,10 +22,13 @@ partition and a scene-archive partition both declare
 ``partition:strategy: temporal``, and what separates them is what is
 inside ONE partition -- 29,738 footprints at a single timestamp (a step)
 versus a year of overlapping acquisitions at millions of timestamps (a
-scene archive). Run against a whole collection instead, the quarterly
-mosaics look like one plain spatial mosaic and the quarters are never
-discovered. A key under any other ``partition:strategy`` is not a step
-axis at all (``step_partition_keys``).
+scene archive). Run against a whole collection whose partition key it
+cannot see, the quarterly mosaics look like one plain spatial mosaic and
+the quarters are never discovered; run against one that DOES carry the
+key -- the hive glob, where DuckDB derives it -- ``classify`` groups by
+it and asks the same per-partition question of each partition at once. A
+key under any other ``partition:strategy`` is not a step axis at all
+(``step_partition_keys``).
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from urllib.parse import urlsplit, urlunsplit
 import duckdb
 
 from . import ids
+from . import rasters as rasters_mod
 from .mosaics import (
     TEMPORAL_COLUMNS,
     _connect,
@@ -75,12 +79,15 @@ class Shape(StrEnum):
     - ``SERIES`` -- one footprint, many timestamps: a time series of
       single rasters (``openlandmap``'s LST). One item per step, no
       quadkey index needed.
-    - ``STEPPED`` -- many footprints at one timestamp, under a partition
-      key: each partition is a step, and the items within it are a
-      spatial mosaic (the Sentinel-2 quarterly mosaics -- both axes).
-    - ``SCENES`` -- many footprints AND many timestamps under a partition
-      key: a scene archive. Neither a mosaic nor a series; reported so
-      the caller can decline it, which is the design's stated non-goal.
+    - ``STEPPED`` -- many footprints at one timestamp PER PARTITION,
+      under a partition key: each partition is a step, and the items
+      within it are a spatial mosaic (the Sentinel-2 quarterly mosaics
+      -- both axes). A whole-collection glob of such partitions is this
+      shape too, however many timestamps the table holds in total.
+    - ``SCENES`` -- many footprints AND many timestamps INSIDE ONE
+      partition, under a partition key: a scene archive. Neither a
+      mosaic nor a series; reported so the caller can decline it, which
+      is the design's stated non-goal.
     """
 
     PLAIN = "plain"
@@ -190,7 +197,11 @@ def step_url_overrides(
        substituted. No globbing, no listing, no new dependency -- and no
        claim that any of those URLs exists, which is settled where each
        step is built (a value naming a quarter that does not exist yet
-       404s and drops out of the axis there).
+       404s and drops out of the axis there). Only the NEWEST
+       ``rasters.MAX_STEPS_PER_RASTER`` declared values are considered at
+       all, and the cap is applied before anything is validated or built:
+       a collection document may be 64 MiB, and the rest of the
+       declaration names steps nothing would serve.
 
     Order is the declaration's own, because nothing here can order labels
     by time without opening every partition -- and it is load-bearing,
@@ -199,9 +210,12 @@ def step_url_overrides(
     ascending lexicographic order is chronological for every hive label
     scheme in play, so a mismatch is near-certainly a publisher error,
     but rewriting a publisher's own statement of their axis would be
-    guessing. The mirror's own label is appended when the declaration
-    omits it, with a warning of its own: it is the one step we know
-    exists.
+    guessing. The mirror's own label, when the declaration omits it, is
+    INSERTED at its sorted position among the declared labels rather than
+    appended, with a warning of its own: it is the one step we know
+    exists, and appending a label older than the declaration would make
+    it ``default_step`` -- the step every request with no step segment
+    serves.
 
     A mirror whose own ``<key>=`` segment is not a legal label -- the
     real GLOB shape, ``.../quarter=*/items.parquet`` -- answers ``None``
@@ -245,11 +259,13 @@ def step_url_overrides(
         # The real Sentinel-2 GLOB mirror is ``.../quarter=*/
         # items.parquet``: its own "partition value" is ``*``, which is no
         # label -- but that mirror carries the ``quarter`` column for
-        # every partition at once, so the column path serves its steps
-        # perfectly. Warning here would print "its partitions are not
-        # served as steps" on every run of a collection whose partitions
-        # ARE served as steps. Falling through is designed behaviour, not
-        # a failure.
+        # every partition at once, so the column path serves its steps:
+        # ``classify`` reads that column to judge the table per partition
+        # (and so answers STEPPED rather than SCENES), and
+        # ``mosaics.step_labels`` takes the labels from it. Warning here
+        # would print "its partitions are not served as steps" on every
+        # run of a collection whose partitions ARE served as steps.
+        # Falling through is designed behaviour, not a failure.
         return None, []
 
     def url_for(label: str) -> str:
@@ -261,6 +277,10 @@ def step_url_overrides(
     declared = _temporal_dimension(collection_original) or {}
     values = declared.get("values")
     labels: list[str] = []
+    # A set beside the list: membership in a list is a scan of everything
+    # kept so far, which is quadratic in the length of a
+    # publisher-supplied declaration.
+    seen: set[str] = set()
     if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
         # Two reasons a declared value is dropped, reported separately
         # (review finding M6): a JSON number -- ``"values": [2020, 2021]``,
@@ -272,16 +292,36 @@ def step_url_overrides(
         # against the partition's own label strings, and coercing ``2020``
         # to ``"2020"`` would be guessing at how the publisher spelled it
         # (``2020`` vs ``2020.0`` vs ``year=2020``).
+        # Capped BEFORE anything is validated or built. A collection
+        # document may be 64 MiB (``textio.MAX_TEXT_BYTES``), so
+        # ``values`` is as long as the publisher made it, and every
+        # entry past the cap is work spent on a step that
+        # ``manifest._capped_steps`` would drop anyway: the axis serves
+        # the NEWEST ``MAX_STEPS_PER_RASTER`` labels, which in the
+        # declaration's own order is its tail. Read per run at this call
+        # site, never bound at import (``manifest._capped_steps``' rule).
+        cap = rasters_mod.MAX_STEPS_PER_RASTER
+        declared_count = len(values)
+        considered: Sequence[Any] = values
+        if declared_count > cap:
+            warnings.append(
+                f"steps for {items_url!r}: {declared_count} declared step value(s) "
+                f"exceeds MAX_STEPS_PER_RASTER ({cap}); the {cap} newest declared "
+                f"value(s) are served and the {declared_count - cap} older one(s) are "
+                "not"
+            )
+            considered = values[-cap:]
         non_strings: list[Any] = []
         dropped: list[str] = []
-        for value in values:
+        for value in considered:
             if not isinstance(value, str):
                 non_strings.append(value)
                 continue
             if not ids.is_valid_segment(value):
                 dropped.append(value)
                 continue
-            if value not in labels:
+            if value not in seen:
+                seen.add(value)
                 labels.append(value)
         if non_strings:
             warnings.append(
@@ -296,13 +336,27 @@ def step_url_overrides(
                 f"{_named_steps(dropped)} are not "
                 "legal URL segments and are not served as steps"
             )
-    if own not in labels:
+    if own not in seen:
+        # IN SORTED POSITION, not appended. The last label is
+        # ``default_step`` -- the step every request with no step segment
+        # serves -- so appending the mirror's own label made a mirror
+        # holding an OLDER quarter than the declaration the default for
+        # the whole record, and ``manifest._capped_steps``, which keeps
+        # the tail, would then protect the wrong end of the axis. Its
+        # position among the declared labels is computable without
+        # opening a partition for the same reason the order warning below
+        # is worth printing: ascending lexicographic order IS
+        # chronological for every hive label scheme in play. This inserts
+        # the one label we KNOW exists; the declared labels themselves
+        # are still never reordered.
+        position = sum(1 for label in labels if label < own)
         if labels:
             warnings.append(
                 f"steps for {items_url!r}: its own partition {own!r} is not among the "
-                f"{len(labels)} declared step label(s), and is appended as the last step"
+                f"{len(labels)} declared step label(s), and is served as step "
+                f"{position + 1} of {len(labels) + 1}"
             )
-        labels.append(own)
+        labels.insert(position, own)
     # Warn, never reorder (ruling on review of R9, minor 2). Ascending
     # lexicographic order IS chronological for every hive label scheme in
     # play (``2025.Q4``, ``2025-10``, ``2025``), so a declaration out of
@@ -360,12 +414,28 @@ def classify(items_url: str, collection_original: Mapping[str, Any]) -> tuple[Sh
     timestamp aggregate in this environment, and distinctness over the
     rendered string is the same partition of the rows.
 
+    **Many timestamps is judged PER PARTITION whenever it can be.** The
+    step axis is a column of the mirror exactly when the mirror is the
+    whole-collection glob (``.../quarter=*/items.parquet``, where DuckDB
+    derives the hive key), and then the same scan also counts the
+    partitions and the distinct ``(partition, timestamp)`` pairs: equal
+    counts mean every partition holds exactly one timestamp -- a step
+    each -- and only a partition spanning MORE than one timestamp is a
+    scene archive. Judged as a whole instead, a glob of quarterly
+    mosaics reads as many footprints at many timestamps and is declined
+    outright, which is worse than the plain mosaic the same collection
+    got before steps existed. When the key is NOT a column of this table
+    (one partition's own parquet, where the key is usually neither stored
+    nor in the path), the whole table IS the one partition, so the
+    whole-table counts answer the same question.
+
     The rules, in order:
 
     1. no temporal column present -> ``PLAIN``
-    2. ``step_partition_keys`` and ``bbox > 1`` and ``time > 1`` ->
-       ``SCENES``
-    3. ``step_partition_keys`` and ``bbox > 1`` -> ``STEPPED``
+    2. ``step_partition_keys`` and ``bbox > 1`` and the key is a column:
+       some partition spans > 1 timestamp -> ``SCENES``, else ``STEPPED``
+    3. ``step_partition_keys`` and ``bbox > 1`` and the key is not a
+       column: ``time > 1`` -> ``SCENES``, else ``STEPPED``
     4. ``time <= 1`` -> ``PLAIN``
     5. ``bbox == 1`` -> ``SERIES``
     6. otherwise -> ``PLAIN``
@@ -396,17 +466,44 @@ def classify(items_url: str, collection_original: Mapping[str, Any]) -> tuple[Sh
         return declared, []
 
     keys = step_partition_keys(collection_original)
+    key = keys[0] if keys else None
     url_literal = _quoted_literal(items_url)
     try:
         connection = _connect(items_url)
-        present = _present_columns(connection, url_literal, TEMPORAL_COLUMNS)
+        # One footer probe for both questions: which timestamp columns the
+        # mirror has, and whether the step axis is a COLUMN of it (a
+        # whole-collection glob, where DuckDB derives the hive key).
+        wanted = TEMPORAL_COLUMNS
+        if key is not None and key not in TEMPORAL_COLUMNS:
+            wanted = (*TEMPORAL_COLUMNS, key)
+        found = _present_columns(connection, url_literal, wanted)
+        present = tuple(name for name in found if name in TEMPORAL_COLUMNS)
+        step_column = key if key is not None and key in found else None
         selects = ["count(*)"]
         if present:
             coalesced = ", ".join(_quoted_ident(name) for name in present)
+            when = f"coalesce({coalesced})"
             selects += [
                 "count(DISTINCT (bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax))",
-                f"count(DISTINCT CAST(coalesce({coalesced}) AS VARCHAR))",
+                f"count(DISTINCT CAST({when} AS VARCHAR))",
             ]
+            if step_column is not None:
+                # The per-partition pair of counts, in the SAME scan: how
+                # many partitions the table holds, and how many distinct
+                # (partition, timestamp) pairs. Equal means every
+                # partition holds exactly one timestamp -- a step each.
+                # Both are filtered on both columns being non-NULL so the
+                # two counts partition the same rows: a row with no
+                # partition value or no timestamp is in no step anyway,
+                # and letting it into one count only would read as a
+                # partition spanning two dates.
+                partition = _quoted_ident(step_column)
+                both = f"FILTER (WHERE {partition} IS NOT NULL AND {when} IS NOT NULL)"
+                selects += [
+                    f"count(DISTINCT CAST({partition} AS VARCHAR)) {both}",
+                    f"count(DISTINCT (CAST({partition} AS VARCHAR), "
+                    f"CAST({when} AS VARCHAR))) {both}",
+                ]
         row = connection.execute(
             f"SELECT {', '.join(selects)} FROM read_parquet({url_literal})"
         ).fetchone()
@@ -421,8 +518,19 @@ def classify(items_url: str, collection_original: Mapping[str, Any]) -> tuple[Sh
 
     if not present:
         return Shape.PLAIN, []
-    _, distinct_bbox, distinct_time = (int(value) for value in row)
+    distinct_bbox, distinct_time = int(row[1]), int(row[2])
     if keys and distinct_bbox > 1:
+        distinct_partitions = int(row[3]) if step_column is not None else 0
+        # ``distinct_partitions == 0`` is a column that is PRESENT and
+        # holds nothing usable -- every value NULL, or every row missing
+        # a timestamp. There are no partitions to judge one at a time, so
+        # the per-partition rule would be comparing 0 against 0 and
+        # calling every such table a step; the whole-table rule below is
+        # the honest answer for a table whose partition column tells us
+        # nothing.
+        if step_column is not None and distinct_partitions > 0:
+            distinct_pairs = int(row[4])
+            return (Shape.SCENES if distinct_pairs > distinct_partitions else Shape.STEPPED), []
         return (Shape.SCENES if distinct_time > 1 else Shape.STEPPED), []
     if distinct_time <= 1:
         return Shape.PLAIN, []

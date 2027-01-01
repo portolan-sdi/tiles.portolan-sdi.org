@@ -758,6 +758,61 @@ def test_raster_collection_entry_is_percent_encoded_and_has_tilesets_map_rel() -
     )
 
 
+def test_raster_collection_entry_has_a_describedby_link_per_preset() -> None:
+    """F7a (2027-01-01 adversarial review, finding 7): without this, an
+    OGC-JSON agent has no way to discover a temporal record's step values
+    short of parsing WMTS XML -- extent.temporal is deliberately omitted
+    (R13 above) and the item link's {datetime} segment is templated, not
+    enumerated. A describedby link per preset, pointing at that preset's
+    own TileJSON (which carries steps/default_step, contracts.md §8),
+    closes the dead end."""
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={
+            "trimet/imagery": _raster(
+                presets={"natural": {"bidx": [1, 2, 3]}, "ndvi": {"expression": "x"}},
+                steps=["2025.Q3", "2025.Q4"],
+                default_step="2025.Q4",
+            )
+        },
+    )
+    docs = ogcapi.documents_for(full)
+    collection_doc = docs["ogc/trimet/collections/trimet/imagery/index.json"]
+    describedby = [link for link in collection_doc["links"] if link["rel"] == "describedby"]
+    hrefs = {link["href"] for link in describedby}
+    assert hrefs == {
+        documents.raster_tilejson_url("trimet/imagery", "natural"),
+        documents.raster_tilejson_url("trimet/imagery", "ndvi"),
+    }
+    for link in describedby:
+        assert link["type"] == "application/json"
+        assert "TileJSON" in link["title"]
+        # Temporal record: the parenthetical is earned -- this record's
+        # TileJSON really does carry steps/default_step (contracts.md §8).
+        assert "steps" in link["title"] and "default_step" in link["title"]
+
+
+def test_raster_collection_entry_describedby_title_has_no_steps_claim_when_not_temporal() -> (
+    None
+):
+    """Review finding on Batch D (F7a follow-up): the parenthetical
+    "(lists steps and default_step)" only holds for a temporal record --
+    asserting it unconditionally for every preset's describedby link would
+    be the same overclaim class F6 fixed in llms.txt, since a non-temporal
+    record's TileJSON carries neither field (contracts.md §8)."""
+    full = _minimal_full(
+        tilesets={},
+        styles={},
+        rasters={"trimet/imagery": _raster(presets={"natural": {"bidx": [1, 2, 3]}})},
+    )
+    docs = ogcapi.documents_for(full)
+    collection_doc = docs["ogc/trimet/collections/trimet/imagery/index.json"]
+    describedby = [link for link in collection_doc["links"] if link["rel"] == "describedby"]
+    assert len(describedby) == 1
+    assert describedby[0]["title"] == "TileJSON for preset 'natural'"
+
+
 def test_a_raster_with_no_preset_is_excluded_with_a_reason() -> None:
     full = _minimal_full(
         tilesets={},

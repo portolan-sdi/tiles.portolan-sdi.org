@@ -1932,7 +1932,8 @@ def _plan_time_axis(
         # once per collection, rather than once per candidate asset key.
         warnings.append(
             f"collection {collection.catalog!r}/{collection.id!r} is a scene archive "
-            "(many footprints at many timestamps inside one temporal partition), so no "
+            "(many footprints at many timestamps within a single temporal partition of "
+            f"{items_url!r}, not one complete view per partition), so no "
             "mosaic is built for it: there is no single correct composite of overlapping "
             "scenes at different dates, and first-wins would publish an arbitrary "
             "patchwork. Scene search belongs to a client reading the collection's own "
@@ -1976,7 +1977,9 @@ def _plan_time_axis(
 
     labels: list[str] = []
     if step_column is not None:
-        labels, label_warnings = mosaics_mod.step_labels(items_url, partition_key=step_column)
+        labels, label_warnings = mosaics_mod.step_labels(
+            items_url, partition_key=step_column, max_steps=max_steps
+        )
         warnings.extend(label_warnings)
         if len(labels) > 1:
             labels, cap_warnings = _capped_steps(labels, items_url, max_steps=max_steps)
@@ -3409,7 +3412,17 @@ def _refuse_colliding_step_axes(
                 # own 0 when ``_attach_mosaic_overviews`` (which ran
                 # before this) found one -- that is #36 G3's rule, and
                 # only ``mosaic_minzoom`` is the index's own floor.
-                record["bounds"] = payload.get("bounds")
+                # Only when the payload HAS one (review finding P3-l). A
+                # record's ``bounds`` is either a list (every mosaic path
+                # sets one from its own payload) or ``None`` from the
+                # start (a plain COG record, which
+                # ``documents.DEFAULT_RASTER_BOUNDS`` exists to cover).
+                # Writing ``None`` from a payload that simply carries no
+                # bounds would turn the first case into the second for no
+                # reason, so keep what the record already had.
+                payload_bounds = payload.get("bounds")
+                if payload_bounds is not None:
+                    record["bounds"] = payload_bounds
                 record["maxzoom"] = payload["maxzoom"]
                 record["mosaic_minzoom"] = payload["minzoom"]
                 if record.get("overview_href") is None:

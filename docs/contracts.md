@@ -917,12 +917,19 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   route says. Exact shape (issue #41, #36 G4 -- this bullet previously
   named the document without saying what is in it):
   `{"tilejson":"3.0.0","name","tiles":["{PUBLIC_BASE}/raster/{raster ID}/{preset}/{z}/{x}/{y}.png"],"minzoom","maxzoom","bounds":[w,s,e,n],"center":[lon,lat,zoom],"tileSize":256,"attribution","scheme":"xyz"}`,
-  plus `portolan:source` when the record has one. Everything a MapLibre
-  `{type: "raster"}` source needs and nothing more: `tileSize` is **always
-  the integer 256**, stating §17's own fixed tile size in the one document
-  a raster source is built from (a vector TileJSON has no such field, and
-  a raster one has no `vector_layers` -- §18's "no presets, no tiles, no
-  TileJSON" means a document only ever exists for a servable preset).
+  plus `portolan:source` when the record has one, plus `steps` and
+  `default_step` (§6's time axis, `documents.build_raster_tilejson`) when
+  the record has one -- `steps` oldest first, `default_step` the last of
+  them -- both omitted entirely, never written `null`, on a record with no
+  time axis (finding 5, 2027-01-01 adversarial review: this bullet's own
+  "and nothing more" previously read as exhaustive without naming them;
+  it is not a correction of behavior, only of this sentence). Everything
+  else a MapLibre `{type: "raster"}` source needs and nothing more:
+  `tileSize` is **always the integer 256**, stating §17's own fixed tile
+  size in the one document a raster source is built from (a vector
+  TileJSON has no such field, and a raster one has no `vector_layers` --
+  §18's "no presets, no tiles, no TileJSON" means a document only ever
+  exists for a servable preset).
   `minzoom`/`maxzoom` are the record's own (§18: `minzoom` is a hard
   floor, so a client that honours it never asks for the 204 below it --
   which is also why a mosaic with an overview fallback advertises
@@ -1135,7 +1142,14 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   record's own per-preset TileJSONs carries (the record's own bounds,
   else `DEFAULT_RASTER_BOUNDS`), so a client — the catalog page's own
   preview map first of all — can frame a record from this document
-  alone, exactly as a tileset entry's own `bounds` already let it.
+  alone, exactly as a tileset entry's own `bounds` already let it. An
+  entry whose record carries a time axis (§18) also carries
+  `"temporal": true`; an entry whose record has none carries no
+  `temporal` member at all, never `false`, so one fetch of this document
+  says which of a catalog's rasters are temporal without a TileJSON per
+  (record, preset). The step labels themselves stay in the per-preset
+  TileJSON's `steps`/`default_step` (§8), which is their one exhaustive
+  list.
   `rasters_unrenderable` carries the records with no preset at all, each
   with the reason.
 - `browser_url` (phase-1 pages brief part 2): an OPTIONAL string on the
@@ -1713,17 +1727,33 @@ document families or in neither.
 `/raster/{raster ID}/{preset}/{datetime}/{tileMatrix}/{tileCol}/{tileRow}.png`
 — a legal RFC 6570 template (`ogcapi._raster_item_links`), so the one href
 a client already holds also covers every declared step, not just the
-default. Unlike §15's WMTS `<Dimension>`, this collection's `extent`
+default. **The values valid to substitute for `{datetime}` are this
+record's own step labels, exactly as its per-preset TileJSON's `steps`
+array lists them (§8) — never an RFC 3339 instant, despite the
+placeholder's name** (finding 7b, 2027-01-01 adversarial review): a
+client that builds `2025-10-01T00:00:00Z` from the name alone 404s; one
+built from a `steps` entry like `"2025.Q4"` resolves. Unlike §15's WMTS
+`<Dimension>`, this collection's `extent`
 carries **no** `temporal` member: a declared step label (`"2025.Q4"`) is a
 publisher partition, not a verified RFC 3339 date-time, and
 `extent.temporal.interval` is a position strict OGC API clients parse as
 one, so advertising a pseudo-date there risks breaking them for no gain
 (Task 8 review, ruling R13 — an earlier draft of this change did add it,
 then dropped it). The step list stays discoverable through §15's
-`<Dimension>` and this `{datetime}`-templated link instead; a true
-`extent.temporal` interval is added only once a record carries real
-per-step instants, not before. A non-temporal record's item link and
-extent are unchanged, byte-identical to before Task 8.
+`<Dimension>`, this `{datetime}`-templated link, and the `describedby`
+link below instead; a true `extent.temporal` interval is added only once a
+record carries real per-step instants, not before. A non-temporal
+record's item link and extent are unchanged, byte-identical to before
+Task 8.
+
+**A raster collection's per-preset `describedby` link (finding 7a, 2027-01-01
+adversarial review).** Every raster collection (temporal or not) also
+carries one `describedby` link per preset, `type` `application/json`, `href`
+`raster/{raster ID}/{preset}/tilejson.json` (§8's per-preset TileJSON), and
+`title` `"TileJSON for preset '{preset}'"`, with the parenthetical `"(lists
+steps and default_step)"` appended only when the record carries a time axis
+(§6) — a non-temporal preset's TileJSON carries neither field, so the
+parenthetical would overclaim (`ogcapi._raster_collection_entry`).
 
 ## 17. raster-data HTTP behaviour
 
@@ -1915,6 +1945,19 @@ read by raster-data at cold start and refreshed every `MANIFEST_REFRESH_S`
 (60) in the background — the same contract `gateway.json` has (§3), with the
 same "a refresh failure keeps the last good copy" rule.
 
+**Published last, never before the documents it references.** Like
+`manifest/gateway.json` (§3), `manifest/raster.json` is uploaded in
+`publish.py`'s late manifest phase — after every ordinary object of the run,
+in the order `manifest/full.json`, `manifest/raster.json`,
+`manifest/published.json`, `manifest/gateway.json` — so the engine's 60-second
+refresh can never pick up a manifest that advertises a mosaic shard, per-step
+root or per-preset TileJSON this run had not finished uploading. A refused
+delete guard does not change this: it withholds the deletions and nothing
+else, so the late manifests are still published and the invalidation for
+what was uploaded is still created (exit code 3 plus a warning naming
+`--force` still report the refusal, and the withheld keys stay deletion
+candidates for the next run).
+
 **Read via S3, never through the public edge (final review, C1).**
 `manifest/raster.json` is not reachable at `PUBLIC_BASE` -- the edge's own
 route allowlist (§2/§5) never forwards `/manifest/*`, and the site bucket's
@@ -2000,7 +2043,8 @@ alone. Such a record is **trimmed, never skipped**
 (`documents.trim_raster_time_axes`, run on the FULL record before
 `full.json`, the per-preset TileJSONs (§8), WMTS (§15) and OGC (§16) are
 written from it, so that all four and the engine see one axis): steps are
-dropped from the **oldest** end, `steps` and `step_urls` in lockstep,
+dropped from the **oldest** end, `steps`, `step_urls` and a stepped
+mosaic's `step_mosaics` (the per-step documents §6 publishes) in lockstep,
 until the compact form fits — so everything still advertised is still
 servable. `default_step` is the newest step (§6) and therefore never
 moves, nor does the `read_url` that names it. One warning names the
@@ -2008,9 +2052,30 @@ record and how many steps were dropped. Skipping the record instead was
 the bug this rule fixes: the compact record vanished while the full one
 stayed, and TileJSON, WMTS and OGC went on advertising a record and an
 axis the engine had never loaded — advertise-then-404. An axis of one step
-is never trimmed away (the record's own `read_url` names it); a record
-still over the cap at one step is skipped by `build_raster_manifest` with
-its own warning, the backstop this rule does not replace.
+is never trimmed away (the record's own `read_url` names it), which is
+where the loop stops when trimming cannot close the gap — a label costs a
+few bytes while steps remain, so an oversize that is not step-driven (an
+oversized classification colormap in `presets` is the live cause) is
+ground down to that one step first, and then removed whole.
+
+A **renderable** record (§6/§18: one with at least one preset) that is
+still over the cap when there is nothing left to trim is **removed from
+`full["rasters"]` in that same pass**, with one warning naming the record,
+its byte size and how many steps the trim dropped on the way. So
+`full.json`, that record's per-preset TileJSONs
+(§8), its WMTS layer (§15), its OGC collection (§16) and
+`manifest/raster.json` stop advertising it together: the alternative —
+skipping it from the runtime manifest alone — is the same
+advertise-then-404, made permanent, since the record does not shrink on
+its own and every nightly sync repeats it. A record with no preset is not
+removed: nothing advertises it anyway, and the catalog index's
+`rasters_unrenderable` array still has to name it and why — it keeps
+whatever axis the trim left it, and that trim is warned about exactly as a
+record that ended up under the cap would be, since dropping steps without
+saying so is the same unrecorded mutation.
+`build_raster_manifest`'s own per-record cap check therefore becomes a
+pure assertion — it can only fire on a `full` that never went through this
+pass, and its warning says so.
 
 **Raster ID collisions.** Task 3's `collisions()` (Review Focus 3) detects
 two independent cases, both resolved before any document is written,

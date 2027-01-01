@@ -1068,6 +1068,22 @@ def test_llms_txt_documents_the_optional_raster_step_segment(built_pages):
     # step is empty below the overview switch zoom (contracts.md §17's
     # ruling R10).
     assert "non-default step returns `204`" in text
+    # F6 (2027-01-01 adversarial review, finding 6): the provenance claim
+    # must not overstate STEPPED as universal -- a SERIES record's labels
+    # are derived YYYY-MM months, not a publisher partition value. (Text
+    # is wrapped at fixed columns in the source, so these checks stay
+    # within one physical line each rather than spanning a line break.)
+    assert "the publisher's" in text
+    assert "own partition values where declared, else derived" in text
+    assert "`YYYY-MM` month" in text and "labels," in text
+    # P3 tail (same reviewer): a trimmed/typo'd step both 404, and the
+    # TileJSON list is the one exhaustive source of truth.
+    assert "A step not in that TileJSON's" in text
+    assert "list returns `404`" in text
+    assert "the list is exhaustive" in text
+    assert "trimmed from the oldest end" in text
+    # P3-k (documents.py's catalog-index `"temporal": true` entry key).
+    assert '`"temporal": true`' in text
 
 
 def test_llms_txt_is_not_html(built_pages):

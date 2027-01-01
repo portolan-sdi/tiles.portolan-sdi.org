@@ -293,6 +293,70 @@ def test_run_publish_uploads_manifest_objects_after_ordinary_and_in_order(s3, tm
     assert set(put_order[:first_manifest_index]) == ordinary
 
 
+def test_run_publish_uploads_the_raster_manifest_in_the_late_phase(s3, cloudfront, tmp_path):
+    """Adversarial review finding P3-e: ``manifest/raster.json`` references
+    the raster documents (mosaic shards, per-step roots, per-preset TileJSON),
+    so -- exactly like ``manifest/gateway.json`` -- it must never be visible
+    before them. It belongs in the late manifest phase, not the ordinary
+    concurrent batch."""
+    documents = {
+        "raster/demo/mosaic.json": '{"v":1}',
+        "raster/demo/mosaic/03.json": '{"v":1}',
+        "raster/demo/2025.Q4/mosaic.json": '{"v":1}',
+        "raster/demo/natural/tilejson.json": '{"v":1}',
+    }
+    files = {
+        **documents,
+        "manifest/raster.json": '{"v":1}',
+        "manifest/full.json": '{"v":1}',
+        "manifest/gateway.json": '{"v":1}',
+    }
+    _write_site_tree(tmp_path, files)
+    dist_id = _make_distribution(cloudfront)
+
+    put_order: list[str] = []
+    real_put_object = s3.put_object
+
+    def recording_put_object(**kwargs):
+        put_order.append(kwargs["Key"])
+        return real_put_object(**kwargs)
+
+    s3.put_object = recording_put_object
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        distribution_id=dist_id,
+        cloudfront_client=cloudfront,
+        now=NOW,
+        allow_partial=True,
+    )
+
+    assert code == 0
+    manifest_keys = [
+        publish.FULL_MANIFEST_KEY,
+        publish.RASTER_MANIFEST_KEY,
+        publish.PUBLISHED_INDEX_KEY,
+        publish.GATEWAY_MANIFEST_KEY,
+    ]
+    assert [key for key in put_order if key in manifest_keys] == manifest_keys
+    # the ordinary batch is exactly the documents, manifests excluded
+    assert set(put_order[: put_order.index(publish.FULL_MANIFEST_KEY)]) == set(documents)
+    # and every document raster.json references landed before it
+    assert put_order.index(publish.RASTER_MANIFEST_KEY) > max(
+        put_order.index(key) for key in documents
+    )
+    # invalidation behavior unchanged: its own exact path, documents collapsed
+    assert result.invalidation_paths == [
+        "/manifest/full.json",
+        "/manifest/gateway.json",
+        "/manifest/raster.json",
+        "/raster/*",
+    ]
+    assert result.invalidation_created is True
+
+
 def test_run_publish_delete_guard_refuses_when_over_ten_percent(s3, tmp_path):
     files = {"keep.json": "{}"}
     _write_site_tree(tmp_path, files)
@@ -318,6 +382,137 @@ def test_run_publish_delete_guard_refuses_when_over_ten_percent(s3, tmp_path):
     assert result.delete_guard_refused is True
     remaining = publish.list_all_keys(s3, BUCKET)
     assert all(f"stale-{i}.json" in remaining for i in range(10))
+
+
+def _refusing_tree(s3_client, root: Path) -> None:
+    """A tree whose publish trips the delete guard: three changed local files
+    (two of them the late manifests) against a published index that also holds
+    ten keys the tree no longer has -- 10 candidates against 13 known objects,
+    well over ``DELETE_GUARD_FRACTION``."""
+    _write_site_tree(
+        root,
+        {
+            "index.html": "<html>new</html>",
+            "manifest/full.json": '{"v":2}',
+            "manifest/gateway.json": '{"v":2}',
+        },
+    )
+    previous_objects = {key: "deadbeef" for key in publish.compute_local_hashes(root)}
+    for i in range(10):
+        previous_objects[f"stale-{i}.json"] = "deadbeef"
+        s3_client.put_object(Bucket=BUCKET, Key=f"stale-{i}.json", Body=b"{}")
+    _put_published_index(s3_client, previous_objects)
+
+
+def test_run_publish_delete_guard_refusal_withholds_only_the_deletions(s3, cloudfront, tmp_path):
+    """Adversarial review finding 3: a refused run must leave the same state a
+    run without ``--delete`` would -- every ordinary object AND the three late
+    manifests published, the invalidation created for them -- and withhold
+    nothing but the deletions, loudly (exit 3 plus a warning naming
+    ``--force``)."""
+    _refusing_tree(s3, tmp_path)
+    dist_id = _make_distribution(cloudfront)
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        distribution_id=dist_id,
+        cloudfront_client=cloudfront,
+        delete=True,
+        force=False,
+        now=NOW,
+        allow_partial=True,
+    )
+
+    assert code == 3
+    assert result.delete_guard_refused is True
+    assert result.deleted == []
+    remaining = publish.list_all_keys(s3, BUCKET)
+    # the deletions, and only the deletions, were withheld
+    assert all(f"stale-{i}.json" in remaining for i in range(10))
+    assert {
+        "index.html",
+        publish.FULL_MANIFEST_KEY,
+        publish.PUBLISHED_INDEX_KEY,
+        publish.GATEWAY_MANIFEST_KEY,
+    } <= remaining
+    assert result.invalidation_created is True
+    assert result.invalidation_paths == [
+        "/",
+        "/index.html",
+        "/manifest/full.json",
+        "/manifest/gateway.json",
+    ]
+    assert len(cloudfront.list_invalidations(DistributionId=dist_id)["InvalidationList"]["Items"])
+    guard_warnings = [w for w in result.warnings if w.startswith("delete guard refused")]
+    assert len(guard_warnings) == 1
+    assert "were withheld and everything else was published" in guard_warnings[0]
+    assert "--force" in guard_warnings[0]
+
+
+def test_run_publish_delete_guard_refusal_warning_is_conditional_under_dry_run(s3, tmp_path):
+    """Review round 2, IMPORTANT 1: a ``--dry-run --delete`` refusal publishes
+    nothing at all, so its warning must not claim anything was published."""
+    _refusing_tree(s3, tmp_path)
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        delete=True,
+        force=False,
+        dry_run=True,
+        now=NOW,
+        allow_partial=True,
+    )
+
+    assert code == 0
+    assert result.delete_guard_refused is True
+    guard_warnings = [w for w in result.warnings if w.startswith("delete guard refused")]
+    assert len(guard_warnings) == 1
+    assert "would be withheld" in guard_warnings[0]
+    assert "--force" in guard_warnings[0]
+    assert "was published" not in guard_warnings[0]
+    assert "were withheld" not in guard_warnings[0]
+
+
+def test_run_publish_delete_guard_refusal_leaves_the_same_candidates_next_run(s3, tmp_path):
+    """The refusal must not converge by data loss: publishing
+    ``manifest/published.json`` after a refusal still has to leave every
+    withheld key in the index, so the next run sees exactly the same
+    candidate set (and re-uploads nothing)."""
+    _refusing_tree(s3, tmp_path)
+    expected = [f"stale-{i}.json" for i in range(10)]
+
+    _, code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        delete=True,
+        force=False,
+        now=NOW,
+        allow_partial=True,
+    )
+    assert code == 3
+
+    second, second_code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        delete=True,
+        force=False,
+        dry_run=True,
+        now=NOW,
+        allow_partial=True,
+    )
+
+    assert second.fallback_index is False
+    assert second.deleted == expected
+    assert second.delete_guard_refused is True
+    # published.json advanced, so the second run has nothing left to re-upload
+    assert second.uploaded == []
+    assert second_code == 0
 
 
 def test_run_publish_delete_removes_stale_objects_within_guard(s3, tmp_path):

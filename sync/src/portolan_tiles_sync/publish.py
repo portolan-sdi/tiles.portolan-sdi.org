@@ -14,10 +14,33 @@ guessing deletions from a missing index.
 
 Upload order: every ordinary object first (bounded concurrency), then
 deletions (if ``--delete``), then ``manifest/full.json``, then
-``manifest/published.json`` (this run's new index), then
-``manifest/gateway.json`` last -- so the gateway manifest is never visible
+``manifest/raster.json``, then ``manifest/published.json`` (this run's new
+index), then ``manifest/gateway.json`` last -- so a manifest is never visible
 before the documents it references, and a failure at any point stops before
-the manifest objects are written.
+the manifest objects are written. ``manifest/raster.json`` is in that late
+phase for exactly the gateway manifest's reason (adversarial review P3-e):
+it names every raster document raster-data then fetches -- mosaic shards,
+per-step roots, per-preset TileJSON -- and the engine re-reads it every 60 s,
+so uploading it in the ordinary concurrent batch left a window in which a
+published manifest referenced step documents that were still uploading.
+
+The delete guard (``check_delete_guard``) withholds the deletions and
+nothing else in *this* function: a refused run still publishes the three
+late manifest objects and still invalidates everything it uploaded
+(adversarial review finding 3). Every ordinary upload has already succeeded
+by then, so the ordering rule above is satisfied, and letting
+``manifest/published.json`` advance is what keeps the refusal from
+re-uploading the whole tree every night. The withheld keys stay in the new
+index (only keys this run actually deleted are dropped from it), so they
+remain deletion candidates on the next run -- the refusal converges only
+when an operator re-runs with ``--force``, never by quietly forgetting what
+it refused to remove. It stays loud: exit code 3 and a warning naming
+``--force``. One caller-side effect also stays withheld on exit code 3:
+``cli.py``'s own multi-region routing-table publish (contracts.md §11) only
+runs when this function's exit code is 0, so a refused run leaves the live
+KVS routing table frozen too, on top of the deletions, until a forced run
+(issue #106; bounded impact -- region-routing optimality only, per
+contracts.md §11).
 
 Invalidation paths are derived only from the keys this run uploaded or
 deleted, collapsed per contracts.md's routes (catalog-level wildcards for
@@ -57,6 +80,11 @@ INVALIDATIONS_KEY = "manifest/invalidations.json"
 
 #: Local-tree keys that must be uploaded last, in this order (module docstring).
 FULL_MANIFEST_KEY = "manifest/full.json"
+#: contracts.md §18: the raster runtime manifest, which references the raster
+#: documents (mosaic shards, per-step roots, per-preset TileJSON) the ordinary
+#: batch uploads -- late-phase for the same reason ``gateway.json`` is
+#: (adversarial review P3-e).
+RASTER_MANIFEST_KEY = "manifest/raster.json"
 GATEWAY_MANIFEST_KEY = "manifest/gateway.json"
 
 #: Never deletion candidates, even with ``--delete --force`` (decisions doc).
@@ -736,6 +764,10 @@ class PublishResult:
     dry_run: bool
     fallback_index: bool
     uploaded: list[str] = field(default_factory=list)
+    #: The keys this run actually deleted -- so empty when the delete guard
+    #: refused, since a refusal withholds every deletion. On a ``--dry-run``
+    #: it is instead the candidate set the run WOULD delete (including the
+    #: candidates a refusal names), which nothing was going to remove anyway.
     deleted: list[str] = field(default_factory=list)
     delete_guard_refused: bool = False
     invalidation_paths: list[str] = field(default_factory=list)
@@ -744,7 +776,9 @@ class PublishResult:
     errors: list[str] = field(default_factory=list)
     #: Reasons the tree would have been refused, published anyway under
     #: ``--allow-partial`` (contracts.md §6: "the reasons are then printed
-    #: as warnings"). Never a reason to fail.
+    #: as warnings"). Never a reason to fail -- except the one delete-guard
+    #: refusal warning appended below, which accompanies exit code 3 and so
+    #: is the one entry in this list that DOES mean the run failed.
     warnings: list[str] = field(default_factory=list)
 
 
@@ -801,7 +835,7 @@ def run_publish(
     published = load_published_index(s3_client, bucket)
     fallback = published is None
 
-    special_keys = (FULL_MANIFEST_KEY, GATEWAY_MANIFEST_KEY)
+    special_keys = (FULL_MANIFEST_KEY, RASTER_MANIFEST_KEY, GATEWAY_MANIFEST_KEY)
     ordinary_hashes = {k: v for k, v in local_hashes.items() if k not in special_keys}
     to_upload_ordinary = plan_uploads(ordinary_hashes, None if fallback else published)
     to_upload_ordinary, skipped_basemap_assets = partition_uploads_for_unknown_basemap_assets(
@@ -816,6 +850,7 @@ def run_publish(
         return key in local_hashes and (fallback or published.get(key) != local_hashes[key])
 
     full_changed = _changed(FULL_MANIFEST_KEY)
+    raster_changed = _changed(RASTER_MANIFEST_KEY)
     gateway_changed = _changed(GATEWAY_MANIFEST_KEY)
 
     # ``previous_keys`` is also this run's view of "everything already known
@@ -844,6 +879,23 @@ def run_publish(
             incomplete_compat_prefixes=incomplete_compat_catalog_prefixes_of(site_dir),
         )
         guard_refused = not check_delete_guard(deletions, index_size, force=force)
+        if guard_refused:
+            # Finding 3: the refusal withholds the deletions and nothing else,
+            # and stays loud -- exit code 3 below, plus this warning, so CI
+            # still signals and an operator knows what to re-run. Under
+            # ``--dry-run`` nothing is published either, so the clause is
+            # conditional there rather than a false past-tense claim (review
+            # round 2, IMPORTANT 1).
+            outcome = (
+                "the deletions would be withheld and everything else published"
+                if dry_run
+                else "the deletions were withheld and everything else was published"
+            )
+            tree_warnings.append(
+                f"delete guard refused: {len(deletions)} deletion candidate(s) exceed "
+                f"{DELETE_GUARD_FRACTION:.0%} of the {index_size} known objects; "
+                f"{outcome} -- re-run with --force to apply them"
+            )
     deletions_to_apply = deletions if (delete and not guard_refused) else []
 
     # The new published-hash index: the old index (or, in fallback mode, the
@@ -856,25 +908,29 @@ def run_publish(
         new_index[key] = local_hashes[key]
     if full_changed:
         new_index[FULL_MANIFEST_KEY] = local_hashes[FULL_MANIFEST_KEY]
+    if raster_changed:
+        new_index[RASTER_MANIFEST_KEY] = local_hashes[RASTER_MANIFEST_KEY]
     if gateway_changed:
         new_index[GATEWAY_MANIFEST_KEY] = local_hashes[GATEWAY_MANIFEST_KEY]
     for key in deletions_to_apply:
         new_index.pop(key, None)
     published_changed = fallback or new_index != published
 
-    manifest_uploads = (
-        ([FULL_MANIFEST_KEY] if full_changed else [])
-        + ([PUBLISHED_INDEX_KEY] if published_changed else [])
-        + ([GATEWAY_MANIFEST_KEY] if gateway_changed else [])
+    # The late manifest phase, in upload order (module docstring) with the
+    # condition that decides whether each key is written at all -- one place,
+    # so the order below and the upload block further down cannot drift.
+    late_manifest_phase = (
+        (FULL_MANIFEST_KEY, full_changed),
+        (RASTER_MANIFEST_KEY, raster_changed),
+        (PUBLISHED_INDEX_KEY, published_changed),
+        (GATEWAY_MANIFEST_KEY, gateway_changed),
     )
-    uploaded = sorted(to_upload_ordinary) + [
-        key
-        for key in (FULL_MANIFEST_KEY, PUBLISHED_INDEX_KEY, GATEWAY_MANIFEST_KEY)
-        if key in manifest_uploads
-    ]
+    manifest_uploads = [key for key, changed in late_manifest_phase if changed]
+    uploaded = sorted(to_upload_ordinary) + manifest_uploads
     changed_keys = (
         set(to_upload_ordinary)
         | ({FULL_MANIFEST_KEY} if full_changed else set())
+        | ({RASTER_MANIFEST_KEY} if raster_changed else set())
         | ({GATEWAY_MANIFEST_KEY} if gateway_changed else set())
     )
     changed_for_invalidation = changed_keys | set(deletions_to_apply)
@@ -904,20 +960,13 @@ def run_publish(
             1,
         )
 
-    if delete and guard_refused:
-        return (
-            PublishResult(
-                dry_run=False,
-                fallback_index=fallback,
-                uploaded=sorted(to_upload_ordinary),
-                delete_guard_refused=True,
-            ),
-            3,
-        )
-
-    if deletions:
+    # A guard refusal skips only this block: every ordinary upload above has
+    # already happened, and the late manifest phase below still runs (finding
+    # 3). ``deletions_to_apply`` is empty in that case, so the withheld keys
+    # also stay in ``new_index`` and remain candidates on the next run.
+    if deletions_to_apply:
         try:
-            delete_many(s3_client, bucket, deletions)
+            delete_many(s3_client, bucket, deletions_to_apply)
         except PublishError as exc:
             return (
                 PublishResult(
@@ -935,6 +984,11 @@ def run_publish(
             upload_object(
                 s3_client, bucket, FULL_MANIFEST_KEY, data, local_hashes[FULL_MANIFEST_KEY]
             )
+        if raster_changed:
+            data = (site_dir / RASTER_MANIFEST_KEY).read_bytes()
+            upload_object(
+                s3_client, bucket, RASTER_MANIFEST_KEY, data, local_hashes[RASTER_MANIFEST_KEY]
+            )
         if published_changed:
             index_body = json.dumps({"schema": 1, "objects": new_index}, sort_keys=True).encode()
             upload_object(
@@ -951,7 +1005,7 @@ def run_publish(
                 dry_run=False,
                 fallback_index=fallback,
                 uploaded=sorted(to_upload_ordinary),
-                deleted=deletions,
+                deleted=deletions_to_apply,
                 errors=[str(exc)],
             ),
             1,
@@ -977,11 +1031,12 @@ def run_publish(
             dry_run=False,
             fallback_index=fallback,
             uploaded=uploaded,
-            deleted=deletions,
+            deleted=deletions_to_apply,
+            delete_guard_refused=guard_refused,
             invalidation_paths=invalidation_paths,
             invalidation_created=invalidation_created,
             invalidation_skipped_cap=invalidation_skipped_cap,
             warnings=tree_warnings,
         ),
-        0,
+        3 if guard_refused else 0,
     )

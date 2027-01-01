@@ -12,6 +12,7 @@ metadata.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from test_mosaics import _write_items_parquet
@@ -68,6 +69,39 @@ def _tiled_rows(*, count: int) -> list[dict]:
             "start_datetime": "2025-10-01T00:00:00Z",
         }
         for index in range(count)
+    ]
+
+
+def _glob_rows(
+    *,
+    bboxes: int,
+    quarters: Sequence[str],
+    per_quarter_days: int = 1,
+    partition_value: str | None = "",
+) -> list[dict]:
+    """A WHOLE-COLLECTION hive glob of quarterly mosaics
+    (``.../quarter=*/items.parquet``): ``bboxes`` footprints in each of
+    ``quarters``, and ``per_quarter_days`` distinct timestamps inside each
+    quarter -- one day being the mosaic shape (every footprint of a
+    quarter at that quarter's one instant), more being the scene-archive
+    shape.
+
+    ``partition_value`` is what the ``quarter`` COLUMN holds: ``""``
+    (the default) writes the quarter itself, and ``None`` writes a NULL
+    for every row -- a column that is present and says nothing."""
+    return [
+        {
+            "id": f"{quarter}-tile-{index}-{day}",
+            "bbox": (float(index), 0.0, float(index + 1), 1.0),
+            "assets": {"data": f"https://example.com/{quarter}-{index}-{day}.tif"},
+            "datetime": (
+                f"{quarter[:4]}-{int(quarter[-1]) * 3:02d}-{day + 1:02d}T00:00:00Z"
+            ),
+            **({} if partition_value is None else {"quarter": partition_value or quarter}),
+        }
+        for quarter in quarters
+        for index in range(bboxes)
+        for day in range(per_quarter_days)
     ]
 
 
@@ -140,6 +174,88 @@ def test_many_bboxes_and_many_timestamps_under_a_partition_key_is_a_scene_archiv
     items = tmp_path / "items.parquet"
     _write_items_parquet(items, _scene_rows(count=6), temporal_columns=("datetime",))
     original = _collection_original(partition_keys=["year"], partition_strategy="temporal")
+    shape, _ = temporal.classify(str(items), original)
+    assert shape is temporal.Shape.SCENES
+
+
+def test_a_whole_collection_glob_of_quarterly_mosaics_is_stepped(tmp_path):
+    """The shape a quarterly-mosaic catalog has when its mirror is the
+    whole-collection glob (``.../quarter=*/items.parquet``): many
+    footprints AND many timestamps in the TABLE, but exactly one
+    timestamp inside each partition. Judged as a whole it read as a scene
+    archive and the collection was declined outright -- no tiles, no
+    TileJSON, no WMTS layer -- where pre-#93 it built a plain mosaic. The
+    partition column is present, so the verdict is per partition."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _glob_rows(bboxes=4, quarters=("2025.Q1", "2025.Q2", "2025.Q3")),
+        temporal_columns=("datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    original = _collection_original(partition_keys=["quarter"], partition_strategy="temporal")
+    shape, warnings = temporal.classify(str(items), original)
+    assert shape is temporal.Shape.STEPPED
+    assert warnings == []
+
+
+def test_a_hive_glob_mirror_is_classified_through_its_derived_column(tmp_path):
+    """The same verdict over the REAL glob shape, where the quarter is a
+    DIRECTORY and no column of any one file: DuckDB derives the hive key
+    as a column, which is the same column the per-partition rule reads
+    (and the same one ``mosaics.step_labels`` takes its labels from)."""
+    for quarter in ("2025.Q3", "2025.Q4"):
+        partition = tmp_path / f"quarter={quarter}"
+        partition.mkdir()
+        rows = [
+            {**row, "datetime": f"{quarter[:4]}-{int(quarter[-1]) * 3:02d}-01T00:00:00Z"}
+            for row in _tiled_rows(count=4)
+        ]
+        for index, row in enumerate(rows):
+            row["id"] = f"{quarter}-tile-{index}"
+        _write_items_parquet(partition / "items.parquet", rows, temporal_columns=("datetime",))
+    glob = str(tmp_path / "quarter=*" / "items.parquet")
+    original = _collection_original(partition_keys=["quarter"], partition_strategy="temporal")
+    shape, warnings = temporal.classify(glob, original)
+    assert shape is temporal.Shape.STEPPED
+    assert warnings == []
+
+
+def test_a_partition_column_whose_partition_spans_many_timestamps_is_scenes(tmp_path):
+    """The other half of the per-partition rule, and the reason SCENES
+    still exists: the same glob shape where ONE partition holds many
+    distinct timestamps is a scene archive, and is still declined."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _glob_rows(bboxes=4, quarters=("2025.Q1", "2025.Q2"), per_quarter_days=3),
+        temporal_columns=("datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    original = _collection_original(partition_keys=["quarter"], partition_strategy="temporal")
+    shape, _ = temporal.classify(str(items), original)
+    assert shape is temporal.Shape.SCENES
+
+
+def test_a_partition_column_holding_only_nulls_is_judged_as_a_whole(tmp_path):
+    """A column that is PRESENT and says nothing: there are no partitions
+    to judge one at a time, and the per-partition rule would be comparing
+    zero against zero and calling every such table a step. The
+    whole-table rule decides instead, which for many footprints at many
+    timestamps is the scene archive it was before."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _glob_rows(
+            bboxes=4,
+            quarters=("2025.Q1", "2025.Q2"),
+            per_quarter_days=3,
+            partition_value=None,
+        ),
+        temporal_columns=("datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    original = _collection_original(partition_keys=["quarter"], partition_strategy="temporal")
     shape, _ = temporal.classify(str(items), original)
     assert shape is temporal.Shape.SCENES
 
@@ -382,6 +498,29 @@ def test_a_declaration_that_omits_the_mirrors_own_partition_still_serves_it():
     assert any("2025.Q4" in w and "declared" in w for w in warnings), warnings
 
 
+def test_the_mirrors_own_partition_is_inserted_in_sorted_position():
+    """Appending it last made the OLDEST step the default: the last label
+    is ``default_step`` (the step every request with no step segment
+    serves), so a mirror holding 2024.Q4 under a declaration of 2025.Q1
+    to Q3 served a year-old quarter by default -- and ``_capped_steps``,
+    which keeps the tail, would then protect the wrong end of the axis.
+    Both live label grammars (``YYYY-MM``, ``YYYY.Qn``) sort
+    chronologically as strings, so its own position is computable without
+    opening a single partition. The DECLARED labels are still never
+    reordered."""
+    mirror = "https://data.example.com/s2/quarter=2024.Q4/items.parquet"
+    urls, warnings = temporal.step_url_overrides(
+        mirror, _partitioned(["2025.Q1", "2025.Q2", "2025.Q3"])
+    )
+
+    assert list(urls) == ["2024.Q4", "2025.Q1", "2025.Q2", "2025.Q3"]
+    assert urls["2024.Q4"] == mirror
+    assert any("2024.Q4" in w and "declared" in w for w in warnings), warnings
+    # And nothing claims the declaration is out of order, because it is
+    # not: inserting in position is what keeps it sorted.
+    assert not any("ascending order" in w for w in warnings), warnings
+
+
 def test_a_mirror_with_no_partition_segment_has_no_per_file_steps():
     """A whole-collection mirror: its steps are a COLUMN, which is the
     path ``mosaics.step_labels`` already serves."""
@@ -432,6 +571,57 @@ def test_a_glob_mirror_falls_through_silently():
     )
 
     assert urls is None
+    assert warnings == []
+
+
+def test_declared_values_are_capped_before_any_url_is_built(monkeypatch):
+    """A collection document may be 64 MiB, so ``values`` is as long as
+    the publisher made it -- and every declared value used to be
+    validated and turned into its own URL before anything capped
+    anything. Only the last ``MAX_STEPS_PER_RASTER`` (the newest, which
+    are the ones served) are considered at all now, with one warning
+    naming how many were dropped."""
+    monkeypatch.setattr(temporal.rasters_mod, "MAX_STEPS_PER_RASTER", 2)
+    # The first value is ILLEGAL as a URL segment. It is outside the kept
+    # tail, so nothing may validate it or report it: that is what "before
+    # anything is validated or built" means, and a warning about it would
+    # prove the cap ran too late.
+    urls, warnings = temporal.step_url_overrides(
+        _MIRROR, _partitioned(["../etc", "2025.Q2", "2025.Q3", "2025.Q4"])
+    )
+
+    assert list(urls) == ["2025.Q3", "2025.Q4"]
+    assert not any("legal URL segment" in w for w in warnings), warnings
+    assert not any("../etc" in w for w in warnings), warnings
+    capped = [w for w in warnings if "MAX_STEPS_PER_RASTER" in w]
+    assert len(capped) == 1, warnings
+    assert "4 declared step value(s)" in capped[0]
+    assert "the 2 newest declared value(s) are served" in capped[0]
+    assert "2 older one(s) are not" in capped[0]
+
+
+def test_a_reported_label_is_truncated_in_the_warning():
+    """The labels a warning names are exactly the ones that FAILED
+    validation -- unbounded third-party strings -- and the warning lands
+    in ``full.json``. Up to five are named, each one clipped."""
+    urls, warnings = temporal.step_url_overrides(
+        _MIRROR, _partitioned(["/" + "x" * 5000, "2025.Q4"])
+    )
+
+    assert list(urls) == ["2025.Q4"]
+    assert len(warnings) == 1, warnings
+    assert len(warnings[0]) < 400, len(warnings[0])
+    assert "x" * 50 in warnings[0]
+
+
+def test_duplicate_declared_values_collapse_to_one_step():
+    """First wins, the declaration's own order kept -- and the
+    membership test is a set, not a scan of everything kept so far."""
+    urls, warnings = temporal.step_url_overrides(
+        _MIRROR, _partitioned(["2025.Q2", "2025.Q3", "2025.Q2", "2025.Q4"])
+    )
+
+    assert list(urls) == ["2025.Q2", "2025.Q3", "2025.Q4"]
     assert warnings == []
 
 

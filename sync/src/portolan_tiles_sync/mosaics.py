@@ -322,6 +322,29 @@ _MONTH_LABEL_LENGTH = 7
 #: warning budget is not the place to echo every label of one.
 _MAX_REPORTED_STEPS = 5
 
+#: How many characters of ONE reported label a summary warning carries
+#: (``_named_steps``). Every label a warning names is one that failed a
+#: check, so it is an arbitrary third-party string -- and these warnings
+#: are published in ``full.json``. Enough for a publisher to recognise
+#: which of their own labels it is.
+_MAX_REPORTED_LABEL_CHARS = 80
+
+#: How many characters of one step label ``step_labels`` reads out of the
+#: table at all -- one past ``ids.sanitize_segment``'s 200-character
+#: ceiling, so a label that had to be cut still fails ``is_valid_segment``
+#: and is dropped rather than served under a name the publisher's data
+#: does not use. A partition value is a third-party string of any length.
+_MAX_STEP_LABEL_LENGTH = 201
+
+#: How far past ``rasters.MAX_STEPS_PER_RASTER`` a table's DISTINCT label
+#: count may go before ``step_labels`` refuses to read its labels at all.
+#: A small multiple, not an equality: a collection a little over the cap
+#: is served (its newest ``MAX_STEPS_PER_RASTER`` steps) and is a shape
+#: the design expects, while one several times past it is a catalog whose
+#: "steps" are not a time axis -- and reading one row per distinct label
+#: out of such a table is the 2026-12-30 OOM again.
+_STEP_LABEL_CEILING_FACTOR = 4
+
 #: How many distinct refused hostnames one allowlist summary warning
 #: names before it elides the rest -- a hostile items.parquet can name a
 #: different host on every one of its ``MAX_MOSAIC_ITEMS`` rows, and §8's
@@ -787,10 +810,26 @@ def _month_label_expr(present: Sequence[str]) -> str:
     return f"substr({_coalesced_time(present)}, 1, {_MONTH_LABEL_LENGTH})"
 
 
-def _named_steps(labels: Sequence[str]) -> str:
-    """Up to ``_MAX_REPORTED_STEPS`` labels for one summary warning."""
-    reported = ", ".join(repr(label) for label in labels[:_MAX_REPORTED_STEPS])
+def _named_steps(labels: Sequence[Any]) -> str:
+    """Up to ``_MAX_REPORTED_STEPS`` labels for one summary warning, each
+    one clipped to ``_MAX_REPORTED_LABEL_CHARS``.
+
+    Every caller reports labels that FAILED a check -- an illegal
+    segment, a declared value that is not a string, a step with nothing
+    placeable in it -- so each one is an arbitrary third-party string,
+    and the warning it lands in is published in ``full.json``. Five
+    unclipped ones are five times whatever the publisher wrote."""
+    reported = ", ".join(_clipped(repr(label)) for label in labels[:_MAX_REPORTED_STEPS])
     return reported + (", ..." if len(labels) > _MAX_REPORTED_STEPS else "")
+
+
+def _clipped(text: str) -> str:
+    """``text`` cut to ``_MAX_REPORTED_LABEL_CHARS`` with an ellipsis
+    marker, which is enough of a label for a publisher to recognise which
+    of theirs it is."""
+    if len(text) <= _MAX_REPORTED_LABEL_CHARS:
+        return text
+    return text[:_MAX_REPORTED_LABEL_CHARS] + "..."
 
 
 def _present_columns(
@@ -1618,7 +1657,9 @@ def mosaic_for(
     return document, warnings
 
 
-def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str], list[str]]:
+def step_labels(
+    items_url: str, *, partition_key: str | None, max_steps: int
+) -> tuple[list[str], list[str]]:
     """``(labels oldest-first, warnings)`` -- the time steps the item
     table at ``items_url`` actually has (the temporal-raster design's
     "Step labels").
@@ -1640,8 +1681,12 @@ def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str]
        the real Sentinel-2 shape -- carries the key as a column DuckDB
        derives from the path, so reading it as a column covers both a
        mirror that stores the key and one that only names it in a
-       directory. Against ONE partition's parquet the key is usually
-       neither, which is warned about and falls through to rule 2.
+       directory. That is also the mirror shape whose many timestamps
+       ``temporal.classify`` judges per partition off this same column,
+       which is what gets such a mirror here as ``STEPPED`` rather than
+       declined as a scene archive. Against ONE partition's parquet the
+       key is usually neither stored nor in the path, which is warned
+       about and falls through to rule 2.
     2. ``datetime``/``start_datetime``/``end_datetime`` normalised to
        MONTH (``2000-01``), when no partition value exists. Month is the
        granularity the design fixes for a derived label.
@@ -1675,6 +1720,27 @@ def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str]
       be seen from here, which has no asset key: that step drops out
       where its own ``mosaic_for`` comes back ``None`` and no per-step
       payload is recorded.
+
+    **``max_steps`` is a refusal, not a cap.** The group-by below reads
+    one row per DISTINCT label, so it is as unbounded as the publisher's
+    partition column -- and no count has been taken anywhere before it
+    when the axis was DECLARED (``temporal.classify`` short-circuits on a
+    declaration and issues no SQL). A table whose distinct-label count
+    runs past ``_STEP_LABEL_CEILING_FACTOR`` times ``max_steps`` has no
+    axis this service would serve anyway, so it is refused with a warning
+    and ``([], warnings)`` -- no axis, a plain mosaic, never a crash. The
+    probe that decides it is itself bounded only in what crosses into
+    Python, not in memory: DuckDB plans the ``LIMIT`` around the
+    ``DISTINCT`` as a ``STREAMING_LIMIT`` over a blocking
+    ``HASH_GROUP_BY``, so the whole distinct set is materialised before
+    the ``LIMIT`` ever cuts anything (measured ~1.2 GB peak RSS at 20M
+    distinct labels). What the ``substr`` cut below actually buys is
+    removing the unbounded label-LENGTH vector a raw column read would
+    carry; the table's distinct-label count itself stays unbounded, and
+    the guard accepts that -- a cheap pre-gate on it is future work.
+    ``max_steps`` is passed in rather than read here for the reason
+    ``manifest._capped_steps`` documents: every caller reads
+    ``rasters.MAX_STEPS_PER_RASTER`` once per run at its own call site.
 
     Failure is a warning and ``([], warnings)``, never an exception, for
     the reason ``count_items`` documents: this runs inside the mosaic
@@ -1710,10 +1776,61 @@ def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str]
                 "column of this table; step labels come from the timestamp instead"
             )
         label_select = (
-            f"CAST({_quoted_ident(key[0])} AS VARCHAR)"
+            # Cut in SQL, never in Python: a partition value is a
+            # third-party string of any length, it is read once per
+            # distinct value, and it is reported in warnings that land in
+            # ``full.json``. One character past the longest legal segment
+            # (``ids.sanitize_segment``'s 200), so a label that needed
+            # cutting still fails ``is_valid_segment`` below and is
+            # dropped rather than served under a shortened name.
+            f"substr(CAST({_quoted_ident(key[0])} AS VARCHAR), 1, {_MAX_STEP_LABEL_LENGTH})"
             if key
             else _month_label_expr(present)
         )
+        # The cheap guard the group-by below cannot do for itself: it
+        # reads one row per DISTINCT label, and nothing upstream has
+        # counted anything (a DECLARED ``partition:strategy: temporal``
+        # short-circuits ``temporal.classify``, so no inference
+        # aggregate runs either). A label count a small multiple past
+        # the cap cannot yield an axis this service would serve anyway
+        # -- ``_capped_steps`` keeps the newest ``max_steps`` -- so the
+        # whole table is refused here.
+        #
+        # ``LIMIT ceiling + 1`` around the DISTINCT, never
+        # ``count(DISTINCT ...)``: either way DuckDB builds the whole
+        # distinct set before a LIMIT on top of a DISTINCT cuts anything
+        # -- the planner puts a blocking ``HASH_GROUP_BY`` under a
+        # ``STREAMING_LIMIT``, so memory here stays linear in the
+        # table's own distinct-label count, not in ``ceiling``. What the
+        # LIMIT actually bounds is only what crosses into Python: at most
+        # ``ceiling + 1`` labels of at most ``_MAX_STEP_LABEL_LENGTH``
+        # characters come back from ``fetchone()``, so the answer is
+        # "more than the ceiling" rather than a true total, which is all
+        # the decision needs -- the guard accepts the in-DuckDB cost as
+        # the price of not counting twice; a cheap pre-gate on distinct
+        # count is future work. Same guard, same reason, as
+        # ``mosaic_for``'s and ``series_steps``' own count refusals (the
+        # 2026-12-30 OOM).
+        ceiling = max_steps * _STEP_LABEL_CEILING_FACTOR
+        probed_labels = int(
+            connection.execute(
+                f"""
+                SELECT count(*) FROM (
+                    SELECT DISTINCT {label_select}
+                    FROM read_parquet({url_literal})
+                    LIMIT {ceiling + 1}
+                )
+                """
+            ).fetchone()[0]
+        )
+        if probed_labels > ceiling:
+            return [], [
+                *warnings,
+                f"steps for {items_url!r}: more than {ceiling} distinct step label(s), "
+                f"which is {_STEP_LABEL_CEILING_FACTOR}x MAX_STEPS_PER_RASTER "
+                f"({max_steps}); the step labels are not read and the collection is "
+                "served as a plain mosaic with no time axis",
+            ]
         # The step's own earliest timestamp; the label itself when the
         # table carries no timestamp at all (a partition column alone).
         order_select = f"min({_coalesced_time(present)})" if present else label_select

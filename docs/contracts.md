@@ -2168,6 +2168,20 @@ agree):
 6. a single band with `statistics` → one `default` preset with `rescale`
    from the statistics and `colormap_name: viridis`.
 
+**A band group's `asset_key` (task-7 brief/review) is its FIRST key for
+every rung above that reads one** (`renders`, `classes`, `statistics`,
+and `no_rung_can_match`'s own metadata check below) — never the whole
+group, and never per-band. The bands of a group share one grid/
+resolution by design (Task 2 validates every key against the
+collection's own `item_assets` before a group is ever built), and a
+band group earns a preset almost exclusively through its own
+`overrides.yaml` entry (`no_rung_can_match`'s gate already requires a
+non-empty override for one to be built at all) — the `override` rung,
+which never reads `asset_key`, is what actually renders it. So the
+first-key entry only ever feeds validation metadata for the other
+rungs; it is not, and must not become, per-band preset inference (that
+would be new scope, left to a later task).
+
 No rung matching means **no presets, no tiles, no TileJSON, no WMTS layer
 and no OGC collection**, and the catalog page says which field is missing.
 Note the gap this leaves between points 5 and 6: `rgb` takes 3 or 4 bands

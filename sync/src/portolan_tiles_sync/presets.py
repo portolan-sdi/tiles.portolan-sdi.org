@@ -181,7 +181,31 @@ def _accept_preset_id(preset_id: object, *, rung: str) -> bool:
     return True
 
 
-def _asset_entry(original: Mapping[str, Any], asset_key: str | None) -> Mapping[str, Any] | None:
+def _first_asset_key(asset_key: str | Sequence[str] | None) -> str | None:
+    """Task-7 review fix (CRITICAL): a band-group record's ``asset_key``
+    is an ORDERED ``list[str]`` (``rasters.mosaic_record``), not a single
+    hashable key -- ``dict.get(asset_key)`` on that list raises
+    ``TypeError: unhashable type: 'list'``, which ``guard.item_guard``
+    swallowed into a warning, silently emptying the record's
+    ``presets`` and dropping it from every downstream document.
+
+    Controller ruling: for PRESET INFERENCE and override-preset
+    VALIDATION, a band group is treated as its FIRST key's asset entry --
+    the bands of a group share one grid/resolution by design (Task 2
+    validates every key against the collection's own ``item_assets``
+    before a group is ever built), and a band group earns a preset only
+    through ``overrides.yaml`` (``no_rung_can_match``'s own gate already
+    requires a non-empty override for one), so this first-key entry only
+    ever feeds validation metadata -- never per-band preset logic, which
+    is Task 10's territory, not this fix's."""
+    if asset_key is None or isinstance(asset_key, str):
+        return asset_key
+    return next(iter(asset_key), None)
+
+
+def _asset_entry(
+    original: Mapping[str, Any], asset_key: str | Sequence[str] | None
+) -> Mapping[str, Any] | None:
     """``original["assets"][asset_key]``, or the collection's sole asset
     when ``asset_key`` is omitted and there is exactly one (crawl.py reads
     a raster record's assets from this same top-level ``assets`` mapping).
@@ -194,7 +218,13 @@ def _asset_entry(original: Mapping[str, Any], asset_key: str | None) -> Mapping[
     ``assets`` mapping, which has no entry for them at all (there is no
     SINGLE collection-level COG for a mosaicked asset key to begin with).
     Never consulted when ``asset_key`` is omitted -- ``item_assets`` has
-    no "sole asset" concept, unlike ``assets``."""
+    no "sole asset" concept, unlike ``assets``.
+
+    ``asset_key`` may be a band group's ordered ``list[str]`` (task-7
+    review fix) -- resolved to its first key via ``_first_asset_key``
+    before any lookup, so a band group's entry is never looked up with
+    an unhashable key."""
+    asset_key = _first_asset_key(asset_key)
     assets = original.get("assets")
     if isinstance(assets, Mapping):
         if asset_key is not None:
@@ -644,7 +674,7 @@ def presets_for(
     probe: CogProbe | ZarrProbe,
     override: Mapping[str, Mapping[str, Any]] | None,
     *,
-    asset_key: str | None = None,
+    asset_key: str | Sequence[str] | None = None,
     sidecar_rows: Sequence[SidecarRow] | None = None,
 ) -> tuple[dict[str, Preset], list[str]]:
     """The COG-shaped ladder (§18): the first rung below that yields at
@@ -653,7 +683,15 @@ def presets_for(
     (``override``/``rgb``/``statistics``) does not need them, but a
     multi-asset collection's ``renders``/``classes`` rungs do, and
     ``classes_sidecar`` always does (see ``from_classes_sidecar`` for why
-    it takes rows rather than the sidecar's raw bytes)."""
+    it takes rows rather than the sidecar's raw bytes).
+
+    ``asset_key`` accepts a band group's ordered ``list[str]`` (task-7
+    review fix, CRITICAL): resolved to its first key, once, right here
+    (``_first_asset_key``) -- every rung below reads a single ``str``,
+    exactly as before band groups existed. See ``_first_asset_key``'s
+    own docstring for why the first key is the right validation entry
+    and why this is not (and must not become) per-band preset logic."""
+    asset_key = _first_asset_key(asset_key)
     rungs: tuple[tuple[str, dict[str, Preset]], ...] = (
         ("override", from_override(override)),
         ("renders", from_renders(original, asset_key) if asset_key is not None else {}),

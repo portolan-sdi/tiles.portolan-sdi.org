@@ -1272,6 +1272,97 @@ def test_detection_fetches_no_item_document_for_a_collection_with_no_item_overri
     ]
 
 
+def test_a_band_group_survives_the_preset_ladder_end_to_end(tmp_path):
+    """Task-7 review, CRITICAL finding: a genuine multi-key band group
+    used to crash ``presets.presets_for``'s "classes" rung
+    (``_asset_entry``'s ``dict.get(list)`` -- ``TypeError: unhashable
+    type: 'list'``), which ``guard.item_guard`` swallows into a warning
+    -- so the record silently kept its seeded empty ``presets`` and
+    dropped out of ``manifest/raster.json``, every per-preset TileJSON,
+    WMTS and OGC, with no other signal than that one warning line.
+
+    Drives a REAL 3-key band group all the way through
+    ``_attach_raster_mosaics`` -> ``_attach_raster_presets`` ->
+    ``rasters.mosaic_record`` (the override form, never item-level, so
+    no network fetch is needed) and checks the record survives with its
+    override preset AND its ordered ``asset_key`` list intact."""
+    from portolan_tiles_sync import documents
+
+    directory = tmp_path / "grid"
+    directory.mkdir()
+    _write_items_parquet(
+        directory / "items.parquet",
+        [
+            {
+                "id": f"tile-{index}",
+                "bbox": (float(index), 0.0, float(index) + 1.0, 1.0),
+                "assets": {
+                    "B04": f"https://example.com/{index}-B04.tif",
+                    "B03": f"https://example.com/{index}-B03.tif",
+                    "B02": f"https://example.com/{index}-B02.tif",
+                },
+            }
+            for index in range(2)
+        ],
+    )
+    original = _collection_original(assets={"geoparquet-items": {"href": "./items.parquet"}})
+    original["item_assets"] = {
+        key: {"type": "image/tiff; application=geotiff; profile=cloud-optimized"}
+        for key in ("B04", "B03", "B02")
+    }
+    original["extent"] = {"spatial": {"bbox": [[0.0, 0.0, 2.0, 1.0]]}}
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "s2",
+                "id": "mosaics",
+                "href": f"file://{directory.as_posix()}/collection.json",
+                "original": original,
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["s2"])
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n"
+        "  s2/mosaics/mosaic/B04-B03-B02:\n"
+        "    mosaic: true\n"
+        "    assets: [B04, B03, B02]\n"
+        "    presets:\n"
+        "      rgb:\n"
+        "        bidx: [1, 2, 3]\n"
+    )
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=_no_network_client(),
+            sources_dir=sources_dir,
+        )
+    )
+
+    raster_id = "s2/mosaics/mosaic/B04-B03-B02"
+    assert not any(
+        "TypeError" in warning and raster_id in warning for warning in result.warnings
+    ), result.warnings
+    assert raster_id in result.full["rasters"], result.warnings
+    record = result.full["rasters"][raster_id]
+    assert record["asset_key"] == ["B04", "B03", "B02"]
+    assert "rgb" in record["presets"], record["warnings"]
+
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+    manifest_doc = documents.build_raster_manifest(result.full, "2026-12-07T12:00:00Z", warnings=[])
+    assert raster_id in manifest_doc["rasters"], "the record must still be renderable"
+    assert manifest_doc["rasters"][raster_id]["a"] == ["B04", "B03", "B02"]
+    jsonschema.validate(manifest_doc, _load_schema("manifest-raster.schema.json"))
+
+
 def _prepare_two_mosaic_collections(tmp_path, *, small_rows: int, big_rows: int):
     """Two auto-detected single-asset mosaic collections in one synthetic
     registry: ``big`` (``big_rows`` items) and ``small`` (``small_rows``),

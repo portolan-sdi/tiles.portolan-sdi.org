@@ -23,7 +23,7 @@
         "a": {
           "oneOf": [
             { "type": "string" },
-            { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+            { "type": "array", "items": { "type": "string" }, "minItems": 2 }
           ]
         },
         "v": { "type": "string" },

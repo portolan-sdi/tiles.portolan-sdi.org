@@ -1219,16 +1219,14 @@ def test_the_per_tile_cap_counts_items_not_hrefs():
     assert groups[-1] == ("h_B04.tif", "h_B03.tif", "h_B02.tif")
 
 
-def test_a_band_group_shard_is_resolved_through_the_roots_band_order(tmp_path: Path):
-    """The sharded path (#42) carries the band group too: the root names
-    the shards, the shard holds its own parallel arrays, and the order
-    the tuples come back in is the declared one."""
-    from portolan_raster_data.mosaic import MosaicCache, resolve_hrefs
+def _sharded_group(shard: dict) -> tuple:
+    """``(cache, root_url)`` for a sharded band-group mosaic whose one
+    shard is ``shard`` -- the root names the shard and declares the band
+    order, exactly as ``mosaics.shard_mosaic`` writes the pair."""
+    from portolan_raster_data.mosaic import MosaicCache
 
     quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
     prefix = quadkey[:2]
-    shard = _group_doc()
-    del shard["minzoom"], shard["maxzoom"], shard["bounds"], shard["item_count"]
     root = {
         "quadkey_zoom": 8,
         "prefix_len": 2,
@@ -1241,13 +1239,66 @@ def test_a_band_group_shard_is_resolved_through_the_roots_band_order(tmp_path: P
         "shards": [prefix],
     }
     docs = {GROUP_URL: root, f"s3key/mosaic/{prefix}.json": shard}
-    cache = MosaicCache(fetch=lambda url: json.dumps(docs[url]).encode())
+    return MosaicCache(fetch=lambda url: json.dumps(docs[url]).encode()), GROUP_URL
 
-    assert resolve_hrefs(cache, GROUP_URL, REQUEST_X, REQUEST_Y, REQUEST_Z) == [
+
+def test_a_band_group_shard_is_resolved_through_the_roots_band_order():
+    """The sharded path (#42) carries the band group too -- and the band
+    order comes from the ROOT, which is the only document guaranteed to
+    carry it. The shard below deliberately carries NO ``assets`` of its
+    own, so a resolver that read only the shard's copy resolves nothing
+    at all; review round 1, Important 2 (the first version of this test
+    left the shard's own copy in place and passed either way)."""
+    from portolan_raster_data.mosaic import resolve_hrefs
+
+    shard = _group_doc()
+    del shard["minzoom"], shard["maxzoom"], shard["bounds"], shard["item_count"]
+    del shard["assets"]
+    cache, root_url = _sharded_group(shard)
+
+    assert resolve_hrefs(cache, root_url, REQUEST_X, REQUEST_Y, REQUEST_Z) == [
         ("a_B04.tif", "a_B03.tif", "a_B02.tif"),
         ("b_B04.tif", "b_B03.tif", "b_B02.tif"),
     ]
     assert cache.fetches == 2
+
+
+def test_a_shards_own_band_order_never_overrides_the_roots():
+    """Authority pinned the other way: a shard whose own ``assets`` is in
+    a DIFFERENT order must still resolve in the root's -- ``sync`` repeats
+    the root's order onto every shard, so a disagreeing copy is a
+    document this build never wrote, and the root is the one to trust."""
+    from portolan_raster_data.mosaic import resolve_hrefs
+
+    shard = _group_doc()
+    del shard["minzoom"], shard["maxzoom"], shard["bounds"], shard["item_count"]
+    shard["assets"] = sorted(GROUP_ASSETS)  # ["B02", "B03", "B04"] -- BGR
+    cache, root_url = _sharded_group(shard)
+
+    assert resolve_hrefs(cache, root_url, REQUEST_X, REQUEST_Y, REQUEST_Z) == [
+        ("a_B04.tif", "a_B03.tif", "a_B02.tif"),
+        ("b_B04.tif", "b_B03.tif", "b_B02.tif"),
+    ]
+
+
+def test_grouped_tiles_resolve_indices_against_the_band_arrays_in_order():
+    """The grouped mirror of
+    ``test_mosaic_tiles_resolve_indices_against_the_items_array_in_order``:
+    a quadkey's own index list is resolved by POSITION, first-wins, never
+    re-sorted -- and every group fixture elsewhere in this section uses
+    ``range(n)``, where index order and iteration order happen to agree,
+    so only this one can catch a resolver that walked the arrays instead
+    of the index list (review round 1, Important 3)."""
+    from portolan_raster_data.mosaic import resolve_hrefs
+
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    doc = _group_doc(n_items=3)
+    doc["tiles"] = {quadkey: [2, 0]}
+
+    assert resolve_hrefs(_cache(doc), GROUP_URL, REQUEST_X, REQUEST_Y, REQUEST_Z) == [
+        ("c_B04.tif", "c_B03.tif", "c_B02.tif"),
+        ("a_B04.tif", "a_B03.tif", "a_B02.tif"),
+    ]
 
 
 def test_a_malformed_band_group_document_is_empty_not_a_crash():
@@ -1278,6 +1329,13 @@ def test_a_malformed_band_group_document_is_empty_not_a_crash():
     # A band array that is not a list at all.
     band_not_a_list = _group_doc()
     band_not_a_list["items"]["B03"] = "b_B03.tif"
+    # An ``assets`` element that is not a band key at all.
+    assets_non_str_element = _group_doc()
+    assets_non_str_element["assets"] = ["B04", 3, "B02"]
+    # A DUPLICATED band key: the declared order is ambiguous about what
+    # the tuple's positions mean, and nothing sync writes repeats a key.
+    assets_duplicated = _group_doc()
+    assets_duplicated["assets"] = ["B04", "B04", "B02"]
 
     for doc in (
         no_assets,
@@ -1287,6 +1345,8 @@ def test_a_malformed_band_group_document_is_empty_not_a_crash():
         assets_not_a_list,
         assets_empty,
         band_not_a_list,
+        assets_non_str_element,
+        assets_duplicated,
     ):
         assert resolve_hrefs(_cache(doc), GROUP_URL, REQUEST_X, REQUEST_Y, REQUEST_Z) == [], doc
 
@@ -1335,3 +1395,57 @@ def test_a_timed_out_mosaic_read_poisons_every_href_of_every_group():
         ("a_B03.tif", None, None),
         ("a_B02.tif", None, None),
     }
+
+
+def test_a_band_group_tile_is_204_until_task_9_can_stack_it(tmp_path: Path):
+    """Review round 1, Important 1: publishing a band group is a DATA-only
+    edit (an ``assets:`` list in ``sources/overrides.yaml``), so the render
+    path can meet a multi-band group before Task 9 teaches it to stack
+    one. Reading the first band alone would answer 200 with a plausible
+    RED-ONLY tile -- a wrong picture under a confident status, the worst
+    of the available answers. Until Task 9 lands, a multi-band group is
+    simply not renderable: the same 204 any other uncoverable tile gets,
+    and nothing opened."""
+    # REAL COGs, each covering the requested tile exactly: reading the
+    # first band alone would genuinely succeed here, so this test fails
+    # for the right reason (a wrong 200) without the gate, not because a
+    # fabricated path happened not to open.
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    items: dict[str, list[str]] = {}
+    for key in GROUP_ASSETS:
+        hrefs = []
+        for name in ("a", "b"):
+            path = tmp_path / f"{name}_{key}.tif"
+            write_rgb_cog(path)
+            hrefs.append(str(path))
+        items[key] = hrefs
+    doc = _mosaic_doc(quadkey, [])
+    doc["assets"] = list(GROUP_ASSETS)
+    doc["items"] = items
+    doc["tiles"] = {quadkey: [0, 1]}
+    app = _make_app(tmp_path, doc, dataset_cache_size=16)
+    client = TestClient(app)
+
+    resp = client.get(_request_path())
+    assert resp.status_code == 204
+    assert resp.content == b""
+    # The documents WERE read and the groups WERE resolved -- this is the
+    # render gate, not a resolution failure -- but no COG was opened.
+    assert app.state.mosaic_cache.fetches == 1
+    assert app.state.cache.opens == 0
+    app.state.cache.close_all()
+
+
+def test_a_single_asset_mosaic_still_renders_after_the_band_group_gate(tmp_path: Path):
+    """The gate above is on GROUP WIDTH, never on the document shape: a
+    1-tuple is exactly as renderable as it was before groups existed."""
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    app = _make_app(tmp_path, _mosaic_doc(quadkey, [str(rgb_path)]))
+    client = TestClient(app)
+
+    resp = client.get(_request_path())
+    assert resp.status_code == 200
+    assert app.state.cache.opens == 1
+    app.state.cache.close_all()

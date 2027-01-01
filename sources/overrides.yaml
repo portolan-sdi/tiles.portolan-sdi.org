@@ -426,7 +426,7 @@ rasters:
   nbac-canada/most-recent-burn/mosaic/data:
     mosaic: false
   # NOAA Emergency Response Imagery: 61 to 39,432 aerial frames per event, a
-  # median of 57 to 1,458 per z8 quadkey against MAX_MOSAIC_ASSETS_PER_TILE
+  # median of 57 to 1,458 per z8 quadkey against MAX_MOSAIC_ITEMS_PER_TILE
   # (8), so most tiles would draw a few frames and leave the rest blank.
   # They wait for a finer index zoom (#50).
   noaa-eri/hurricane-katrina-2005/mosaic/image:

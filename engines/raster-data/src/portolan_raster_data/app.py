@@ -539,12 +539,25 @@ def _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings):
         raise TileOutsideBounds
 
     # Task 8 resolves one ITEM to the ordered tuple of its own bands'
-    # hrefs; STACKING a multi-band tuple into one image is Task 9. Until
-    # then an item reads from its FIRST band alone -- which, for every
-    # document this build publishes today (all single-asset, ``items`` a
-    # flat href list, so every tuple here is a 1-tuple), is that item's
-    # only href: byte for byte the read this branch made before groups
-    # existed.
+    # hrefs; STACKING a multi-band tuple into one image is TASK 9, AND
+    # THIS GATE IS TASK 9'S TO DELETE -- nothing else here has to change
+    # when it lands.
+    #
+    # Publishing a band group is a DATA-ONLY edit (an ``assets:`` list
+    # under ``sources/overrides.yaml``'s own raster entry), so this
+    # branch can meet a multi-band group with no code change at all.
+    # Reading such an item's FIRST band alone would answer 200 with a
+    # plausible red-only tile: a wrong picture under a confident status,
+    # which is worse than no picture. So a group this build cannot yet
+    # composite is simply not renderable -- the same 204 any other
+    # uncoverable tile gets (§17's table), decided before a single
+    # dataset is opened.
+    #
+    # A 1-TUPLE is unaffected, which is every document published today
+    # (all single-asset, ``items`` a flat href list): its one href is
+    # read byte for byte as this branch read it before groups existed.
+    if any(len(group) > 1 for group in groups):
+        raise TileOutsideBounds
     hrefs = [group[0] for group in groups]
 
     def _read_one(href: str, *args, **kwargs):

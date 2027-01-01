@@ -1846,9 +1846,14 @@ band group by indexing every band array of `items` at the one shared
 index its `tiles` entry names, in the order the document's own `assets`
 declares (never re-sorted, never re-derived from the `items` dict's key
 order) — and a document whose arrays are ragged, whose `assets` is
-absent or does not name arrays the document carries, or which crosses
-the two shapes answers 204 (the "loaded, no coverage" row), never an
-error and never a group whose bands belong to different items. Three
+absent, repeats a band key, or does not name arrays the document
+carries, or which crosses the two shapes answers 204 (the "loaded, no
+coverage" row), never an error and never a group whose bands belong to
+different items. **Until the render path can composite a band group, a
+resolved group of more than one band also answers 204**, before any
+dataset is opened: publishing a group is a data-only edit, and reading
+one band of it would answer 200 with a plausible single-band picture,
+which is worse than no picture. Three
 outcomes, layered onto
 the table below: the root document, or the one shard this tile needs, was
 never fetched successfully (no "last good copy" exists yet) → 502, the

@@ -24,6 +24,18 @@ per-step roots, per-preset TileJSON -- and the engine re-reads it every 60 s,
 so uploading it in the ordinary concurrent batch left a window in which a
 published manifest referenced step documents that were still uploading.
 
+The delete guard (``check_delete_guard``) withholds the deletions and
+nothing else: a refused run still publishes the three late manifest objects
+and still invalidates everything it uploaded (adversarial review finding 3).
+Every ordinary upload has already succeeded by then, so the ordering rule
+above is satisfied, and letting ``manifest/published.json`` advance is what
+keeps the refusal from re-uploading the whole tree every night. The withheld
+keys stay in the new index (only keys this run actually deleted are dropped
+from it), so they remain deletion candidates on the next run -- the refusal
+converges only when an operator re-runs with ``--force``, never by quietly
+forgetting what it refused to remove. It stays loud: exit code 3 and a
+warning naming ``--force``.
+
 Invalidation paths are derived only from the keys this run uploaded or
 deleted, collapsed per contracts.md's routes (catalog-level wildcards for
 ``styles/`` and ``catalogs/``; shared wildcards for the two ``basemaps/``
@@ -855,6 +867,16 @@ def run_publish(
             incomplete_compat_prefixes=incomplete_compat_catalog_prefixes_of(site_dir),
         )
         guard_refused = not check_delete_guard(deletions, index_size, force=force)
+        if guard_refused:
+            # Finding 3: the refusal withholds the deletions and nothing else,
+            # and stays loud -- exit code 3 below, plus this warning, so CI
+            # still signals and an operator knows what to re-run.
+            tree_warnings.append(
+                f"delete guard refused: {len(deletions)} deletion candidate(s) exceed "
+                f"{DELETE_GUARD_FRACTION:.0%} of the {index_size} known objects; the "
+                "deletions were withheld and everything else was published -- re-run "
+                "with --force to apply them"
+            )
     deletions_to_apply = deletions if (delete and not guard_refused) else []
 
     # The new published-hash index: the old index (or, in fallback mode, the
@@ -924,20 +946,13 @@ def run_publish(
             1,
         )
 
-    if delete and guard_refused:
-        return (
-            PublishResult(
-                dry_run=False,
-                fallback_index=fallback,
-                uploaded=sorted(to_upload_ordinary),
-                delete_guard_refused=True,
-            ),
-            3,
-        )
-
-    if deletions:
+    # A guard refusal skips only this block: every ordinary upload above has
+    # already happened, and the late manifest phase below still runs (finding
+    # 3). ``deletions_to_apply`` is empty in that case, so the withheld keys
+    # also stay in ``new_index`` and remain candidates on the next run.
+    if deletions_to_apply:
         try:
-            delete_many(s3_client, bucket, deletions)
+            delete_many(s3_client, bucket, deletions_to_apply)
         except PublishError as exc:
             return (
                 PublishResult(
@@ -976,7 +991,7 @@ def run_publish(
                 dry_run=False,
                 fallback_index=fallback,
                 uploaded=sorted(to_upload_ordinary),
-                deleted=deletions,
+                deleted=deletions_to_apply,
                 errors=[str(exc)],
             ),
             1,
@@ -1002,11 +1017,12 @@ def run_publish(
             dry_run=False,
             fallback_index=fallback,
             uploaded=uploaded,
-            deleted=deletions,
+            deleted=deletions_to_apply,
+            delete_guard_refused=guard_refused,
             invalidation_paths=invalidation_paths,
             invalidation_created=invalidation_created,
             invalidation_skipped_cap=invalidation_skipped_cap,
             warnings=tree_warnings,
         ),
-        0,
+        3 if guard_refused else 0,
     )

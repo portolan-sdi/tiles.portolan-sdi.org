@@ -1928,14 +1928,6 @@ same "a refresh failure keeps the last good copy" rule.
 in the order `manifest/full.json`, `manifest/raster.json`,
 `manifest/published.json`, `manifest/gateway.json` — so the engine's 60-second
 refresh can never pick up a manifest that advertises a mosaic shard, per-step
-root or per-preset TileJSON this run had not finished uploading.
-
-**Published last, never before the documents it references.** Like
-`manifest/gateway.json` (§3), `manifest/raster.json` is uploaded in
-`publish.py`'s late manifest phase — after every ordinary object of the run,
-in the order `manifest/full.json`, `manifest/raster.json`,
-`manifest/published.json`, `manifest/gateway.json` — so the engine's 60-second
-refresh can never pick up a manifest that advertises a mosaic shard, per-step
 root or per-preset TileJSON this run had not finished uploading. A refused
 delete guard does not change this: it withholds the deletions and nothing
 else, so the late manifests are still published and the invalidation for

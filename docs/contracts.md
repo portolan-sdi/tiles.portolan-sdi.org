@@ -2496,10 +2496,19 @@ key, plus a sibling `assets` naming the band order:
  "items": {"<asset key>": ["<resolved href>", …], …},
  "assets": ["<asset key>", …],
 ```
-- `quadkey_zoom`: always `mosaics.MOSAIC_QUADKEY_ZOOM` (8) this phase —
-  the zoom every `tiles` key's quadkey string is encoded at (never the
-  request zoom; §17's "Mosaic resolution" paragraph's ancestor-quadkey
-  lookup at serve time is unaffected by this).
+- `quadkey_zoom`: `mosaic_for`'s own `quadkey_zoom` argument, written
+  verbatim — the zoom every `tiles` key's quadkey string is ACTUALLY
+  encoded at (never the request zoom; §17's "Mosaic resolution"
+  paragraph's ancestor-quadkey lookup at serve time is unaffected by
+  this), so this field is never merely descriptive of a global
+  constant. A collection- or item-level target `_mosaic_targets` builds
+  with no override, and every call site that predates task 6, still
+  gets `mosaics.MOSAIC_QUADKEY_ZOOM` (8) — unchanged. An
+  `overrides.yaml` `rasters.{id}.quadkey_zoom` entry (8–14, validated at
+  parse time) instead raises THIS ONE record's own floor, both here and
+  in `minzoom` below (`mosaic_minzoom`'s own `floor` keyword, same
+  default): the global constant itself never moves, and every other
+  record's document is unaffected (task 6).
 - `minzoom`/`maxzoom`: `mosaic_minzoom(item_bbox)` / `mosaic_maxzoom`
   of the finest surviving row's own GSD-derived zoom (the paragraph
   above; `rasters.MAX_RASTER_ZOOM`, 22, when the mirror carries no

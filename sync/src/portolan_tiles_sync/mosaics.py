@@ -2217,6 +2217,7 @@ def series_steps(
     denied_hosts: AbstractSet[str] = frozenset(),
     allowed_hosts: AbstractSet[str] | None = None,
     item_bases_by_id: Mapping[str, str] | None = None,
+    quadkey_zoom: int = MOSAIC_QUADKEY_ZOOM,
 ) -> tuple[dict[str, str], dict[str, Any], list[str]]:
     """``(label -> that step's own asset href, meta, warnings)`` for a
     ``temporal.Shape.SERIES`` -- one footprint, one item per step.
@@ -2235,6 +2236,15 @@ def series_steps(
     columns, in the same single scan. The record's own zoom range must
     not change just because the collection stopped paying for an index.
     ``{}`` when no step survives.
+
+    ``quadkey_zoom`` (task 6 follow-up, controller ruling) is the SAME
+    per-record floor ``mosaic_for`` takes -- never used to build an
+    index here (there is none), only passed straight through as
+    ``mosaic_minzoom``'s own ``floor``, so a target whose time shape
+    happens to classify as SERIES advertises the identical ``minzoom`` a
+    STEPPED or PLAIN build of the same override would. Defaulting to
+    ``MOSAIC_QUADKEY_ZOOM`` keeps every pre-existing call site byte for
+    byte.
 
     Labels are ``step_labels``' rule 2 -- the timestamp normalised to
     MONTH -- and face the same ``ids.is_valid_segment`` gate for the same
@@ -2416,7 +2426,7 @@ def series_steps(
         )
         return {}, {}, warnings
 
-    minzoom = mosaic_minzoom(item_bbox)
+    minzoom = mosaic_minzoom(item_bbox, floor=quadkey_zoom)
     meta = {
         "bounds": item_bbox,
         "minzoom": minzoom,

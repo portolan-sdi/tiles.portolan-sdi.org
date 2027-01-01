@@ -2430,7 +2430,7 @@ def _build_one_mosaic(
 
     if shape is temporal_mod.Shape.SERIES:
         step_urls, meta, series_warnings = mosaics_mod.series_steps(
-            items_url, target.asset_key, **gates
+            items_url, target.asset_key, **gates, quadkey_zoom=quadkey_zoom
         )
         warnings.extend(series_warnings)
         labels = list(step_urls)

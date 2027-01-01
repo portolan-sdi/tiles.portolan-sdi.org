@@ -4154,6 +4154,22 @@ def test_series_steps_carries_the_same_meta_mosaic_for_would_have(tmp_path: Path
     assert "tiles" not in meta and "items" not in meta
 
 
+def test_series_steps_honors_a_raised_quadkey_zoom_floor(tmp_path: Path):
+    """Controller ruling (task 6 follow-up): a SERIES-shaped target builds
+    no quadkey index at all, but it must still advertise the SAME
+    ``minzoom`` an overridden STEPPED/PLAIN build of the same mirror
+    would -- otherwise one target's shape (series vs. stepped) would
+    silently decide whether its own ``quadkey_zoom`` override took
+    effect."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=2), temporal_columns=("start_datetime",))
+    _, default_meta, _ = mosaics.series_steps(str(items), "data")
+    assert default_meta["minzoom"] == mosaics.MOSAIC_QUADKEY_ZOOM
+
+    _, floored_meta, _ = mosaics.series_steps(str(items), "data", quadkey_zoom=10)
+    assert floored_meta["minzoom"] == 10
+
+
 def test_series_steps_applies_the_same_href_gate_as_a_mosaic(tmp_path: Path):
     """A series' per-step href becomes the record's own ``read_url``, so
     it reaches GDAL exactly as a mosaic item's does -- an ``http://`` row

@@ -27,6 +27,7 @@ from _pmtiles_fixtures import build_archive
 from _raster_fixtures import build_cog_bytes
 
 from portolan_tiles_sync import manifest, sources
+from portolan_tiles_sync import temporal as temporal_mod
 from portolan_tiles_sync.models import Collection
 
 FIXTURES = Path(__file__).parent / "fixtures" / "rasters"
@@ -1733,6 +1734,99 @@ def test_a_target_with_no_override_keeps_the_global_floor(tmp_path):
     assert document is not None
     assert document["quadkey_zoom"] == 8
     assert document["minzoom"] == 8
+
+
+def test_a_series_targets_quadkey_zoom_override_reaches_its_minzoom(tmp_path):
+    """Review finding (controller ruling): a SERIES target builds no
+    quadkey index at all, but its ``minzoom`` must still honor the same
+    ``quadkey_zoom`` override a STEPPED/PLAIN build of the same mirror
+    would -- the target's time SHAPE must not silently decide whether
+    its own override takes effect."""
+    collection = _mosaic_collection(catalog="cat", collection_id="col", asset_keys=("data",))
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": f"a-{month}",
+                "bbox": (5.0, 45.0, 6.0, 46.0),
+                "assets": {"data": f"https://example.com/a-{month}.tif"},
+                "start_datetime": f"2000-{month}-15T00:00:00Z",
+            }
+            for month in ("01", "02")
+        ],
+        temporal_columns=("start_datetime",),
+    )
+    target = manifest._MosaicTarget(
+        raster_id="cat/col/mosaic/data",
+        collection=collection,
+        asset_keys=("data",),
+        source="overrides.yaml",
+        quadkey_zoom=10,
+    )
+    plan_key = manifest._plan_key(collection, str(items_path))
+    plans = {plan_key: manifest._TimeAxisPlan(shape=temporal_mod.Shape.SERIES)}
+
+    outcomes = manifest._build_mosaics(
+        [(target, str(items_path), None)],
+        denied_hosts=frozenset(),
+        allowed_item_hosts=None,
+        plans=plans,
+    )
+
+    outcome = outcomes[target.raster_id]
+    assert outcome.document is None
+    assert outcome.series_meta is not None
+    assert outcome.series_meta["minzoom"] == 10
+
+
+def test_a_stepped_targets_quadkey_zoom_override_reaches_every_step(tmp_path):
+    """The minor finding: a multi-step STEPPED target must apply the same
+    override to EVERY step's own document, not just the first."""
+    collection = _mosaic_collection(catalog="cat", collection_id="col", asset_keys=("data",))
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": f"a-{label}",
+                "bbox": (5.0, 45.0, 6.0, 46.0),
+                "assets": {"data": f"https://example.com/a-{label}.tif"},
+                "step": label,
+            }
+            for label in ("2025.Q3", "2025.Q4")
+        ],
+        extra_columns={"step": "VARCHAR"},
+    )
+    target = manifest._MosaicTarget(
+        raster_id="cat/col/mosaic/data",
+        collection=collection,
+        asset_keys=("data",),
+        source="overrides.yaml",
+        quadkey_zoom=10,
+    )
+    plan_key = manifest._plan_key(collection, str(items_path))
+    plans = {
+        plan_key: manifest._TimeAxisPlan(
+            shape=temporal_mod.Shape.STEPPED,
+            step_column="step",
+            labels=("2025.Q3", "2025.Q4"),
+        )
+    }
+
+    outcomes = manifest._build_mosaics(
+        [(target, str(items_path), None)],
+        denied_hosts=frozenset(),
+        allowed_item_hosts=None,
+        plans=plans,
+    )
+
+    outcome = outcomes[target.raster_id]
+    assert outcome.steps == ["2025.Q3", "2025.Q4"]
+    assert set(outcome.step_mosaics) == {"2025.Q3", "2025.Q4"}
+    for label, step_document in outcome.step_mosaics.items():
+        assert step_document["quadkey_zoom"] == 10, label
+        assert step_document["minzoom"] == 10, label
 
 
 # ---------------------------------------------------------------------------

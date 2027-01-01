@@ -21,10 +21,10 @@ describe("EdgeStack", () => {
     });
   });
 
-  // review C1b: default is "block" (user decision, 2026-11-27), at 3,000
+  // review C1b: default is "block" (user decision, 2026-11-27), at 12,000
   // requests per 5 minutes per IP, with a custom 429 so cdn-stack.ts's
   // 403->404 remap can't rewrite it into a cached 404.
-  it("defaults the per-IP rate rule to block mode with a 429 custom response, at 3,000 per 5 minutes", () => {
+  it("defaults the per-IP rate rule to block mode with a 429 custom response, at 12,000 per 5 minutes", () => {
     template.hasResourceProperties(
       "AWS::WAFv2::WebACL",
       Match.objectLike({
@@ -47,7 +47,7 @@ describe("EdgeStack", () => {
             },
             Statement: {
               RateBasedStatement: Match.objectLike({
-                Limit: 3000,
+                Limit: 12000,
                 EvaluationWindowSec: 300,
                 AggregateKeyType: "IP",
               }),
@@ -71,7 +71,7 @@ describe("EdgeStack", () => {
             Action: { Count: {} },
             Statement: {
               RateBasedStatement: Match.objectLike({
-                Limit: 3000,
+                Limit: 12000,
                 EvaluationWindowSec: 300,
                 AggregateKeyType: "IP",
               }),
@@ -132,7 +132,7 @@ describe("EdgeStack", () => {
               },
               Statement: {
                 RateBasedStatement: Match.objectLike({
-                  Limit: 600,
+                  Limit: 2400,
                   EvaluationWindowSec: 300,
                   AggregateKeyType: "IP",
                   ScopeDownStatement: {
@@ -212,7 +212,7 @@ describe("EdgeStack", () => {
   });
 
   describe("/raster-scoped rate rule (Task 12)", () => {
-    // 12,000 per 5 minutes per IP: sized for an aggressive interactive
+    // 48,000 per 5 minutes per IP: sized for an aggressive interactive
     // pan-and-zoom session (WAF counts cache hits too -- it evaluates
     // before CloudFront's cache), while a full-pyramid bulk pull still
     // trips it. The general RateLimitPerIp carves /raster/* out, so this
@@ -236,7 +236,7 @@ describe("EdgeStack", () => {
               },
               Statement: {
                 RateBasedStatement: Match.objectLike({
-                  Limit: 12000,
+                  Limit: 48000,
                   EvaluationWindowSec: 300,
                   AggregateKeyType: "IP",
                   ScopeDownStatement: {

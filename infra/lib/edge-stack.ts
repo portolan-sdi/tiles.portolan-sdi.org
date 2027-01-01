@@ -38,9 +38,12 @@ export class EdgeStack extends Stack {
     // default block page -- a custom response is required here because
     // cdn-stack.ts remaps every origin 403 to /errors/404.json, and
     // without one a WAF block would be silently rewritten into a cached
-    // 404. The default is "block", at 3,000 requests per 5 minutes per
-    // IP -- decided by the user on 2026-11-27, in place of the approved
-    // plan's observe-first "count" default (plan.md component 8).
+    // 404. The default is "block" -- decided by the user on 2026-11-27,
+    // in place of the approved plan's observe-first "count" default
+    // (plan.md component 8). Originally 3,000 requests per 5 minutes per
+    // IP; all three ceilings were raised 4x on 2027-01-01 (user decision:
+    // ordinary load testing kept tripping them) to 12,000 here, 48,000
+    // for /raster/* and 2,400 for /rendered/*.
     const rateLimitAction: wafv2.CfnWebACL.RuleActionProperty =
       config.rateLimitAction === "block"
         ? {
@@ -75,10 +78,10 @@ export class EdgeStack extends Stack {
           action: rateLimitAction,
           statement: {
             rateBasedStatement: {
-              limit: 3000,
+              limit: 12000,
               evaluationWindowSec: 300,
               aggregateKeyType: "IP",
-              // `/raster/*` is carved out: without this, the unscoped 3,000
+              // `/raster/*` is carved out: without this, the unscoped 12,000
               // here would throttle an interactive raster session long
               // before RasterRateLimitPerIp's own ceiling below could, and
               // raising THIS limit for every route would weaken the guard
@@ -120,7 +123,7 @@ export class EdgeStack extends Stack {
             metricName: "AmazonIpReputationList",
           },
         },
-        // Task 10: tighter than RateLimitPerIp above (600 vs 3,000 per 5
+        // Task 10: tighter than RateLimitPerIp above (2,400 vs 12,000 per 5
         // minutes per IP) because a rendered tile is far more expensive to
         // produce than a cached gateway tile -- scoped to `/rendered/*`
         // only via the byte-match scope-down statement, so it never
@@ -133,7 +136,7 @@ export class EdgeStack extends Stack {
           action: rateLimitAction,
           statement: {
             rateBasedStatement: {
-              limit: 600,
+              limit: 2400,
               evaluationWindowSec: 300,
               aggregateKeyType: "IP",
               scopeDownStatement: {
@@ -152,8 +155,8 @@ export class EdgeStack extends Stack {
             metricName: "RenderedRateLimitPerIp",
           },
         },
-        // 12,000 per 5 minutes per IP (40 req/s sustained). The original
-        // 300 (half of RenderedRateLimitPerIp's 600) was sized for
+        // 48,000 per 5 minutes per IP (160 req/s sustained). The original
+        // 300 was sized for
         // docs/plan.md's WAF spike -- "a 20-layer QGIS project stays under
         // the per-IP limit" -- a slow pull pattern, and it 429'd real
         // browser sessions on day one of raster serving (2026-12-14): an
@@ -178,7 +181,7 @@ export class EdgeStack extends Stack {
           action: rateLimitAction,
           statement: {
             rateBasedStatement: {
-              limit: 12000,
+              limit: 48000,
               evaluationWindowSec: 300,
               aggregateKeyType: "IP",
               scopeDownStatement: {

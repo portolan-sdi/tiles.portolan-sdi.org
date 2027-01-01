@@ -1762,6 +1762,13 @@ class _ItemDocuments:
         return self._documents[item_href]
 
 
+#: Band-group widths a tile renderer can actually serve: 1 degenerates to an
+#: ordinary single-asset mosaic, 3 is RGB and 4 is RGBA. 2 and 5-or-more are
+#: refused -- the same rule `presets._UNSERVABLE_BAND_COUNTS` applies to a
+#: single asset's declared band count (review of #111).
+_SERVABLE_BAND_GROUP_WIDTHS = frozenset({1, 3, 4})
+
+
 def _override_band_group_keys(
     raster_id: str,
     asset_segment: str,
@@ -1782,6 +1789,24 @@ def _override_band_group_keys(
     """
     if entry.assets is None:
         return (asset_segment,)
+    if len(entry.assets) not in _SERVABLE_BAND_GROUP_WIDTHS:
+        # The schema refuses this too; this arm is what names the raster id
+        # when a hand-edited file slips past, and it is the reason a width
+        # is checked at all (review of #111). A two-band stack has no
+        # renderable meaning: `render_image(add_mask=True)` appends the mask
+        # as a third channel, so such a group served 200 OK with the MASK
+        # painted into blue and no alpha -- silently, with no warning and no
+        # 204. `presets._UNSERVABLE_BAND_COUNTS` has always refused a
+        # two-band SINGLE asset for the same reason; the band-group path had
+        # no equivalent until now.
+        warnings.append(
+            f"overrides.yaml: mosaic raster id {raster_id!r}: assets "
+            f"{list(entry.assets)!r} declares {len(entry.assets)} band(s), which no "
+            f"renderer can serve (servable widths are "
+            f"{', '.join(str(n) for n in sorted(_SERVABLE_BAND_GROUP_WIDTHS))}); "
+            "band group dropped"
+        )
+        return None
     repeated = sorted({key for key in entry.assets if list(entry.assets).count(key) > 1})
     if repeated:
         # A repeat is a typo, never a band order: a group's href arrays

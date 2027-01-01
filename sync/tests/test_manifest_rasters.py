@@ -1707,7 +1707,16 @@ def test_the_overrides_entry_declares_the_quarter_group():
     assert entry.mosaic is True
     assert entry.assets == ("B04", "B03", "B02")
     assert entry.presets["natural"]["rescale"] == [[0, 2500], [0, 2500], [0, 2500]]
-    assert entry.presets["natural"]["color_formula"] == "gamma rgb 0.55"
+    # `color_operations.gamma` is `arr ** (1.0 / g)`, so the publisher's
+    # documented exponent 0.55 ("stretched 0..2500 reflectance units to
+    # 0..255 with exponent 0.55") is spelled as its RECIPROCAL here.
+    # Writing 0.55 directly applied 1.818 and rendered the mosaic several
+    # times too dark against its own overview (review of #111), so this
+    # asserts the exponent is a BRIGHTENING one rather than just matching a
+    # string.
+    formula = entry.presets["natural"]["color_formula"]
+    assert formula == "gamma rgb 1.818"
+    assert float(formula.rsplit(" ", 1)[1]) > 1.0
     assert entry.presets["natural"]["nodata"] == -32768
 
 
@@ -3165,3 +3174,57 @@ def test_a_collapsed_step_axis_keeps_its_bounds_when_the_payload_has_none():
     manifest._refuse_colliding_step_axes(records, warnings=warnings)
 
     assert records["synthcat/grid/mosaic/visual"]["bounds"] == [0.0, 1.0, 2.0, 3.0]
+
+
+def _band_group_keys(assets: tuple[str, ...], warnings: list[str]):
+    """``_override_band_group_keys`` over a collection that declares every
+    key in ``assets``, so only the group's own shape is under test."""
+    collection = _item_mosaic_collection(asset_keys=assets or ("B04",))
+    raster_id = f"s2/mosaics/2025.Q4/mosaic/{'-'.join(assets)}"
+    return manifest._override_band_group_keys(
+        raster_id,
+        "-".join(assets),
+        collection,
+        _band_group_override(assets),
+        warnings,
+    )
+
+
+def test_a_two_band_group_is_refused_with_a_warning():
+    """Review of #111: a two-band stack has no renderable meaning.
+    ``render_image(add_mask=True)`` appends the mask as a third channel, so
+    such a group served 200 OK with the MASK painted into blue and no alpha
+    -- silently, no warning and no 204. The single-asset ladder has always
+    refused a declared count of 2 (``presets._UNSERVABLE_BAND_COUNTS``);
+    the band-group path had no equivalent."""
+    warnings: list[str] = []
+    assert _band_group_keys(("B08", "B04"), warnings) is None
+    assert len(warnings) == 1
+    assert "declares 2 band(s)" in warnings[0]
+    assert "band group dropped" in warnings[0]
+    # The warning must name the id, so an operator can find the entry.
+    assert "s2/mosaics/2025.Q4/mosaic/B08-B04" in warnings[0]
+
+
+def test_a_five_band_group_is_refused_too():
+    """5-or-more is outside every renderer the same way 2 is."""
+    warnings: list[str] = []
+    assert _band_group_keys(("B01", "B02", "B03", "B04", "B05"), warnings) is None
+    assert "declares 5 band(s)" in warnings[0]
+
+
+def test_one_three_and_four_band_groups_are_admitted():
+    """1 degenerates to an ordinary single-asset mosaic, 3 is RGB, 4 RGBA."""
+    for assets in (("B04",), ("B04", "B03", "B02"), ("B08", "B04", "B03", "B02")):
+        warnings: list[str] = []
+        assert _band_group_keys(assets, warnings) == assets, assets
+        assert warnings == [], assets
+
+
+def test_a_repeated_asset_key_is_refused_with_a_warning():
+    """Adjacent arm, previously untested: a repeat leaves what a tuple
+    position MEANS ambiguous, so it is a typo rather than a band order."""
+    warnings: list[str] = []
+    assert _band_group_keys(("B04", "B04", "B02"), warnings) is None
+    assert len(warnings) == 1
+    assert "repeat in assets" in warnings[0]

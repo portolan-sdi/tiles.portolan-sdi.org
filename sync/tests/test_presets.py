@@ -986,3 +986,87 @@ def test_no_rung_can_match_agrees_with_the_ladder_it_predicts():
     assert "no rung matched" in reasons[0]
     assert "not a 3- or 4-band uint8 asset" in reasons[0]
     assert "no single-band 'statistics'" in reasons[0]
+
+
+def _single_band_probe() -> CogProbe:
+    """A band group's representative probe: ONE band, because each of a
+    group's constituent COGs is single-band by construction."""
+    return CogProbe(
+        band_count=1,
+        dtype="int16",
+        nodata=-32768,
+        crs="EPSG:3857",
+        overview_count=4,
+        tile_width=512,
+        tile_height=512,
+        has_internal_tiling=True,
+        maxzoom=16,
+    )
+
+
+def test_a_band_group_earns_nothing_from_a_metadata_rung(caplog):
+    """Review of #111: every rung but ``override`` describes ONE band, and
+    the engine applies the winning preset to the whole N-band stack.
+
+    ``classes``/``classes_sidecar``/``statistics`` always mint a colormap,
+    and ``rio_tiler.colormap.apply_cmap`` raises for any input with more
+    than one band -- reached outside the mosaic branch's
+    ``allowed_exceptions``, so the record would have been advertised with a
+    ``default`` preset and then 502'd on every tile forever. The safe
+    documented outcome is no presets at all, so that is what a group with
+    no override gets."""
+    original = {
+        "item_assets": {
+            "B04": {"type": _COG_TYPE, "bands": _bands(1, statistics={"minimum": 0, "maximum": 2500})},
+            "B03": {"type": _COG_TYPE, "bands": _bands(1, statistics={"minimum": 0, "maximum": 2500})},
+            "B02": {"type": _COG_TYPE, "bands": _bands(1, statistics={"minimum": 0, "maximum": 2500})},
+        }
+    }
+    group = ["B04", "B03", "B02"]
+
+    # The ladder: a single asset with this metadata earns the statistics
+    # rung, so the group's refusal is the GROUP's doing, not missing data.
+    single, _reasons = presets.presets_for(
+        original, _single_band_probe(), None, asset_key="B04"
+    )
+    assert single, "fixture must be rich enough for a single asset to earn a preset"
+
+    found, reasons = presets.presets_for(original, _single_band_probe(), None, asset_key=group)
+    assert found == {}
+    assert "band group earns a preset only from an overrides.yaml" in reasons[0]
+
+    # And it is refused BEFORE the scan is paid for, which is what
+    # no_rung_can_match exists to do.
+    refusal = presets.no_rung_can_match(original, group)
+    assert refusal is not None
+    assert "3-band group" in refusal
+
+
+def test_a_band_group_still_earns_its_override_preset():
+    """The gate above must not cost the one rung a band group is meant to
+    use -- this is how the live sentinel-2 record renders at all."""
+    override = {"natural": {"rescale": [[0, 2500]], "color_formula": "gamma rgb 1.818"}}
+    found, reasons = presets.presets_for(
+        {}, _single_band_probe(), override, asset_key=["B04", "B03", "B02"]
+    )
+    # `_finalize` only truncates; it invents no "default" alias, so the
+    # override's own preset ids are exactly what comes back.
+    assert set(found) == {"natural"}
+    assert reasons == ["override rung matched"]
+    assert presets.no_rung_can_match({}, ["B04", "B03", "B02"], has_override=True) is None
+
+
+def test_a_one_key_group_is_not_treated_as_a_band_group():
+    """A length-1 ``assets:`` degenerates to an ordinary single-asset
+    mosaic everywhere else (``rasters.mosaic_record`` writes a bare string
+    for it), so it must keep its ordinary ladder too."""
+    original = {
+        "item_assets": {
+            "data": {"type": _COG_TYPE, "bands": _bands(1, statistics={"minimum": 0, "maximum": 9})}
+        }
+    }
+    found, reasons = presets.presets_for(
+        original, _single_band_probe(), None, asset_key=["data"]
+    )
+    assert found, reasons
+    assert presets.no_rung_can_match(original, ["data"]) is None

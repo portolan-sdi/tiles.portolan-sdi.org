@@ -2641,6 +2641,61 @@ def _build_mosaics(
     return _in_pool(sorted(by_id), one, workers=mosaics_mod.MOSAIC_SCAN_WORKERS)
 
 
+def _default_step_overview(
+    collection: Collection,
+    default_step: str,
+    items: _ItemDocuments,
+    raster_id: str,
+    warnings: list[str],
+) -> str | None:
+    """The DEFAULT step's own overview href for a STEPPED item-level
+    mosaic whose axis has moved past the override's own anchor Item
+    (task-11 review, IMPORTANT 1): a step-less request always renders
+    the default step's own pixels (contracts.md R10(a)), so the overview
+    served below this record's floor must be that SAME Item's, never
+    the override's anchor -- which the axis may have moved past (a
+    newer quarter declared since, or the anchor's own build failing so
+    ``steps[-1]`` lands elsewhere). Serving the anchor's overview here
+    would be exactly the stale-pixels-under-a-200 failure R10 exists to
+    prevent.
+
+    ``None`` (no overview at all, each case warned) when the default
+    step names no linked Item, that Item cannot be read, or it declares
+    no overview -- a missing fallback is always safer than a mismatched
+    one. Reads at most one further Item document (memoized by ``items``
+    across every raster id sharing a default step this run)."""
+    default_href = items.href_for(collection, default_step)
+    if default_href is None:
+        warnings.append(
+            f"mosaic {raster_id!r}: default step {default_step!r} is not a linked Item "
+            "(rel=item); the record's overview is suppressed rather than serving a stale "
+            "quarter's pixels"
+        )
+        return None
+    document = items.document(default_href)
+    if isinstance(document, Exception):
+        warnings.append(
+            f"mosaic {raster_id!r}: could not read default step {default_step!r}'s own "
+            f"item {default_href!r}: {document}; the record's overview is suppressed"
+        )
+        return None
+    if not isinstance(document, Mapping):
+        warnings.append(
+            f"mosaic {raster_id!r}: default step {default_step!r}'s own item "
+            f"{default_href!r} is not a STAC Item document; the record's overview is "
+            "suppressed"
+        )
+        return None
+    _, overview_href = mosaics_mod.item_mirror_assets(document, default_href)
+    if overview_href is None:
+        warnings.append(
+            f"mosaic {raster_id!r}: default step {default_step!r}'s own item declares no "
+            "overview; the record's overview is suppressed rather than serving a stale "
+            "quarter's pixels"
+        )
+    return overview_href
+
+
 def _attach_raster_mosaics(
     raster_records: dict[str, dict[str, Any]],
     *,
@@ -2732,6 +2787,12 @@ def _attach_raster_mosaics(
     probe_hrefs = _MosaicProbeHrefs(representatives={}, overviews={})
     if not targets:
         return probe_hrefs
+    # Task-11 review, IMPORTANT 1: a separate cache from ``_mosaic_targets``'
+    # own (detection-time) one -- this one is read only in phase 4, only
+    # for a stepped item-level mosaic whose default step has moved past
+    # its override's own anchor Item, which is rare enough that sharing
+    # the cache across the two call sites buys nothing.
+    default_step_items = _ItemDocuments(_fetch_item_document)
 
     # Deferred import (styles.py imports manifest.py at module level, and
     # documents.py imports styles.py for PUBLIC_BASE at module level too
@@ -3211,8 +3272,26 @@ def _attach_raster_mosaics(
             # the collection's ``overview_asset_href``, which for a
             # collection whose real unit of publication is a period names
             # at most the NEWEST period's overview, not this record's own.
+            #
+            # But ONLY when that anchor Item is still the DEFAULT step
+            # (task-11 review, IMPORTANT 1): the record's own
+            # ``default_step`` is ``outcome.steps[-1]``, which moves
+            # with the publisher, while ``target.overview_href`` is
+            # frozen to whichever Item the override happened to name.
+            # Once the two diverge -- a newer quarter declared since, or
+            # the anchor's own build failing this run so ``steps[-1]``
+            # lands on a different one -- a step-less request renders
+            # the default step's pixels (R10(a)) and its overview fallback
+            # must match, so it is re-resolved from the default step's
+            # OWN Item rather than reused from the anchor.
             if target.item_id is not None:
-                resolved_overview = target.overview_href
+                default_step = record.get("default_step")
+                if outcome.steps is not None and default_step != target.item_id:
+                    resolved_overview = _default_step_overview(
+                        collection, default_step, default_step_items, raster_id, warnings
+                    )
+                else:
+                    resolved_overview = target.overview_href
             else:
                 overview_href = mosaics_mod.overview_asset_href(collection.original)
                 resolved_overview = (

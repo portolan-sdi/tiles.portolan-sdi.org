@@ -1392,15 +1392,18 @@ def _item_level_overview_fixture(tmp_path: Path, *, quadkey_zoom: int | None = N
     }
 
 
-def _patch_item_fetch(monkeypatch, item_href: str, item_document: dict) -> None:
-    """Route ``_fetch_item_document``'s own ``read_text`` call to a
-    canned document for this ONE item href -- never a real request --
-    the same network boundary ``textio.read_text`` itself is, patched as
-    the module-level name ``manifest.py`` looks it up through."""
+def _patch_item_fetch(monkeypatch, documents: dict[str, dict]) -> None:
+    """Route ``_fetch_item_document``'s own ``read_text`` call to canned
+    documents, keyed by item href -- never a real request -- the same
+    network boundary ``textio.read_text`` itself is, patched as the
+    module-level name ``manifest.py`` looks it up through. Covers both
+    detection's own item fetch and (task-11 review, IMPORTANT 1)
+    ``_default_step_overview``'s further fetch of a DIFFERENT item, when
+    a test's axis extends past the override's own anchor."""
 
     def fake_read_text(source: str) -> str:
-        assert source == item_href, source
-        return json.dumps(item_document)
+        assert source in documents, (source, sorted(documents))
+        return json.dumps(documents[source])
 
     monkeypatch.setattr(manifest, "read_text", fake_read_text)
 
@@ -1412,7 +1415,7 @@ def test_a_band_group_record_takes_its_overview_from_its_own_item(tmp_path, monk
     # since detection (task-3 brief) and, until this task, never read by
     # the record-building phase.
     fixture = _item_level_overview_fixture(tmp_path)
-    _patch_item_fetch(monkeypatch, fixture["item_href"], fixture["item_document"])
+    _patch_item_fetch(monkeypatch, {fixture["item_href"]: fixture["item_document"]})
 
     result = _run(
         _prepare(
@@ -1435,7 +1438,7 @@ def test_the_overview_switch_zoom_equals_the_records_raised_floor(tmp_path, monk
     from portolan_tiles_sync import documents
 
     fixture = _item_level_overview_fixture(tmp_path, quadkey_zoom=10)
-    _patch_item_fetch(monkeypatch, fixture["item_href"], fixture["item_document"])
+    _patch_item_fetch(monkeypatch, {fixture["item_href"]: fixture["item_document"]})
 
     result = _run(
         _prepare(
@@ -1455,6 +1458,189 @@ def test_the_overview_switch_zoom_equals_the_records_raised_floor(tmp_path, monk
     )
     compact = manifest_doc["rasters"][raster_id]
     assert compact["o"]["z"] == 10
+
+
+def _extended_axis_overview_fixture(tmp_path: Path):
+    """The regression task-11 review IMPORTANT 1 exists for: the SAME
+    item-level override as ``_item_level_overview_fixture``, but the
+    collection also declares a ``cube:dimensions`` temporal axis whose
+    ``values`` name a SECOND quarter, ``2026.Q1``, past the override's
+    own anchor (``2025.Q4``) -- so ``temporal.step_url_overrides``
+    extends the record's axis and ``default_step`` becomes ``2026.Q1``,
+    the LAST declared label, never the anchor. Both quarters are real
+    Items, each with its own local parquet mirror and its own overview
+    COG (served for real, over ``httpx.MockTransport``) -- so a test can
+    tell whether the record's overview tracks the axis's actual default
+    or stays frozen to the id's own anchor segment.
+
+    One band href (task-11 review, minor take) is ALSO served as a real
+    single-band COG, so the fixture does not reach its assertions merely
+    because nothing else was ever probed -- a band group never carries a
+    representative href (`mosaic_for`'s ``items`` entries are lists, not
+    bare strings, for a group), so ``same_shape`` can never be true here
+    regardless; this proves that by giving the probe something real to
+    find, not by leaving the lookup empty."""
+    directory = tmp_path / "two-quarters"
+    directory.mkdir()
+    quarters = {}
+    for label in ("2025.Q4", "2026.Q1"):
+        partition = directory / f"quarter={label}"
+        partition.mkdir()
+        items_path = partition / "items.parquet"
+        _write_items_parquet(
+            items_path,
+            [
+                {
+                    "id": f"{label}-tile-{index}",
+                    "bbox": (float(index), 0.0, float(index) + 1.0, 1.0),
+                    "assets": {
+                        "B04": f"https://example.com/{label}-{index}-B04.tif",
+                        "B03": f"https://example.com/{label}-{index}-B03.tif",
+                        "B02": f"https://example.com/{label}-{index}-B02.tif",
+                    },
+                }
+                for index in range(2)
+            ],
+        )
+        quarters[label] = {
+            "items_path": items_path,
+            "item_href": f"https://example.com/s2/mosaics/quarter={label}/{label}.json",
+            "overview_href": f"https://example.com/s2/mosaics/quarter={label}/overview.tif",
+        }
+
+    documents = {}
+    served = {}
+    for label, info in quarters.items():
+        documents[info["item_href"]] = {
+            "type": "Feature",
+            "id": label,
+            "assets": {
+                "data": {
+                    "href": f"file://{info['items_path'].as_posix()}",
+                    "type": "application/vnd.apache.parquet",
+                    "roles": ["collection-mirror"],
+                },
+                "overview": {
+                    "href": info["overview_href"],
+                    "type": "image/tiff; application=geotiff",
+                    "roles": ["overview"],
+                },
+            },
+        }
+        served[info["overview_href"]] = build_cog_bytes(
+            band_count=3, nodata=None, overview_count=1
+        )
+    # The minor take: a real single-band COG behind one of the fixture's
+    # own item-asset hrefs, so a representative probe -- if one were ever
+    # attempted for a band group, which it is not -- would find real
+    # bytes rather than a 404.
+    served["https://example.com/2025.Q4-0-B04.tif"] = build_cog_bytes(
+        band_count=1, nodata="-32768", overview_count=1
+    )
+
+    original = _collection_original(
+        links=[{"rel": "item", "href": info["item_href"]} for info in quarters.values()],
+    )
+    original["item_assets"] = {
+        key: {"type": "image/tiff; application=geotiff; profile=cloud-optimized"}
+        for key in ("B04", "B03", "B02")
+    }
+    original["extent"] = {"spatial": {"bbox": [[0.0, 0.0, 2.0, 1.0]]}}
+    original["partition:strategy"] = "temporal"
+    original["partition:keys"] = [{"name": "quarter"}]
+    original["cube:dimensions"] = {
+        "time": {
+            "type": "temporal",
+            "extent": ["2025-10-01T00:00:00Z", "2026-01-01T00:00:00Z"],
+            "values": ["2025.Q4", "2026.Q1"],
+        }
+    }
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "s2",
+                "id": "mosaics",
+                "href": "https://example.com/s2/mosaics/collection.json",
+                "original": original,
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["s2"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url not in served:
+            return httpx.Response(404)
+        range_header = request.headers.get("Range", "bytes=0-16383")
+        start_s, end_s = range_header[len("bytes=") :].split("-")
+        start = int(start_s)
+        end = min(int(end_s), len(served[url]) - 1)
+        return httpx.Response(
+            206,
+            content=served[url][start : end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(served[url])}"},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n"
+        "  s2/mosaics/2025.Q4/mosaic/B04-B03-B02:\n"
+        "    mosaic: true\n"
+        "    assets: [B04, B03, B02]\n"
+        "    quadkey_zoom: 10\n"
+        "    presets:\n"
+        "      natural:\n"
+        "        rescale: [[0, 2500], [0, 2500], [0, 2500]]\n"
+        "        nodata: -32768\n"
+    )
+
+    return {
+        "parquet_path": parquet_path,
+        "catalogs_path": catalogs_path,
+        "client": client,
+        "sources_dir": sources_dir,
+        "documents": documents,
+        "overview_href_by_step": {
+            label: info["overview_href"] for label, info in quarters.items()
+        },
+    }
+
+
+def test_the_overview_follows_the_default_step_past_its_own_anchor(tmp_path, monkeypatch):
+    """Task-11 review, IMPORTANT 1: when the axis extends past the
+    override's own anchor Item, the record's overview must follow
+    ``default_step`` -- the SAME Item a step-less request actually
+    renders (R10(a)) -- never stay frozen to the id's own anchor
+    segment (``2025.Q4``), which would serve a stale quarter's pixels
+    under a 200 once the publisher has moved on."""
+    fixture = _extended_axis_overview_fixture(tmp_path)
+    _patch_item_fetch(monkeypatch, fixture["documents"])
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    raster_id = "s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    assert raster_id in result.full["rasters"], result.warnings
+    record = result.full["rasters"][raster_id]
+    assert record["steps"] == ["2025.Q4", "2026.Q1"]
+    assert record["default_step"] == "2026.Q1"
+    # The load-bearing assertion: NOT the anchor's own overview (what the
+    # pre-fix code would have frozen to), but the default step's.
+    assert record["overview_href"] == fixture["overview_href_by_step"]["2026.Q1"]
+    assert record["overview_href"] != fixture["overview_href_by_step"]["2025.Q4"]
+    assert record["minzoom"] == 0
 
 
 def test_the_overrides_entry_declares_the_quarter_group():

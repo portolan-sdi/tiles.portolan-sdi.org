@@ -951,8 +951,13 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   (`app.py`'s `if parsed.z < zmin` gate precedes `_overview_target`), so
   raising it to the mosaic floor would stop the default step -- and the
   step-less URL, the common path -- getting its overview, trading a
-  wrong advertisement for a real loss of coverage. No live record is
-  both multi-step and overviewed today;
+  wrong advertisement for a real loss of coverage. `sentinel-2-quarterly-
+  cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02` is a live record
+  both multi-step and overviewed (task-11): `minzoom: 0` is true only of
+  whichever quarter is `default_step` when a step-less request renders
+  it, and every OTHER quarter 204s between z0 and the record's own
+  floor, exactly as above -- this is the known limitation actually
+  reached in production, not a hypothetical.
   `bounds` is the record's own `bounds` when it has one, else
   web-mercator's full extent (`DEFAULT_RASTER_BOUNDS`), and `center` is
   derived from `bounds` and the zoom pair, the only derived numbers in the
@@ -1060,9 +1065,14 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   2026-12-15: nine scene hrefs checked, all absent), and, for a temporal
   SERIES (§6's one exception, already identified by two hrefs), every
   value of its `step_urls`, since each is itself a declared per-step item
-  href. Never keyed: a STEPPED mosaic's per-step overview COGs -- STAC
-  never declares those, so no client can ever discover one to look up,
-  and keying them would only bloat the shards for nothing. Nor are the
+  href. Never keyed: a STEPPED mosaic's per-step overview COGs -- a
+  publisher's own STAC Items can and do declare one per step
+  (`sentinel-2-quarterly-cloudless-mosaics`'s quarters each carry their
+  own `overview`-role asset, task-11), but this service's build only
+  ever CONSUMES the `default_step`'s (docs/contracts.md's "overview
+  dataset" section, §18), so only that one href is ever resolved to key
+  here; consuming and keying the REST is a follow-up, not a STAC
+  limitation. Nor are the
   per-step `items.parquet` URLs of a **partition-per-file** STEPPED
   record (one parquet per partition, the steps being separate item
   mirrors rather than values of one column): a stepped record's
@@ -1923,8 +1933,12 @@ Three rules govern what a resolved step then renders. (a) The **default**
 step is the step-less URL — that URL's own document already *is* the
 default step's — so naming it behaves identically at every zoom, overview
 substitution included. (b) Any **other** step **suppresses** the overview
-substitution: the collection's overview COG is one date's pixels (nothing
-in STAC declares a per-step overview, §18), so below the switch zoom such a
+substitution: the record's overview COG is the `default_step`'s own
+pixels (one date's, whether resolved from the collection, §18, or —
+task-11 — from that step's own Item), and the build only ever resolves
+that one; consuming the OTHER steps' own declared overviews, when a
+publisher's STAC declares one per step, is a follow-up, not something
+STAC is incapable of. So below the switch zoom a non-default step's
 request answers **204**, never another date's pixels under a 200. (c) A
 known step whose derived document carries no coverage for the tile answers
 204, like any other empty mosaic read; a derived document that does not
@@ -2376,6 +2390,11 @@ same way `deny.yaml`'s own unmatched entries are.
   `quarter=2025`, which is refused with a warning rather than silently
   renamed to something the publisher does not link.) The longest matching
   collection path wins, so one collection cannot claim another's ids.
+  The item id in the override's own id names this target's **anchor**
+  Item only — it never moves once declared — while the record's derived
+  step axis (below, and task-11) can extend past it as the publisher
+  adds periods, so `default_step` and the anchor segment are two
+  different things that usually, but not always, agree.
   Such a target scans the mirror that Item declares
   (`mosaics.item_mirror_assets` — role `collection-mirror` with the
   parquet type first, then `mosaics.ITEMS_ASSET_KEYS` or the key `data`,
@@ -2474,6 +2493,24 @@ resolved href passes the SAME `rasters._cog_skip_reason` gate (https,
 *allowlist* is not applied to it, because `mosaics.item_host_allowlist`
 reads the collection's own `assets` to build that allowlist, so an
 overview href is a member of it by construction.
+
+*The item-level branch (task-11).* A collection whose real unit of
+publication is a period — `sentinel-2-quarterly-cloudless-mosaics`'
+quarters — declares no collection-level overview at all; each quarter's
+own Item carries its own `overview`-role COG instead
+(`mosaics.item_mirror_assets`). For such a mosaic the overview is
+resolved from an Item, never `overview_asset_href`, and it MUST be the
+record's own `default_step`'s Item, not the `overrides.yaml` id's own
+anchor segment: `default_step` is `steps[-1]`, which moves with the
+publisher (a newer quarter declared, or a transient build failure
+shifting it), while the anchor is frozen to whatever Item the override
+happened to name. Once the two diverge, the overview is re-resolved from
+the default step's own Item document; if that Item is not linked, cannot
+be read, or declares no overview, the record gets none at all rather
+than the anchor's mismatched one — serving a stale quarter's pixels under
+a step-less 200 is exactly what R10 (§17) exists to prevent. The same
+`_cog_skip_reason` gate and allowlist-by-construction rule above apply
+to either branch identically.
 
 *When it is used at all.* Only when its own probe succeeded AND it is a
 real cloud-optimized COG — internal tiling and at least one overview

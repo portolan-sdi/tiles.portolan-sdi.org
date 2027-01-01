@@ -445,7 +445,36 @@ def test_run_publish_delete_guard_refusal_withholds_only_the_deletions(s3, cloud
         "/manifest/gateway.json",
     ]
     assert len(cloudfront.list_invalidations(DistributionId=dist_id)["InvalidationList"]["Items"])
-    assert any("--force" in warning for warning in result.warnings)
+    guard_warnings = [w for w in result.warnings if w.startswith("delete guard refused")]
+    assert len(guard_warnings) == 1
+    assert "were withheld and everything else was published" in guard_warnings[0]
+    assert "--force" in guard_warnings[0]
+
+
+def test_run_publish_delete_guard_refusal_warning_is_conditional_under_dry_run(s3, tmp_path):
+    """Review round 2, IMPORTANT 1: a ``--dry-run --delete`` refusal publishes
+    nothing at all, so its warning must not claim anything was published."""
+    _refusing_tree(s3, tmp_path)
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        delete=True,
+        force=False,
+        dry_run=True,
+        now=NOW,
+        allow_partial=True,
+    )
+
+    assert code == 0
+    assert result.delete_guard_refused is True
+    guard_warnings = [w for w in result.warnings if w.startswith("delete guard refused")]
+    assert len(guard_warnings) == 1
+    assert "would be withheld" in guard_warnings[0]
+    assert "--force" in guard_warnings[0]
+    assert "was published" not in guard_warnings[0]
+    assert "were withheld" not in guard_warnings[0]
 
 
 def test_run_publish_delete_guard_refusal_leaves_the_same_candidates_next_run(s3, tmp_path):

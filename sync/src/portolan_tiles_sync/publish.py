@@ -758,6 +758,10 @@ class PublishResult:
     dry_run: bool
     fallback_index: bool
     uploaded: list[str] = field(default_factory=list)
+    #: The keys this run actually deleted -- so empty when the delete guard
+    #: refused, since a refusal withholds every deletion. On a ``--dry-run``
+    #: it is instead the candidate set the run WOULD delete (including the
+    #: candidates a refusal names), which nothing was going to remove anyway.
     deleted: list[str] = field(default_factory=list)
     delete_guard_refused: bool = False
     invalidation_paths: list[str] = field(default_factory=list)
@@ -870,12 +874,19 @@ def run_publish(
         if guard_refused:
             # Finding 3: the refusal withholds the deletions and nothing else,
             # and stays loud -- exit code 3 below, plus this warning, so CI
-            # still signals and an operator knows what to re-run.
+            # still signals and an operator knows what to re-run. Under
+            # ``--dry-run`` nothing is published either, so the clause is
+            # conditional there rather than a false past-tense claim (review
+            # round 2, IMPORTANT 1).
+            outcome = (
+                "the deletions would be withheld and everything else published"
+                if dry_run
+                else "the deletions were withheld and everything else was published"
+            )
             tree_warnings.append(
                 f"delete guard refused: {len(deletions)} deletion candidate(s) exceed "
-                f"{DELETE_GUARD_FRACTION:.0%} of the {index_size} known objects; the "
-                "deletions were withheld and everything else was published -- re-run "
-                "with --force to apply them"
+                f"{DELETE_GUARD_FRACTION:.0%} of the {index_size} known objects; "
+                f"{outcome} -- re-run with --force to apply them"
             )
     deletions_to_apply = deletions if (delete and not guard_refused) else []
 
@@ -897,22 +908,17 @@ def run_publish(
         new_index.pop(key, None)
     published_changed = fallback or new_index != published
 
-    #: The late manifest phase, in upload order (module docstring).
-    late_manifest_order = (
-        FULL_MANIFEST_KEY,
-        RASTER_MANIFEST_KEY,
-        PUBLISHED_INDEX_KEY,
-        GATEWAY_MANIFEST_KEY,
+    # The late manifest phase, in upload order (module docstring) with the
+    # condition that decides whether each key is written at all -- one place,
+    # so the order below and the upload block further down cannot drift.
+    late_manifest_phase = (
+        (FULL_MANIFEST_KEY, full_changed),
+        (RASTER_MANIFEST_KEY, raster_changed),
+        (PUBLISHED_INDEX_KEY, published_changed),
+        (GATEWAY_MANIFEST_KEY, gateway_changed),
     )
-    manifest_uploads = (
-        ([FULL_MANIFEST_KEY] if full_changed else [])
-        + ([RASTER_MANIFEST_KEY] if raster_changed else [])
-        + ([PUBLISHED_INDEX_KEY] if published_changed else [])
-        + ([GATEWAY_MANIFEST_KEY] if gateway_changed else [])
-    )
-    uploaded = sorted(to_upload_ordinary) + [
-        key for key in late_manifest_order if key in manifest_uploads
-    ]
+    manifest_uploads = [key for key, changed in late_manifest_phase if changed]
+    uploaded = sorted(to_upload_ordinary) + manifest_uploads
     changed_keys = (
         set(to_upload_ordinary)
         | ({FULL_MANIFEST_KEY} if full_changed else set())

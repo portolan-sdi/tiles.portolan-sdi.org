@@ -1910,7 +1910,7 @@ parameters.
 |---|---|---|---|
 | tile rendered | 200 | image bytes | `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800` |
 | `If-None-Match` matches | 304 | empty | same |
-| tile outside the dataset's bounds, or wholly nodata | 204 | empty | same (the gateway's rule, §4) |
+| tile outside the dataset's bounds, or wholly nodata | 204 | empty | same (the gateway's rule, §4). "Wholly nodata" is read AFTER a 4-band Zarr RGBA read is folded down to 3 bands plus a mask (issue #113, `app._drop_zarr_rgba_alpha_band`): such a store encodes absence as `alpha == 0` and declares no nodata value, so a tile that is 100% transparent has an all-false raw mask and would otherwise be encoded and answered 200 as a 334-byte blank PNG |
 | zoom below the record's `minzoom` | 204 | empty | same (kind-agnostic, fix round 1, I4: a hard floor for COG and Zarr alike, never an over-zoom-out fallback for either — §18. The one documented exception is a `cog-mosaic` record carrying an overview COG, above: that is a *different dataset*, not a resampled one) |
 | zoom above a `cog-mosaic` record's `maxzoom` | 204 | empty | same (#40, issue #36 G3 — mosaic records only; see "Zoom ceiling" above) |
 | path not matching §2, `z > 22`, bad coordinates, unsupported extension, unknown raster ID, unknown preset, unknown step (Task 7, above) | 404 | short JSON | `public, max-age=300` |

@@ -1140,10 +1140,10 @@ def _is_geographic_crs(crs: str | None) -> bool:
 
 #: Every spelling of Web Mercator a real store has been seen to declare
 #: (``proj:code``/``spatial_reference``): the EPSG code, Esri's own
-#: ``102100`` alias for it, and the long-deprecated ``900913``. Matched
-#: case-insensitively, bare digits included, because ``spatial_reference``
-#: carries ``{"wkid": 102100, "latestWkid": 3857}`` rather than a code
-#: string (the Italy store's own shape).
+#: ``102100`` alias for it, and the long-deprecated ``900913``, each
+#: either prefixed or as bare digits -- the bare form is what
+#: ``_crs_code`` below produces out of an Esri ``spatial_reference``
+#: object's own numeric ``wkid``. Matched case-insensitively.
 _WEB_MERCATOR_CRS_CODES = frozenset(
     {"EPSG:3857", "EPSG:102100", "EPSG:900913", "3857", "102100", "900913"}
 )
@@ -1163,8 +1163,34 @@ def _is_web_mercator_crs(crs: str | None) -> bool:
     return crs is not None and crs.upper() in _WEB_MERCATOR_CRS_CODES
 
 
+def _crs_code(crs: object) -> str | None:
+    """One comparable CRS code string out of whatever a store's own CRS
+    attribute holds.
+
+    A string (``proj:code``'s ``"EPSG:3857"``) is returned as it stands.
+    An Esri ``spatial_reference`` OBJECT -- ``{"wkid": 102100,
+    "latestWkid": 3857}``, the Italy store's own second spelling and the
+    only one a store that omits ``proj:code`` would carry -- yields its
+    ``latestWkid`` in preference to its ``wkid``, because that is where
+    Esri puts the modern EPSG code when the two disagree (102100 is its
+    own legacy alias for 3857). Stringified bare, which is why
+    ``_WEB_MERCATOR_CRS_CODES`` carries the bare-digit spellings too.
+    ``None`` for anything else, including an object carrying neither
+    key."""
+    if isinstance(crs, str):
+        return crs
+    if isinstance(crs, Mapping):
+        for key in ("latestWkid", "wkid"):
+            value = crs.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return str(value)
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
 def wgs84_bounds(
-    bounds: tuple[float, float, float, float] | None, crs: str | None
+    bounds: tuple[float, float, float, float] | None, crs: object
 ) -> tuple[float, float, float, float] | None:
     """``bounds``, stated in ``crs``'s own units, as WGS84 degrees
     ``(w, s, e, n)`` -- ``docs/contracts.md`` §18's rule that a raster
@@ -1182,13 +1208,19 @@ def wgs84_bounds(
     ones, which is exactly what every ``kind: "cog"`` record already
     carries (``rasters._build_record`` writes ``bounds=None`` there) and
     what ``documents.DEFAULT_RASTER_BOUNDS`` already covers.
+
+    ``crs`` is the store's attribute value as found, not necessarily a
+    string: ``_crs_code`` reduces an Esri ``spatial_reference`` object to
+    a comparable code first, so a store that declares Web Mercator only
+    that way (no ``proj:code``) converts like any other.
     """
     if bounds is None:
         return None
     west, south, east, north = bounds
-    if _is_geographic_crs(crs):
+    code = _crs_code(crs)
+    if _is_geographic_crs(code):
         return bounds
-    if not _is_web_mercator_crs(crs):
+    if not _is_web_mercator_crs(code):
         return None
     radius = _WEB_MERCATOR_CIRCUMFERENCE_M / (2 * math.pi)
 
@@ -1926,8 +1958,11 @@ async def probe_zarr(
     # every consumer of a record's ``bounds`` -- TileJSON 3.0, the
     # catalog index, WMTS's tile-matrix limits, OGC API's bbox -- wants
     # WGS84 degrees. Converted here, at the one place a store's own
-    # declared bbox and its own declared CRS are both in hand.
-    bounds = wgs84_bounds(bounds, crs)
+    # declared bbox and its own declared CRS are both in hand -- from
+    # ``crs_raw``, the attribute as found, because a store that declares
+    # its CRS only as an Esri ``spatial_reference`` object carries it in
+    # that object's ``wkid``/``latestWkid``, which ``str()`` would bury.
+    bounds = wgs84_bounds(bounds, crs_raw)
 
     levels = _levels_from_multiscales(attributes.get("multiscales"), default_crs=crs)
     if levels is None:

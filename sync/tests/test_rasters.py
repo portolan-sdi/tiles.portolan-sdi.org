@@ -491,6 +491,10 @@ def test_italy_zarr_record_and_tilejson_carry_degrees_not_metres():
         ("EPSG:4326", (6.5, 35.4, 18.6, 47.0), (6.5, 35.4, 18.6, 47.0)),
         ("EPSG:32633", (300000.0, 3900000.0, 700000.0, 5200000.0), None),
         (None, (1.0, 2.0, 3.0, 4.0), None),
+        # An Esri ``spatial_reference`` object carrying neither a
+        # ``wkid`` nor a ``latestWkid`` is no more usable than a missing
+        # CRS, and must not be read as some default.
+        ({"wkt": "PROJCS[…]"}, (1.0, 2.0, 3.0, 4.0), None),
     ],
 )
 def test_wgs84_bounds_passes_through_degrees_and_refuses_what_it_cannot_invert(
@@ -505,6 +509,25 @@ def test_wgs84_bounds_passes_through_degrees_and_refuses_what_it_cannot_invert(
 def test_wgs84_bounds_clamps_a_bbox_past_the_projection_limit():
     converted = probe.wgs84_bounds((-3e7, -3e7, 3e7, 3e7), "EPSG:3857")
     assert converted == pytest.approx((-180.0, -85.0511, 180.0, 85.0511), abs=1e-3)
+
+
+def test_a_store_declaring_web_mercator_only_as_an_esri_spatial_reference_converts():
+    """Review follow-up to #112: ``proj:code`` is the spelling the real
+    Italy store happens to carry, but a store that declares its CRS ONLY
+    as an Esri ``spatial_reference`` object (the second key
+    ``_ZARR_CRS_ATTRIBUTE_KEYS`` looks up, ``{"wkid": 102100,
+    "latestWkid": 3857}``) states exactly the same projection, and its
+    metre bbox must convert the same way rather than silently yielding
+    no bounds at all."""
+    document = json.loads((FIXTURES / "italy_zarr.json").read_text())
+    attributes = document["attributes"]
+    expected = probe.wgs84_bounds(tuple(attributes["spatial:bbox"]), "EPSG:3857")
+    del attributes["proj:code"]
+    assert attributes["spatial_reference"] == {"wkid": 102100, "latestWkid": 3857}
+
+    result = _run_probe_zarr(json.dumps(document).encode())
+    assert isinstance(result, ZarrProbe)
+    assert result.bounds == pytest.approx(expected)
 
 
 def test_probe_zarr_refuses_metadata_over_the_byte_cap():

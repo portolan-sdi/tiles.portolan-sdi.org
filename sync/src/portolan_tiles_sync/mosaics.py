@@ -322,6 +322,13 @@ _MONTH_LABEL_LENGTH = 7
 #: warning budget is not the place to echo every label of one.
 _MAX_REPORTED_STEPS = 5
 
+#: How many characters of ONE reported label a summary warning carries
+#: (``_named_steps``). Every label a warning names is one that failed a
+#: check, so it is an arbitrary third-party string -- and these warnings
+#: are published in ``full.json``. Enough for a publisher to recognise
+#: which of their own labels it is.
+_MAX_REPORTED_LABEL_CHARS = 80
+
 #: How many characters of one step label ``step_labels`` reads out of the
 #: table at all -- one past ``ids.sanitize_segment``'s 200-character
 #: ceiling, so a label that had to be cut still fails ``is_valid_segment``
@@ -803,10 +810,26 @@ def _month_label_expr(present: Sequence[str]) -> str:
     return f"substr({_coalesced_time(present)}, 1, {_MONTH_LABEL_LENGTH})"
 
 
-def _named_steps(labels: Sequence[str]) -> str:
-    """Up to ``_MAX_REPORTED_STEPS`` labels for one summary warning."""
-    reported = ", ".join(repr(label) for label in labels[:_MAX_REPORTED_STEPS])
+def _named_steps(labels: Sequence[Any]) -> str:
+    """Up to ``_MAX_REPORTED_STEPS`` labels for one summary warning, each
+    one clipped to ``_MAX_REPORTED_LABEL_CHARS``.
+
+    Every caller reports labels that FAILED a check -- an illegal
+    segment, a declared value that is not a string, a step with nothing
+    placeable in it -- so each one is an arbitrary third-party string,
+    and the warning it lands in is published in ``full.json``. Five
+    unclipped ones are five times whatever the publisher wrote."""
+    reported = ", ".join(_clipped(repr(label)) for label in labels[:_MAX_REPORTED_STEPS])
     return reported + (", ..." if len(labels) > _MAX_REPORTED_STEPS else "")
+
+
+def _clipped(text: str) -> str:
+    """``text`` cut to ``_MAX_REPORTED_LABEL_CHARS`` with an ellipsis
+    marker, which is enough of a label for a publisher to recognise which
+    of theirs it is."""
+    if len(text) <= _MAX_REPORTED_LABEL_CHARS:
+        return text
+    return text[:_MAX_REPORTED_LABEL_CHARS] + "..."
 
 
 def _present_columns(

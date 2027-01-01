@@ -535,6 +535,20 @@ def test_declared_values_are_capped_before_any_url_is_built(monkeypatch):
     assert "2" in capped[0]
 
 
+def test_a_reported_label_is_truncated_in_the_warning():
+    """The labels a warning names are exactly the ones that FAILED
+    validation -- unbounded third-party strings -- and the warning lands
+    in ``full.json``. Up to five are named, each one clipped."""
+    urls, warnings = temporal.step_url_overrides(
+        _MIRROR, _partitioned(["/" + "x" * 5000, "2025.Q4"])
+    )
+
+    assert list(urls) == ["2025.Q4"]
+    assert len(warnings) == 1, warnings
+    assert len(warnings[0]) < 400, len(warnings[0])
+    assert "x" * 50 in warnings[0]
+
+
 def test_duplicate_declared_values_collapse_to_one_step():
     """First wins, the declaration's own order kept -- and the
     membership test is a set, not a scan of everything kept so far."""

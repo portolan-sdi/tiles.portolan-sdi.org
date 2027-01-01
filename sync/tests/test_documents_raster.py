@@ -591,6 +591,30 @@ def test_catalog_index_carries_rasters_and_rasters_unrenderable():
     assert "no rung matched" in unrenderable_entries["unosat/no-renders"]["reason"]
 
 
+def test_catalog_index_marks_a_temporal_raster_and_only_a_temporal_one():
+    """P3-k: finding the temporal rasters of a catalog must not mean
+    fetching one TileJSON per (record, preset). Present only on an entry
+    whose record carries a time axis -- never a ``false`` on every other
+    entry."""
+    plain = _raster_record(collection_id="fwi-rp10", presets={"fwi": {"bidx": [1]}})
+    temporal = _series_record(
+        steps=["2000-01", "2000-02"],
+        default_step="2000-02",
+        step_urls={
+            "2000-01": "https://publisher.example.com/jan.tif",
+            "2000-02": "https://publisher.example.com/feb.tif",
+        },
+    )
+    full, _gateway = _full_with_rasters(
+        {"unosat/fwi-rp10": plain, "unosat/series-collection/lst": temporal}
+    )
+    doc = documents.build_catalog_index("unosat", full)
+
+    entries = {entry["id"]: entry for entry in doc["rasters"]}
+    assert entries["unosat/series-collection/lst"]["temporal"] is True
+    assert "temporal" not in entries["unosat/fwi-rp10"]
+
+
 def test_catalog_index_rasters_only_lists_this_catalogs_own_records():
     full, _gateway = build_full_and_gateway()
     full["rasters"] = {

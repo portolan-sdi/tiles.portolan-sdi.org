@@ -1637,7 +1637,7 @@ def _catalog_raster_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str
     document and the TileJSON can never disagree about where a record
     is."""
     preset_ids = sorted((record.get("presets") or {}).keys())
-    return {
+    entry: dict[str, Any] = {
         "id": raster_id,
         "title": sanitize.display_text(
             record.get("title") or raster_id,
@@ -1654,6 +1654,15 @@ def _catalog_raster_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str
         "tiles_url": raster_tile_url_template(raster_id),
         "bounds": list(record.get("bounds") or DEFAULT_RASTER_BOUNDS),
     }
+    if record.get("steps"):
+        # Review finding P3-k: otherwise finding a catalog's temporal
+        # rasters means fetching one TileJSON per (record, preset). Present
+        # ONLY on a record with a time axis -- a ``false`` on every other
+        # entry would be noise in a document a client reads whole. The step
+        # labels themselves stay in the per-preset TileJSON (§8's ``steps``/
+        # ``default_step``), which is the one exhaustive list.
+        entry["temporal"] = True
+    return entry
 
 
 def _raster_unrenderable_reason(record: Mapping[str, Any]) -> str:

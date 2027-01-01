@@ -1135,7 +1135,14 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   record's own per-preset TileJSONs carries (the record's own bounds,
   else `DEFAULT_RASTER_BOUNDS`), so a client — the catalog page's own
   preview map first of all — can frame a record from this document
-  alone, exactly as a tileset entry's own `bounds` already let it.
+  alone, exactly as a tileset entry's own `bounds` already let it. An
+  entry whose record carries a time axis (§18) also carries
+  `"temporal": true`; an entry whose record has none carries no
+  `temporal` member at all, never `false`, so one fetch of this document
+  says which of a catalog's rasters are temporal without a TileJSON per
+  (record, preset). The step labels themselves stay in the per-preset
+  TileJSON's `steps`/`default_step` (§8), which is their one exhaustive
+  list.
   `rasters_unrenderable` carries the records with no preset at all, each
   with the reason.
 - `browser_url` (phase-1 pages brief part 2): an OPTIONAL string on the

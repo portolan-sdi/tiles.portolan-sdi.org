@@ -53,7 +53,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from threading import Lock
 from typing import Any
 
@@ -128,7 +128,7 @@ def hrefs_for_tile(
     z: int,
     *,
     quadkey_zoom: int | None = None,
-    assets: Sequence[str] | None = None,
+    assets: list[str] | None = None,
 ) -> list[tuple[str, ...]]:
     """The (possibly empty) ordered list of item GROUPS covering tile
     ``(x, y, z)``, truncated to ``MAX_MOSAIC_ITEMS_PER_TILE`` -- first-
@@ -226,7 +226,7 @@ def hrefs_for_tile(
     return groups
 
 
-def _band_keys(items: Any, assets: Sequence[str] | None) -> tuple[str, ...] | None:
+def _band_keys(items: Any, assets: list[str] | None) -> tuple[str, ...] | None:
     """``assets`` as a validated band order for an object-shaped
     ``items``, or ``None`` for anything that is not a usable band group
     (a flat ``items``, or a shape this build never wrote).

@@ -1833,9 +1833,23 @@ record's own `read_url` ("u") names its ROOT `mosaic.json` document
    serving until the next sync rewrites them.
 
 The resolved quadkey's own item list, truncated to
-`MAX_MOSAIC_ASSETS_PER_TILE` (8) hrefs in the document's own first-wins
+`MAX_MOSAIC_ITEMS_PER_TILE` (8) **items** in the document's own first-wins
 order, is what `rio_tiler.mosaic.mosaic_reader` opens and composites --
-never the whole item list, never re-sorted. Three outcomes, layered onto
+never the whole item list, never re-sorted. The cap counts **items, not
+hrefs**: for a single-asset mosaic the two are the same number, but for a
+band group (§8's object-shaped `items`) one item is an ordered TUPLE of
+one href per band, and one such item therefore costs N ranged reads
+rather than one. The bound is on how many distinct ITEMS a tile may
+fan out to, because an 8-href cap over a three-band group would admit
+2.67 items and thin a tile's coverage silently. raster-data resolves a
+band group by indexing every band array of `items` at the one shared
+index its `tiles` entry names, in the order the document's own `assets`
+declares (never re-sorted, never re-derived from the `items` dict's key
+order) — and a document whose arrays are ragged, whose `assets` is
+absent or does not name arrays the document carries, or which crosses
+the two shapes answers 204 (the "loaded, no coverage" row), never an
+error and never a group whose bands belong to different items. Three
+outcomes, layered onto
 the table below: the root document, or the one shard this tile needs, was
 never fetched successfully (no "last good copy" exists yet) → 502, the
 same "dataset read error" row a plain COG open-failure gets, for the same
@@ -1890,8 +1904,10 @@ this section's "never request-derived text" rule applies unchanged).
 `maxzoom` — derived from the items' real ground sample distance (§18) —
 raster-data answers 204 without opening anything. Over-zoom there is not a
 rendering question but an egress one: one such tile is up to
-`MAX_MOSAIC_ASSETS_PER_TILE` (8) fresh ranged reads into third-party COGs
-purely to upsample pixels the previous zoom already carried. The ceiling
+`MAX_MOSAIC_ITEMS_PER_TILE` (8) items' worth of fresh ranged reads into
+third-party COGs — one read per band of each, so up to 24 for a
+three-band group — purely to upsample pixels the previous zoom already
+carried. The ceiling
 is enforced for `cog-mosaic` records **only**: a single-dataset COG
 record's `maxzoom` stays advertised-but-not-enforced (one upsampling read
 of a dataset this service already resolved, with no fan-out), and a Zarr
@@ -2246,8 +2262,8 @@ advertised is everything else: its collection declares no `item_assets`
 entry with a COG media type, so auto-detection (G2a) proposes no
 candidate at all; its time dimension needs per-slice mosaics (#43); and
 at `MOSAIC_QUADKEY_ZOOM` 8 a 0.0625° scene grid indexes roughly 380 items
-per quadkey against a `MAX_MOSAIC_ASSETS_PER_TILE` of 8, so per-tile
-asset SELECTION — not document size — is the next real limit for a
+per quadkey against a `MAX_MOSAIC_ITEMS_PER_TILE` of 8, so per-tile
+item SELECTION — not document size — is the next real limit for a
 collection that dense.
 
 **Collection-declared mosaics (#39, issue #36 G2a — amends the paragraph
@@ -2720,9 +2736,9 @@ mosaic record:
   never on one band's href alone — two rows are the same item in one
   shard only when every band's resolved href matches, the unsharded
   payload's own rule. Within one quadkey the payload's own first-wins
-  index order is preserved exactly, so §17's `MAX_MOSAIC_ASSETS_PER_TILE`
-  truncation sees the same first 8 hrefs (or band-tuples) it saw before
-  sharding. A prefix is base-4 digits only, so it needs no escaping and
+  index order is preserved exactly, so §17's `MAX_MOSAIC_ITEMS_PER_TILE`
+  truncation sees the same first 8 items (hrefs, or band-tuples) it saw
+  before sharding. A prefix is base-4 digits only, so it needs no escaping and
   has no case convention (unlike `lookup/{prefix}.json`'s two hex
   characters, whose pattern this otherwise mirrors).
 

@@ -423,7 +423,7 @@ def test_mosaic_minzoom_comes_from_the_items_resolution():
 
     # A much smaller item footprint demands a higher floor -- otherwise a
     # coarse tile would need to merge far more items than
-    # MAX_MOSAIC_ASSETS_PER_TILE ever allows.
+    # MAX_MOSAIC_ITEMS_PER_TILE ever allows.
     tiny = mosaics.mosaic_minzoom([0.0, 0.0, 0.01, 0.01])
     assert tiny > one_degree
 
@@ -1473,7 +1473,7 @@ def test_a_sharded_mosaic_resolves_byte_for_byte_the_same_hrefs():
     """The invariant the whole change rests on: for EVERY quadkey the
     unsharded payload indexes, the shard that now owns it resolves the
     identical href list, in the identical first-wins order -- so the
-    engine's own ``MAX_MOSAIC_ASSETS_PER_TILE`` truncation sees exactly
+    engine's own ``MAX_MOSAIC_ITEMS_PER_TILE`` truncation sees exactly
     what it saw before sharding."""
     mosaic = _naip_shaped_mosaic(3_000)
     root, shards = mosaics.shard_mosaic(mosaic)

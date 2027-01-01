@@ -324,8 +324,17 @@ def _poison_timed_out_entries(
     # (root document plus the one shard this tile's quadkey prefix falls
     # in, both already warm in ``mosaic_cache`` from the very request
     # that just timed out).
-    for href in resolve_hrefs(mosaic_cache, record["u"], x, y, z) or ():
-        cache.poison((href, None, None))
+    #
+    # Task 8: one entry of that list is one ITEM -- the ordered tuple of
+    # every band's href for a band group, a 1-tuple for a single-asset
+    # mosaic -- and EVERY href in EVERY group is poisoned. Each band is
+    # its own ``ReaderCache`` entry under its own ``(href, None, None)``
+    # key, and which one actually blocked is no more observable here
+    # than which ITEM was, which is the same reason this function has
+    # always poisoned every constituent rather than guessing one.
+    for group in resolve_hrefs(mosaic_cache, record["u"], x, y, z) or ():
+        for href in group:
+            cache.poison((href, None, None))
 
 
 def _zarr_opener(record_crs: str | None):
@@ -512,7 +521,7 @@ def _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings):
     """The ``cog-mosaic`` branch (task-17 brief): resolve the tile's own
     ancestor quadkey through the record's own mosaic documents
     (``resolve_hrefs``: the cached root, then the one quadkey-prefix
-    shard -- #42), and merge at most ``MAX_MOSAIC_ASSETS_PER_TILE`` item COGs,
+    shard -- #42), and merge at most ``MAX_MOSAIC_ITEMS_PER_TILE`` items,
     first-wins (``rio_tiler.mosaic.mosaic_reader``'s own default
     ``FirstMethod``) -- never a second, inner thread pool (``threads=1``):
     this project's own executor already parallelizes across requests."""
@@ -521,13 +530,22 @@ def _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings):
     # document, then the one quadkey-prefix shard this tile falls in);
     # ``None`` means a document that has never loaded at all, ``[]``
     # means it loaded and this tile has no coverage.
-    hrefs = resolve_hrefs(mosaic_cache, record["u"], x, y, z)
+    groups = resolve_hrefs(mosaic_cache, record["u"], x, y, z)
     timings["open"] = time.perf_counter() - t0
-    if hrefs is None:
+    if groups is None:
         raise _MosaicUnavailable(record["u"])
 
-    if not hrefs:
+    if not groups:
         raise TileOutsideBounds
+
+    # Task 8 resolves one ITEM to the ordered tuple of its own bands'
+    # hrefs; STACKING a multi-band tuple into one image is Task 9. Until
+    # then an item reads from its FIRST band alone -- which, for every
+    # document this build publishes today (all single-asset, ``items`` a
+    # flat href list, so every tuple here is a 1-tuple), is that item's
+    # only href: byte for byte the read this branch made before groups
+    # existed.
+    hrefs = [group[0] for group in groups]
 
     def _read_one(href: str, *args, **kwargs):
         entry_key = (href, None, None)
@@ -721,7 +739,7 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         # §17's "Zoom ceiling" (#36 G3): above a mosaic's own GSD-derived
         # maxzoom there is no information left to read -- every tile up
         # there is a pure upsample costing up to
-        # MAX_MOSAIC_ASSETS_PER_TILE ranged reads into third-party COGs.
+        # MAX_MOSAIC_ITEMS_PER_TILE ranged reads into third-party COGs.
         # Mosaic records only: a single-dataset COG record's maxzoom is
         # advertised but not enforced (§17's table says so explicitly),
         # and a Zarr record's own level ladder already refuses below and

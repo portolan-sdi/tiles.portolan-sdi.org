@@ -183,7 +183,7 @@ MAX_MOSAIC_ITEMS = 1_000_000
 #: mosaic is not servable even when built: measured,
 #: ``global-data/it_1_2020``'s 4,963 items land in **7** quadkeys at
 #: ``MOSAIC_QUADKEY_ZOOM``, and the engine reads at most
-#: ``MAX_MOSAIC_ASSETS_PER_TILE`` (8) of a quadkey's items per tile.
+#: ``MAX_MOSAIC_ITEMS_PER_TILE`` (8) of a quadkey's items per tile.
 #:
 #: **This is a per-run GROWTH budget, not a total** (see
 #: ``_BUDGET_EXEMPT_TIERS``): an admin-opted or already-served mosaic is
@@ -244,7 +244,7 @@ MOSAIC_SHARD_TARGET_BYTES = 4 * 1024 * 1024
 #: touched by #42** (whose scope is the document's SIZE): one z8 quadkey
 #: is ``360/256 ≈ 1.406°`` wide, so a NAIP-shaped 0.0625° scene grid puts
 #: roughly 390 items under a single quadkey, while the engine reads at
-#: most ``MAX_MOSAIC_ASSETS_PER_TILE`` (8) of them per tile, first-wins
+#: most ``MAX_MOSAIC_ITEMS_PER_TILE`` (8) of them per tile, first-wins
 #: by item id. Sharding makes the national document fit; it does not make
 #: per-tile asset SELECTION right at that density -- the index zoom
 #: itself has to move (it is already carried per document in
@@ -2507,7 +2507,7 @@ def _shards_at(
     ``items`` order (and therefore every index in it) is a pure function
     of the payload, and within one quadkey the payload's own first-wins
     index order is preserved exactly -- the engine's
-    ``MAX_MOSAIC_ASSETS_PER_TILE`` truncation sees the same first 8 items
+    ``MAX_MOSAIC_ITEMS_PER_TILE`` truncation sees the same first 8 items
     it saw before sharding.
 
     ``assets`` is ``shard_mosaic``'s own resolved band order (contracts.md

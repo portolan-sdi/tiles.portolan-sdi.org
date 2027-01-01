@@ -252,8 +252,11 @@ def test_a_sync_built_sharded_mosaic_resolves_through_the_engines_own_reader():
     for quadkey, indices in payload["tiles"].items():
         x, y = _tile_in(quadkey, quadkey_zoom)
         resolved = rd_mosaic.resolve_hrefs(cache, root_key, x, y, quadkey_zoom)
-        expected = [payload["items"][i] for i in indices][
-            : rd_mosaic.MAX_MOSAIC_ASSETS_PER_TILE
+        # Task 8: the engine resolves one ITEM to the ordered tuple of its
+        # own bands' hrefs, so a single-asset document's items come back as
+        # 1-tuples -- and the cap counts those items, not hrefs.
+        expected = [(payload["items"][i],) for i in indices][
+            : rd_mosaic.MAX_MOSAIC_ITEMS_PER_TILE
         ]
         assert resolved == expected, quadkey
 
@@ -315,7 +318,7 @@ def test_the_engine_still_reads_a_pre_sharding_monolithic_document():
     quadkey, indices = next(iter(payload["tiles"].items()))
     x, y = _tile_in(quadkey, payload["quadkey_zoom"])
     resolved = rd_mosaic.resolve_hrefs(cache, root_key, x, y, payload["quadkey_zoom"])
-    assert resolved == [payload["items"][i] for i in indices][
-        : rd_mosaic.MAX_MOSAIC_ASSETS_PER_TILE
+    assert resolved == [(payload["items"][i],) for i in indices][
+        : rd_mosaic.MAX_MOSAIC_ITEMS_PER_TILE
     ]
     assert fetched == [root_key]

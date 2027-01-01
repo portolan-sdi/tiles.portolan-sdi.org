@@ -568,5 +568,15 @@ rasters:
       natural:
         title: "Natural colour (2025 Q4)"
         rescale: [[0, 2500], [0, 2500], [0, 2500]]
-        color_formula: "gamma rgb 0.55"
+        # The publisher documents "stretched 0..2500 reflectance units to
+        # 0..255 with exponent 0.55" -- a BRIGHTENING power, out =
+        # (DN/2500)**0.55. `color_operations.gamma` (what rio-tiler's
+        # `apply_color_formula` calls) is `arr ** (1.0 / g)`, and its own
+        # docstring says "setting gamma to be greater than 1.0 lightens
+        # it" -- so the publisher's exponent 0.55 is spelled 1/0.55 here.
+        # Writing 0.55 directly applied 1.818 instead and rendered the
+        # mosaic ~2x darker at bright reflectances and ~5-18x darker at
+        # dark ones, a visible step against the z0-9 overview at exactly
+        # the z10 handoff this field exists to smooth (review of #111).
+        color_formula: "gamma rgb 1.818"
         nodata: -32768

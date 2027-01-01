@@ -22,7 +22,7 @@ def test_defaults_match_the_brief_exactly():
     cfg = load_config(MINIMAL_ENV)
     assert cfg.public_base == DEFAULT_PUBLIC_BASE
     assert cfg.raster_manifest_url == MINIMAL_ENV["RASTER_MANIFEST_URL"]
-    assert cfg.dataset_cache_size == DEFAULT_DATASET_CACHE_SIZE == 8
+    assert cfg.dataset_cache_size == DEFAULT_DATASET_CACHE_SIZE == 32
     assert cfg.tile_timeout_s == DEFAULT_TILE_TIMEOUT_S == 25
     assert cfg.manifest_refresh_s == DEFAULT_MANIFEST_REFRESH_S == 60
     assert cfg.max_image_bytes == DEFAULT_MAX_IMAGE_BYTES == 4194304

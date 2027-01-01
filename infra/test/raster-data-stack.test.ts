@@ -79,7 +79,7 @@ describe("RasterDataStack", () => {
             PUBLIC_BASE: "https://tiles.portolan-sdi.org",
             RASTER_DOCUMENTS_BUCKET: "tiles-portolan-sdi-org-site",
             RASTER_MANIFEST_KEY: "manifest/raster.json",
-            DATASET_CACHE_SIZE: "8",
+            DATASET_CACHE_SIZE: "32",
             TILE_TIMEOUT_S: "25",
             MANIFEST_REFRESH_S: "60",
             MAX_IMAGE_BYTES: "4194304",

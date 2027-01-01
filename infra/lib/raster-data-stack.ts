@@ -115,7 +115,11 @@ function rasterDataEnvironment(
     PUBLIC_BASE: `https://${domainName}`,
     RASTER_DOCUMENTS_BUCKET: documentsBucketName,
     RASTER_MANIFEST_KEY: MANIFEST_OBJECT_KEY,
-    DATASET_CACHE_SIZE: "8",
+    // KEEP IN STEP with config.py's DEFAULT_DATASET_CACHE_SIZE, which
+    // carries the full reasoning: a three-band group's tile opens up to
+    // MAX_MOSAIC_ITEMS_PER_TILE (8) x 3 = 24 readers, so 8 thrashed the
+    // cache to a 0% hit rate for band groups (review of #111).
+    DATASET_CACHE_SIZE: "32",
     TILE_TIMEOUT_S: "25",
     MANIFEST_REFRESH_S: "60",
     MAX_IMAGE_BYTES: "4194304",

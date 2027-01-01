@@ -116,6 +116,17 @@ def manifest_doc(fixture_paths) -> dict:
                         "r": [[0, 255]],
                         "f": "gamma rgb 0.55",
                     },
+                    # Review of #111: `gamma rgb G` is `arr ** (1.0 / G)`, so
+                    # G below 1 DARKENS and G above 1 BRIGHTENS. Both
+                    # directions are fixtures here because the original test
+                    # only asserted "the bytes differ", which passes whichever
+                    # way the exponent points -- and the real sentinel-2
+                    # override shipped pointing the wrong way.
+                    "stretched-gamma-bright": {
+                        "i": [1, 2, 3],
+                        "r": [[0, 255]],
+                        "f": "gamma rgb 1.818",
+                    },
                     "bogus-formula": {"i": [1, 2, 3], "f": "not a real formula"},
                 },
             },

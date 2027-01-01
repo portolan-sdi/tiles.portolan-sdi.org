@@ -35,7 +35,10 @@ from make_fixtures import (  # noqa: E402
 )
 
 from portolan_raster_data.app import create_app  # noqa: E402
-from portolan_raster_data.config import load_config  # noqa: E402
+from portolan_raster_data.config import (  # noqa: E402
+    DEFAULT_DATASET_CACHE_SIZE,
+    load_config,
+)
 from portolan_raster_data.mosaic import MAX_MOSAIC_ITEMS_PER_TILE, quadkey_for_tile  # noqa: E402
 
 MOSAIC_ID = "cat/dem-mosaic"
@@ -1560,6 +1563,50 @@ def _render_groups(tmp_path: Path, groups: list[tuple[str, ...]], preset=None):
             {},
         )
         return image
+    finally:
+        app.state.cache.close_all()
+
+
+def test_a_band_group_tile_fits_the_reader_cache_at_its_production_size(tmp_path: Path):
+    """A band-group tile's readers must still be there on the next request.
+
+    Review of #111: `DATASET_CACHE_SIZE` was 8, sized back when one mosaic
+    item was one COG. A three-band group makes one item THREE reads, so a
+    tile over `MAX_MOSAIC_ITEMS_PER_TILE` items opens 24 readers -- and at
+    8 the cache evicted 16 of them *during the request that opened them*,
+    then scored zero hits on an identical follow-up and re-opened all 24
+    against remote storage. Every band-group test in this file had raised
+    the cache above production (16, or 32), so nothing caught it.
+
+    This test therefore pins the real default, not a test-only one: every
+    item is wholly nodata so `FirstMethod` never reports `is_done` and all
+    eight items are genuinely read, and the SECOND request must be served
+    from the cache rather than re-opening."""
+    groups = [
+        _good_group(tmp_path, name=f"item{i}", values=(-32768, -32768, -32768))
+        for i in range(MAX_MOSAIC_ITEMS_PER_TILE)
+    ]
+    # `_make_app` defaults to 8 -- the value this review found wanting --
+    # so production's own constant is passed explicitly here. Lower
+    # `DEFAULT_DATASET_CACHE_SIZE` below a band-group tile's fan-out and
+    # this test fails, which is the entire point of it.
+    app = _make_app(
+        tmp_path, _group_items(tmp_path, groups), dataset_cache_size=DEFAULT_DATASET_CACHE_SIZE
+    )
+    client = TestClient(app)
+    try:
+        first = client.get(_request_path())
+        assert first.status_code == 204
+        opens_after_first = app.state.cache.opens
+        # 8 items x 3 bands, none of them evicted on the way in.
+        assert opens_after_first == MAX_MOSAIC_ITEMS_PER_TILE * len(GROUP_ASSETS)
+        assert app.state.cache.evictions == 0
+
+        second = client.get(_request_path())
+        assert second.status_code == 204
+        # The whole point: the repeat request re-opened nothing.
+        assert app.state.cache.opens == opens_after_first
+        assert app.state.cache.hits > 0
     finally:
         app.state.cache.close_all()
 

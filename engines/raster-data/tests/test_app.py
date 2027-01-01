@@ -68,6 +68,41 @@ def test_the_engine_applies_a_colour_formula_after_rescale(loaded_app):
     assert linear.content != gamma.content
 
 
+def _mean_rgb(body: bytes) -> float:
+    """The mean of a rendered tile's RGB channels, ignoring alpha."""
+    import io
+
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(body)).convert("RGBA")
+    pixels = list(image.getdata())
+    return sum(sum(p[:3]) / 3 for p in pixels) / len(pixels)
+
+
+def test_a_colour_formulas_gamma_points_the_way_its_exponent_says(loaded_app):
+    """`gamma rgb G` is ``arr ** (1.0 / G)`` (``color_operations.gamma``,
+    whose own docstring says "setting gamma to be greater than 1.0 lightens
+    it"), so G < 1 DARKENS and G > 1 BRIGHTENS.
+
+    Review of #111: the only prior coverage asserted that the gamma tile's
+    bytes differ from the linear one's, which holds whichever way the
+    exponent points -- and `sources/overrides.yaml`'s real sentinel-2
+    preset shipped pointing the wrong way, rendering the band-group mosaic
+    several times darker than the overview it hands off to at z10. This
+    pins the DIRECTION, so an inverted exponent fails here rather than in
+    someone's browser."""
+    client = TestClient(loaded_app)
+    z, x, y = GOOD_TILE
+    linear = client.get(f"/raster/{RGB_ID}/stretched/{z}/{x}/{y}.png")
+    darker = client.get(f"/raster/{RGB_ID}/stretched-gamma/{z}/{x}/{y}.png")
+    brighter = client.get(f"/raster/{RGB_ID}/stretched-gamma-bright/{z}/{x}/{y}.png")
+    assert linear.status_code == 200
+    assert darker.status_code == 200
+    assert brighter.status_code == 200
+    assert _mean_rgb(darker.content) < _mean_rgb(linear.content)
+    assert _mean_rgb(brighter.content) > _mean_rgb(linear.content)
+
+
 def test_an_absent_colour_formula_renders_exactly_as_before(loaded_app):
     # The standing constraint (task-10 brief): a preset with no "f" key
     # must render byte-for-byte the same as it always has.

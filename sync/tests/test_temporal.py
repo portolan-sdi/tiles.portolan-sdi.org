@@ -516,6 +516,36 @@ def test_a_glob_mirror_falls_through_silently():
     assert warnings == []
 
 
+def test_declared_values_are_capped_before_any_url_is_built(monkeypatch):
+    """A collection document may be 64 MiB, so ``values`` is as long as
+    the publisher made it -- and every declared value used to be
+    validated and turned into its own URL before anything capped
+    anything. Only the last ``MAX_STEPS_PER_RASTER`` (the newest, which
+    are the ones served) are considered at all now, with one warning
+    naming how many were dropped."""
+    monkeypatch.setattr(temporal.rasters_mod, "MAX_STEPS_PER_RASTER", 2)
+    urls, warnings = temporal.step_url_overrides(
+        _MIRROR, _partitioned(["2025.Q1", "2025.Q2", "2025.Q3", "2025.Q4"])
+    )
+
+    assert list(urls) == ["2025.Q3", "2025.Q4"]
+    capped = [w for w in warnings if "MAX_STEPS_PER_RASTER" in w]
+    assert len(capped) == 1, warnings
+    assert "4 declared step value(s)" in capped[0]
+    assert "2" in capped[0]
+
+
+def test_duplicate_declared_values_collapse_to_one_step():
+    """First wins, the declaration's own order kept -- and the
+    membership test is a set, not a scan of everything kept so far."""
+    urls, warnings = temporal.step_url_overrides(
+        _MIRROR, _partitioned(["2025.Q2", "2025.Q3", "2025.Q2", "2025.Q4"])
+    )
+
+    assert list(urls) == ["2025.Q2", "2025.Q3", "2025.Q4"]
+    assert warnings == []
+
+
 def test_declared_values_out_of_order_are_warned_about_and_kept_as_written():
     """Ruled on review of R9, minor 2: ascending lexicographic order IS
     chronological for every hive label scheme in play, so a declaration

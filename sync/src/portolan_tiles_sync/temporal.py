@@ -42,6 +42,7 @@ from urllib.parse import urlsplit, urlunsplit
 import duckdb
 
 from . import ids
+from . import rasters as rasters_mod
 from .mosaics import (
     TEMPORAL_COLUMNS,
     _connect,
@@ -196,7 +197,11 @@ def step_url_overrides(
        substituted. No globbing, no listing, no new dependency -- and no
        claim that any of those URLs exists, which is settled where each
        step is built (a value naming a quarter that does not exist yet
-       404s and drops out of the axis there).
+       404s and drops out of the axis there). Only the NEWEST
+       ``rasters.MAX_STEPS_PER_RASTER`` declared values are considered at
+       all, and the cap is applied before anything is validated or built:
+       a collection document may be 64 MiB, and the rest of the
+       declaration names steps nothing would serve.
 
     Order is the declaration's own, because nothing here can order labels
     by time without opening every partition -- and it is load-bearing,
@@ -269,6 +274,10 @@ def step_url_overrides(
     declared = _temporal_dimension(collection_original) or {}
     values = declared.get("values")
     labels: list[str] = []
+    # A set beside the list: membership in a list is a scan of everything
+    # kept so far, which is quadratic in the length of a
+    # publisher-supplied declaration.
+    seen: set[str] = set()
     if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
         # Two reasons a declared value is dropped, reported separately
         # (review finding M6): a JSON number -- ``"values": [2020, 2021]``,
@@ -280,16 +289,35 @@ def step_url_overrides(
         # against the partition's own label strings, and coercing ``2020``
         # to ``"2020"`` would be guessing at how the publisher spelled it
         # (``2020`` vs ``2020.0`` vs ``year=2020``).
+        # Capped BEFORE anything is validated or built. A collection
+        # document may be 64 MiB (``textio.MAX_TEXT_BYTES``), so
+        # ``values`` is as long as the publisher made it, and every
+        # entry past the cap is work spent on a step that
+        # ``manifest._capped_steps`` would drop anyway: the axis serves
+        # the NEWEST ``MAX_STEPS_PER_RASTER`` labels, which in the
+        # declaration's own order is its tail. Read per run at this call
+        # site, never bound at import (``manifest._capped_steps``' rule).
+        cap = rasters_mod.MAX_STEPS_PER_RASTER
+        considered = list(values)
+        if len(considered) > cap:
+            warnings.append(
+                f"steps for {items_url!r}: {len(considered)} declared step value(s) "
+                f"exceeds MAX_STEPS_PER_RASTER ({cap}); the {cap} newest declared "
+                f"value(s) are served and the {len(considered) - cap} older one(s) are "
+                "not"
+            )
+            considered = considered[-cap:]
         non_strings: list[Any] = []
         dropped: list[str] = []
-        for value in values:
+        for value in considered:
             if not isinstance(value, str):
                 non_strings.append(value)
                 continue
             if not ids.is_valid_segment(value):
                 dropped.append(value)
                 continue
-            if value not in labels:
+            if value not in seen:
+                seen.add(value)
                 labels.append(value)
         if non_strings:
             warnings.append(
@@ -304,7 +332,7 @@ def step_url_overrides(
                 f"{_named_steps(dropped)} are not "
                 "legal URL segments and are not served as steps"
             )
-    if own not in labels:
+    if own not in seen:
         if labels:
             warnings.append(
                 f"steps for {items_url!r}: its own partition {own!r} is not among the "

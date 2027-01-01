@@ -527,6 +527,17 @@ class RasterOverrideEntry:
     #: own metadata. It was a plain ``bool`` before #39, when nothing was
     #: ever auto-detected and "absent" and "false" could not differ.
     mosaic: bool | None = None
+    #: task-1 brief (multi-asset RGB mosaics): the ordered band group this
+    #: mosaic composites. ``None`` when absent -- never an empty tuple;
+    #: the order IS the band order (first entry -> band 1 -> red). The
+    #: schema bounds each entry to the same id grammar as preset ids, but
+    #: cannot check it against the collection's own ``item_assets`` (the
+    #: schema never sees the STAC) -- a later task warns on that.
+    assets: tuple[str, ...] | None = None
+    #: task-1 brief (controller ruling): the zoom at which the mosaic's
+    #: per-quadkey floor sits, threaded to the mosaic engine by a later
+    #: task. ``None`` when absent -- no floor override.
+    quadkey_zoom: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,6 +600,9 @@ def load_overrides_file(path: Path) -> OverridesFileResult:
             # collapsed to ``False`` -- "absent" and "suppressed" are
             # different answers now that candidates are auto-detected.
             mosaic=bool(mosaic) if mosaic is not None else None,
+            # task-1 brief: ``None`` when absent, never an empty tuple.
+            assets=tuple(entry["assets"]) if entry.get("assets") else None,
+            quadkey_zoom=entry.get("quadkey_zoom"),
         )
 
     # #39: hostnames are matched case-insensitively, so two entries that

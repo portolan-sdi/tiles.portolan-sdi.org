@@ -44,6 +44,12 @@
         "title": { "type": "string", "minLength": 1 },
         "attribution": { "type": "string", "minLength": 1 },
         "mosaic": { "type": "boolean" },
+        "assets": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9._~:@-]{1,64}\\Z" },
+          "minItems": 1
+        },
+        "quadkey_zoom": { "type": "integer", "minimum": 8, "maximum": 14 },
         "presets": {
           "type": "object",
           "patternProperties": {

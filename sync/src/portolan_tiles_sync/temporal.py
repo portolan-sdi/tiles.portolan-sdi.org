@@ -22,10 +22,13 @@ partition and a scene-archive partition both declare
 ``partition:strategy: temporal``, and what separates them is what is
 inside ONE partition -- 29,738 footprints at a single timestamp (a step)
 versus a year of overlapping acquisitions at millions of timestamps (a
-scene archive). Run against a whole collection instead, the quarterly
-mosaics look like one plain spatial mosaic and the quarters are never
-discovered. A key under any other ``partition:strategy`` is not a step
-axis at all (``step_partition_keys``).
+scene archive). Run against a whole collection whose partition key it
+cannot see, the quarterly mosaics look like one plain spatial mosaic and
+the quarters are never discovered; run against one that DOES carry the
+key -- the hive glob, where DuckDB derives it -- ``classify`` groups by
+it and asks the same per-partition question of each partition at once. A
+key under any other ``partition:strategy`` is not a step axis at all
+(``step_partition_keys``).
 """
 
 from __future__ import annotations
@@ -75,12 +78,15 @@ class Shape(StrEnum):
     - ``SERIES`` -- one footprint, many timestamps: a time series of
       single rasters (``openlandmap``'s LST). One item per step, no
       quadkey index needed.
-    - ``STEPPED`` -- many footprints at one timestamp, under a partition
-      key: each partition is a step, and the items within it are a
-      spatial mosaic (the Sentinel-2 quarterly mosaics -- both axes).
-    - ``SCENES`` -- many footprints AND many timestamps under a partition
-      key: a scene archive. Neither a mosaic nor a series; reported so
-      the caller can decline it, which is the design's stated non-goal.
+    - ``STEPPED`` -- many footprints at one timestamp PER PARTITION,
+      under a partition key: each partition is a step, and the items
+      within it are a spatial mosaic (the Sentinel-2 quarterly mosaics
+      -- both axes). A whole-collection glob of such partitions is this
+      shape too, however many timestamps the table holds in total.
+    - ``SCENES`` -- many footprints AND many timestamps INSIDE ONE
+      partition, under a partition key: a scene archive. Neither a
+      mosaic nor a series; reported so the caller can decline it, which
+      is the design's stated non-goal.
     """
 
     PLAIN = "plain"
@@ -245,11 +251,13 @@ def step_url_overrides(
         # The real Sentinel-2 GLOB mirror is ``.../quarter=*/
         # items.parquet``: its own "partition value" is ``*``, which is no
         # label -- but that mirror carries the ``quarter`` column for
-        # every partition at once, so the column path serves its steps
-        # perfectly. Warning here would print "its partitions are not
-        # served as steps" on every run of a collection whose partitions
-        # ARE served as steps. Falling through is designed behaviour, not
-        # a failure.
+        # every partition at once, so the column path serves its steps:
+        # ``classify`` reads that column to judge the table per partition
+        # (and so answers STEPPED rather than SCENES), and
+        # ``mosaics.step_labels`` takes the labels from it. Warning here
+        # would print "its partitions are not served as steps" on every
+        # run of a collection whose partitions ARE served as steps.
+        # Falling through is designed behaviour, not a failure.
         return None, []
 
     def url_for(label: str) -> str:
@@ -360,12 +368,28 @@ def classify(items_url: str, collection_original: Mapping[str, Any]) -> tuple[Sh
     timestamp aggregate in this environment, and distinctness over the
     rendered string is the same partition of the rows.
 
+    **Many timestamps is judged PER PARTITION whenever it can be.** The
+    step axis is a column of the mirror exactly when the mirror is the
+    whole-collection glob (``.../quarter=*/items.parquet``, where DuckDB
+    derives the hive key), and then the same scan also counts the
+    partitions and the distinct ``(partition, timestamp)`` pairs: equal
+    counts mean every partition holds exactly one timestamp -- a step
+    each -- and only a partition spanning MORE than one timestamp is a
+    scene archive. Judged as a whole instead, a glob of quarterly
+    mosaics reads as many footprints at many timestamps and is declined
+    outright, which is worse than the plain mosaic the same collection
+    got before steps existed. When the key is NOT a column of this table
+    (one partition's own parquet, where the key is usually neither stored
+    nor in the path), the whole table IS the one partition, so the
+    whole-table counts answer the same question.
+
     The rules, in order:
 
     1. no temporal column present -> ``PLAIN``
-    2. ``step_partition_keys`` and ``bbox > 1`` and ``time > 1`` ->
-       ``SCENES``
-    3. ``step_partition_keys`` and ``bbox > 1`` -> ``STEPPED``
+    2. ``step_partition_keys`` and ``bbox > 1`` and the key is a column:
+       some partition spans > 1 timestamp -> ``SCENES``, else ``STEPPED``
+    3. ``step_partition_keys`` and ``bbox > 1`` and the key is not a
+       column: ``time > 1`` -> ``SCENES``, else ``STEPPED``
     4. ``time <= 1`` -> ``PLAIN``
     5. ``bbox == 1`` -> ``SERIES``
     6. otherwise -> ``PLAIN``
@@ -396,17 +420,44 @@ def classify(items_url: str, collection_original: Mapping[str, Any]) -> tuple[Sh
         return declared, []
 
     keys = step_partition_keys(collection_original)
+    key = keys[0] if keys else None
     url_literal = _quoted_literal(items_url)
     try:
         connection = _connect(items_url)
-        present = _present_columns(connection, url_literal, TEMPORAL_COLUMNS)
+        # One footer probe for both questions: which timestamp columns the
+        # mirror has, and whether the step axis is a COLUMN of it (a
+        # whole-collection glob, where DuckDB derives the hive key).
+        wanted = TEMPORAL_COLUMNS
+        if key is not None and key not in TEMPORAL_COLUMNS:
+            wanted = (*TEMPORAL_COLUMNS, key)
+        found = _present_columns(connection, url_literal, wanted)
+        present = tuple(name for name in found if name in TEMPORAL_COLUMNS)
+        step_column = key if key is not None and key in found else None
         selects = ["count(*)"]
         if present:
             coalesced = ", ".join(_quoted_ident(name) for name in present)
+            when = f"coalesce({coalesced})"
             selects += [
                 "count(DISTINCT (bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax))",
-                f"count(DISTINCT CAST(coalesce({coalesced}) AS VARCHAR))",
+                f"count(DISTINCT CAST({when} AS VARCHAR))",
             ]
+            if step_column is not None:
+                # The per-partition pair of counts, in the SAME scan: how
+                # many partitions the table holds, and how many distinct
+                # (partition, timestamp) pairs. Equal means every
+                # partition holds exactly one timestamp -- a step each.
+                # Both are filtered on both columns being non-NULL so the
+                # two counts partition the same rows: a row with no
+                # partition value or no timestamp is in no step anyway,
+                # and letting it into one count only would read as a
+                # partition spanning two dates.
+                partition = _quoted_ident(step_column)
+                both = f"FILTER (WHERE {partition} IS NOT NULL AND {when} IS NOT NULL)"
+                selects += [
+                    f"count(DISTINCT CAST({partition} AS VARCHAR)) {both}",
+                    f"count(DISTINCT (CAST({partition} AS VARCHAR), "
+                    f"CAST({when} AS VARCHAR))) {both}",
+                ]
         row = connection.execute(
             f"SELECT {', '.join(selects)} FROM read_parquet({url_literal})"
         ).fetchone()
@@ -421,8 +472,11 @@ def classify(items_url: str, collection_original: Mapping[str, Any]) -> tuple[Sh
 
     if not present:
         return Shape.PLAIN, []
-    _, distinct_bbox, distinct_time = (int(value) for value in row)
+    distinct_bbox, distinct_time = int(row[1]), int(row[2])
     if keys and distinct_bbox > 1:
+        if step_column is not None:
+            distinct_partitions, distinct_pairs = int(row[3]), int(row[4])
+            return (Shape.SCENES if distinct_pairs > distinct_partitions else Shape.STEPPED), []
         return (Shape.SCENES if distinct_time > 1 else Shape.STEPPED), []
     if distinct_time <= 1:
         return Shape.PLAIN, []

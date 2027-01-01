@@ -12,6 +12,7 @@ metadata.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from test_mosaics import _write_items_parquet
@@ -68,6 +69,27 @@ def _tiled_rows(*, count: int) -> list[dict]:
             "start_datetime": "2025-10-01T00:00:00Z",
         }
         for index in range(count)
+    ]
+
+
+def _glob_rows(*, bboxes: int, quarters: Sequence[str], per_quarter_days: int = 1) -> list[dict]:
+    """A WHOLE-COLLECTION hive glob of quarterly mosaics
+    (``.../quarter=*/items.parquet``): ``bboxes`` footprints in each of
+    ``quarters``, and ``per_quarter_days`` distinct timestamps inside each
+    quarter -- one day being the mosaic shape (every footprint of a
+    quarter at that quarter's one instant), more being the scene-archive
+    shape."""
+    return [
+        {
+            "id": f"{quarter}-tile-{index}-{day}",
+            "bbox": (float(index), 0.0, float(index + 1), 1.0),
+            "assets": {"data": f"https://example.com/{quarter}-{index}-{day}.tif"},
+            "datetime": f"{quarter[:4]}-0{int(quarter[-1]) * 3}-0{day + 1}T00:00:00Z",
+            "quarter": quarter,
+        }
+        for quarter in quarters
+        for index in range(bboxes)
+        for day in range(per_quarter_days)
     ]
 
 
@@ -140,6 +162,65 @@ def test_many_bboxes_and_many_timestamps_under_a_partition_key_is_a_scene_archiv
     items = tmp_path / "items.parquet"
     _write_items_parquet(items, _scene_rows(count=6), temporal_columns=("datetime",))
     original = _collection_original(partition_keys=["year"], partition_strategy="temporal")
+    shape, _ = temporal.classify(str(items), original)
+    assert shape is temporal.Shape.SCENES
+
+
+def test_a_whole_collection_glob_of_quarterly_mosaics_is_stepped(tmp_path):
+    """The shape a quarterly-mosaic catalog has when its mirror is the
+    whole-collection glob (``.../quarter=*/items.parquet``): many
+    footprints AND many timestamps in the TABLE, but exactly one
+    timestamp inside each partition. Judged as a whole it read as a scene
+    archive and the collection was declined outright -- no tiles, no
+    TileJSON, no WMTS layer -- where pre-#93 it built a plain mosaic. The
+    partition column is present, so the verdict is per partition."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _glob_rows(bboxes=4, quarters=("2025.Q1", "2025.Q2", "2025.Q3")),
+        temporal_columns=("datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    original = _collection_original(partition_keys=["quarter"], partition_strategy="temporal")
+    shape, warnings = temporal.classify(str(items), original)
+    assert shape is temporal.Shape.STEPPED
+    assert warnings == []
+
+
+def test_a_hive_glob_mirror_is_classified_through_its_derived_column(tmp_path):
+    """The same verdict over the REAL glob shape, where the quarter is a
+    DIRECTORY and no column of any one file: DuckDB derives the hive key
+    as a column, which is the same column the per-partition rule reads
+    (and the same one ``mosaics.step_labels`` takes its labels from)."""
+    for quarter in ("2025.Q3", "2025.Q4"):
+        partition = tmp_path / f"quarter={quarter}"
+        partition.mkdir()
+        rows = [
+            {**row, "datetime": f"{quarter[:4]}-{int(quarter[-1]) * 3:02d}-01T00:00:00Z"}
+            for row in _tiled_rows(count=4)
+        ]
+        for index, row in enumerate(rows):
+            row["id"] = f"{quarter}-tile-{index}"
+        _write_items_parquet(partition / "items.parquet", rows, temporal_columns=("datetime",))
+    glob = str(tmp_path / "quarter=*" / "items.parquet")
+    original = _collection_original(partition_keys=["quarter"], partition_strategy="temporal")
+    shape, warnings = temporal.classify(glob, original)
+    assert shape is temporal.Shape.STEPPED
+    assert warnings == []
+
+
+def test_a_partition_column_whose_partition_spans_many_timestamps_is_scenes(tmp_path):
+    """The other half of the per-partition rule, and the reason SCENES
+    still exists: the same glob shape where ONE partition holds many
+    distinct timestamps is a scene archive, and is still declined."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _glob_rows(bboxes=4, quarters=("2025.Q1", "2025.Q2"), per_quarter_days=3),
+        temporal_columns=("datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    original = _collection_original(partition_keys=["quarter"], partition_strategy="temporal")
     shape, _ = temporal.classify(str(items), original)
     assert shape is temporal.Shape.SCENES
 

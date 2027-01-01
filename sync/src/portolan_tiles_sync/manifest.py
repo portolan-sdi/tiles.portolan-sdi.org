@@ -1932,7 +1932,8 @@ def _plan_time_axis(
         # once per collection, rather than once per candidate asset key.
         warnings.append(
             f"collection {collection.catalog!r}/{collection.id!r} is a scene archive "
-            "(many footprints at many timestamps inside one temporal partition), so no "
+            "(many footprints at many timestamps within a single temporal partition of "
+            f"{items_url!r}, not one complete view per partition), so no "
             "mosaic is built for it: there is no single correct composite of overlapping "
             "scenes at different dates, and first-wins would publish an arbitrary "
             "patchwork. Scene search belongs to a client reading the collection's own "

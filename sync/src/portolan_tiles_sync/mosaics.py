@@ -1640,8 +1640,12 @@ def step_labels(items_url: str, *, partition_key: str | None) -> tuple[list[str]
        the real Sentinel-2 shape -- carries the key as a column DuckDB
        derives from the path, so reading it as a column covers both a
        mirror that stores the key and one that only names it in a
-       directory. Against ONE partition's parquet the key is usually
-       neither, which is warned about and falls through to rule 2.
+       directory. That is also the mirror shape whose many timestamps
+       ``temporal.classify`` judges per partition off this same column,
+       which is what gets such a mirror here as ``STEPPED`` rather than
+       declined as a scene archive. Against ONE partition's parquet the
+       key is usually neither stored nor in the path, which is warned
+       about and falls through to rule 2.
     2. ``datetime``/``start_datetime``/``end_datetime`` normalised to
        MONTH (``2000-01``), when no partition value exists. Month is the
        granularity the design fixes for a derived label.

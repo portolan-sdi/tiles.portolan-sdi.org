@@ -2000,7 +2000,8 @@ alone. Such a record is **trimmed, never skipped**
 (`documents.trim_raster_time_axes`, run on the FULL record before
 `full.json`, the per-preset TileJSONs (§8), WMTS (§15) and OGC (§16) are
 written from it, so that all four and the engine see one axis): steps are
-dropped from the **oldest** end, `steps` and `step_urls` in lockstep,
+dropped from the **oldest** end, `steps`, `step_urls` and a stepped
+mosaic's `step_mosaics` (the per-step documents §6 publishes) in lockstep,
 until the compact form fits — so everything still advertised is still
 servable. `default_step` is the newest step (§6) and therefore never
 moves, nor does the `read_url` that names it. One warning names the
@@ -2008,9 +2009,26 @@ record and how many steps were dropped. Skipping the record instead was
 the bug this rule fixes: the compact record vanished while the full one
 stayed, and TileJSON, WMTS and OGC went on advertising a record and an
 axis the engine had never loaded — advertise-then-404. An axis of one step
-is never trimmed away (the record's own `read_url` names it); a record
-still over the cap at one step is skipped by `build_raster_manifest` with
-its own warning, the backstop this rule does not replace.
+is never trimmed away (the record's own `read_url` names it), and the trim
+loop stops as soon as dropping a step does not reduce the serialized size
+— an oversize that is not step-driven (an oversized classification
+colormap in `presets` is the live cause) must not cost the axis, which
+shortening it would not save.
+
+A **renderable** record (§6/§18: one with at least one preset) that is
+still over the cap when there is nothing left to trim is **removed from
+`full["rasters"]` in that same pass**, with one warning naming the record
+and its byte size. So `full.json`, that record's per-preset TileJSONs
+(§8), its WMTS layer (§15), its OGC collection (§16) and
+`manifest/raster.json` stop advertising it together: the alternative —
+skipping it from the runtime manifest alone — is the same
+advertise-then-404, made permanent, since the record does not shrink on
+its own and every nightly sync repeats it. A record with no preset is not
+removed: nothing advertises it anyway, and the catalog index's
+`rasters_unrenderable` array still has to name it and why.
+`build_raster_manifest`'s own per-record cap check therefore becomes a
+pure assertion — it can only fire on a `full` that never went through this
+pass, and its warning says so.
 
 **Raster ID collisions.** Task 3's `collisions()` (Review Focus 3) detects
 two independent cases, both resolved before any document is written,

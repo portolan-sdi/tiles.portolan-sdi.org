@@ -242,6 +242,107 @@ def test_a_record_within_the_cap_is_left_alone_with_no_warning():
     assert warnings == []
 
 
+def _bloated_presets() -> dict:
+    """The documented real cause of an over-cap record that no amount of
+    step-trimming can fix: an oversized classification colormap."""
+    return {
+        "classes": {
+            "title": "Classes",
+            "source": "renders",
+            "colormap": {str(value): [value % 256, 0, 0, 255] for value in range(3000)},
+        }
+    }
+
+
+def test_a_presets_bloated_single_step_record_is_removed_not_mutilated():
+    """Finding 2: an over-cap record whose size is NOT step-driven is
+    removed from ``full["rasters"]`` in the trim pass -- so full.json,
+    TileJSON, WMTS, OGC and manifest/raster.json stop advertising it
+    together -- with its time axis left intact rather than mutilated for
+    nothing."""
+    record = _series_record(
+        steps=["2000-01"],
+        default_step="2000-01",
+        step_urls={"2000-01": "https://publisher.example.com/jan.tif"},
+        presets=_bloated_presets(),
+    )
+    rasters = {"synthcat/lst/mosaic/lst": record}
+    warnings: list[str] = []
+    documents.trim_raster_time_axes(rasters, warnings=warnings)
+
+    assert rasters == {}
+    # The axis is untouched -- nothing was gained by shortening it.
+    assert record["steps"] == ["2000-01"]
+    assert list(record["step_urls"]) == ["2000-01"]
+    assert len(warnings) == 1, warnings
+    assert "synthcat/lst/mosaic/lst" in warnings[0]
+    assert "removed" in warnings[0]
+    assert "oldest step(s)" not in warnings[0]
+
+
+def test_an_over_cap_record_is_advertised_by_nothing_at_all(tmp_path):
+    """The advertise/serve agreement end to end: after the trim pass, an
+    irreducibly over-cap record has no TileJSON, no manifest record and no
+    catalog-index entry -- the four writers cannot disagree."""
+    over_cap = _series_record(
+        steps=["2000-01"],
+        default_step="2000-01",
+        step_urls={"2000-01": "https://publisher.example.com/jan.tif"},
+        presets=_bloated_presets(),
+    )
+    fine = _raster_record(presets={"fwi": {"title": "FWI", "source": "renders"}})
+    full, gateway = _full_with_rasters(
+        {"unosat/series-collection/lst": over_cap, "unosat/fwi-rp10": fine}
+    )
+    warnings: list[str] = []
+    documents.trim_raster_time_axes(full["rasters"], warnings=warnings)
+    result = documents.write_documents(tmp_path, full, gateway)
+
+    assert "unosat/series-collection/lst" not in full["rasters"]
+    assert documents.renderable_rasters(full).keys() == {"unosat/fwi-rp10"}
+    manifest = json.loads((tmp_path / "manifest/raster.json").read_text())
+    assert manifest["rasters"].keys() == {"unosat/fwi-rp10"}
+    assert not (tmp_path / "raster" / "unosat" / "series-collection").exists()
+    assert not any("series-collection" in key for key in result.keys)
+    index = json.loads((tmp_path / "catalogs" / "unosat" / "index.json").read_text())
+    assert [entry["id"] for entry in index["rasters"]] == ["unosat/fwi-rp10"]
+    # ``build_raster_manifest``'s own cap check is a pure assertion now --
+    # it never sees an over-cap record, so it never warns.
+    assert not any("per-record cap" in w and "skipped" in w for w in result.warnings)
+
+
+def _long_label_steps(count: int) -> list[str]:
+    """Step labels long enough that the label list ALONE blows the cap --
+    a publisher's own partition values may be up to a full path segment
+    long, so a few hundred of them reach 64 KiB."""
+    return [f"{index:04d}" + "x" * 180 for index in range(count)]
+
+
+def test_trimming_a_stepped_mosaic_pops_the_dropped_steps_documents(tmp_path):
+    """P3-d: a trimmed step's whole per-step document tree must not be
+    built or published -- the engine refuses any step absent from the
+    manifest's own axis, so those documents are unreachable dead weight."""
+    labels = _long_label_steps(400)
+    record = _mosaic_record(
+        mosaic={"minzoom": 8, "maxzoom": 12, "bounds": [0.0, 0.0, 1.0, 1.0]},
+        steps=labels,
+        default_step=labels[-1],
+    )
+    record["step_mosaics"] = {
+        label: {"minzoom": 8, "maxzoom": 12, "bounds": [0.0, 0.0, 1.0, 1.0], "items": []}
+        for label in labels
+    }
+    rasters = {_MOSAIC_RASTER_ID: record}
+    warnings: list[str] = []
+    documents.trim_raster_time_axes(rasters, warnings=warnings)
+
+    kept = record["steps"]
+    assert 1 < len(kept) < len(labels)
+    assert list(record["step_mosaics"]) == kept
+    assert len(warnings) == 1, warnings
+    assert "oldest step(s)" in warnings[0]
+
+
 def test_a_record_with_no_time_axis_has_no_t_key():
     assert "t" not in documents._compact_raster_record(_raster_record())
 

@@ -1381,7 +1381,11 @@ def build_raster_manifest(
                     f"raster {raster_id!r}: compact manifest record is "
                     f"{compacted_bytes} bytes, over the {MAX_RASTER_RECORD_BYTES}-byte "
                     "per-record cap (first live sync: oversized colormaps made the "
-                    "whole manifest unwritable); skipped"
+                    "whole manifest unwritable); skipped. This is an assertion that is "
+                    "never expected to fire: trim_raster_time_axes already trimmed or "
+                    "REMOVED every over-cap record from full['rasters'], so reaching "
+                    "here means this document was built from an untrimmed full.json "
+                    "and the other writers may be advertising this record"
                 )
                 continue
             rasters_out[raster_id] = compacted
@@ -1400,20 +1404,24 @@ def build_raster_manifest(
 #: Task 3's own report, not invented around here).
 #: One compact manifest record's byte budget (contracts.md §8's "one bad
 #: record costs only itself", applied to size): a record over this is
-#: skipped with a warning rather than ever making manifest/raster.json
-#: itself unwritable against documents.py's 8 MiB per-document limit.
+#: trimmed, and failing that removed from ``full["rasters"]`` altogether
+#: (``trim_raster_time_axes``), rather than ever making
+#: manifest/raster.json itself unwritable against documents.py's 8 MiB
+#: per-document limit -- or being skipped from that manifest alone while
+#: the other writers go on advertising it.
 MAX_RASTER_RECORD_BYTES = 65_536
 
 DEFAULT_RASTER_BOUNDS = (-180.0, -85.05112878, 180.0, 85.05112878)
 
 
 def trim_raster_time_axes(
-    rasters: Mapping[str, Any], *, warnings: list[str] | None = None
+    rasters: MutableMapping[str, Any], *, warnings: list[str] | None = None
 ) -> None:
     """Ruling R14, applied IN PLACE to ``full["rasters"]``: shorten any
     record whose COMPACT form (``_compact_raster_record``) would exceed
     ``MAX_RASTER_RECORD_BYTES`` until it fits, by dropping steps from the
-    OLDEST end of its time axis.
+    OLDEST end of its time axis -- and REMOVE any renderable record that
+    is still over the cap once there is nothing left to trim.
 
     Why here and not in ``build_raster_manifest``: a record over that cap
     used to be skipped from ``manifest/raster.json`` alone, while the FULL
@@ -1434,22 +1442,53 @@ def trim_raster_time_axes(
 
     One step is never dropped: an axis of one is left alone even if it
     still does not fit, because the record's own ``read_url`` names it.
-    Such a record is then skipped by ``build_raster_manifest``'s cap check,
-    which is the backstop this function does not replace."""
+
+    **What happens when trimming cannot close the gap** (review of PR #93,
+    finding 2). An over-cap record need not be step-driven at all: an
+    oversized classification colormap in ``presets`` is the documented
+    live cause, and a single-step record cannot be shortened either. Such
+    a record used to be left in ``full["rasters"]`` and skipped by
+    ``build_raster_manifest`` alone -- the same advertise-then-404 this
+    ruling exists to remove, only persistent: TileJSON, WMTS and OGC kept
+    advertising a record the engine's manifest never carried. So it is
+    REMOVED from ``full["rasters"]`` here, in this one pass, before any
+    document is written from it, with one warning naming the record and
+    its byte size. ``build_raster_manifest``'s own cap check then becomes a
+    pure assertion -- it can no longer be reached.
+
+    The trim loop also stops as soon as an iteration fails to reduce the
+    serialized size, so a non-step-driven oversize falls through to that
+    removal with its axis intact rather than being mutilated for nothing;
+    and a removed record gets the removal warning ALONE, never the
+    "every step still advertised is still servable" one, which would be
+    false of a record nothing advertises.
+
+    Only a RENDERABLE record (one with presets, ``renderable_rasters``) is
+    ever removed: a record with no preset is already excluded from
+    /raster, WMTS, OGC and TileJSON by §6/§18, and the catalog index's
+    ``rasters_unrenderable`` array still has to name it and why.
+
+    ``step_mosaics`` is popped in lockstep with ``steps`` too (P3-d): a
+    dropped step's whole per-step document tree would otherwise still be
+    built and published every run, unreachable -- the engine refuses any
+    step absent from the manifest's own axis."""
     collected = warnings if warnings is not None else []
+
+    def _compact_size(record: Mapping[str, Any]) -> int | None:
+        """``None`` when the compact form cannot be built at all -- a
+        malformed record is ``build_raster_manifest``'s own warning to
+        make, once, rather than this function's to make twice."""
+        try:
+            return len(json.dumps(_compact_raster_record(record)).encode("utf-8"))
+        except Exception:  # noqa: BLE001 - see above.
+            return None
+
     for raster_id, record in sorted(rasters.items()):
-        if not isinstance(record, MutableMapping) or not record.get("steps"):
+        if not isinstance(record, MutableMapping):
             continue
         dropped = 0
-        while True:
-            try:
-                size = len(json.dumps(_compact_raster_record(record)).encode("utf-8"))
-            except Exception:  # noqa: BLE001 - a malformed record is
-                # ``build_raster_manifest``'s own warning to make, once,
-                # rather than this function's to make twice.
-                break
-            if size <= MAX_RASTER_RECORD_BYTES:
-                break
+        size = _compact_size(record)
+        while size is not None and size > MAX_RASTER_RECORD_BYTES:
             steps = list(record.get("steps") or ())
             if len(steps) <= 1:
                 break
@@ -1460,16 +1499,43 @@ def trim_raster_time_axes(
                 record["step_urls"] = {
                     label: url for label, url in step_urls.items() if label != oldest
                 }
+            step_mosaics = record.get("step_mosaics")
+            if isinstance(step_mosaics, Mapping):
+                record["step_mosaics"] = {
+                    label: payload
+                    for label, payload in step_mosaics.items()
+                    if label != oldest
+                }
             dropped += 1
-        if dropped:
-            kept = list(record.get("steps") or ())
-            collected.append(
-                f"raster {raster_id!r}: its compact manifest record exceeded the "
-                f"{MAX_RASTER_RECORD_BYTES}-byte per-record cap, so the {dropped} "
-                f"oldest step(s) of its time axis were dropped (oldest step served "
-                f"now: {kept[0]!r} of {len(kept)}); every step still advertised is "
-                "still servable"
-            )
+            after = _compact_size(record)
+            if after is not None and after >= size:
+                # Dropping a step bought nothing: whatever is over the cap
+                # is not the axis, so stop before mutilating it further.
+                size = after
+                break
+            size = after
+        if size is None or size <= MAX_RASTER_RECORD_BYTES:
+            if dropped:
+                kept = list(record.get("steps") or ())
+                collected.append(
+                    f"raster {raster_id!r}: its compact manifest record exceeded the "
+                    f"{MAX_RASTER_RECORD_BYTES}-byte per-record cap, so the {dropped} "
+                    f"oldest step(s) of its time axis were dropped (oldest step served "
+                    f"now: {kept[0]!r} of {len(kept)}); every step still advertised is "
+                    "still servable"
+                )
+            continue
+        if not record.get("presets"):
+            # Not advertised by any of the four writers in the first place.
+            continue
+        rasters.pop(raster_id, None)
+        collected.append(
+            f"raster {raster_id!r}: its compact manifest record is still {size} bytes "
+            f"after step-trimming, over the {MAX_RASTER_RECORD_BYTES}-byte per-record "
+            "cap, so the whole record is removed -- full.json, its TileJSONs, WMTS and "
+            "OGC stop advertising it together with manifest/raster.json, rather than "
+            "advertising what the engine cannot load"
+        )
 
 
 def _raster_center(bounds: Sequence[float], minzoom: int, maxzoom: int) -> list[float]:

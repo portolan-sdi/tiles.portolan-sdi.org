@@ -123,6 +123,9 @@ lists what data exists; this service serves tiles for it.
 - `{e["catalog_index"]}`: one catalog's tilesets, styles and raster
   records, each with a ready-to-paste URL. `{{catalog}}` is the registry's
   own `portolan_registry:id` for that catalog. See "The registry" below.
+  A raster entry carries `"temporal": true` when it has a time axis, so
+  finding a catalog's temporal rasters never needs fetching a TileJSON
+  per (record, preset) just to find out.
 - [{PUBLIC_BASE}/lookup.json]({PUBLIC_BASE}/lookup.json) and
   `{e["href_lookup_shard"]}`: resolve a
   publisher's own archive URL to the tileset/raster ID(s) served here.
@@ -152,9 +155,13 @@ lists what data exists; this service serves tiles for it.
   date from one optional **step** segment, immediately before `{{z}}`:
   `/raster/{{raster_id}}/{{preset}}/{{step}}/{{z}}/{{x}}/{{y}}.png`. With no
   step segment you get the newest. The step labels are the publisher's
-  own partition values, and are discoverable without guessing: the
-  record's TileJSON carries `steps` (oldest first) and `default_step`,
-  and WMTS advertises the same list as a `TIME` dimension.
+  own partition values where declared, else derived `YYYY-MM` month
+  labels, and are discoverable without guessing: the record's TileJSON
+  carries `steps` (oldest first) and `default_step`, and WMTS advertises
+  the same list as a `TIME` dimension. A step not in that TileJSON's
+  `steps` list returns `404`; the list is exhaustive (a very long history
+  is trimmed from the oldest end), so a 404 there means the step never
+  existed or was trimmed, not a guess gone wrong.
 - [Thumbnails]({e["thumbnails_index"]}): a self-describing discovery
   document for the thumbnail mirror.
 

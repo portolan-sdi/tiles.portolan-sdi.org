@@ -107,6 +107,16 @@ def manifest_doc(fixture_paths) -> dict:
                 "p": {
                     "natural": {"i": [1, 2, 3]},
                     "empty": {},
+                    # task-10 brief: "f" color_formula, applied after any
+                    # rescale -- proven against the same bidx/rescale as
+                    # "stretched" so the only difference is the formula.
+                    "stretched": {"i": [1, 2, 3], "r": [[0, 255]]},
+                    "stretched-gamma": {
+                        "i": [1, 2, 3],
+                        "r": [[0, 255]],
+                        "f": "gamma rgb 0.55",
+                    },
+                    "bogus-formula": {"i": [1, 2, 3], "f": "not a real formula"},
                 },
             },
             NODATA_ID: {

@@ -84,7 +84,8 @@
         "colormap_name": { "type": "string", "minLength": 1 },
         "nodata": { "type": ["number", "array", "null"] },
         "resampling": { "type": "string", "minLength": 1 },
-        "sel": { "type": "object" }
+        "sel": { "type": "object" },
+        "color_formula": { "type": "string", "minLength": 1 }
       },
       "additionalProperties": false,
       "minProperties": 1

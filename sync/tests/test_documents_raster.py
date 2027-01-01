@@ -13,6 +13,7 @@ supplies the rest of a valid ``full``/``gateway`` pair.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -20,7 +21,7 @@ import jsonschema
 import pytest
 from _manifest_fixtures import NOW_ISO, PUBLIC_BASE, build_full_and_gateway
 
-from portolan_tiles_sync import documents, publish
+from portolan_tiles_sync import documents, presets, publish
 
 SCHEMA_PATH = Path(__file__).resolve().parents[2] / "schema" / "manifest-raster.schema.json"
 
@@ -135,6 +136,26 @@ def test_compact_preset_keeps_a_real_nodata_of_zero():
     # truthiness: nodata=0 is a legitimate, different value from "no
     # nodata set at all").
     assert documents.compact_preset({"nodata": 0}) == {"d": 0}
+
+
+def test_a_colour_formula_survives_into_the_compact_preset():
+    # task-10 brief, step 1's own test: the exponent a stretch needs has
+    # nowhere else to live in the compact preset shape. ``compact_preset``
+    # takes a ``Mapping`` (every real call site hands it
+    # ``dataclasses.asdict(preset)``, never the ``Preset`` object itself --
+    # manifest.py:3562/3647), so the ``Preset`` the brief builds is passed
+    # through ``dataclasses.asdict`` here rather than directly, matching
+    # that contract; the field name, compact letter and value are exactly
+    # the brief's own.
+    compact = documents.compact_preset(
+        dataclasses.asdict(presets.Preset(rescale=[[0, 2500]], color_formula="gamma rgb 0.55"))
+    )
+    assert compact["f"] == "gamma rgb 0.55"
+
+
+def test_an_absent_colour_formula_is_omitted_from_the_compact_preset():
+    compact = documents.compact_preset(dataclasses.asdict(presets.Preset(rescale=[[0, 2500]])))
+    assert "f" not in compact
 
 
 def test_an_all_empty_compact_preset_is_a_valid_renderable_dict_not_falsy():

@@ -109,7 +109,19 @@ LADDER = ("override", "renders", "classes", "classes_sidecar", "rgb", "statistic
 #: brief). ``sel`` is not in this list: it is a Zarr-only concept the STAC
 #: render extension itself does not define, so it is only ever set by
 #: ``from_override`` for a Zarr preset (``zarr_presets_for``).
-_PASSTHROUGH_FIELDS = ("bidx", "rescale", "colormap", "colormap_name", "nodata", "resampling")
+#: ``color_formula`` (task-10 brief) is the one field here that is also
+#: VALIDATED at parse time (``_valid_color_formula``) -- every other field
+#: here is passed through unchecked, left for the engine's own render-time
+#: error handling to catch.
+_PASSTHROUGH_FIELDS = (
+    "bidx",
+    "rescale",
+    "colormap",
+    "colormap_name",
+    "nodata",
+    "resampling",
+    "color_formula",
+)
 _OVERRIDE_FIELDS = (*_PASSTHROUGH_FIELDS, "sel")
 
 #: portolan-browser's ``TRANSPARENT_CLASS_NAMES`` (renders.js), normalized
@@ -133,6 +145,15 @@ def _normalize_name(name: object) -> str:
     return str(name or "").lower().replace(" ", "").replace("-", "").replace("_", "")
 
 
+def _valid_color_formula(value: object) -> bool:
+    """Whether a preset's ``color_formula`` (task-10 brief) is fit to
+    carry through: a non-empty string, nothing more. rio-tiler
+    (``ImageData.apply_color_formula``) owns the formula's own grammar --
+    this never re-parses it, and a formula it rejects at render time is
+    the engine's own 502, not this module's job to pre-empt."""
+    return isinstance(value, str) and len(value) > 0
+
+
 @dataclass(frozen=True, slots=True)
 class Preset:
     """One render preset (contracts.md §18's compact-preset fields, pre-
@@ -148,6 +169,9 @@ class Preset:
     resampling: str | None = None
     #: The Zarr ``time``/``band`` pin dict (``None`` for a COG preset).
     sel: Mapping[str, Any] | None = None
+    #: rio-tiler's render-time colour stretch (task-10 brief), e.g.
+    #: ``"gamma rgb 0.55"``; applied by the engine AFTER ``rescale``.
+    color_formula: str | None = None
     title: str | None = None
 
 
@@ -304,6 +328,12 @@ def from_override(override: Mapping[str, Mapping[str, Any]] | None) -> dict[str,
             continue
         if not isinstance(spec, Mapping):
             continue
+        if "color_formula" in spec and not _valid_color_formula(spec["color_formula"]):
+            logger.warning(
+                "override preset %r: color_formula must be a non-empty string; preset dropped",
+                preset_id,
+            )
+            continue
         fields = {name: spec[name] for name in _OVERRIDE_FIELDS if name in spec}
         title = spec.get("title") if isinstance(spec.get("title"), str) else None
         out[preset_id] = Preset(title=title, **fields)
@@ -322,7 +352,10 @@ def from_renders(original: Mapping[str, Any], asset_key: str) -> dict[str, Prese
     reading). The key becomes the preset id verbatim (§18 point 2); a key
     outside the grammar, or any render field outside
     ``bidx``/``rescale``/``colormap``/``colormap_name``/``nodata``/
-    ``resampling``, is dropped with a warning rather than guessed at."""
+    ``resampling``/``color_formula``, is dropped with a warning rather than
+    guessed at. A ``color_formula`` present but not a non-empty string
+    (task-10 brief) drops the WHOLE preset, not just that field -- see
+    ``_valid_color_formula``."""
     renders = original.get("renders")
     if not isinstance(renders, Mapping):
         return {}
@@ -334,6 +367,12 @@ def from_renders(original: Mapping[str, Any], asset_key: str) -> dict[str, Prese
         if isinstance(assets, list) and assets and asset_key not in assets:
             continue
         if not _accept_preset_id(preset_id, rung="renders"):
+            continue
+        if "color_formula" in render and not _valid_color_formula(render["color_formula"]):
+            logger.warning(
+                "renders[%r]: color_formula must be a non-empty string; preset dropped",
+                preset_id,
+            )
             continue
         fields: dict[str, Any] = {}
         for name in _PASSTHROUGH_FIELDS:
@@ -603,7 +642,7 @@ _UNSERVABLE_BAND_COUNTS = frozenset({2})
 
 def no_rung_can_match(
     original: Mapping[str, Any],
-    asset_key: str | None,
+    asset_key: str | Sequence[str] | None,
     *,
     has_override: bool = False,
     has_sidecar: bool = False,
@@ -611,6 +650,15 @@ def no_rung_can_match(
     """A reason this asset can earn no preset from any rung, decided from
     METADATA ALONE -- or ``None`` when that cannot be proven without
     probing (#36 G2b follow-up).
+
+    ``asset_key`` accepts a band group's ordered ``Sequence[str]`` as well
+    as a bare ``str`` (carried from task-7's review): ``_asset_entry``
+    resolves either shape to its first key via ``_first_asset_key``,
+    exactly as ``presets_for`` already documents for its own identical
+    parameter. This widens the annotation and this docstring only -- the
+    one call site (``manifest.py``'s ``_attach_raster_mosaics``, through
+    ``_MosaicTarget.asset_key``) passes a bare ``str`` today, and the
+    body's behavior for that case is unchanged.
 
     Exists so an item-level mosaic nobody can serve is refused before its
     scan is paid for, rather than after. ``ftw-global-data-2e``'s nine year

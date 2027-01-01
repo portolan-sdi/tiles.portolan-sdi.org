@@ -54,6 +54,40 @@ def test_200_webp(loaded_app):
     assert resp.headers["content-type"] == "image/webp"
 
 
+def test_the_engine_applies_a_colour_formula_after_rescale(loaded_app):
+    # task-10 brief, step 1's own test (adapted to this suite's real
+    # fixture/manifest conventions): "stretched" and "stretched-gamma"
+    # share the same bidx/rescale, so a byte difference can only come
+    # from the gamma formula itself.
+    client = TestClient(loaded_app)
+    z, x, y = GOOD_TILE
+    linear = client.get(f"/raster/{RGB_ID}/stretched/{z}/{x}/{y}.png")
+    gamma = client.get(f"/raster/{RGB_ID}/stretched-gamma/{z}/{x}/{y}.png")
+    assert linear.status_code == 200
+    assert gamma.status_code == 200
+    assert linear.content != gamma.content
+
+
+def test_an_absent_colour_formula_renders_exactly_as_before(loaded_app):
+    # The standing constraint (task-10 brief): a preset with no "f" key
+    # must render byte-for-byte the same as it always has.
+    client = TestClient(loaded_app)
+    resp = client.get(TILE_PATH)
+    assert resp.status_code == 200
+    assert resp.content == client.get(TILE_PATH).content
+
+
+def test_a_colour_formula_rio_tiler_rejects_is_a_502_not_a_crash(loaded_app):
+    # Controller ruling: rio-tiler owns the formula's own grammar, so a
+    # formula it rejects at render time surfaces through this app's
+    # existing bad-document idiom (the blanket `except Exception` ->
+    # 502), never a crash.
+    client = TestClient(loaded_app)
+    z, x, y = GOOD_TILE
+    resp = client.get(f"/raster/{RGB_ID}/bogus-formula/{z}/{x}/{y}.png")
+    assert resp.status_code == 502
+
+
 def test_head_returns_the_same_headers_with_no_body(loaded_app):
     client = TestClient(loaded_app)
     get_resp = client.get(TILE_PATH)

@@ -59,6 +59,30 @@ def test_overrides_schema_accepts_a_well_formed_raster_override():
     assert errors == []
 
 
+def test_overrides_schema_accepts_a_colour_formula():
+    data = {
+        "rasters": {
+            "cat/col/data": {
+                "presets": {"natural": {"rescale": [[0, 2500]], "color_formula": "gamma rgb 0.55"}}
+            }
+        }
+    }
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors == []
+
+
+def test_overrides_schema_rejects_an_empty_colour_formula():
+    data = {"rasters": {"cat/col/data": {"presets": {"natural": {"color_formula": ""}}}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_overrides_schema_rejects_a_non_string_colour_formula():
+    data = {"rasters": {"cat/col/data": {"presets": {"natural": {"color_formula": 3}}}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
 def test_overrides_schema_rejects_an_unknown_preset_field():
     data = {
         "rasters": {
@@ -276,6 +300,25 @@ def test_load_overrides_file_parses_raster_presets(tmp_path: Path):
     assert entry.attribution == "Nicer Co"
     assert entry.presets["custom"] == {"colormap_name": "viridis", "bidx": [1]}
     assert entry.presets["field-forecast"]["sel"] == {"time": "2024-01-01", "band": "field"}
+
+
+def test_load_overrides_file_parses_a_colour_formula(tmp_path: Path):
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        rasters:
+          cat/col/data:
+            presets:
+              natural:
+                rescale: [[0, 2500]]
+                color_formula: "gamma rgb 0.55"
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    entry = result.overrides.rasters["cat/col/data"]
+    assert entry.presets["natural"]["color_formula"] == "gamma rgb 0.55"
 
 
 def test_load_overrides_file_parses_the_mosaic_flag(tmp_path: Path):

@@ -1233,7 +1233,8 @@ def _write_critical(out_dir: Path, key: str, doc: Any, *, keys: list[str]) -> No
 
 #: contracts.md §18's compact preset key map -- exhaustive, in the order
 #: the contract lists them: "i" bidx, "r" rescale, "m" colormap, "n"
-#: colormap_name, "d" nodata, "s" resampling, "e" sel.
+#: colormap_name, "d" nodata, "s" resampling, "e" sel, "f" color_formula
+#: (task-10 brief, appended last).
 _COMPACT_PRESET_KEYS: tuple[tuple[str, str], ...] = (
     ("bidx", "i"),
     ("rescale", "r"),
@@ -1242,6 +1243,7 @@ _COMPACT_PRESET_KEYS: tuple[tuple[str, str], ...] = (
     ("nodata", "d"),
     ("resampling", "s"),
     ("sel", "e"),
+    ("color_formula", "f"),
 )
 
 

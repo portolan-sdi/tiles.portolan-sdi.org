@@ -107,7 +107,8 @@
         "n": { "type": "string" },
         "d": {},
         "s": { "type": "string" },
-        "e": { "type": "object" }
+        "e": { "type": "object" },
+        "f": { "type": "string" }
       },
       "additionalProperties": false
     }

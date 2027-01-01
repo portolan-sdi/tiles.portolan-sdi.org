@@ -197,6 +197,18 @@ def _render_args(preset: Mapping[str, Any]) -> dict[str, Any]:
         kwargs["colormap"] = {int(k): tuple(v) for k, v in preset["m"].items()}
     elif "n" in preset:
         kwargs["colormap"] = DEFAULT_COLORMAPS.get(preset["n"])
+    if "f" in preset:
+        # task-10 brief: rio-tiler's own `render_image` applies `rescale`
+        # (above) before `color_formula` internally (verified against the
+        # installed titiler.core -- see its own `render_image` source),
+        # so passing it through here rather than calling
+        # `image.apply_color_formula` by hand keeps that order correct
+        # without this app re-implementing it. A formula rio-tiler
+        # rejects at render time raises there, not here, and surfaces
+        # through `_render_tile`'s caller's existing blanket `except
+        # Exception` -> 502 (never a crash, never a guess at the
+        # formula's own grammar).
+        kwargs["color_formula"] = preset["f"]
     return kwargs
 
 

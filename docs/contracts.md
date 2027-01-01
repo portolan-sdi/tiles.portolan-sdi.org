@@ -605,7 +605,8 @@ Authority for generated documents; never read by a Lambda.
                                     "bidx": [1,2,3], "rescale": [[0,255]],
                                     "colormap": {}, "colormap_name": null,
                                     "nodata": null, "resampling": "nearest",
-                                    "sel": {"time": "2024-01-01", "band": "field"} } },
+                                    "sel": {"time": "2024-01-01", "band": "field"},
+                                    "color_formula": null } },
       "attribution": "…", "license": "…",
       "status": "ok|degraded|unavailable|retired",
       "first_seen": "…", "last_ok": "…", "last_probed": "…",
@@ -2062,11 +2063,15 @@ its own short key, since it costs no manifest bytes beyond what the key
 already held for a single asset, and a reader already has to branch on
 its JSON type to read `items`/`assets` the same way.
 
-**Compact preset shape (fix round 1, I1).** Each value of `"p"` above is a
-single-letter-keyed object, exhaustively: `"i"` bidx (the band-index list),
-`"r"` rescale, `"m"` colormap (the explicit map), `"n"` colormap_name (a
-named colormap), `"d"` nodata, `"s"` resampling, `"e"` sel (the Zarr
-`time`/`band` pin dict, `null` for a COG preset). A key with an empty/null
+**Compact preset shape (fix round 1, I1; `"f"` added by task-10 brief).**
+Each value of `"p"` above is a single-letter-keyed object, exhaustively:
+`"i"` bidx (the band-index list), `"r"` rescale, `"m"` colormap (the
+explicit map), `"n"` colormap_name (a named colormap), `"d"` nodata, `"s"`
+resampling, `"e"` sel (the Zarr `time`/`band` pin dict, `null` for a COG
+preset), `"f"` color_formula (rio-tiler's render-time colour stretch,
+e.g. `"gamma rgb 0.55"` -- applied by the engine AFTER `"r"` rescale; a
+non-empty string or the field is dropped entirely, never a guess at the
+formula's own grammar, which stays rio-tiler's). A key with an empty/null
 value is omitted rather than written `null`, as §8's style `sources`
 entries already omit an empty `attribution` rather than write it. `title`
 and `source` do **not** survive into the compact form:

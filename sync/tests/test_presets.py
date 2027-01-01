@@ -453,6 +453,53 @@ def test_default_is_still_rung_6s_own_hardcoded_output_id():
 
 
 # ---------------------------------------------------------------------------
+# color_formula (task-10 brief): a render-extension passthrough field
+# (``_PASSTHROUGH_FIELDS``), validated at parse time -- rio-tiler owns the
+# formula's own grammar (never re-parsed here); this module only checks it
+# is a non-empty string, dropping the WHOLE preset (not just the field)
+# with a warning when it is not, same as every other grammar violation a
+# rung can find.
+# ---------------------------------------------------------------------------
+
+
+def test_a_colour_formula_survives_from_renders():
+    original = {
+        "renders": {"natural": {"rescale": [[0, 2500]], "color_formula": "gamma rgb 0.55"}}
+    }
+    preset = presets.from_renders(original, "data")["natural"]
+    assert preset.color_formula == "gamma rgb 0.55"
+
+
+def test_a_colour_formula_survives_from_override():
+    preset = presets.from_override(
+        {"natural": {"rescale": [[0, 2500]], "color_formula": "gamma rgb 0.55"}}
+    )["natural"]
+    assert preset.color_formula == "gamma rgb 0.55"
+
+
+def test_an_absent_colour_formula_is_none():
+    preset = presets.from_renders({"renders": {"natural": {"rescale": [[0, 2500]]}}}, "data")[
+        "natural"
+    ]
+    assert preset.color_formula is None
+
+
+def test_a_non_string_colour_formula_drops_the_whole_renders_preset(caplog):
+    original = {"renders": {"natural": {"rescale": [[0, 2500]], "color_formula": 3}}}
+    with caplog.at_level(logging.WARNING, logger="portolan_tiles_sync.presets"):
+        result = presets.from_renders(original, "data")
+    assert result == {}
+    assert "color_formula" in caplog.text
+
+
+def test_an_empty_string_colour_formula_drops_the_whole_override_preset(caplog):
+    with caplog.at_level(logging.WARNING, logger="portolan_tiles_sync.presets"):
+        result = presets.from_override({"natural": {"color_formula": ""}})
+    assert result == {}
+    assert "color_formula" in caplog.text
+
+
+# ---------------------------------------------------------------------------
 # The Zarr branch
 # ---------------------------------------------------------------------------
 

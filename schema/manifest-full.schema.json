@@ -251,6 +251,7 @@
         "nodata": {},
         "resampling": { "type": ["string", "null"] },
         "sel": { "type": ["object", "null"] },
+        "color_formula": { "type": ["string", "null"] },
         "title": { "type": ["string", "null"] }
       },
       "additionalProperties": false

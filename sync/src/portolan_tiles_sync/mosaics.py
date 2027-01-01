@@ -261,6 +261,16 @@ MOSAIC_QUADKEY_ZOOM = 8
 #: never mosaiced -- see module docstring).
 ITEMS_ASSET_KEYS = ("geoparquet-items", "items", "quads")
 
+#: The one extra key ``item_mirror_assets`` accepts for an ITEM's own
+#: mirror, and only when it carries ``MIRROR_TYPE``:
+#: ``sentinel-2-quarterly-cloudless-mosaics`` keys each quarter's
+#: ``items.parquet`` ``data`` and roles it ``["data"]``, so neither the
+#: spec role nor ``ITEMS_ASSET_KEYS`` claims it. Deliberately NOT in
+#: ``ITEMS_ASSET_KEYS``: ``data`` is what most collections key their one
+#: COLLECTION-level raster asset, and a key-only match there would point
+#: the items scan at a GeoTIFF.
+ITEM_MIRROR_FALLBACK_KEY = "data"
+
 #: ``portolan-spec`` ``formats.md`` ("Item mirror") makes exactly this
 #: role/type pair a MUST for a scene collection's own item mirror, so it
 #: -- not the asset KEY -- is what ``items_asset_href`` resolves first
@@ -367,19 +377,27 @@ def _asset_href(asset: object) -> str | None:
     return href if isinstance(href, str) and href else None
 
 
-def _is_mirror_asset(asset: object) -> bool:
-    """Whether ``asset`` is a spec-conformant item mirror: role
-    ``collection-mirror`` AND media type ``application/vnd.apache.
-    parquet`` (any media-type parameters ignored), with an href."""
+def _is_parquet_asset(asset: object) -> bool:
+    """Whether ``asset`` has an href and media type ``application/vnd.
+    apache.parquet`` (any media-type parameters ignored) -- the type half
+    of ``_is_mirror_asset``, on its own for the item-level ``data`` key
+    fallback in ``item_mirror_assets``."""
     if not isinstance(asset, Mapping) or _asset_href(asset) is None:
-        return False
-    roles = asset.get("roles")
-    if not (isinstance(roles, (list, tuple)) and MIRROR_ROLE in roles):
         return False
     asset_type = asset.get("type")
     if not isinstance(asset_type, str):
         return False
     return asset_type.split(";")[0].strip().lower() == MIRROR_TYPE
+
+
+def _is_mirror_asset(asset: object) -> bool:
+    """Whether ``asset`` is a spec-conformant item mirror: role
+    ``collection-mirror`` AND media type ``application/vnd.apache.
+    parquet`` (any media-type parameters ignored), with an href."""
+    if not (isinstance(asset, Mapping) and _is_parquet_asset(asset)):
+        return False
+    roles = asset.get("roles")
+    return isinstance(roles, (list, tuple)) and MIRROR_ROLE in roles
 
 
 def _mirror_key_rank(key: str) -> tuple[int, str]:
@@ -409,7 +427,14 @@ def items_asset_href(collection_original: Mapping[str, Any]) -> str | None:
        type -- the pre-#39 behaviour, kept because real registry
        catalogs do key their mirror correctly while rolling it wrongly.
     """
-    assets = collection_original.get("assets")
+    return _mirror_href(collection_original, ITEMS_ASSET_KEYS)
+
+
+def _mirror_href(document: Mapping[str, Any], keys: Sequence[str]) -> str | None:
+    """``items_asset_href``'s resolution, parameterized by the key
+    fallback so an ITEM's own mirror (``item_mirror_assets``) resolves by
+    the same rules against a different key list."""
+    assets = document.get("assets")
     if not isinstance(assets, Mapping):
         return None
     by_role = sorted(
@@ -418,7 +443,7 @@ def items_asset_href(collection_original: Mapping[str, Any]) -> str | None:
     )
     if by_role:
         return _asset_href(assets[by_role[0]])
-    for key in ITEMS_ASSET_KEYS:
+    for key in keys:
         href = _asset_href(assets.get(key))
         if href is not None:
             return href
@@ -468,6 +493,54 @@ def overview_asset_href(collection_original: Mapping[str, Any]) -> str | None:
         return None
     key = OVERVIEW_ROLE if OVERVIEW_ROLE in keys else keys[-1]
     return _asset_href(assets[key])
+
+
+def item_mirror_assets(
+    item_document: Mapping[str, Any], item_href: str
+) -> tuple[str | None, str | None]:
+    """``(that Item's own item-mirror href, that Item's own overview COG
+    href)``, each absolute or ``None`` (task-3 brief).
+
+    **Why an ITEM carries a mirror at all.** A collection whose real unit
+    of publication is a period -- ``sentinel-2-quarterly-cloudless-
+    mosaics``' quarters -- puts each period's own ``items.parquet`` and
+    overview COG on that period's Item, not on the collection. Detection
+    therefore gains a second, clearly separated source: the collection's
+    own assets (``items_asset_href``/``overview_asset_href``) for the
+    collection-level mosaics, and this for the one Item an
+    ``overrides.yaml`` id names. Nothing here crawls: the caller has
+    already fetched exactly one Item document, for exactly one id.
+
+    Both hrefs resolve against ``item_href`` -- the Item document's OWN
+    url, not its directory -- which is what ``urljoin`` wants and what
+    ``_resolve_item_href`` already does for an item asset.
+
+    The mirror resolves by the same rules as a collection's
+    (``_mirror_href``: role ``collection-mirror`` with the parquet type
+    first, whatever its key, then ``ITEMS_ASSET_KEYS`` by key), with one
+    extra fallback: the key ``data`` **carrying the parquet media type**.
+    ``sentinel-2-quarterly-cloudless-mosaics`` roles its quarter mirror
+    ``["data"]`` and keys it ``data``, so nothing above claims it. The
+    type is required for that key alone because ``data`` names no format
+    the way ``geoparquet-items`` does -- without it, an Item whose
+    ``data`` asset is a thumbnail or a COG would point the DuckDB scan at
+    something that is not an items table at all.
+
+    The overview resolves through ``overview_asset_href`` unchanged: it
+    reads only ``assets``, and role ``overview`` plus an ``image/tiff``
+    type means the same thing on an Item as on a Collection.
+    """
+    mirror = _mirror_href(item_document, ITEMS_ASSET_KEYS)
+    if mirror is None:
+        assets = item_document.get("assets")
+        candidate = assets.get(ITEM_MIRROR_FALLBACK_KEY) if isinstance(assets, Mapping) else None
+        if _is_parquet_asset(candidate):
+            mirror = _asset_href(candidate)
+    overview = overview_asset_href(item_document)
+    return (
+        urljoin(item_href, mirror) if mirror is not None else None,
+        urljoin(item_href, overview) if overview is not None else None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -962,10 +1035,30 @@ def item_bases(
     correcting all 19 that 404ed. The remaining 2 have no such links and
     no absolute base anywhere -- see ``_resolve_item_href``.
     """
+    return {
+        item_id: href.rsplit("/", 1)[0] + "/"
+        for item_id, href in item_hrefs(collection_original, collection_href).items()
+    }
+
+
+def item_hrefs(
+    collection_original: Mapping[str, Any], collection_href: str
+) -> dict[str, str]:
+    """``{item id: that item's own absolute JSON href}``, read from the
+    collection's own ``rel="item"`` links -- ``item_bases``' own map
+    before the directory is taken off each href.
+
+    Detection needs the document itself, not its folder, for the one Item
+    an ``overrides.yaml`` id names (``manifest._mosaic_targets``): that
+    href is the only thing that says where the quarter's own mirror and
+    overview are declared. Keyed by the item JSON's filename stem, first
+    link wins on a duplicate -- every rule in ``item_bases``' docstring,
+    because that function is now this one.
+    """
     links = collection_original.get("links")
     if not isinstance(links, (list, tuple)):
         return {}
-    bases: dict[str, str] = {}
+    hrefs: dict[str, str] = {}
     for link in links:
         if not isinstance(link, Mapping) or link.get("rel") != ITEM_LINK_REL:
             continue
@@ -975,10 +1068,10 @@ def item_bases(
         absolute = urljoin(collection_href, href)
         name = absolute.rsplit("/", 1)[-1]
         stem = name.rsplit(".", 1)[0] if "." in name else name
-        if not stem or stem in bases:
+        if not stem or stem in hrefs:
             continue
-        bases[stem] = absolute.rsplit("/", 1)[0] + "/"
-    return bases
+        hrefs[stem] = absolute
+    return hrefs
 
 
 def _has_scheme(href: str) -> bool:

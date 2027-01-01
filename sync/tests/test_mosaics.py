@@ -2917,6 +2917,87 @@ def test_item_bases_resolves_an_absolute_item_link_too():
     assert bases == {"a": "https://other.example/x/a/"}
 
 
+def test_item_hrefs_maps_each_item_id_to_its_own_document():
+    """``item_bases``' own map before the directory is taken off it --
+    the item-level mirror detection needs the document, not its folder."""
+    assert mosaics.item_hrefs(
+        _collection_with_item_links("./quarter=2025.Q4/2025.Q4.json"),
+        "https://example.com/col/collection.json",
+    ) == {"2025.Q4": "https://example.com/col/quarter=2025.Q4/2025.Q4.json"}
+
+
+def test_item_mirror_assets_resolves_the_mirror_and_overview_by_role():
+    doc = {
+        "type": "Feature",
+        "id": "2025.Q4",
+        "assets": {
+            "data": {
+                "href": "./items.parquet",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["data"],
+            },
+            "overview": {
+                "href": "./overview.tif",
+                "type": "image/tiff; application=geotiff",
+                "roles": ["overview", "visual"],
+            },
+            "thumbnail": {"href": "./t.webp", "type": "image/webp", "roles": ["thumbnail"]},
+        },
+    }
+    mirror, overview = mosaics.item_mirror_assets(doc, "https://e.com/q=2025.Q4/2025.Q4.json")
+    assert mirror == "https://e.com/q=2025.Q4/items.parquet"
+    assert overview == "https://e.com/q=2025.Q4/overview.tif"
+
+
+def test_item_mirror_assets_prefers_the_collection_mirror_role_over_the_data_key():
+    """The spec-conformant role wins whatever its key, exactly as
+    ``items_asset_href`` resolves a collection's own mirror: the ``data``
+    key is only the fallback for the publisher who roles it ``["data"]``."""
+    doc = {
+        "assets": {
+            "data": {
+                "href": "./wrong.parquet",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["data"],
+            },
+            "mirror": {
+                "href": "./right.parquet",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["collection-mirror"],
+            },
+        }
+    }
+    mirror, overview = mosaics.item_mirror_assets(doc, "https://e.com/q/2025.Q4.json")
+    assert mirror == "https://e.com/q/right.parquet"
+    assert overview is None
+
+
+def test_item_mirror_assets_passes_an_absolute_href_through_unjoined():
+    doc = {
+        "assets": {
+            "data": {
+                "href": "https://other.example/x/items.parquet",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["data"],
+            }
+        }
+    }
+    assert mosaics.item_mirror_assets(doc, "https://e.com/q/2025.Q4.json") == (
+        "https://other.example/x/items.parquet",
+        None,
+    )
+
+
+def test_item_mirror_assets_is_empty_for_an_item_with_no_usable_asset():
+    assert mosaics.item_mirror_assets({}, "https://e.com/q/2025.Q4.json") == (None, None)
+    assert mosaics.item_mirror_assets({"assets": "nope"}, "https://e.com/a.json") == (None, None)
+    # A thumbnail is neither a mirror nor an overview, whatever it is keyed.
+    assert mosaics.item_mirror_assets(
+        {"assets": {"data": {"href": "./t.webp", "type": "image/webp", "roles": ["thumbnail"]}}},
+        "https://e.com/q/2025.Q4.json",
+    ) == (None, None)
+
+
 def test_mosaic_for_resolves_a_relative_href_against_the_item_link_base(tmp_path: Path):
     """The colombia shape: the item is TWO levels below the collection,
     under items/<item id>/, which the old {collection dir}/{item id}/

@@ -26,7 +26,7 @@ import jsonschema
 from _pmtiles_fixtures import build_archive
 from _raster_fixtures import build_cog_bytes
 
-from portolan_tiles_sync import manifest
+from portolan_tiles_sync import manifest, sources
 from portolan_tiles_sync.models import Collection
 
 FIXTURES = Path(__file__).parent / "fixtures" / "rasters"
@@ -872,6 +872,254 @@ def test_mosaic_targets_resolves_a_dot_collapse_collision_with_a_warning():
     assert any(
         "sanitizes to the id already claimed by" in warning for warning in warnings
     ), warnings
+
+
+# ---------------------------------------------------------------------------
+# Item-level mirror detection (task-3 brief)
+#
+# The sentinel-2 quarterly shape: the collection carries no mirror of its
+# own, and each quarter is an Item whose assets hold that quarter's
+# items.parquet and overview COG. An override id names the quarter BEFORE
+# ``/mosaic/`` -- the form ``_mosaic_targets`` used to reject outright.
+# ---------------------------------------------------------------------------
+
+_ITEM_MIRROR_DOC = {
+    "type": "Feature",
+    "id": "2025.Q4",
+    "assets": {
+        "data": {
+            "href": "./items.parquet",
+            "type": "application/vnd.apache.parquet",
+            "roles": ["data"],
+        },
+        "overview": {
+            "href": "./overview.tif",
+            "type": "image/tiff; application=geotiff",
+            "roles": ["overview"],
+        },
+    },
+}
+
+
+def _item_mosaic_collection(
+    *,
+    catalog: str = "s2",
+    collection_id: str = "mosaics",
+    asset_keys: tuple[str, ...] = ("B04", "B03", "B02"),
+    item_ids: tuple[str, ...] = ("2025.Q4",),
+    with_own_mirror: bool = False,
+) -> Collection:
+    """A collection whose quarters are Items: ``item_assets`` naming the
+    bands, one ``rel="item"`` link per quarter, and (unless
+    ``with_own_mirror``) no mirror asset of its own -- so auto-detection
+    proposes nothing and a test's target list is exactly the override's."""
+    original = _collection_original(
+        links=[
+            {"rel": "item", "href": f"./quarter={item_id}/{item_id}.json"}
+            for item_id in item_ids
+        ],
+        assets=(
+            {
+                "geoparquet-items": {
+                    "href": "./items.parquet",
+                    "type": "application/vnd.apache.parquet",
+                    "roles": ["collection-mirror"],
+                }
+            }
+            if with_own_mirror
+            else {}
+        ),
+    )
+    original["item_assets"] = {
+        key: {"type": "image/tiff; application=geotiff; profile=cloud-optimized"}
+        for key in asset_keys
+    }
+    original["extent"] = {"spatial": {"bbox": [[0.0, 0.0, 1.0, 1.0]]}}
+    return Collection(
+        catalog=catalog,
+        id=collection_id,
+        href=f"https://example.com/{catalog}/{collection_id}/collection.json",
+        title=None,
+        description=None,
+        license=None,
+        tilesets=(),
+        styles=(),
+        raster_assets=(),
+        zarr_assets=(),
+        original=original,
+    )
+
+
+def _band_group_override(
+    assets: tuple[str, ...], *, quadkey_zoom: int | None = None
+) -> sources.RasterOverrideEntry:
+    return sources.RasterOverrideEntry(
+        title=None,
+        attribution=None,
+        presets=None,
+        mosaic=True,
+        assets=assets,
+        quadkey_zoom=quadkey_zoom,
+    )
+
+
+def test_an_item_level_override_id_resolves_to_its_collection_and_band_group():
+    # The regression this task exists for: the quarter sits BEFORE /mosaic/.
+    fetched: list[str] = []
+
+    def fetch_item(href: str):
+        fetched.append(href)
+        return _ITEM_MIRROR_DOC
+
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {
+            "s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(
+                ("B04", "B03", "B02"), quadkey_zoom=10
+            )
+        },
+        warnings=warnings,
+        fetch_item=fetch_item,
+    )
+
+    assert [(t.raster_id, t.item_id, t.asset_keys) for t in targets] == [
+        ("s2/mosaics/2025.Q4/mosaic/B04-B03-B02", "2025.Q4", ("B04", "B03", "B02"))
+    ]
+    assert warnings == []
+    # The ITEM's own mirror, not the collection's -- the downstream build
+    # must scan that quarter's parquet and no other.
+    assert targets[0].items_href == (
+        "https://example.com/s2/mosaics/quarter=2025.Q4/items.parquet"
+    )
+    # Controller ruling: carried verbatim from the override entry.
+    assert targets[0].quadkey_zoom == 10
+    # ``asset_key`` stays readable for every untouched call site.
+    assert targets[0].asset_key == "B04"
+    assert fetched == ["https://example.com/s2/mosaics/quarter=2025.Q4/2025.Q4.json"]
+
+
+def test_an_item_level_override_coexists_with_the_collections_own_mosaics():
+    """The realistic shape: the collection ALSO carries a mirror, so
+    auto-detection proposes one single-band mosaic per item asset and the
+    item-level band group is an addition, not a replacement. Each
+    collection-level target keeps the collection's own mirror."""
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection(with_own_mirror=True)],
+        {
+            "s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(
+                ("B04", "B03", "B02")
+            )
+        },
+        warnings=[],
+        fetch_item=lambda href: _ITEM_MIRROR_DOC,
+    )
+
+    assert [target.raster_id for target in targets] == [
+        "s2/mosaics/2025.Q4/mosaic/B04-B03-B02",
+        "s2/mosaics/mosaic/B02",
+        "s2/mosaics/mosaic/B03",
+        "s2/mosaics/mosaic/B04",
+    ]
+    assert [target.items_href for target in targets[1:]] == [None, None, None]
+    assert targets[0].item_id == "2025.Q4"
+
+
+def test_an_override_naming_an_undeclared_band_warns_and_drops_the_group():
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/B4-B03-B02": _band_group_override(("B4", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=lambda href: _ITEM_MIRROR_DOC,
+    )
+
+    assert targets == []
+    assert any("B4" in warning for warning in warnings), warnings
+
+
+def test_an_item_level_override_is_dropped_when_the_segment_is_not_the_band_group():
+    """The id's last segment must BE what ``band_group_segment``
+    synthesizes: a mismatch would publish the group's tiles at a path the
+    override author never wrote."""
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/rgb": _band_group_override(("B04", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=lambda href: _ITEM_MIRROR_DOC,
+    )
+
+    assert targets == []
+    assert any("'B04-B03-B02'" in warning and "'rgb'" in warning for warning in warnings), warnings
+
+
+def test_an_item_level_override_naming_an_unlinked_item_warns_and_fetches_nothing():
+    fetched: list[str] = []
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection(item_ids=("2025.Q4",))],
+        {"s2/mosaics/2024.Q1/mosaic/B04-B03-B02": _band_group_override(("B04", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=fetched.append,
+    )
+
+    assert targets == []
+    assert fetched == []
+    assert any("2024.Q1" in warning for warning in warnings), warnings
+
+
+def test_an_item_level_override_whose_item_cannot_be_read_warns_and_is_skipped():
+    def fetch_item(href: str):
+        raise OSError("connection reset")
+
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(("B04", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=fetch_item,
+    )
+
+    assert targets == []
+    assert any("connection reset" in warning for warning in warnings), warnings
+
+
+def test_an_item_level_override_whose_item_carries_no_mirror_warns():
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(("B04", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=lambda href: {"type": "Feature", "assets": {}},
+    )
+
+    assert targets == []
+    assert any("no item-mirror asset" in warning for warning in warnings), warnings
+
+
+def test_detection_fetches_no_item_document_for_a_collection_with_no_item_override():
+    # The crawl fetches zero item documents today; this must stay true for
+    # the other 460 collections -- including one carrying a plain
+    # COLLECTION-level mosaic override, which names no item at all.
+    fetches: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection(catalog="other", collection_id="coll", with_own_mirror=True)],
+        {
+            "other/coll/mosaic/B04": sources.RasterOverrideEntry(
+                title=None, attribution=None, presets=None, mosaic=True
+            )
+        },
+        warnings=[],
+        fetch_item=fetches.append,
+    )
+
+    assert fetches == []
+    assert [target.raster_id for target in targets] == [
+        "other/coll/mosaic/B02",
+        "other/coll/mosaic/B03",
+        "other/coll/mosaic/B04",
+    ]
 
 
 def _prepare_two_mosaic_collections(tmp_path, *, small_rows: int, big_rows: int):

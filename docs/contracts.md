@@ -2257,6 +2257,44 @@ types), `false` **suppresses** one it did find, and the key's absence means
 neither. A `mosaic: false` that matches nothing this run is reported, the
 same way `deny.yaml`'s own unmatched entries are.
 
+**Item-level mirror detection (multi-asset RGB mosaics, task 3).** A
+`mosaic: true` override id takes one of two forms, and
+`manifest._override_mosaic_target` tries them in this order:
+
+- `{catalog}/{collection path}/mosaic/{asset segment}` — the
+  collection-level form above, scanning the collection's own item mirror
+  (`mosaics.items_asset_href`);
+- `{catalog}/{collection path}/{item id}/mosaic/{asset segment}` — the
+  **item-level** form, for a collection whose real unit of publication is
+  a period (`sentinel-2-quarterly-cloudless-mosaics`' quarters): each
+  period's own `items.parquet` and overview COG are declared on that
+  period's **Item**, not on the collection. The item id is one segment and
+  sits before the literal `mosaic` segment; the longest matching
+  collection path wins, so one collection cannot claim another's ids.
+  Such a target scans the mirror that Item declares
+  (`mosaics.item_mirror_assets` — role `collection-mirror` with the
+  parquet type first, then `mosaics.ITEMS_ASSET_KEYS` by key, then the key
+  `data` *carrying* the parquet type), never the collection's, which for
+  this shape holds some other period's table or none.
+
+**An Item document is fetched only for an item id an override names.**
+Detection reads the collection JSON the crawl already holds and nothing
+else; the item-level form adds exactly one `rel="item"` lookup
+(`mosaics.item_hrefs`) and one GET per such id, through the same
+https-only, timeout, size-capped reader as the crawl
+(`manifest._fetch_item_document`). An id whose item the collection does
+not link is skipped before any request; an unreachable, non-mapping, or
+mirror-less Item is skipped with a warning and costs that id alone (§8).
+
+An override's `assets:` (the ordered band group) is checked against the
+collection's declared `item_assets` **before**
+`mosaics.band_group_segment` runs, and the group must synthesize
+precisely the id's own last segment — a band the collection does not
+declare, a segment collision, an over-long join, or a mismatch between
+the synthesized segment and the id drops the group with a warning rather
+than serving a band group at a path nobody wrote. This applies to both id
+forms.
+
 **Host allowlist for mosaic item hrefs (#39, issue #36 "Host safety").**
 `deny.yaml`'s `hosts` is a denylist, which is the right shape for a
 collection-level asset an admin has seen; up to `MAX_MOSAIC_ITEMS`

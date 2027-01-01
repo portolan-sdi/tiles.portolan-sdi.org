@@ -1119,7 +1119,16 @@ _WEB_MERCATOR_CIRCUMFERENCE_M = 2 * math.pi * 6378137.0
 #: the nearest integer zoom.
 _METERS_PER_DEGREE = _WEB_MERCATOR_CIRCUMFERENCE_M / 360.0
 
-_GEOGRAPHIC_CRS_CODES = frozenset({"EPSG:4326", "EPSG:4269", "EPSG:4267"})
+#: Every spelling of a already-degrees CRS, prefixed or as bare digits
+#: for the same reason ``_WEB_MERCATOR_CRS_CODES`` carries both: an Esri
+#: ``spatial_reference`` object's numeric ``wkid`` reaches
+#: ``_is_geographic_crs`` through ``_crs_code`` as bare digits, and an
+#: ArcGIS service declaring plain ``{"wkid": 4326}`` is a real shape. A
+#: geographic CRS missing from this set costs its record the degree
+#: bounds it already had, so the two sets must stay symmetric.
+_GEOGRAPHIC_CRS_CODES = frozenset(
+    {"EPSG:4326", "EPSG:4269", "EPSG:4267", "4326", "4269", "4267"}
+)
 
 #: contracts.md §4's slippy-tile Web Mercator latitude limit -- the one
 #: definition in this package (``mosaics`` imports it for its own tile
@@ -1187,6 +1196,29 @@ def _crs_code(crs: object) -> str | None:
             if isinstance(value, str) and value:
                 return value
     return None
+
+
+def _crs_string(crs: object) -> str | None:
+    """The CRS string to RECORD for a store, as against ``_crs_code``'s
+    bare code for comparing: contracts.md §18 states a record's ``crs``
+    as a clean ``"EPSG:3857"``, and the engine opens the store by handing
+    exactly this value to ``rioxarray``'s ``write_crs``
+    (``app.py``'s ``_zarr_opener``).
+
+    A string is recorded as the store wrote it. An Esri
+    ``spatial_reference`` OBJECT becomes an ``EPSG:`` string rather than
+    the ``str()`` of a dict, which rasterio refuses outright ("CRS
+    appears to be JSON but is not valid") -- a store that declares its
+    CRS only that way would otherwise 502 on every tile while carrying
+    perfectly good bounds. Esri's own Web Mercator aliases (``102100``,
+    ``900913``) resolve to ``EPSG:3857``, the code they alias, because
+    neither names anything in the EPSG database."""
+    code = _crs_code(crs)
+    if code is None or isinstance(crs, str):
+        return code
+    if code.upper() in _WEB_MERCATOR_CRS_CODES:
+        return "EPSG:3857"
+    return f"EPSG:{code}" if code.isdigit() else code
 
 
 def wgs84_bounds(
@@ -1798,7 +1830,7 @@ def _level_from_entry(
     if gsd is None:
         return None
     crs_raw = entry.get("crs", default_crs)
-    crs = str(crs_raw) if crs_raw is not None else None
+    crs = _crs_string(crs_raw)
     return str(identifier), gsd, crs
 
 
@@ -1945,7 +1977,7 @@ async def probe_zarr(
     attributes = attributes if isinstance(attributes, Mapping) else {}
 
     crs_raw = _attr_lookup(attributes, _ZARR_CRS_ATTRIBUTE_KEYS)
-    crs = str(crs_raw) if crs_raw is not None else None
+    crs = _crs_string(crs_raw)
 
     bounds_raw = _attr_lookup(attributes, _ZARR_BOUNDS_ATTRIBUTE_KEYS)
     bounds: tuple[float, float, float, float] | None = None

@@ -530,6 +530,48 @@ def test_a_store_declaring_web_mercator_only_as_an_esri_spatial_reference_conver
     assert result.bounds == pytest.approx(expected)
 
 
+def test_an_esri_spatial_reference_store_records_a_crs_a_reader_can_open():
+    """The companion to the bounds conversion above, and the half of it
+    the first round missed: ``record["crs"]`` is what the engine hands
+    ``rioxarray``'s ``write_crs`` to open the store at all
+    (``app.py``'s ``_zarr_opener``), and contracts.md §18 states it as a
+    clean ``"EPSG:3857"``. Stringifying the Esri object instead writes
+    ``"{'wkid': 102100, 'latestWkid': 3857}"``, which rasterio refuses
+    outright ("CRS appears to be JSON but is not valid") -- so the store
+    whose bounds this fix repairs would 502 on every tile. Esri's
+    ``102100`` is its own legacy alias for 3857 and names nothing in the
+    EPSG database, so the alias resolves to the code it aliases."""
+    document = json.loads((FIXTURES / "italy_zarr.json").read_text())
+    attributes = document["attributes"]
+    del attributes["proj:code"]
+
+    result = _run_probe_zarr(json.dumps(document).encode())
+    assert isinstance(result, ZarrProbe)
+    assert result.crs == "EPSG:3857"
+
+
+def test_a_geographic_esri_spatial_reference_keeps_its_degrees():
+    """The same asymmetry in the other direction: the Web Mercator code
+    set learned the bare-digit spellings ``_crs_code`` produces out of a
+    numeric ``wkid``, but the geographic set did not -- so an ArcGIS
+    store declaring plain ``{"wkid": 4326}`` lost its already-correct
+    degree bounds to ``None`` instead of passing them through."""
+    bounds = (-100.0, 30.0, -90.0, 40.0)
+    assert probe.wgs84_bounds(bounds, {"wkid": 4326}) == bounds
+    assert probe.wgs84_bounds(bounds, {"wkid": 4269}) == bounds
+
+
+def test_latest_wkid_wins_when_it_genuinely_disagrees_with_wkid():
+    """``_crs_code`` documents a preference for ``latestWkid``, but the
+    only fixture exercising it pairs 102100 with 3857 -- both of which
+    this module already reads as Web Mercator, so the test cannot tell
+    which key won. Pair a UTM ``wkid`` (uninvertible, ``None``) with a
+    Web Mercator ``latestWkid`` and the preference becomes observable."""
+    metres = (-3e5, 4e6, 3e5, 5e6)
+    assert probe.wgs84_bounds(metres, {"wkid": 32633, "latestWkid": 3857}) is not None
+    assert probe.wgs84_bounds(metres, {"wkid": 32633}) is None
+
+
 def test_probe_zarr_refuses_metadata_over_the_byte_cap():
     body = (FIXTURES / "italy_zarr.json").read_bytes()
     result = _run_probe_zarr(body, cap=10)

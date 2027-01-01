@@ -665,6 +665,19 @@ already covers downstream. Before this rule, AGEA's metres reached
 TileJSON unconverted and every client that frames a layer from `bounds`
 framed empty ocean.
 
+**Either spelling of the CRS, and `crs` is always an openable string.** A
+store may declare its projection as `proj:code` (`"EPSG:3857"`) or as an
+Esri `spatial_reference` object (`{"wkid": 102100, "latestWkid": 3857}`);
+both state the same thing, and both feed the rule above. `latestWkid`
+wins over `wkid` when they disagree, because that is where Esri puts the
+modern EPSG code. The recorded `crs` is always a string a CRS parser can
+open — an Esri object becomes `EPSG:<code>`, never the `str()` of a
+dict, which rasterio refuses as invalid JSON and which would therefore
+502 every tile of a store whose `bounds` had converted perfectly well.
+Esri's own Web Mercator aliases (`102100`, `900913`) resolve to
+`EPSG:3857`, the code they alias, since neither names anything in the
+EPSG database.
+
 `items_url` (issue #41) is present on a `kind: "cog-mosaic"` record, and
 on the **one** `kind: "cog"` record that carries a `step_urls` time axis
 (a time series — see below, and the exception stated there), and only once

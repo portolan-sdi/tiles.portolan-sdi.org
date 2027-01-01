@@ -25,16 +25,22 @@ so uploading it in the ordinary concurrent batch left a window in which a
 published manifest referenced step documents that were still uploading.
 
 The delete guard (``check_delete_guard``) withholds the deletions and
-nothing else: a refused run still publishes the three late manifest objects
-and still invalidates everything it uploaded (adversarial review finding 3).
-Every ordinary upload has already succeeded by then, so the ordering rule
-above is satisfied, and letting ``manifest/published.json`` advance is what
-keeps the refusal from re-uploading the whole tree every night. The withheld
-keys stay in the new index (only keys this run actually deleted are dropped
-from it), so they remain deletion candidates on the next run -- the refusal
-converges only when an operator re-runs with ``--force``, never by quietly
-forgetting what it refused to remove. It stays loud: exit code 3 and a
-warning naming ``--force``.
+nothing else in *this* function: a refused run still publishes the three
+late manifest objects and still invalidates everything it uploaded
+(adversarial review finding 3). Every ordinary upload has already succeeded
+by then, so the ordering rule above is satisfied, and letting
+``manifest/published.json`` advance is what keeps the refusal from
+re-uploading the whole tree every night. The withheld keys stay in the new
+index (only keys this run actually deleted are dropped from it), so they
+remain deletion candidates on the next run -- the refusal converges only
+when an operator re-runs with ``--force``, never by quietly forgetting what
+it refused to remove. It stays loud: exit code 3 and a warning naming
+``--force``. One caller-side effect also stays withheld on exit code 3:
+``cli.py``'s own multi-region routing-table publish (contracts.md §11) only
+runs when this function's exit code is 0, so a refused run leaves the live
+KVS routing table frozen too, on top of the deletions, until a forced run
+(issue #106; bounded impact -- region-routing optimality only, per
+contracts.md §11).
 
 Invalidation paths are derived only from the keys this run uploaded or
 deleted, collapsed per contracts.md's routes (catalog-level wildcards for
@@ -770,7 +776,9 @@ class PublishResult:
     errors: list[str] = field(default_factory=list)
     #: Reasons the tree would have been refused, published anyway under
     #: ``--allow-partial`` (contracts.md §6: "the reasons are then printed
-    #: as warnings"). Never a reason to fail.
+    #: as warnings"). Never a reason to fail -- except the one delete-guard
+    #: refusal warning appended below, which accompanies exit code 3 and so
+    #: is the one entry in this list that DOES mean the run failed.
     warnings: list[str] = field(default_factory=list)
 
 

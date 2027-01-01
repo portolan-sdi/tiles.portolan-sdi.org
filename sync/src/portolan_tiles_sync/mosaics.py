@@ -1729,10 +1729,15 @@ def step_labels(
     runs past ``_STEP_LABEL_CEILING_FACTOR`` times ``max_steps`` has no
     axis this service would serve anyway, so it is refused with a warning
     and ``([], warnings)`` -- no axis, a plain mosaic, never a crash. The
-    probe that decides it is itself bounded (a ``LIMIT`` around a
-    ``DISTINCT``, not a ``count(DISTINCT ...)`` that would materialise the
-    whole distinct set to count it), so it cannot be the unbounded read
-    it is guarding against.
+    probe that decides it is itself bounded only in what crosses into
+    Python, not in memory: DuckDB plans the ``LIMIT`` around the
+    ``DISTINCT`` as a ``STREAMING_LIMIT`` over a blocking
+    ``HASH_GROUP_BY``, so the whole distinct set is materialised before
+    the ``LIMIT`` ever cuts anything (measured ~1.2 GB peak RSS at 20M
+    distinct labels). What the ``substr`` cut below actually buys is
+    removing the unbounded label-LENGTH vector a raw column read would
+    carry; the table's distinct-label count itself stays unbounded, and
+    the guard accepts that -- a cheap pre-gate on it is future work.
     ``max_steps`` is passed in rather than read here for the reason
     ``manifest._capped_steps`` documents: every caller reads
     ``rasters.MAX_STEPS_PER_RASTER`` once per run at its own call site.
@@ -1792,13 +1797,18 @@ def step_labels(
         # whole table is refused here.
         #
         # ``LIMIT ceiling + 1`` around the DISTINCT, never
-        # ``count(DISTINCT ...)``: the aggregate would build the whole
-        # distinct set to count it, which is the unbounded read this
-        # guard exists to prevent. The LIMIT makes the probe's own memory
-        # the thing it is asserting about -- at most ``ceiling + 1``
-        # labels of at most ``_MAX_STEP_LABEL_LENGTH`` characters -- so
-        # the answer is "more than the ceiling" rather than a true total,
-        # which is all the decision needs. Same guard, same reason, as
+        # ``count(DISTINCT ...)``: either way DuckDB builds the whole
+        # distinct set before a LIMIT on top of a DISTINCT cuts anything
+        # -- the planner puts a blocking ``HASH_GROUP_BY`` under a
+        # ``STREAMING_LIMIT``, so memory here stays linear in the
+        # table's own distinct-label count, not in ``ceiling``. What the
+        # LIMIT actually bounds is only what crosses into Python: at most
+        # ``ceiling + 1`` labels of at most ``_MAX_STEP_LABEL_LENGTH``
+        # characters come back from ``fetchone()``, so the answer is
+        # "more than the ceiling" rather than a true total, which is all
+        # the decision needs -- the guard accepts the in-DuckDB cost as
+        # the price of not counting twice; a cheap pre-gate on distinct
+        # count is future work. Same guard, same reason, as
         # ``mosaic_for``'s and ``series_steps``' own count refusals (the
         # 2026-12-30 OOM).
         ceiling = max_steps * _STEP_LABEL_CEILING_FACTOR

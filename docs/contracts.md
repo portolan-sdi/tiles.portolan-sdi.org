@@ -1740,10 +1740,20 @@ publisher partition, not a verified RFC 3339 date-time, and
 one, so advertising a pseudo-date there risks breaking them for no gain
 (Task 8 review, ruling R13 — an earlier draft of this change did add it,
 then dropped it). The step list stays discoverable through §15's
-`<Dimension>` and this `{datetime}`-templated link instead; a true
-`extent.temporal` interval is added only once a record carries real
-per-step instants, not before. A non-temporal record's item link and
-extent are unchanged, byte-identical to before Task 8.
+`<Dimension>`, this `{datetime}`-templated link, and the `describedby`
+link below instead; a true `extent.temporal` interval is added only once a
+record carries real per-step instants, not before. A non-temporal
+record's item link and extent are unchanged, byte-identical to before
+Task 8.
+
+**A raster collection's per-preset `describedby` link (finding 7a, 2027-01-01
+adversarial review).** Every raster collection (temporal or not) also
+carries one `describedby` link per preset, `type` `application/json`, `href`
+`raster/{raster ID}/{preset}/tilejson.json` (§8's per-preset TileJSON), and
+`title` `"TileJSON for preset '{preset}'"`, with the parenthetical `"(lists
+steps and default_step)"` appended only when the record carries a time axis
+(§6) — a non-temporal preset's TileJSON carries neither field, so the
+parenthetical would overclaim (`ogcapi._raster_collection_entry`).
 
 ## 17. raster-data HTTP behaviour
 

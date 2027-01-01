@@ -3193,18 +3193,32 @@ def _attach_raster_mosaics(
             items = mosaic_doc.get("items")
             if isinstance(items, list) and items and isinstance(items[0], str):
                 probe_hrefs.representatives[raster_id] = items[0]
-            # #36 G3: the collection's own overview COG, gated exactly
-            # like a collection-level COG asset -- ``rasters.
-            # _cog_skip_reason`` itself, not a copy of its two checks, so
-            # an ``http://`` or ``deny.yaml``-denied overview is refused
-            # here rather than handed to GDAL at request time. The
-            # mosaic host ALLOWlist is not applied: an overview href
-            # comes from the collection's own STAC document, which
-            # ``mosaics.item_host_allowlist`` reads to BUILD that
-            # allowlist, so it is a member by construction.
-            overview_href = mosaics_mod.overview_asset_href(collection.original)
-            if overview_href is not None:
-                resolved_overview = _urljoin(collection.href, overview_href)
+            # #36 G3: the overview COG, gated exactly like a
+            # collection-level COG asset -- ``rasters._cog_skip_reason``
+            # itself, not a copy of its two checks, so an ``http://`` or
+            # ``deny.yaml``-denied overview is refused here rather than
+            # handed to GDAL at request time. The mosaic host ALLOWlist is
+            # not applied: an overview href comes from a STAC document
+            # this run already read (the collection's own, or -- task-11
+            # brief -- the target's own Item for an item-level mosaic),
+            # which ``mosaics.item_host_allowlist`` reads to BUILD that
+            # allowlist, so it is a member by construction either way.
+            #
+            # An item-level target (``target.item_id is not None``)
+            # carries its OWN overview href, already resolved absolute
+            # against that Item's own url by ``mosaics.item_mirror_assets``
+            # at detection time (``_resolve_override_target``) -- never
+            # the collection's ``overview_asset_href``, which for a
+            # collection whose real unit of publication is a period names
+            # at most the NEWEST period's overview, not this record's own.
+            if target.item_id is not None:
+                resolved_overview = target.overview_href
+            else:
+                overview_href = mosaics_mod.overview_asset_href(collection.original)
+                resolved_overview = (
+                    _urljoin(collection.href, overview_href) if overview_href is not None else None
+                )
+            if resolved_overview is not None:
                 skip_reason = rasters_mod._cog_skip_reason(
                     AssetRef(key="overview", href=resolved_overview, type=None), denied_hosts
                 )

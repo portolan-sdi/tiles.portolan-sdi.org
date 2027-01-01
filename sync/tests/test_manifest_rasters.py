@@ -1272,6 +1272,205 @@ def test_detection_fetches_no_item_document_for_a_collection_with_no_item_overri
     ]
 
 
+# ---------------------------------------------------------------------------
+# Task 11: an item-level band group's OWN overview, at its own raised floor
+# ---------------------------------------------------------------------------
+
+
+def _item_level_overview_fixture(tmp_path: Path, *, quadkey_zoom: int | None = None):
+    """A realistic ``sentinel-2-quarterly-cloudless-mosaics`` shape: the
+    collection carries no mirror/overview of its own at all -- each
+    quarter is an Item that carries its OWN items-table mirror (a real
+    local parquet, so ``mosaic_for`` actually scans it) and its OWN
+    overview COG (served over https and probed for real, through
+    ``httpx.MockTransport``, the same way ``test_mosaics.py``'s
+    ``_naip_fixture`` probes a collection-level one). Returns everything
+    a test needs to drive ``_prepare``/``_run`` and then check the
+    record it produces."""
+    directory = tmp_path / "quarter"
+    directory.mkdir()
+    items_path = directory / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": f"tile-{index}",
+                "bbox": (float(index), 0.0, float(index) + 1.0, 1.0),
+                "assets": {
+                    "B04": f"https://example.com/{index}-B04.tif",
+                    "B03": f"https://example.com/{index}-B03.tif",
+                    "B02": f"https://example.com/{index}-B02.tif",
+                },
+            }
+            for index in range(2)
+        ],
+    )
+    item_href = "https://example.com/s2/mosaics/quarter=2025.Q4/2025.Q4.json"
+    overview_href = "https://example.com/s2/mosaics/quarter=2025.Q4/overview.tif"
+    item_document = {
+        "type": "Feature",
+        "id": "2025.Q4",
+        "assets": {
+            "data": {
+                "href": f"file://{items_path.as_posix()}",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["collection-mirror"],
+            },
+            "overview": {
+                "href": overview_href,
+                "type": "image/tiff; application=geotiff",
+                "roles": ["overview"],
+            },
+        },
+    }
+
+    original = _collection_original(
+        links=[{"rel": "item", "href": item_href}],
+    )
+    original["item_assets"] = {
+        key: {"type": "image/tiff; application=geotiff; profile=cloud-optimized"}
+        for key in ("B04", "B03", "B02")
+    }
+    original["extent"] = {"spatial": {"bbox": [[0.0, 0.0, 2.0, 1.0]]}}
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "s2",
+                "id": "mosaics",
+                "href": "https://example.com/s2/mosaics/collection.json",
+                "original": original,
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["s2"])
+
+    overview_blob = build_cog_bytes(band_count=3, nodata=None, overview_count=1)
+    served = {overview_href: overview_blob}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url not in served:
+            return httpx.Response(404)
+        range_header = request.headers.get("Range", "bytes=0-16383")
+        start_s, end_s = range_header[len("bytes=") :].split("-")
+        start = int(start_s)
+        end = min(int(end_s), len(served[url]) - 1)
+        return httpx.Response(
+            206,
+            content=served[url][start : end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(served[url])}"},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    quadkey_line = f"    quadkey_zoom: {quadkey_zoom}\n" if quadkey_zoom is not None else ""
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n"
+        "  s2/mosaics/2025.Q4/mosaic/B04-B03-B02:\n"
+        "    mosaic: true\n"
+        "    assets: [B04, B03, B02]\n"
+        f"{quadkey_line}"
+        "    presets:\n"
+        "      natural:\n"
+        "        rescale: [[0, 2500], [0, 2500], [0, 2500]]\n"
+        "        nodata: -32768\n"
+    )
+
+    return {
+        "parquet_path": parquet_path,
+        "catalogs_path": catalogs_path,
+        "client": client,
+        "sources_dir": sources_dir,
+        "item_href": item_href,
+        "item_document": item_document,
+        "overview_href": overview_href,
+    }
+
+
+def _patch_item_fetch(monkeypatch, item_href: str, item_document: dict) -> None:
+    """Route ``_fetch_item_document``'s own ``read_text`` call to a
+    canned document for this ONE item href -- never a real request --
+    the same network boundary ``textio.read_text`` itself is, patched as
+    the module-level name ``manifest.py`` looks it up through."""
+
+    def fake_read_text(source: str) -> str:
+        assert source == item_href, source
+        return json.dumps(item_document)
+
+    monkeypatch.setattr(manifest, "read_text", fake_read_text)
+
+
+def test_a_band_group_record_takes_its_overview_from_its_own_item(tmp_path, monkeypatch):
+    # Not the collection-level overview -- there is none here at all, so
+    # the record's overview can only have come from the ITEM's own
+    # ``mosaics.item_mirror_assets`` resolution, carried on the target
+    # since detection (task-3 brief) and, until this task, never read by
+    # the record-building phase.
+    fixture = _item_level_overview_fixture(tmp_path)
+    _patch_item_fetch(monkeypatch, fixture["item_href"], fixture["item_document"])
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    raster_id = "s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    assert raster_id in result.full["rasters"], result.warnings
+    record = result.full["rasters"][raster_id]
+    assert record["overview_href"] == fixture["overview_href"]
+    assert record["overview_href"].endswith("quarter=2025.Q4/overview.tif")
+    assert record["minzoom"] == 0
+
+
+def test_the_overview_switch_zoom_equals_the_records_raised_floor(tmp_path, monkeypatch):
+    from portolan_tiles_sync import documents
+
+    fixture = _item_level_overview_fixture(tmp_path, quadkey_zoom=10)
+    _patch_item_fetch(monkeypatch, fixture["item_href"], fixture["item_document"])
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    raster_id = "s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    record = result.full["rasters"][raster_id]
+    assert record["mosaic_minzoom"] == 10
+
+    manifest_doc = documents.build_raster_manifest(
+        result.full, "2026-12-07T12:00:00Z", warnings=[]
+    )
+    compact = manifest_doc["rasters"][raster_id]
+    assert compact["o"]["z"] == 10
+
+
+def test_the_overrides_entry_declares_the_quarter_group():
+    overrides = sources.load_overrides_file(
+        Path(__file__).resolve().parents[2] / "sources" / "overrides.yaml"
+    ).overrides
+    entry = overrides.rasters[
+        "sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    ]
+    assert entry.mosaic is True
+    assert entry.assets == ("B04", "B03", "B02")
+    assert entry.presets["natural"]["rescale"] == [[0, 2500], [0, 2500], [0, 2500]]
+    assert entry.presets["natural"]["color_formula"] == "gamma rgb 0.55"
+    assert entry.presets["natural"]["nodata"] == -32768
+
+
 def test_a_band_group_survives_the_preset_ladder_end_to_end(tmp_path):
     """Task-7 review, CRITICAL finding: a genuine multi-key band group
     used to crash ``presets.presets_for``'s "classes" rung

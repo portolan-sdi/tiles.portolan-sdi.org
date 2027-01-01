@@ -481,6 +481,7 @@ def test_the_real_overrides_yaml_still_loads():
         "copernicus-dem/glo-30-2024-1/mosaic/wbm",
         "glc-fcs30d/glc_fcs30d/mosaic/data",
         "gwl-fcs30d/gwl-fcs30d/mosaic/data",
+        "sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02",
     }
 
 

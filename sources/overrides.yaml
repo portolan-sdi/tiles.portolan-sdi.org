@@ -534,3 +534,39 @@ rasters:
     mosaic: false
   noaa-eri/hurricane-isaias-2026/mosaic/image:
     mosaic: false
+  # Sentinel-2 quarterly cloudless mosaics (tge-labs, catalog
+  # "sentinel-2-quarterly-cloudless-mosaics", collection "mosaics"):
+  # task-11 brief, multi-asset RGB mosaics. The collection's real unit of
+  # publication is a quarter-Item, not the collection itself -- each
+  # quarter declares its OWN item mirror and overview COG on that
+  # quarter's Item (mosaics.item_mirror_assets), never on the collection
+  # -- so this is the item-level escape hatch
+  # ({catalog}/{collection path}/{item id}/mosaic/{asset segment}), not
+  # auto-detection. §18's rgb rung cannot see this group either way:
+  # each of B04/B03/B02 is its own single-band item asset, so only an
+  # override can declare the group and fix its band order.
+  #
+  # rescale/color_formula are the publisher's own documented transform
+  # (the collection's "overview" asset description, per the design spec
+  # docs/superpowers/specs/2026-12-29-multi-asset-rgb-mosaics-design.md
+  # §5): "Composited from the published B04, B03 and B02 COGs, stretched
+  # 0..2500 reflectance units to 0..255 with exponent 0.55." nodata is
+  # the ITEMS' own int16 DN nodata (-32768, scale 0.0001) -- never the
+  # overview's own baked-in byte render, which has none -- so both sides
+  # of the zoom handoff agree by construction rather than by a probe.
+  # quadkey_zoom raises this one record's own per-quadkey floor to 10
+  # (task-6's per-record floor), aligned with the overview's own native
+  # ceiling (EPSG:3857 zoom 9, 305.75 m/px) one zoom short of where it
+  # runs out of pixels; every other mosaic in this file still floors at
+  # the global MOSAIC_QUADKEY_ZOOM (8).
+  sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02:
+    title: "Sentinel-2 quarterly cloudless mosaic, natural colour (2025 Q4)"
+    mosaic: true
+    assets: [B04, B03, B02]
+    quadkey_zoom: 10
+    presets:
+      natural:
+        title: "Natural colour (2025 Q4)"
+        rescale: [[0, 2500], [0, 2500], [0, 2500]]
+        color_formula: "gamma rgb 0.55"
+        nodata: -32768

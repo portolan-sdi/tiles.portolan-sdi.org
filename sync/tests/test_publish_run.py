@@ -293,6 +293,70 @@ def test_run_publish_uploads_manifest_objects_after_ordinary_and_in_order(s3, tm
     assert set(put_order[:first_manifest_index]) == ordinary
 
 
+def test_run_publish_uploads_the_raster_manifest_in_the_late_phase(s3, cloudfront, tmp_path):
+    """Adversarial review finding P3-e: ``manifest/raster.json`` references
+    the raster documents (mosaic shards, per-step roots, per-preset TileJSON),
+    so -- exactly like ``manifest/gateway.json`` -- it must never be visible
+    before them. It belongs in the late manifest phase, not the ordinary
+    concurrent batch."""
+    documents = {
+        "raster/demo/mosaic.json": '{"v":1}',
+        "raster/demo/mosaic/03.json": '{"v":1}',
+        "raster/demo/2025.Q4/mosaic.json": '{"v":1}',
+        "raster/demo/natural/tilejson.json": '{"v":1}',
+    }
+    files = {
+        **documents,
+        "manifest/raster.json": '{"v":1}',
+        "manifest/full.json": '{"v":1}',
+        "manifest/gateway.json": '{"v":1}',
+    }
+    _write_site_tree(tmp_path, files)
+    dist_id = _make_distribution(cloudfront)
+
+    put_order: list[str] = []
+    real_put_object = s3.put_object
+
+    def recording_put_object(**kwargs):
+        put_order.append(kwargs["Key"])
+        return real_put_object(**kwargs)
+
+    s3.put_object = recording_put_object
+
+    result, code = publish.run_publish(
+        site_dir=tmp_path,
+        bucket=BUCKET,
+        s3_client=s3,
+        distribution_id=dist_id,
+        cloudfront_client=cloudfront,
+        now=NOW,
+        allow_partial=True,
+    )
+
+    assert code == 0
+    manifest_keys = [
+        publish.FULL_MANIFEST_KEY,
+        publish.RASTER_MANIFEST_KEY,
+        publish.PUBLISHED_INDEX_KEY,
+        publish.GATEWAY_MANIFEST_KEY,
+    ]
+    assert [key for key in put_order if key in manifest_keys] == manifest_keys
+    # the ordinary batch is exactly the documents, manifests excluded
+    assert set(put_order[: put_order.index(publish.FULL_MANIFEST_KEY)]) == set(documents)
+    # and every document raster.json references landed before it
+    assert put_order.index(publish.RASTER_MANIFEST_KEY) > max(
+        put_order.index(key) for key in documents
+    )
+    # invalidation behavior unchanged: its own exact path, documents collapsed
+    assert result.invalidation_paths == [
+        "/manifest/full.json",
+        "/manifest/gateway.json",
+        "/manifest/raster.json",
+        "/raster/*",
+    ]
+    assert result.invalidation_created is True
+
+
 def test_run_publish_delete_guard_refuses_when_over_ten_percent(s3, tmp_path):
     files = {"keep.json": "{}"}
     _write_site_tree(tmp_path, files)

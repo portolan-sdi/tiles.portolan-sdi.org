@@ -14,10 +14,15 @@ guessing deletions from a missing index.
 
 Upload order: every ordinary object first (bounded concurrency), then
 deletions (if ``--delete``), then ``manifest/full.json``, then
-``manifest/published.json`` (this run's new index), then
-``manifest/gateway.json`` last -- so the gateway manifest is never visible
+``manifest/raster.json``, then ``manifest/published.json`` (this run's new
+index), then ``manifest/gateway.json`` last -- so a manifest is never visible
 before the documents it references, and a failure at any point stops before
-the manifest objects are written.
+the manifest objects are written. ``manifest/raster.json`` is in that late
+phase for exactly the gateway manifest's reason (adversarial review P3-e):
+it names every raster document raster-data then fetches -- mosaic shards,
+per-step roots, per-preset TileJSON -- and the engine re-reads it every 60 s,
+so uploading it in the ordinary concurrent batch left a window in which a
+published manifest referenced step documents that were still uploading.
 
 Invalidation paths are derived only from the keys this run uploaded or
 deleted, collapsed per contracts.md's routes (catalog-level wildcards for
@@ -57,6 +62,11 @@ INVALIDATIONS_KEY = "manifest/invalidations.json"
 
 #: Local-tree keys that must be uploaded last, in this order (module docstring).
 FULL_MANIFEST_KEY = "manifest/full.json"
+#: contracts.md §18: the raster runtime manifest, which references the raster
+#: documents (mosaic shards, per-step roots, per-preset TileJSON) the ordinary
+#: batch uploads -- late-phase for the same reason ``gateway.json`` is
+#: (adversarial review P3-e).
+RASTER_MANIFEST_KEY = "manifest/raster.json"
 GATEWAY_MANIFEST_KEY = "manifest/gateway.json"
 
 #: Never deletion candidates, even with ``--delete --force`` (decisions doc).
@@ -801,7 +811,7 @@ def run_publish(
     published = load_published_index(s3_client, bucket)
     fallback = published is None
 
-    special_keys = (FULL_MANIFEST_KEY, GATEWAY_MANIFEST_KEY)
+    special_keys = (FULL_MANIFEST_KEY, RASTER_MANIFEST_KEY, GATEWAY_MANIFEST_KEY)
     ordinary_hashes = {k: v for k, v in local_hashes.items() if k not in special_keys}
     to_upload_ordinary = plan_uploads(ordinary_hashes, None if fallback else published)
     to_upload_ordinary, skipped_basemap_assets = partition_uploads_for_unknown_basemap_assets(
@@ -816,6 +826,7 @@ def run_publish(
         return key in local_hashes and (fallback or published.get(key) != local_hashes[key])
 
     full_changed = _changed(FULL_MANIFEST_KEY)
+    raster_changed = _changed(RASTER_MANIFEST_KEY)
     gateway_changed = _changed(GATEWAY_MANIFEST_KEY)
 
     # ``previous_keys`` is also this run's view of "everything already known
@@ -856,25 +867,34 @@ def run_publish(
         new_index[key] = local_hashes[key]
     if full_changed:
         new_index[FULL_MANIFEST_KEY] = local_hashes[FULL_MANIFEST_KEY]
+    if raster_changed:
+        new_index[RASTER_MANIFEST_KEY] = local_hashes[RASTER_MANIFEST_KEY]
     if gateway_changed:
         new_index[GATEWAY_MANIFEST_KEY] = local_hashes[GATEWAY_MANIFEST_KEY]
     for key in deletions_to_apply:
         new_index.pop(key, None)
     published_changed = fallback or new_index != published
 
+    #: The late manifest phase, in upload order (module docstring).
+    late_manifest_order = (
+        FULL_MANIFEST_KEY,
+        RASTER_MANIFEST_KEY,
+        PUBLISHED_INDEX_KEY,
+        GATEWAY_MANIFEST_KEY,
+    )
     manifest_uploads = (
         ([FULL_MANIFEST_KEY] if full_changed else [])
+        + ([RASTER_MANIFEST_KEY] if raster_changed else [])
         + ([PUBLISHED_INDEX_KEY] if published_changed else [])
         + ([GATEWAY_MANIFEST_KEY] if gateway_changed else [])
     )
     uploaded = sorted(to_upload_ordinary) + [
-        key
-        for key in (FULL_MANIFEST_KEY, PUBLISHED_INDEX_KEY, GATEWAY_MANIFEST_KEY)
-        if key in manifest_uploads
+        key for key in late_manifest_order if key in manifest_uploads
     ]
     changed_keys = (
         set(to_upload_ordinary)
         | ({FULL_MANIFEST_KEY} if full_changed else set())
+        | ({RASTER_MANIFEST_KEY} if raster_changed else set())
         | ({GATEWAY_MANIFEST_KEY} if gateway_changed else set())
     )
     changed_for_invalidation = changed_keys | set(deletions_to_apply)
@@ -934,6 +954,11 @@ def run_publish(
             data = (site_dir / FULL_MANIFEST_KEY).read_bytes()
             upload_object(
                 s3_client, bucket, FULL_MANIFEST_KEY, data, local_hashes[FULL_MANIFEST_KEY]
+            )
+        if raster_changed:
+            data = (site_dir / RASTER_MANIFEST_KEY).read_bytes()
+            upload_object(
+                s3_client, bucket, RASTER_MANIFEST_KEY, data, local_hashes[RASTER_MANIFEST_KEY]
             )
         if published_changed:
             index_body = json.dumps({"schema": 1, "objects": new_index}, sort_keys=True).encode()

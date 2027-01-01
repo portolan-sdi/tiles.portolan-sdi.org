@@ -107,6 +107,7 @@ def write_single_band_cog(
     nodata: int | None = -32768,
     size: int = 256,
     tile: tuple[int, int, int] = (TILE_Z, TILE_X, TILE_Y),
+    fill_value: int | None = None,
 ) -> None:
     """A 1-band **int16** COG covering ``tile`` exactly, wholly filled with
     ``value`` -- the band-group constituent (task-9 brief, step 1): three of
@@ -123,10 +124,22 @@ def write_single_band_cog(
     file declaring the same value, rio-tiler masks it from the dataset's own
     metadata and such a test passes whether or not the preset was plumbed
     through at all.
+
+    ``fill_value``, when given, is written into the **lower half** of the
+    raster in place of ``value`` (task-9 review, Important 3): a band that
+    is valid over part of the tile and fill over the rest is the only
+    fixture that can tell a PER-PIXEL mask union from a global "any fill
+    anywhere, drop the whole item" collapse, and the only one that
+    exercises first-wins falling through to the next item for *some* of a
+    stacked item's pixels. Pass ``tile=`` the tile the test actually
+    requests, so "lower half" is the lower half of the rendered tile
+    rather than of some coarser ancestor's footprint.
     """
     left, bottom, right, top = tile_bounds(*tile)
     transform = from_bounds(left, bottom, right, top, size, size)
     data = np.full((1, size, size), value, dtype="int16")
+    if fill_value is not None:
+        data[0, size // 2 :, :] = fill_value
     with rasterio.open(
         path,
         "w",

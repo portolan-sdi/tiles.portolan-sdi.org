@@ -290,10 +290,11 @@ rasters:
   # DLR World Settlement Footprint. Colours match the catalog's own
   # overview COGs (tools/make_overview.py in the mirror repo), so the map
   # looks the same above and below the overview switch zoom. Explicit
-  # colormaps, not rescale + nodata: a cog-mosaic tile never passes the
-  # preset's nodata to the reader (app.py _render_mosaic_tile), and these
-  # items declare no nodata of their own, so 0 ("no settlement") is
-  # transparent only because it is not a colormap key.
+  # colormaps, not rescale + nodata: these items declare no nodata of
+  # their own, so 0 ("no settlement") is transparent only because it is
+  # not a colormap key. (These presets carry no nodata key at all, so the
+  # task-9 change that made a cog-mosaic read honour the preset's own
+  # "d"/"i"/"s" -- contracts.md section 17 -- leaves them untouched.)
   dlr-wsf/wsf-2019/mosaic/data:
     presets:
       settlement:

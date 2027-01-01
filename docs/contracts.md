@@ -1874,7 +1874,16 @@ A mosaic read — single-asset or band group — receives the resolved
 preset's **read-time** arguments (`nodata`, `bidx`, `resampling`), passed
 to every constituent read exactly as a single-dataset record's are passed
 to its one read. This is what makes a declared fill (Sentinel-2 L2A's
-`-32768`) transparent rather than black. Three
+`-32768`) transparent rather than black. **This is a render change for
+already-published single-asset mosaics too** (task-9 review, Important
+2): before it, a `cog-mosaic` record's preset was applied at render time
+only, so its `nodata`, `bidx` and `resampling` were silently *ignored* at
+read time — a `bidx` preset over a multi-band item mosaic reached the
+colormap step with more bands than it could map (an error, not a wrong
+picture), and a `nodata` preset could only render the fill as data. Both
+now behave as the same preset does on a single-dataset record, so a
+mosaic preset carrying any of the three renders differently (correctly)
+from the next sync run's tiles onward. Three
 outcomes, layered onto
 the table below: the root document, or the one shard this tile needs, was
 never fetched successfully (no "last good copy" exists yet) → 502, the

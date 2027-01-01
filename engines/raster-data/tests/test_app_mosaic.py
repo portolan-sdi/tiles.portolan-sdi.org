@@ -1503,13 +1503,25 @@ def _good_group(
     name: str = "a",
     values: tuple[int, int, int] = (10, 20, 30),
     nodata: int | None = -32768,
+    fill_values: tuple[int | None, int | None, int | None] = (None, None, None),
+    tile: tuple[int, int, int] | None = None,
 ) -> tuple[str, ...]:
     """One renderable item: three real single-band int16 COGs, each
-    covering the requested tile exactly, in ``GROUP_ASSETS`` band order."""
+    covering the requested tile exactly, in ``GROUP_ASSETS`` band order.
+
+    ``fill_values`` puts the named value in the LOWER HALF of that band
+    (``write_single_band_cog``'s own ``fill_value``); pass ``tile`` the
+    tile under test so "lower half" is the lower half of what is rendered."""
     hrefs = []
-    for key, value in zip(GROUP_ASSETS, values, strict=True):
+    for key, value, fill_value in zip(GROUP_ASSETS, values, fill_values, strict=True):
         path = tmp_path / f"{name}_{key}.tif"
-        write_single_band_cog(path, value=value, nodata=nodata)
+        write_single_band_cog(
+            path,
+            value=value,
+            nodata=nodata,
+            fill_value=fill_value,
+            **({"tile": tile} if tile is not None else {}),
+        )
         hrefs.append(str(path))
     return tuple(hrefs)
 
@@ -1528,20 +1540,13 @@ def _request_mosaic_tile(tmp_path: Path, *, groups: list[tuple[str, ...]], prese
         app.state.cache.close_all()
 
 
-def _read_mosaic_tile(tmp_path: Path, *, bands: list[tuple[int, str]], preset=None):
-    """The stacked ``ImageData`` for a one-item band group whose bands hold
-    ``bands``' values -- the render branch called directly, so a test can
-    assert on the PIXELS and the MASK rather than on PNG bytes.
-
-    Each fixture COG declares **no** nodata of its own: a file-declared
-    ``-32768`` is masked by rio-tiler from the dataset's own metadata, so a
-    nodata test over one would pass whether or not the preset ever reached
-    the read (``write_single_band_cog``'s own docstring)."""
+def _render_groups(tmp_path: Path, groups: list[tuple[str, ...]], preset=None):
+    """The merged ``ImageData`` for a band-group mosaic over ``groups`` --
+    the render branch called directly, so a test can assert on the PIXELS
+    and the MASK rather than on PNG bytes."""
     from portolan_raster_data import app as app_module
 
-    assert [key for _value, key in bands] == GROUP_ASSETS
-    group = _good_group(tmp_path, values=tuple(value for value, _key in bands), nodata=None)
-    app = _make_app(tmp_path, _group_items(tmp_path, [group]), dataset_cache_size=32)
+    app = _make_app(tmp_path, _group_items(tmp_path, groups), dataset_cache_size=32)
     record = {"u": f"file://{tmp_path / 'mosaic.json'}", "k": "cog-mosaic"}
     try:
         image, _colormap = app_module._render_mosaic_tile(
@@ -1557,6 +1562,19 @@ def _read_mosaic_tile(tmp_path: Path, *, bands: list[tuple[int, str]], preset=No
         return image
     finally:
         app.state.cache.close_all()
+
+
+def _read_mosaic_tile(tmp_path: Path, *, bands: list[tuple[int, str]], preset=None):
+    """``_render_groups`` over a ONE-item group whose bands hold ``bands``'
+    values.
+
+    Each fixture COG declares **no** nodata of its own: a file-declared
+    ``-32768`` is masked by rio-tiler from the dataset's own metadata, so a
+    nodata test over one would pass whether or not the preset ever reached
+    the read (``write_single_band_cog``'s own docstring)."""
+    assert [key for _value, key in bands] == GROUP_ASSETS
+    group = _good_group(tmp_path, values=tuple(value for value, _key in bands), nodata=None)
+    return _render_groups(tmp_path, [group], preset)
 
 
 def test_three_single_band_cogs_stack_into_one_rgb_tile(tmp_path: Path):
@@ -1595,6 +1613,48 @@ def test_a_pixel_is_valid_only_where_every_band_is_valid(tmp_path: Path):
     assert bool(image.array.mask.all())
 
 
+def test_the_mask_union_is_per_pixel_and_first_wins_falls_through_per_pixel(tmp_path: Path):
+    """Review round 2, Important 3. Both mask tests above fill a band
+    WHOLLY, so neither can tell this implementation's per-pixel
+    ``logical_or`` along the band axis from a global "any fill anywhere,
+    drop the whole item" collapse -- and neither exercises first-wins
+    falling through for SOME of a stacked item's pixels, which is the
+    behaviour §17 actually promises.
+
+    Item A's red band is valid over the upper half of the requested tile
+    and fill over the lower half; its other two bands are valid
+    throughout. Item B is valid everywhere, and is second. So the tile must
+    come out: A's triple on top (the union masks nothing there), B's triple
+    below (A is honestly not-covering there), and no masked pixel at all.
+    A global collapse would drop A entirely and paint B's triple on top
+    too; no union at all would paint ``(B's red, A's green, A's blue)``
+    below -- a colour from two different items, which is the anti-goal."""
+    request_tile = (REQUEST_Z, REQUEST_X, REQUEST_Y)
+    half = _good_group(
+        tmp_path,
+        name="a",
+        values=(10, 20, 30),
+        nodata=None,
+        fill_values=(-32768, None, None),
+        tile=request_tile,
+    )
+    whole = _good_group(
+        tmp_path, name="b", values=(100, 110, 120), nodata=None, tile=request_tile
+    )
+
+    array = _render_groups(tmp_path, [half, whole], {"d": -32768}).array
+
+    assert array.shape == (3, 256, 256)
+    # Nothing is left uncovered: B fills in exactly where A dropped out.
+    assert not bool(array.mask.any())
+    assert [int(array[band, 0, 0]) for band in range(3)] == [10, 20, 30]
+    assert [int(array[band, 255, 0]) for band in range(3)] == [100, 110, 120]
+    # ... and the boundary is where the fill is, not somewhere a coarser
+    # rule put it: the last valid row of A and the first row of B.
+    assert [int(array[band, 127, 200]) for band in range(3)] == [10, 20, 30]
+    assert [int(array[band, 128, 200]) for band in range(3)] == [100, 110, 120]
+
+
 def test_a_wholly_nodata_band_group_is_204_not_a_black_tile(tmp_path: Path):
     """The request-level consequence of the rule above: a group whose red
     band is all fill answers the same 204 a wholly-nodata single COG does
@@ -1610,9 +1670,19 @@ def test_an_item_whose_band_cannot_be_read_degrades_to_the_remaining_items(tmp_p
     404 on ANY band poisons the whole item (a two-thirds item is not an
     item), and the tile still renders from the items after it -- listed
     FIRST here, so a path that aborted the tile over one bad group could
-    not pass by accident."""
-    broken = tuple(str(tmp_path / name) for name in ("missing.tif", "also_missing.tif", "x.tif"))
-    resp = _request_mosaic_tile(tmp_path, groups=[broken, _good_group(tmp_path)])
+    not pass by accident.
+
+    The broken group's FIRST band is a real, readable COG (review round 2,
+    minor 4): the failure therefore happens MID-STACK -- one band already
+    read and held, the next one raising -- which is the shape a real
+    timeout or a since-deleted item takes, and which a group of three
+    uniformly-missing hrefs never reaches."""
+    real_first = tmp_path / "broken_B04.tif"
+    write_single_band_cog(real_first, value=10)
+    broken = (real_first, *(tmp_path / name for name in ("missing.tif", "also_missing.tif")))
+    resp = _request_mosaic_tile(
+        tmp_path, groups=[tuple(str(href) for href in broken), _good_group(tmp_path)]
+    )
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "image/png"
     assert len(resp.content) > 0

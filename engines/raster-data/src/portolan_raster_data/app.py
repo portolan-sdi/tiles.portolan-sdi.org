@@ -549,9 +549,15 @@ def _stack_band_group(images: list[Any], group: tuple[str, ...]) -> Any:
     ``ImageData.create_from_list`` is rio-tiler's own concatenation (it
     carries the georeferencing, band names and scales forward); only the
     mask rule above is ours."""
-    if len(images) != len(group) or any(image.count != 1 for image in images):
+    # Only the per-read band count can be wrong here: the caller builds
+    # ``images`` by comprehension over ``group``, so a failed band raises
+    # out instead of arriving as a short list (review round 2, minor 5 --
+    # a ``len(images) != len(group)`` arm here was dead code that read
+    # like a second, independent guard).
+    if any(image.count != 1 for image in images):
         raise _ShortBandGroup(
-            f"{len(group)} bands declared, {[image.count for image in images]} read"
+            f"{len(group)} single-band reads declared, "
+            f"{[image.count for image in images]} bands read"
         )
     stacked = ImageData.create_from_list(images)
     array = stacked.array

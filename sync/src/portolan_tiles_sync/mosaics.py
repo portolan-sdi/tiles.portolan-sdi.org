@@ -108,7 +108,14 @@ from .ids import is_valid_segment
 from .models import Catalog, Collection
 from .probe import MAX_WEB_MERCATOR_LAT as _MAX_WEB_MERCATOR_LAT
 from .probe import zoom_from_gsd
-from .rasters import COG_TYPE_PREFIX, MAX_RASTER_ZOOM, _denied_host_reason, _is_https
+from .rasters import (
+    COG_TYPE_PREFIX,
+    MAX_ASSET_KEY_LENGTH,
+    MAX_RASTER_ZOOM,
+    _denied_host_reason,
+    _is_https,
+    sanitize_asset_key,
+)
 from .siteio import compact_json_body
 from .textio import is_http_url
 
@@ -508,6 +515,53 @@ def candidates_for(collection_original: Mapping[str, Any]) -> list[MosaicCandida
             continue
         out.append(MosaicCandidate(items_href=items_href, asset_key=key, asset_type=asset_type))
     return out
+
+
+def band_group_segment(
+    asset_keys: Sequence[str], declared_keys: AbstractSet[str]
+) -> tuple[str | None, list[str]]:
+    """The raster-id segment for a band group: its ``asset_keys``, in the
+    override author's own order, joined with ``-`` and run through
+    ``rasters.sanitize_asset_key`` -- or ``(None, warnings)`` when the
+    group is refused outright.
+
+    A group of exactly one key returns ``rasters.sanitize_asset_key(key)``
+    unchanged: the 101 global-data mosaics that predate band groups depend
+    on this being byte-identical to the single-asset segment they already
+    carry, so a one-element group is never treated as a "group" at all.
+
+    Two refusals, both checked on the PRE-sanitize join (never the
+    sanitized one):
+
+    - The join is already one of ``declared_keys`` -- some other item
+      asset, or another band group's own segment, already sanitizes (or
+      simply IS) that exact string. The group is DROPPED, never renamed
+      around the collision: a synthesized id silently landing on top of
+      a real asset's raster would serve the wrong bytes at that path, and
+      a renamed one would not match what the override author typed in
+      ``overrides.yaml``.
+    - The join is longer than ``rasters.MAX_ASSET_KEY_LENGTH`` characters.
+      ``sanitize_asset_key`` itself never refuses a long key -- it
+      truncates and appends a hash suffix -- which is exactly wrong here:
+      a synthesized segment with a hash tail is not anything an override
+      author wrote, so it is refused before sanitizing ever sees it
+      rather than silently produced.
+    """
+    joined = "-".join(asset_keys)
+    if len(asset_keys) == 1:
+        return sanitize_asset_key(joined), []
+    if joined in declared_keys:
+        return None, [
+            f"band group {list(asset_keys)!r}: segment {joined!r} collides with an "
+            "existing asset key; dropping the group rather than renaming it"
+        ]
+    if len(joined) > MAX_ASSET_KEY_LENGTH:
+        return None, [
+            f"band group {list(asset_keys)!r}: joined segment {joined!r} is "
+            f"{len(joined)} characters, over the {MAX_ASSET_KEY_LENGTH}-character "
+            "limit; dropping the group"
+        ]
+    return sanitize_asset_key(joined), []
 
 
 def _hostname(href: object) -> str | None:

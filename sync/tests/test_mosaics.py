@@ -303,6 +303,36 @@ def test_candidates_for_is_empty_for_an_ordinary_vector_collection():
 
 
 # ---------------------------------------------------------------------------
+# band_group_segment: synthesize and guard the band-group id segment (task 2)
+# ---------------------------------------------------------------------------
+
+
+def test_a_band_group_segment_joins_the_keys_in_order_and_keeps_case():
+    segment, warnings = mosaics.band_group_segment(
+        ("B04", "B03", "B02"), {"B02", "B03", "B04", "B08"}
+    )
+    assert (segment, warnings) == ("B04-B03-B02", [])
+
+
+def test_a_group_of_one_keeps_the_existing_single_asset_segment():
+    # The 101 global-data mosaics depend on this being byte-identical.
+    assert mosaics.band_group_segment(("B04",), {"B04"})[0] == "B04"
+
+
+def test_a_segment_colliding_with_a_real_item_asset_key_is_dropped_never_renamed():
+    segment, warnings = mosaics.band_group_segment(("B04", "B03"), {"B04", "B03", "B04-B03"})
+    assert segment is None
+    assert any("B04-B03" in w for w in warnings)
+
+
+def test_a_group_whose_join_exceeds_sixty_four_characters_is_dropped():
+    keys = tuple(f"BAND{n:02d}" for n in range(12))  # 12 * 7 - 1 = 83 chars
+    segment, warnings = mosaics.band_group_segment(keys, set(keys))
+    assert segment is None
+    assert any("64" in w for w in warnings)
+
+
+# ---------------------------------------------------------------------------
 # item_host_allowlist: #36's "Host safety" paragraph
 # ---------------------------------------------------------------------------
 

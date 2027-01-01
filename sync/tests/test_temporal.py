@@ -463,6 +463,29 @@ def test_a_declaration_that_omits_the_mirrors_own_partition_still_serves_it():
     assert any("2025.Q4" in w and "declared" in w for w in warnings), warnings
 
 
+def test_the_mirrors_own_partition_is_inserted_in_sorted_position():
+    """Appending it last made the OLDEST step the default: the last label
+    is ``default_step`` (the step every request with no step segment
+    serves), so a mirror holding 2024.Q4 under a declaration of 2025.Q1
+    to Q3 served a year-old quarter by default -- and ``_capped_steps``,
+    which keeps the tail, would then protect the wrong end of the axis.
+    Both live label grammars (``YYYY-MM``, ``YYYY.Qn``) sort
+    chronologically as strings, so its own position is computable without
+    opening a single partition. The DECLARED labels are still never
+    reordered."""
+    mirror = "https://data.example.com/s2/quarter=2024.Q4/items.parquet"
+    urls, warnings = temporal.step_url_overrides(
+        mirror, _partitioned(["2025.Q1", "2025.Q2", "2025.Q3"])
+    )
+
+    assert list(urls) == ["2024.Q4", "2025.Q1", "2025.Q2", "2025.Q3"]
+    assert urls["2024.Q4"] == mirror
+    assert any("2024.Q4" in w and "declared" in w for w in warnings), warnings
+    # And nothing claims the declaration is out of order, because it is
+    # not: inserting in position is what keeps it sorted.
+    assert not any("ascending order" in w for w in warnings), warnings
+
+
 def test_a_mirror_with_no_partition_segment_has_no_per_file_steps():
     """A whole-collection mirror: its steps are a COLUMN, which is the
     path ``mosaics.step_labels`` already serves."""

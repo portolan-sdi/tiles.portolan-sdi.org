@@ -210,9 +210,12 @@ def step_url_overrides(
     ascending lexicographic order is chronological for every hive label
     scheme in play, so a mismatch is near-certainly a publisher error,
     but rewriting a publisher's own statement of their axis would be
-    guessing. The mirror's own label is appended when the declaration
-    omits it, with a warning of its own: it is the one step we know
-    exists.
+    guessing. The mirror's own label, when the declaration omits it, is
+    INSERTED at its sorted position among the declared labels rather than
+    appended, with a warning of its own: it is the one step we know
+    exists, and appending a label older than the declaration would make
+    it ``default_step`` -- the step every request with no step segment
+    serves.
 
     A mirror whose own ``<key>=`` segment is not a legal label -- the
     real GLOB shape, ``.../quarter=*/items.parquet`` -- answers ``None``
@@ -333,12 +336,26 @@ def step_url_overrides(
                 "legal URL segments and are not served as steps"
             )
     if own not in seen:
+        # IN SORTED POSITION, not appended. The last label is
+        # ``default_step`` -- the step every request with no step segment
+        # serves -- so appending the mirror's own label made a mirror
+        # holding an OLDER quarter than the declaration the default for
+        # the whole record, and ``manifest._capped_steps``, which keeps
+        # the tail, would then protect the wrong end of the axis. Its
+        # position among the declared labels is computable without
+        # opening a partition for the same reason the order warning below
+        # is worth printing: ascending lexicographic order IS
+        # chronological for every hive label scheme in play. This inserts
+        # the one label we KNOW exists; the declared labels themselves
+        # are still never reordered.
+        position = sum(1 for label in labels if label < own)
         if labels:
             warnings.append(
                 f"steps for {items_url!r}: its own partition {own!r} is not among the "
-                f"{len(labels)} declared step label(s), and is appended as the last step"
+                f"{len(labels)} declared step label(s), and is served as step "
+                f"{position + 1} of {len(labels) + 1}"
             )
-        labels.append(own)
+        labels.insert(position, own)
     # Warn, never reorder (ruling on review of R9, minor 2). Ascending
     # lexicographic order IS chronological for every hive label scheme in
     # play (``2025.Q4``, ``2025-10``, ``2025``), so a declaration out of

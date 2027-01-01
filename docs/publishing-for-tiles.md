@@ -149,7 +149,10 @@ exact segment this service will put in a URL, and the exact value your
 partition key holds. The last entry becomes the default step, so a list in the
 wrong order makes the wrong date the default. Strings, not JSON numbers:
 `[2020, 2021]` is dropped with a warning, because nothing can tell whether
-your partitions are spelled `2020` or `2020.0`.
+your partitions are spelled `2020` or `2020.0`. The partition your mirror URL
+itself names is served whether or not `values` lists it, inserted in sorted
+position among your declared labels — so a mirror pointing at an older
+partition than the ones you declare does not become the default step.
 
 What each shape gets:
 

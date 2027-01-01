@@ -303,6 +303,36 @@ def test_candidates_for_is_empty_for_an_ordinary_vector_collection():
 
 
 # ---------------------------------------------------------------------------
+# band_group_segment: synthesize and guard the band-group id segment (task 2)
+# ---------------------------------------------------------------------------
+
+
+def test_a_band_group_segment_joins_the_keys_in_order_and_keeps_case():
+    segment, warnings = mosaics.band_group_segment(
+        ("B04", "B03", "B02"), {"B02", "B03", "B04", "B08"}
+    )
+    assert (segment, warnings) == ("B04-B03-B02", [])
+
+
+def test_a_group_of_one_keeps_the_existing_single_asset_segment():
+    # The 101 global-data mosaics depend on this being byte-identical.
+    assert mosaics.band_group_segment(("B04",), {"B04"})[0] == "B04"
+
+
+def test_a_segment_colliding_with_a_real_item_asset_key_is_dropped_never_renamed():
+    segment, warnings = mosaics.band_group_segment(("B04", "B03"), {"B04", "B03", "B04-B03"})
+    assert segment is None
+    assert any("B04-B03" in w for w in warnings)
+
+
+def test_a_group_whose_join_exceeds_sixty_four_characters_is_dropped():
+    keys = tuple(f"BAND{n:02d}" for n in range(12))  # 12 * 7 - 1 = 83 chars
+    segment, warnings = mosaics.band_group_segment(keys, set(keys))
+    assert segment is None
+    assert any("64" in w for w in warnings)
+
+
+# ---------------------------------------------------------------------------
 # item_host_allowlist: #36's "Host safety" paragraph
 # ---------------------------------------------------------------------------
 
@@ -393,13 +423,73 @@ def test_mosaic_minzoom_comes_from_the_items_resolution():
 
     # A much smaller item footprint demands a higher floor -- otherwise a
     # coarse tile would need to merge far more items than
-    # MAX_MOSAIC_ASSETS_PER_TILE ever allows.
+    # MAX_MOSAIC_ITEMS_PER_TILE ever allows.
     tiny = mosaics.mosaic_minzoom([0.0, 0.0, 0.01, 0.01])
     assert tiny > one_degree
 
     # Never below the quadkey index's own zoom, even for a huge item.
     huge = mosaics.mosaic_minzoom([-180.0, -85.0, 180.0, 85.0])
     assert huge == mosaics.MOSAIC_QUADKEY_ZOOM
+
+
+def test_mosaic_minzoom_floor_kwarg_raises_the_clamp():
+    """Task-6 brief: ``floor`` replaces the hardcoded
+    ``MOSAIC_QUADKEY_ZOOM`` clamp, defaulting to it so every existing call
+    site is unchanged."""
+    # Same huge bbox as above, but a record whose own floor is 10 clamps
+    # there instead of at the global constant.
+    assert mosaics.mosaic_minzoom([-180.0, -85.0, 180.0, 85.0], floor=10) == 10
+    # The default is untouched.
+    assert (
+        mosaics.mosaic_minzoom([-180.0, -85.0, 180.0, 85.0])
+        == mosaics.MOSAIC_QUADKEY_ZOOM
+    )
+
+
+# ---------------------------------------------------------------------------
+# Task 6: a per-record quadkey floor, threaded through mosaic_for
+# ---------------------------------------------------------------------------
+
+
+def _global_bbox_parquet(path: Path) -> Path:
+    """One item whose bbox spans the whole globe -- ``mosaic_minzoom``'s
+    own "huge" case (see ``test_mosaic_minzoom_comes_from_the_items_
+    resolution`` above): the zoom its own resolution would compute is
+    always below any floor this suite uses, so the document's
+    ``minzoom`` is decided by the floor alone, never by the bbox math
+    this test is not about."""
+    items_url = path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {
+                "id": "a",
+                "bbox": (-180.0, -85.0, 180.0, 85.0),
+                "assets": {"B04": "https://example.com/a.tif"},
+            }
+        ],
+    )
+    return items_url
+
+
+def test_a_global_bbox_item_serves_from_the_records_own_floor(tmp_path: Path):
+    document, _ = mosaics.mosaic_for(
+        str(_global_bbox_parquet(tmp_path)), ["B04"], None, quadkey_zoom=10
+    )
+    assert document is not None
+    assert document["quadkey_zoom"] == 10
+    assert document["minzoom"] == 10
+
+
+def test_the_default_floor_is_unchanged_at_eight(tmp_path: Path):
+    document, _ = mosaics.mosaic_for(str(_global_bbox_parquet(tmp_path)), ["B04"], None)
+    assert document is not None
+    assert (document["quadkey_zoom"], document["minzoom"]) == (8, 8)
+
+
+def test_the_global_constant_is_still_eight():
+    # Review Focus 5: nothing about the 101 existing mosaics may move.
+    assert mosaics.MOSAIC_QUADKEY_ZOOM == 8
 
 
 # ---------------------------------------------------------------------------
@@ -555,7 +645,7 @@ def _gsd_rows(**extra) -> list[dict]:
 def test_mosaic_for_derives_maxzoom_from_the_gsd_column(tmp_path: Path):
     items_url = tmp_path / "items.parquet"
     _write_items_parquet(items_url, _gsd_rows(gsd=0.3), resolution_columns=("gsd",))
-    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["visual"], None)
     assert warnings == []
     assert document is not None
     # 30 cm at 38.5°N, exactly #36 G3's own measured figure -- and no
@@ -579,7 +669,7 @@ def test_mosaic_for_falls_back_to_proj_transform_and_proj_code(tmp_path: Path):
         ),
         resolution_columns=("proj:transform", "proj:code"),
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["visual"], None)
     assert warnings == []
     assert document is not None
     # Independently derived, not a call back into the function under
@@ -620,7 +710,7 @@ def test_a_high_latitude_geographic_mosaic_keeps_its_full_ceiling(tmp_path: Path
         ],
         resolution_columns=("proj:transform", "proj:code"),
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["visual"], None)
     assert warnings == []
     assert document is not None
     assert document["maxzoom"] == round(math.log2(360.0 / (256.0 * _GWL_GSD_DEGREES))) == 12
@@ -640,7 +730,7 @@ def test_mosaic_for_prefers_gsd_over_proj_transform(tmp_path: Path):
         ),
         resolution_columns=("gsd", "proj:transform", "proj:code"),
     )
-    document, _ = mosaics.mosaic_for(str(items_url), "visual", None)
+    document, _ = mosaics.mosaic_for(str(items_url), ["visual"], None)
     assert document is not None
     assert document["maxzoom"] == 19
 
@@ -651,7 +741,7 @@ def test_mosaic_for_keeps_the_default_maxzoom_without_any_resolution_column(tmp_
     # default)".
     items_url = tmp_path / "items.parquet"
     _write_items_parquet(items_url, _gsd_rows())
-    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["visual"], None)
     assert warnings == []
     assert document is not None
     assert document["maxzoom"] == mosaics.MAX_RASTER_ZOOM
@@ -663,7 +753,7 @@ def test_mosaic_for_ignores_null_and_degenerate_gsd_rows(tmp_path: Path):
     rows[0]["gsd"] = None
     rows[1]["gsd"] = 0.0
     _write_items_parquet(items_url, rows, resolution_columns=("gsd",))
-    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["visual"], None)
     assert warnings == []
     assert document is not None
     assert document["maxzoom"] == mosaics.MAX_RASTER_ZOOM
@@ -679,7 +769,7 @@ def test_mosaic_for_takes_the_finest_rows_gsd(tmp_path: Path):
     rows[0]["gsd"] = 0.6
     rows[1]["gsd"] = 0.3
     _write_items_parquet(items_url, rows, resolution_columns=("gsd",))
-    document, _ = mosaics.mosaic_for(str(items_url), "visual", None)
+    document, _ = mosaics.mosaic_for(str(items_url), ["visual"], None)
     assert document is not None
     assert document["maxzoom"] == 19
 
@@ -693,7 +783,7 @@ def test_a_refused_rows_gsd_never_raises_the_ceiling(tmp_path: Path):
     rows[0]["gsd"] = 0.3
     rows[1]["gsd"] = 10.0
     _write_items_parquet(items_url, rows, resolution_columns=("gsd",))
-    document, warnings = mosaics.mosaic_for(str(items_url), "visual", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["visual"], None)
     assert document is not None
     assert any("skipped" in warning for warning in warnings)
     assert document["maxzoom"] == mosaics.zoom_for_gsd(10.0, None, 38.53335)
@@ -719,6 +809,186 @@ def test_quadkeys_for_bbox_covers_the_whole_span():
 # ---------------------------------------------------------------------------
 # mosaic_for
 # ---------------------------------------------------------------------------
+
+
+def _two_band_parquet(path: Path) -> Path:
+    """Two items, each carrying BOTH a ``dem`` and a ``hem`` href -- the
+    shape a band group scans (task-4 brief)."""
+    items_url = path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {
+                "id": "a",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {
+                    "dem": "https://example.com/a/a_DEM.tif",
+                    "hem": "https://example.com/a/a_HEM.tif",
+                },
+            },
+            {
+                "id": "b",
+                "bbox": (1.0, 0.0, 2.0, 1.0),
+                "assets": {
+                    "dem": "https://example.com/b/b_DEM.tif",
+                    "hem": "https://example.com/b/b_HEM.tif",
+                },
+            },
+        ],
+    )
+    return items_url
+
+
+def _parquet_with_missing_hem(path: Path) -> Path:
+    """Three items, the MIDDLE one carrying no ``hem`` href at all -- the
+    row a band group must drop from EVERY band array.
+
+    Deliberately the middle one: a naive implementation that appends to
+    only the bands a row HAS still produces equal-length arrays when the
+    short row is last, and mis-aligns every later item when it is not."""
+    items_url = path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {
+                "id": "a",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {
+                    "dem": "https://example.com/a/a_DEM.tif",
+                    "hem": "https://example.com/a/a_HEM.tif",
+                },
+            },
+            {
+                "id": "b",
+                "bbox": (1.0, 0.0, 2.0, 1.0),
+                "assets": {"dem": "https://example.com/b/b_DEM.tif", "hem": None},
+            },
+            {
+                "id": "c",
+                "bbox": (2.0, 0.0, 3.0, 1.0),
+                "assets": {
+                    "dem": "https://example.com/c/c_DEM.tif",
+                    "hem": "https://example.com/c/c_HEM.tif",
+                },
+            },
+        ],
+    )
+    return items_url
+
+
+def _parquet_with_n_antimeridian_rows(path: Path, count: int) -> Path:
+    """One placeable item plus ``count`` rows whose bbox crosses the
+    antimeridian (``xmin > xmax``) -- which ``quadkeys_for_bbox`` is not
+    written for (Review Focus 1)."""
+    items_url = path / "items.parquet"
+    rows: list[dict] = [
+        {
+            "id": "a",
+            "bbox": (0.0, 0.0, 1.0, 1.0),
+            "assets": {"dem": "https://example.com/a/a_DEM.tif"},
+        }
+    ]
+    for index in range(count):
+        rows.append(
+            {
+                "id": f"x{index}",
+                "bbox": (179.0, 0.0, -179.0, 1.0),
+                "assets": {"dem": f"https://example.com/x{index}/x_DEM.tif"},
+            }
+        )
+    _write_items_parquet(items_url, rows)
+    return items_url
+
+
+def test_a_single_asset_group_emits_todays_flat_items_array(tmp_path: Path):
+    # Byte-for-byte back-compat for the 101 global-data mosaics.
+    document, _ = mosaics.mosaic_for(str(_two_band_parquet(tmp_path)), ["dem"], None)
+    assert isinstance(document["items"], list)
+    assert "assets" not in document
+
+
+def test_a_band_group_emits_parallel_href_arrays_sharing_one_tiles_index(tmp_path: Path):
+    document, _ = mosaics.mosaic_for(str(_two_band_parquet(tmp_path)), ["dem", "hem"], None)
+    assert document["assets"] == ["dem", "hem"]
+    assert set(document["items"]) == {"dem", "hem"}
+    assert len(document["items"]["dem"]) == len(document["items"]["hem"])
+    # One index addresses the same item in every band array.
+    index = next(iter(document["tiles"].values()))[0]
+    assert document["items"]["dem"][index].endswith("_DEM.tif")
+    assert document["items"]["hem"][index].endswith("_HEM.tif")
+
+
+def test_an_item_missing_one_band_is_dropped_from_every_band_array(tmp_path: Path):
+    # A short band array would silently mis-align the shared tiles index.
+    document, warnings = mosaics.mosaic_for(
+        str(_parquet_with_missing_hem(tmp_path)), ["dem", "hem"], None
+    )
+    assert len(document["items"]["dem"]) == len(document["items"]["hem"])
+    assert document["item_count"] == 2
+    assert any("hem" in w for w in warnings)
+    # Equal lengths alone prove nothing -- the middle item was the short
+    # one, so every index must still name ONE item in both bands.
+    for indices in document["tiles"].values():
+        for index in indices:
+            dem = document["items"]["dem"][index]
+            hem = document["items"]["hem"][index]
+            assert dem.rsplit("/", 1)[-1].removesuffix("_DEM.tif") == (
+                hem.rsplit("/", 1)[-1].removesuffix("_HEM.tif")
+            ), (dem, hem)
+    # And "b" is in neither band, not merely absent from "hem".
+    assert not any("b_DEM" in href for href in document["items"]["dem"])
+
+
+def test_a_band_group_repeating_a_key_is_refused(tmp_path: Path):
+    """``["dem", "dem"]`` has no honest document: ``items`` is keyed by
+    the asset key, so the repeat collapses to ONE array of twice the
+    hrefs while ``assets`` claims two bands -- contracts.md §8 says the
+    arrays are parallel and equal in length, and that shape is not."""
+    document, warnings = mosaics.mosaic_for(
+        str(_two_band_parquet(tmp_path)), ["dem", "hem", "dem"], None
+    )
+    assert document is None
+    assert len(warnings) == 1
+    assert "'dem'" in warnings[0]
+    assert "repeat" in warnings[0]
+
+
+def test_antimeridian_rows_are_dropped_with_one_counted_warning(tmp_path: Path):
+    # Review Focus 1. quadkeys_for_bbox is not written for xmin > xmax;
+    # clamping would index a band across the globe and poison first-wins.
+    document, warnings = mosaics.mosaic_for(
+        str(_parquet_with_n_antimeridian_rows(tmp_path, 3)), ["dem"], None
+    )
+    assert document["item_count"] == 1
+    antimeridian = [w for w in warnings if "antimeridian" in w]
+    assert len(antimeridian) == 1
+    assert "3" in antimeridian[0]
+
+
+def test_a_band_group_still_reads_the_resolution_tail_behind_its_href_columns(tmp_path: Path):
+    # The row's resolution columns start at 5 + len(asset_keys), not at
+    # the hardcoded 6 one href column used to guarantee -- reading them
+    # at the old offset would hand ``_row_gsd`` a band's href string.
+    items_url = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_url,
+        [
+            {
+                "id": "a",
+                "bbox": (-90.5, 38.5, -90.4333, 38.5667),
+                "assets": {
+                    "dem": "https://example.com/a/a_DEM.tif",
+                    "hem": "https://example.com/a/a_HEM.tif",
+                },
+                "gsd": 0.3,
+            }
+        ],
+        resolution_columns=("gsd",),
+    )
+    document, warnings = mosaics.mosaic_for(str(items_url), ["dem", "hem"], None)
+    assert warnings == []
+    # The same 30 cm at 38.5 degrees N a one-band mosaic resolves at.
+    assert document["maxzoom"] == 19
 
 
 def test_mosaic_for_reads_only_id_bbox_and_the_named_asset(tmp_path: Path):
@@ -751,7 +1021,7 @@ def test_mosaic_for_reads_only_id_bbox_and_the_named_asset(tmp_path: Path):
             },
         ],
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "dem", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["dem"], None)
     assert warnings == []
     assert document is not None
     all_hrefs = _all_hrefs(document)
@@ -783,7 +1053,7 @@ def test_mosaic_quadkeys_cover_every_item_bbox(tmp_path: Path):
             },
         ],
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "data", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["data"], None)
     assert warnings == []
     assert document is not None
     all_hrefs = _all_hrefs(document)
@@ -817,7 +1087,7 @@ def test_over_MAX_MOSAIC_ITEMS_is_refused_with_a_warning_naming_the_count(tmp_pa
             for i in range(5)
         ],
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "data", None, max_items=3)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["data"], None, max_items=3)
     assert document is None
     assert len(warnings) == 1
     assert "5" in warnings[0]
@@ -829,7 +1099,7 @@ def test_mosaic_for_returns_none_for_an_unknown_asset_key(tmp_path: Path):
     _write_items_parquet(
         items_url, [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "./a.tif"}}]
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "nope", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["nope"], None)
     assert document is None
     assert warnings != []
 
@@ -851,7 +1121,7 @@ def test_mosaic_for_skips_a_non_https_item_href(tmp_path: Path):
             {"id": "b", "bbox": (1.0, 0.0, 2.0, 1.0), "assets": {"data": "https://example.com/b.tif"}},
         ],
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "data", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["data"], None)
     assert document is not None
     all_hrefs = _all_hrefs(document)
     assert all_hrefs == {"https://example.com/b.tif"}
@@ -875,7 +1145,7 @@ def test_mosaic_for_skips_an_item_href_on_a_denied_host(tmp_path: Path):
         ],
     )
     document, warnings = mosaics.mosaic_for(
-        str(items_url), "data", None, denied_hosts=frozenset({"metadata.internal.example"})
+        str(items_url), ["data"], None, denied_hosts=frozenset({"metadata.internal.example"})
     )
     assert document is not None
     all_hrefs = _all_hrefs(document)
@@ -896,7 +1166,7 @@ def test_mosaic_for_gate_still_applies_when_an_absolute_href_overrides_urljoin(t
         items_url,
         [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "http://evil.example/a.tif"}}],
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "data", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["data"], None)
     assert document is None
     assert any("1 item href(s) skipped" in warning for warning in warnings)
     assert any("no item carries that asset" in warning for warning in warnings)
@@ -909,7 +1179,7 @@ def test_mosaic_for_keeps_an_https_href_not_on_the_deny_list(tmp_path: Path):
         [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https://example.com/a.tif"}}],
     )
     document, warnings = mosaics.mosaic_for(
-        str(items_url), "data", None, denied_hosts=frozenset({"denied.example"})
+        str(items_url), ["data"], None, denied_hosts=frozenset({"denied.example"})
     )
     assert warnings == []
     assert document is not None
@@ -938,7 +1208,7 @@ def test_mosaic_for_skips_an_item_href_outside_the_host_allowlist(tmp_path: Path
         ],
     )
     document, warnings = mosaics.mosaic_for(
-        str(items_url), "data", None, allowed_hosts=frozenset({"known.example"})
+        str(items_url), ["data"], None, allowed_hosts=frozenset({"known.example"})
     )
     assert document is not None
     assert _all_hrefs(document) == {"https://known.example/b.tif"}
@@ -963,7 +1233,7 @@ def test_mosaic_for_allowlist_warning_names_at_most_a_few_hosts(tmp_path: Path):
         ],
     )
     document, warnings = mosaics.mosaic_for(
-        str(items_url), "data", None, allowed_hosts=frozenset({"known.example"})
+        str(items_url), ["data"], None, allowed_hosts=frozenset({"known.example"})
     )
     assert document is None
     allowlist_warning = next(w for w in warnings if "mosaic host allowlist" in w)
@@ -981,7 +1251,7 @@ def test_mosaic_for_without_an_allowlist_keeps_every_https_host(tmp_path: Path):
         items_url,
         [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https://anywhere.example/a.tif"}}],
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "data", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["data"], None)
     assert warnings == []
     assert _all_hrefs(document) == {"https://anywhere.example/a.tif"}
 
@@ -1003,7 +1273,7 @@ def test_mosaic_for_skips_items_with_no_href_for_that_asset(tmp_path: Path):
             },
         ],
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "dem", None)
+    document, warnings = mosaics.mosaic_for(str(items_url), ["dem"], None)
     assert warnings == []
     assert document is not None
     assert document["item_count"] == 1
@@ -1021,8 +1291,8 @@ def test_mosaic_documents_are_deterministic(tmp_path: Path):
             {"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https://example.com/a.tif"}},
         ],
     )
-    first, _ = mosaics.mosaic_for(str(items_url), "data", [-180.0, -85.0, 180.0, 85.0])
-    second, _ = mosaics.mosaic_for(str(items_url), "data", [-180.0, -85.0, 180.0, 85.0])
+    first, _ = mosaics.mosaic_for(str(items_url), ["data"], [-180.0, -85.0, 180.0, 85.0])
+    second, _ = mosaics.mosaic_for(str(items_url), ["data"], [-180.0, -85.0, 180.0, 85.0])
     assert first == second
     assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
 
@@ -1038,7 +1308,7 @@ def test_mosaic_for_stores_each_href_once_even_when_several_quadkeys_share_it(tm
         items_url,
         [{"id": "N00_E006", "bbox": (6.0, 0.0, 7.0, 1.0), "assets": {"dem": "https://example.com/a.tif"}}],
     )
-    document, _ = mosaics.mosaic_for(str(items_url), "dem", None)
+    document, _ = mosaics.mosaic_for(str(items_url), ["dem"], None)
     assert document is not None
     assert len(document["items"]) == 1
     quadkeys_touched = [key for key, indices in document["tiles"].items() if indices]
@@ -1053,7 +1323,7 @@ def test_mosaic_for_uses_the_passed_bbox_as_document_bounds(tmp_path: Path):
         items_url,
         [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https://example.com/a.tif"}}],
     )
-    document, _ = mosaics.mosaic_for(str(items_url), "data", [-180.0, -85.0, 180.0, 85.0])
+    document, _ = mosaics.mosaic_for(str(items_url), ["data"], [-180.0, -85.0, 180.0, 85.0])
     assert document["bounds"] == [-180.0, -85.0, 180.0, 85.0]
 
 
@@ -1063,7 +1333,7 @@ def test_mosaic_for_falls_back_to_the_items_bbox_when_none_given(tmp_path: Path)
         items_url,
         [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https://example.com/a.tif"}}],
     )
-    document, _ = mosaics.mosaic_for(str(items_url), "data", None)
+    document, _ = mosaics.mosaic_for(str(items_url), ["data"], None)
     assert document["bounds"] == [0.0, 0.0, 1.0, 1.0]
 
 
@@ -1203,7 +1473,7 @@ def test_a_sharded_mosaic_resolves_byte_for_byte_the_same_hrefs():
     """The invariant the whole change rests on: for EVERY quadkey the
     unsharded payload indexes, the shard that now owns it resolves the
     identical href list, in the identical first-wins order -- so the
-    engine's own ``MAX_MOSAIC_ASSETS_PER_TILE`` truncation sees exactly
+    engine's own ``MAX_MOSAIC_ITEMS_PER_TILE`` truncation sees exactly
     what it saw before sharding."""
     mosaic = _naip_shaped_mosaic(3_000)
     root, shards = mosaics.shard_mosaic(mosaic)
@@ -1225,6 +1495,64 @@ def test_every_shard_carries_the_quadkey_zoom_it_is_indexed_at():
     for shard in shards.values():
         assert shard["quadkey_zoom"] == root["quadkey_zoom"]
         assert set(shard) == {"quadkey_zoom", "items", "tiles"}
+
+
+def _naip_shaped_mosaic_at(item_count: int, quadkey_zoom: int) -> dict:
+    """``_naip_shaped_mosaic``, indexed at ``quadkey_zoom`` instead of the
+    global ``MOSAIC_QUADKEY_ZOOM`` -- the document shape a record whose
+    ``quadkey_zoom`` override raises its own floor (task-6 brief) would
+    actually produce. ``tiles`` is rebuilt at ``quadkey_zoom`` rather than
+    relabeled, since a quadkey string's own digits depend on the zoom it
+    was computed at."""
+    west, south, north = -125.0, 24.5, 49.0
+    columns = int(59 / _NAIP_QUAD_DEGREES)
+    items: list[str] = []
+    tiles: dict[str, list[int]] = {}
+    index = 0
+    while len(items) < item_count:
+        x0 = west + (index % columns) * _NAIP_QUAD_DEGREES
+        y0 = south + (index // columns) * _NAIP_QUAD_DEGREES
+        if y0 > north:
+            break
+        items.append(
+            "https://data.source.coop/nthh/naip/mo/2024/30cm/rgb/"
+            f"{int((x0 + 180) * 100):05d}/m_{int((y0 + 90) * 1000):07d}_ne_15_030_20240621.tif"
+        )
+        for key in mosaics.quadkeys_for_bbox(
+            [x0, y0, x0 + _NAIP_QUAD_DEGREES, y0 + _NAIP_QUAD_DEGREES],
+            quadkey_zoom,
+        ):
+            tiles.setdefault(key, []).append(len(items) - 1)
+        index += 1
+    return {
+        "quadkey_zoom": quadkey_zoom,
+        "minzoom": 12,
+        "maxzoom": 22,
+        "bounds": [west, south, -66.0, north],
+        "items": items,
+        "tiles": {key: tiles[key] for key in sorted(tiles)},
+        "item_count": len(items),
+    }
+
+
+def test_a_quadkey_zoom_10_document_shards_consistently():
+    """Controller ruling: sharding keys ``prefix_len`` off the document's
+    OWN ``quadkey_zoom`` (``shard_mosaic`` already reads
+    ``mosaic.get("quadkey_zoom")``), so a record whose floor is raised to
+    10 must shard -- with no second plumb -- exactly as consistently as
+    the default-floor case: every quadkey resolves the identical href
+    list after the split, and the root names the raised floor."""
+    mosaic = _naip_shaped_mosaic_at(5_000, 10)
+    root, shards = mosaics.shard_mosaic(mosaic, target_bytes=4096)
+    assert root["quadkey_zoom"] == 10
+    assert root["shard_count"] > 1, "fixture must actually cross a shard boundary"
+    assert root["prefix_len"] <= 10
+    prefix_len = root["prefix_len"]
+    assert mosaic["tiles"], "fixture must index at least one quadkey"
+    for quadkey, indices in mosaic["tiles"].items():
+        shard = shards[quadkey[:prefix_len]]
+        assert shard["quadkey_zoom"] == 10
+        assert _hrefs_from_shard(shard, quadkey) == [mosaic["items"][i] for i in indices]
 
 
 def test_a_small_mosaic_needs_only_the_shortest_prefix():
@@ -1372,6 +1700,218 @@ def test_a_payload_with_odd_key_or_href_types_cannot_raise_out_of_the_step():
     assert root["shards"] == ["0"]
     assert shards["0"]["tiles"] == {"00": [0]}
     assert shards["0"]["items"] == ["https://example.com/a.tif"]
+
+
+# ---------------------------------------------------------------------------
+# shard_mosaic / _shards_at: a band-group (polymorphic ``items``) payload
+# ---------------------------------------------------------------------------
+
+_single_asset_mosaic = _naip_shaped_mosaic
+
+# Captured (2027-01-01) from
+# ``mosaics.shard_mosaic(_naip_shaped_mosaic(29_738), target_bytes=4096)``
+# against the pre-task-5 code (commit df7cec6, before ``_shards_at``/
+# ``shard_mosaic`` learned about band groups at all) -- the oracle for "a
+# single-asset mosaic shards exactly as before", not a number chosen to
+# make the test pass. ``target_bytes=4096`` is deliberate, not the default
+# ``MOSAIC_SHARD_TARGET_BYTES`` (4 MiB): at the default this fixture lands
+# in exactly ONE shard, which would let the flat path silently regress to
+# never actually crossing a shard boundary while still reading as a
+# byte-for-byte check -- review finding, task 5. At 4096 it lands in 129
+# shards (``prefix_len`` maxed out at ``quadkey_zoom``, 8).
+_EXPECTED_SINGLE_ASSET_SHARDING_SHA256 = (
+    "c19c706d24008d54e827815fe0c95d4638210d1b68071ee2cb31863e1629b40d"
+)
+
+
+def _band_group_mosaic(
+    n_items: int, *, asset_keys: tuple[str, ...] = ("B04", "B03", "B02")
+) -> dict:
+    """A built-``mosaic_for``-shaped BAND-GROUP payload with ``n_items``
+    Sentinel-2-shaped items across ``asset_keys`` (composite order) --
+    synthesized in memory for the same reason ``_naip_shaped_mosaic`` is:
+    the thing under test is how ``shard_mosaic`` splits a payload, never a
+    real parquet scan. Laid out across the same CONUS-shaped grid as that
+    fixture so the quadkey distribution (and therefore the shard count at
+    a given item count) is directly comparable to the flat case."""
+    west, south, north = -125.0, 24.5, 49.0
+    columns = int(59 / _NAIP_QUAD_DEGREES)
+    items_by_key: dict[str, list[str]] = {asset_key: [] for asset_key in asset_keys}
+    tiles: dict[str, list[int]] = {}
+    index = 0
+    count = 0
+    while count < n_items:
+        x0 = west + (index % columns) * _NAIP_QUAD_DEGREES
+        y0 = south + (index // columns) * _NAIP_QUAD_DEGREES
+        if y0 > north:
+            break
+        for asset_key in asset_keys:
+            items_by_key[asset_key].append(
+                "https://data.source.coop/tge-labs/sentinel-2-quarterly-cloudless-mosaics/"
+                f"2025.Q4/{asset_key}/"
+                f"{int((x0 + 180) * 100):05d}_{int((y0 + 90) * 100):05d}.tif"
+            )
+        for quadkey in mosaics.quadkeys_for_bbox(
+            [x0, y0, x0 + _NAIP_QUAD_DEGREES, y0 + _NAIP_QUAD_DEGREES],
+            mosaics.MOSAIC_QUADKEY_ZOOM,
+        ):
+            tiles.setdefault(quadkey, []).append(count)
+        count += 1
+        index += 1
+    return {
+        "quadkey_zoom": mosaics.MOSAIC_QUADKEY_ZOOM,
+        "minzoom": 12,
+        "maxzoom": 22,
+        "bounds": [west, south, -66.0, north],
+        "items": {asset_key: items_by_key[asset_key] for asset_key in asset_keys},
+        "assets": list(asset_keys),
+        "tiles": {quadkey: tiles[quadkey] for quadkey in sorted(tiles)},
+        "item_count": count,
+    }
+
+
+def test_a_single_asset_mosaic_shards_exactly_as_before():
+    """The 101 live mosaics regression constraint: teaching ``shard_mosaic``/
+    ``_shards_at`` about band groups must not change one byte of a flat
+    (single-asset) mosaic's sharded output. ``target_bytes=4096`` forces a
+    REAL multi-shard split (129 shards) rather than the single shard the
+    default target gives this fixture -- a one-shard split could pass this
+    SHA-256 check even with a broken cross-shard slice, since there would
+    be no shard boundary for the breakage to show up at."""
+    import hashlib
+
+    from portolan_tiles_sync.siteio import compact_json_body
+
+    mosaic = _single_asset_mosaic(29_738)
+    root, shards = mosaics.shard_mosaic(mosaic, target_bytes=4096)
+    assert root["shard_count"] > 1, "fixture must actually cross a shard boundary"
+    assert "assets" not in root
+    for shard in shards.values():
+        assert set(shard) == {"quadkey_zoom", "items", "tiles"}
+    payload = {"root": root, "shards": {key: shards[key] for key in sorted(shards)}}
+    digest = hashlib.sha256(compact_json_body(payload).encode("utf-8")).hexdigest()
+    assert digest == _EXPECTED_SINGLE_ASSET_SHARDING_SHA256
+
+
+def test_a_sharded_band_group_root_declares_band_order():
+    root, shards = mosaics.shard_mosaic(_band_group_mosaic(5_000), target_bytes=4096)
+    assert root["assets"] == ["B04", "B03", "B02"]
+    assert shards
+    for shard in shards.values():
+        assert set(shard["items"]) == {"B04", "B03", "B02"}
+        # contracts.md §8: ``assets`` rides on every shard that carries
+        # ``items``, not only on the root, so a client holding one shard
+        # never needs to re-fetch the root just to learn the band order.
+        assert shard["assets"] == ["B04", "B03", "B02"]
+
+
+def test_prefix_len_accounts_for_three_bands_of_hrefs():
+    """Sentinel-2's own shape: 29,738 items x 3 bands. Measured, not
+    assumed -- the search widens ``prefix_len`` to account for three href
+    columns per row rather than the one the adaptive loop was tuned
+    against."""
+    from portolan_tiles_sync.siteio import compact_json_body
+
+    mosaic = _band_group_mosaic(29_738)
+    assert mosaic["item_count"] == 29_738
+    root, shards = mosaics.shard_mosaic(mosaic)
+    assert shards, "a 29,738-item band group must actually be sharded, not a no-op"
+    assert all(
+        len(compact_json_body(shard).encode("utf-8")) <= mosaics.MOSAIC_SHARD_TARGET_BYTES
+        for shard in shards.values()
+    )
+    assert root["shard_count"] == len(shards)
+
+
+def test_a_sharded_band_group_resolves_byte_for_byte_the_same_band_hrefs():
+    """The band-group analogue of
+    ``test_a_sharded_mosaic_resolves_byte_for_byte_the_same_hrefs``: for
+    EVERY quadkey and EVERY band, the shard now owning that quadkey
+    resolves the identical href list, in the identical order, as the
+    unsharded payload -- the shared index used to slice every band array
+    really does stay shared across the split. ``target_bytes=4096`` forces
+    a genuine multi-shard split (86 shards at this item count) -- at the
+    default target this fixture lands in one shard, where the per-quadkey
+    walk below would never actually cross a shard boundary and could pass
+    even with a broken cross-shard slice (review finding, task 5)."""
+    mosaic = _band_group_mosaic(5_000)
+    root, shards = mosaics.shard_mosaic(mosaic, target_bytes=4096)
+    assert root["shard_count"] > 1, "fixture must actually cross a shard boundary"
+    prefix_len = root["prefix_len"]
+    assert mosaic["tiles"], "fixture must index at least one quadkey"
+    for quadkey, indices in mosaic["tiles"].items():
+        shard = shards[quadkey[:prefix_len]]
+        local_indices = shard["tiles"][quadkey]
+        for asset_key in mosaic["assets"]:
+            resolved = [shard["items"][asset_key][i] for i in local_indices]
+            expected = [mosaic["items"][asset_key][i] for i in indices]
+            assert resolved == expected
+
+
+def test_a_band_group_payload_with_mismatched_array_lengths_is_published_unsharded():
+    """A hand-written or carried-forward band-group payload whose per-band
+    arrays are not all the same length is not a shape ``mosaic_for`` ever
+    emits -- published unsharded rather than risking a misaligned slice,
+    exactly ``test_a_malformed_mosaic_payload_is_published_unsharded``'s
+    rule for the flat case."""
+    payload = {
+        "quadkey_zoom": 2,
+        "minzoom": 2,
+        "maxzoom": 22,
+        "bounds": [0, 0, 1, 1],
+        "items": {"B04": ["https://example.com/r.tif"], "B03": []},
+        "assets": ["B04", "B03"],
+        "tiles": {"00": [0]},
+        "item_count": 1,
+    }
+    root, shards = mosaics.shard_mosaic(payload)
+    assert root == payload
+    assert shards == {}
+
+
+def test_a_band_group_payload_with_a_null_band_href_drops_that_index():
+    """Defensive, matching the flat-array rule
+    (``test_a_payload_with_odd_key_or_href_types_cannot_raise_out_of_the_step``):
+    an index whose href is missing or non-string in ANY band is dropped
+    from every band's shard array, never raising mid-split."""
+    payload = {
+        "quadkey_zoom": 2,
+        "minzoom": 2,
+        "maxzoom": 22,
+        "bounds": [0, 0, 1, 1],
+        "items": {
+            "B04": ["https://example.com/r.tif", None],
+            "B03": ["https://example.com/g.tif", "https://example.com/g2.tif"],
+        },
+        "assets": ["B04", "B03"],
+        "tiles": {"00": [0, 1]},
+        "item_count": 2,
+    }
+    root, shards = mosaics.shard_mosaic(payload)
+    assert root["assets"] == ["B04", "B03"]
+    assert shards["0"]["tiles"]["00"] == [0]
+    assert shards["0"]["items"] == {
+        "B04": ["https://example.com/r.tif"],
+        "B03": ["https://example.com/g.tif"],
+    }
+    assert shards["0"]["assets"] == ["B04", "B03"]
+
+
+def test_band_group_documents_for_carries_assets_through_every_document():
+    """End to end through ``documents_for``: the root AND every shard key
+    the record publishes carry ``assets``, closing the gap the preflight
+    recon found (``shard_mosaic``'s root allowlist and ``_shards_at``'s
+    per-shard carry-over used to drop it silently)."""
+    mosaic = _band_group_mosaic(40)
+    docs = mosaics.documents_for(
+        {"rasters": {"cat/col/mosaic/B04-B03-B02": {"kind": "cog-mosaic", "mosaic": mosaic}}}
+    )
+    root_key = "raster/cat/col/mosaic/B04-B03-B02/mosaic.json"
+    assert docs[root_key]["assets"] == ["B04", "B03", "B02"]
+    shard_docs = {key: doc for key, doc in docs.items() if key != root_key}
+    assert shard_docs
+    for doc in shard_docs.values():
+        assert doc["assets"] == ["B04", "B03", "B02"]
 
 
 # ---------------------------------------------------------------------------
@@ -2114,7 +2654,7 @@ def test_a_hostless_https_item_href_is_refused_without_naming_an_empty_host(tmp_
         [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "https:///a.tif"}}],
     )
     document, warnings = mosaics.mosaic_for(
-        str(items_url), "data", None, allowed_hosts=frozenset({"known.example"})
+        str(items_url), ["data"], None, allowed_hosts=frozenset({"known.example"})
     )
     assert document is None
     allowlist_warning = next(w for w in warnings if "mosaic host allowlist" in w)
@@ -2297,7 +2837,7 @@ def test_the_real_naip_parquet_shards_under_the_document_cap():
 
     document, warnings = mosaics.mosaic_for(
         _NAIP_PARQUET,
-        "image",
+        ["image"],
         None,
         allowed_hosts=frozenset({"data.source.coop"}),
     )
@@ -2390,6 +2930,47 @@ def test_admit_within_budget_defers_what_does_not_fit_and_names_each_one():
     assert warnings[-1] == (
         "mosaic item budget: 1 mosaic(s) built with 10 of 100 items; 2 deferred"
     )
+
+
+def test_a_budget_exempt_mosaics_scan_volume_is_still_reported():
+    """Review of #111: `ADMIT_OPTED_IN`/`ADMIT_SERVING` are exempt from the
+    BUDGET, and deliberately so -- but their items are still scanned every
+    run, and this summary line is the one cost number the runbook teaches
+    an operator to read. Counting an exempt record among "N mosaic(s)
+    built" while leaving its items out of the figure beside it
+    under-reported real per-run scan work by the whole of the largest
+    record on the service (one exempt band-group record measured ~1.0M
+    items a night). Reported BESIDE `spent`, never added to it: adding it
+    would change what the budget means."""
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(
+            ("budgeted", 10, mosaics.ADMIT_NEW),
+            ("opted-in", 1000, mosaics.ADMIT_OPTED_IN),
+            ("serving", 500, mosaics.ADMIT_SERVING),
+            ("deferred", 5000, mosaics.ADMIT_NEW),
+        ),
+        budget=100,
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [
+        ("budgeted", True),
+        ("opted-in", True),
+        ("serving", True),
+        ("deferred", False),
+    ]
+    # `spent` still counts only what the budget governs...
+    assert "3 mosaic(s) built with 10 of 100 items" in warnings[-1]
+    # ...and the exempt volume is visible rather than silent.
+    assert "2 budget-exempt mosaic(s) scanned a further 1500 items" in warnings[-1]
+
+
+def test_a_run_with_no_exempt_mosaic_says_nothing_about_exemption():
+    """The clause is absent, not zeroed -- a run that fits still says
+    nothing, exactly as before."""
+    _decisions, warnings = mosaics.admit_within_budget(
+        _priced(("small", 10, mosaics.ADMIT_NEW), ("huge", 500, mosaics.ADMIT_NEW)),
+        budget=100,
+    )
+    assert "budget-exempt" not in warnings[-1]
 
 
 def test_a_stepped_candidate_too_big_for_the_whole_budget_degrades_to_plain():
@@ -2887,6 +3468,111 @@ def test_item_bases_resolves_an_absolute_item_link_too():
     assert bases == {"a": "https://other.example/x/a/"}
 
 
+def test_item_hrefs_maps_each_item_id_to_its_own_document():
+    """``item_bases``' own map before the directory is taken off it --
+    the item-level mirror detection needs the document, not its folder."""
+    assert mosaics.item_hrefs(
+        _collection_with_item_links("./quarter=2025.Q4/2025.Q4.json"),
+        "https://example.com/col/collection.json",
+    ) == {"2025.Q4": "https://example.com/col/quarter=2025.Q4/2025.Q4.json"}
+
+
+def test_item_mirror_assets_resolves_the_mirror_and_overview_by_role():
+    doc = {
+        "type": "Feature",
+        "id": "2025.Q4",
+        "assets": {
+            "data": {
+                "href": "./items.parquet",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["data"],
+            },
+            "overview": {
+                "href": "./overview.tif",
+                "type": "image/tiff; application=geotiff",
+                "roles": ["overview", "visual"],
+            },
+            "thumbnail": {"href": "./t.webp", "type": "image/webp", "roles": ["thumbnail"]},
+        },
+    }
+    mirror, overview = mosaics.item_mirror_assets(doc, "https://e.com/q=2025.Q4/2025.Q4.json")
+    assert mirror == "https://e.com/q=2025.Q4/items.parquet"
+    assert overview == "https://e.com/q=2025.Q4/overview.tif"
+
+
+def test_item_mirror_assets_prefers_the_collection_mirror_role_over_the_data_key():
+    """The spec-conformant role wins whatever its key, exactly as
+    ``items_asset_href`` resolves a collection's own mirror: the ``data``
+    key is only the fallback for the publisher who roles it ``["data"]``."""
+    doc = {
+        "assets": {
+            "data": {
+                "href": "./wrong.parquet",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["data"],
+            },
+            "mirror": {
+                "href": "./right.parquet",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["collection-mirror"],
+            },
+        }
+    }
+    mirror, overview = mosaics.item_mirror_assets(doc, "https://e.com/q/2025.Q4.json")
+    assert mirror == "https://e.com/q/right.parquet"
+    assert overview is None
+
+
+def test_item_mirror_assets_passes_an_absolute_href_through_unjoined():
+    doc = {
+        "assets": {
+            "data": {
+                "href": "https://other.example/x/items.parquet",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["data"],
+            }
+        }
+    }
+    assert mosaics.item_mirror_assets(doc, "https://e.com/q/2025.Q4.json") == (
+        "https://other.example/x/items.parquet",
+        None,
+    )
+
+
+def test_item_mirror_assets_requires_the_parquet_type_on_every_key_fallback():
+    """Review finding 4. An ITEM's ``items``/``quads``/``data`` key
+    pointing at a COG must not aim the DuckDB scan at a GeoTIFF. The
+    COLLECTION-level fallback (``items_asset_href``) stays key-only and
+    untouched -- three real registry catalogs key their mirror correctly
+    and role it wrongly, and one of them declares no type at all."""
+    for key in ("geoparquet-items", "items", "quads", "data"):
+        doc = {
+            "assets": {
+                key: {
+                    "href": "./scene.tif",
+                    "type": "image/tiff; application=geotiff",
+                    "roles": ["data"],
+                }
+            }
+        }
+        assert mosaics.item_mirror_assets(doc, "https://e.com/q/2025.Q4.json")[0] is None, key
+        # The same key with the parquet type IS the mirror.
+        doc["assets"][key]["type"] = "application/vnd.apache.parquet"
+        assert mosaics.item_mirror_assets(doc, "https://e.com/q/2025.Q4.json")[0] == (
+            "https://e.com/q/scene.tif"
+        ), key
+
+
+def test_item_mirror_assets_is_empty_for_an_item_with_no_usable_asset():
+    assert mosaics.item_mirror_assets({}, "https://e.com/q/2025.Q4.json") == (None, None)
+    assert mosaics.item_mirror_assets({"assets": "nope"}, "https://e.com/a.json") == (None, None)
+    # A thumbnail is neither a mirror nor an overview, whatever it is keyed.
+    assert mosaics.item_mirror_assets(
+        {"assets": {"data": {"href": "./t.webp", "type": "image/webp", "roles": ["thumbnail"]}}},
+        "https://e.com/q/2025.Q4.json",
+    ) == (None, None)
+
+
 def test_mosaic_for_resolves_a_relative_href_against_the_item_link_base(tmp_path: Path):
     """The colombia shape: the item is TWO levels below the collection,
     under items/<item id>/, which the old {collection dir}/{item id}/
@@ -2907,7 +3593,7 @@ def test_mosaic_for_resolves_a_relative_href_against_the_item_link_base(tmp_path
         "https://example.com/col/skysat/collection.json",
     )
     document, warnings = mosaics.mosaic_for(
-        str(items_url), "visual", None, item_bases_by_id=bases
+        str(items_url), ["visual"], None, item_bases_by_id=bases
     )
 
     assert warnings == []
@@ -2926,7 +3612,7 @@ def test_mosaic_for_skips_a_relative_href_with_no_base_and_says_why(tmp_path: Pa
         items_url,
         [{"id": "a", "bbox": (0.0, 0.0, 1.0, 1.0), "assets": {"data": "./a.tif"}}],
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "data", None, item_bases_by_id={})
+    document, warnings = mosaics.mosaic_for(str(items_url), ["data"], None, item_bases_by_id={})
 
     assert document is None
     skipped = [w for w in warnings if "no resolvable base" in w]
@@ -2955,7 +3641,7 @@ def test_mosaic_for_builds_no_guessed_url_when_a_base_is_missing(tmp_path: Path)
             },
         ],
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "data", None, item_bases_by_id={})
+    document, warnings = mosaics.mosaic_for(str(items_url), ["data"], None, item_bases_by_id={})
 
     assert document is not None
     # Only the absolute row survives; nothing named "a.tif" was invented.
@@ -2977,7 +3663,7 @@ def test_mosaic_for_leaves_an_absolute_href_alone_with_an_empty_base_map(tmp_pat
             }
         ],
     )
-    document, warnings = mosaics.mosaic_for(str(items_url), "data", None, item_bases_by_id={})
+    document, warnings = mosaics.mosaic_for(str(items_url), ["data"], None, item_bases_by_id={})
 
     assert warnings == []
     assert document is not None
@@ -2997,7 +3683,7 @@ def test_mosaic_for_still_gates_an_absolute_href_that_overrides_the_base(tmp_pat
         _collection_with_item_links("./items/a/a.json"), "https://example.com/c/collection.json"
     )
     document, warnings = mosaics.mosaic_for(
-        str(items_url), "data", None, item_bases_by_id=bases
+        str(items_url), ["data"], None, item_bases_by_id=bases
     )
     assert document is None
     assert any("1 item href(s) skipped" in warning for warning in warnings)
@@ -3231,7 +3917,7 @@ def test_item_bbox_comes_from_a_row_the_mosaic_actually_serves(tmp_path: Path):
         ],
     )
     document, _warnings = mosaics.mosaic_for(
-        str(items_url), "data", None, item_bases_by_id={}
+        str(items_url), ["data"], None, item_bases_by_id={}
     )
 
     assert document is not None
@@ -3261,7 +3947,7 @@ def test_item_bbox_ignores_a_row_refused_by_the_host_gate(tmp_path: Path):
             },
         ],
     )
-    document, _warnings = mosaics.mosaic_for(str(items_url), "data", None)
+    document, _warnings = mosaics.mosaic_for(str(items_url), ["data"], None)
 
     assert document is not None
     assert document["bounds"] == [10.0, 10.0, 10.01, 10.01]
@@ -3502,11 +4188,27 @@ def test_series_steps_carries_the_same_meta_mosaic_for_would_have(tmp_path: Path
         items, rows, temporal_columns=("start_datetime",), resolution_columns=("gsd",)
     )
     _, meta, _ = mosaics.series_steps(str(items), "data")
-    document, _ = mosaics.mosaic_for(str(items), "data", None)
+    document, _ = mosaics.mosaic_for(str(items), ["data"], None)
     assert meta["bounds"] == document["bounds"]
     assert meta["minzoom"] == document["minzoom"]
     assert meta["maxzoom"] == document["maxzoom"]
     assert "tiles" not in meta and "items" not in meta
+
+
+def test_series_steps_honors_a_raised_quadkey_zoom_floor(tmp_path: Path):
+    """Controller ruling (task 6 follow-up): a SERIES-shaped target builds
+    no quadkey index at all, but it must still advertise the SAME
+    ``minzoom`` an overridden STEPPED/PLAIN build of the same mirror
+    would -- otherwise one target's shape (series vs. stepped) would
+    silently decide whether its own ``quadkey_zoom`` override took
+    effect."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(items, _series_rows(months=2), temporal_columns=("start_datetime",))
+    _, default_meta, _ = mosaics.series_steps(str(items), "data")
+    assert default_meta["minzoom"] == mosaics.MOSAIC_QUADKEY_ZOOM
+
+    _, floored_meta, _ = mosaics.series_steps(str(items), "data", quadkey_zoom=10)
+    assert floored_meta["minzoom"] == 10
 
 
 def test_series_steps_applies_the_same_href_gate_as_a_mosaic(tmp_path: Path):
@@ -3749,7 +4451,7 @@ def test_mosaic_for_a_step_holds_only_that_steps_items(tmp_path: Path):
         extra_columns={"quarter": "VARCHAR"},
     )
     document, warnings = mosaics.mosaic_for(
-        str(items), "visual", None, step="2025.Q4", step_column="quarter"
+        str(items), ["visual"], None, step="2025.Q4", step_column="quarter"
     )
     assert warnings == []
     assert _all_hrefs(document) == {
@@ -3771,7 +4473,7 @@ def test_a_step_value_with_a_quote_cannot_escape_the_filter(tmp_path: Path):
         extra_columns={"quarter": "VARCHAR"},
     )
     document, warnings = mosaics.mosaic_for(
-        str(items), "visual", None, step="' OR 1=1 --", step_column="quarter"
+        str(items), ["visual"], None, step="' OR 1=1 --", step_column="quarter"
     )
     assert document is None
     assert any("no item carries that asset" in w for w in warnings)
@@ -3785,7 +4487,7 @@ def test_mosaic_for_refuses_a_step_with_no_column_to_filter_on(tmp_path: Path):
         temporal_columns=("start_datetime",),
         extra_columns={"quarter": "VARCHAR"},
     )
-    document, warnings = mosaics.mosaic_for(str(items), "visual", None, step="2025.Q4")
+    document, warnings = mosaics.mosaic_for(str(items), ["visual"], None, step="2025.Q4")
     assert document is None
     assert any("step_column" in w for w in warnings)
 
@@ -3886,7 +4588,7 @@ def test_step_labels_read_a_hive_partitioned_mirror_through_the_glob(tmp_path: P
     )
     assert labels == ["2025.Q3", "2025.Q4"]
     assert warnings == []
-    document, _ = mosaics.mosaic_for(glob, "visual", None, step="2025.Q4", step_column="quarter")
+    document, _ = mosaics.mosaic_for(glob, ["visual"], None, step="2025.Q4", step_column="quarter")
     assert _all_hrefs(document) == {
         "https://example.com/2025.Q4/0.tif",
         "https://example.com/2025.Q4/1.tif",
@@ -3959,3 +4661,81 @@ def test_series_steps_builds_a_table_at_exactly_the_ceiling(tmp_path: Path):
     steps, _, warnings = mosaics.series_steps(str(items), "data", max_items=3)
     assert list(steps) == ["2000-01", "2000-02", "2000-03"]
     assert warnings == []
+
+
+# ---------------------------------------------------------------------------
+# Review of #111: three invariants the suite described but did not pin -- each
+# of these fails against a one-line mutation of the production code that the
+# rest of the suite accepts.
+# ---------------------------------------------------------------------------
+
+
+def test_de_duplication_keys_on_the_whole_band_tuple_not_one_band(tmp_path: Path):
+    """Two items that share their RED band but differ elsewhere are two
+    items; two that share every band are one.
+
+    The mutation this catches: keying the de-dup on ``group[0]`` instead of
+    the whole ``group`` tuple. The whole suite stayed green under it,
+    because no fixture had a first-band collision -- and the consequence
+    would be one item's red served beside another's green and blue, which
+    is the precise failure the band-group design exists to prevent."""
+    path = tmp_path / "items.parquet"
+    shared_red = "https://example.com/shared_B04.tif"
+    _write_items_parquet(
+        path,
+        [
+            {
+                "id": "a",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"B04": shared_red, "B03": "https://example.com/a_B03.tif",
+                           "B02": "https://example.com/a_B02.tif"},
+            },
+            # Same red, DIFFERENT green/blue -- a distinct item.
+            {
+                "id": "b",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"B04": shared_red, "B03": "https://example.com/b_B03.tif",
+                           "B02": "https://example.com/b_B02.tif"},
+            },
+            # Every band identical to "a" -- the SAME item, de-duplicated.
+            {
+                "id": "c",
+                "bbox": (0.0, 0.0, 1.0, 1.0),
+                "assets": {"B04": shared_red, "B03": "https://example.com/a_B03.tif",
+                           "B02": "https://example.com/a_B02.tif"},
+            },
+        ],
+    )
+    document, _warnings = mosaics.mosaic_for(str(path), ["B04", "B03", "B02"], None)
+    assert document is not None
+    # TWO distinct items, not one (which is what collapsing on red alone
+    # would give) and not three. ``item_count`` counts ROWS SCANNED, which
+    # is what the budget prices, so the band arrays are the evidence here.
+    assert len(document["items"]["B04"]) == 2
+    assert document["item_count"] == 3
+    assert document["items"]["B04"] == [shared_red, shared_red]
+    assert document["items"]["B03"] == [
+        "https://example.com/a_B03.tif",
+        "https://example.com/b_B03.tif",
+    ]
+    # Every band array stays the same length, whatever the de-dup did.
+    assert len({len(array) for array in document["items"].values()}) == 1
+
+
+def test_a_band_group_segment_is_refused_exactly_at_the_length_limit(tmp_path: Path):
+    """The boundary itself, not a join 19 characters past it: mutating the
+    bound by one (``> MAX_ASSET_KEY_LENGTH + 1``) survived the suite
+    because nothing sat at 64/65."""
+    declared = {"a" * 30, "b" * 33, "c" * 34}
+    at_limit = ("a" * 30, "b" * 33)  # 30 + 1 + 33 = 64
+    over_limit = ("a" * 30, "c" * 34)  # 30 + 1 + 34 = 65
+    assert len("-".join(at_limit)) == mosaics.MAX_ASSET_KEY_LENGTH
+    assert len("-".join(over_limit)) == mosaics.MAX_ASSET_KEY_LENGTH + 1
+
+    segment, warnings = mosaics.band_group_segment(at_limit, declared)
+    assert segment == "-".join(at_limit)
+    assert warnings == []
+
+    segment, warnings = mosaics.band_group_segment(over_limit, declared)
+    assert segment is None
+    assert any(str(mosaics.MAX_ASSET_KEY_LENGTH) in warning for warning in warnings)

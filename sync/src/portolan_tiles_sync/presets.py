@@ -109,7 +109,19 @@ LADDER = ("override", "renders", "classes", "classes_sidecar", "rgb", "statistic
 #: brief). ``sel`` is not in this list: it is a Zarr-only concept the STAC
 #: render extension itself does not define, so it is only ever set by
 #: ``from_override`` for a Zarr preset (``zarr_presets_for``).
-_PASSTHROUGH_FIELDS = ("bidx", "rescale", "colormap", "colormap_name", "nodata", "resampling")
+#: ``color_formula`` (task-10 brief) is the one field here that is also
+#: VALIDATED at parse time (``_valid_color_formula``) -- every other field
+#: here is passed through unchecked, left for the engine's own render-time
+#: error handling to catch.
+_PASSTHROUGH_FIELDS = (
+    "bidx",
+    "rescale",
+    "colormap",
+    "colormap_name",
+    "nodata",
+    "resampling",
+    "color_formula",
+)
 _OVERRIDE_FIELDS = (*_PASSTHROUGH_FIELDS, "sel")
 
 #: portolan-browser's ``TRANSPARENT_CLASS_NAMES`` (renders.js), normalized
@@ -133,6 +145,15 @@ def _normalize_name(name: object) -> str:
     return str(name or "").lower().replace(" ", "").replace("-", "").replace("_", "")
 
 
+def _valid_color_formula(value: object) -> bool:
+    """Whether a preset's ``color_formula`` (task-10 brief) is fit to
+    carry through: a non-empty string, nothing more. rio-tiler
+    (``ImageData.apply_color_formula``) owns the formula's own grammar --
+    this never re-parses it, and a formula it rejects at render time is
+    the engine's own 502, not this module's job to pre-empt."""
+    return isinstance(value, str) and len(value) > 0
+
+
 @dataclass(frozen=True, slots=True)
 class Preset:
     """One render preset (contracts.md §18's compact-preset fields, pre-
@@ -148,6 +169,9 @@ class Preset:
     resampling: str | None = None
     #: The Zarr ``time``/``band`` pin dict (``None`` for a COG preset).
     sel: Mapping[str, Any] | None = None
+    #: rio-tiler's render-time colour stretch (task-10 brief), e.g.
+    #: ``"gamma rgb 0.55"``; applied by the engine AFTER ``rescale``.
+    color_formula: str | None = None
     title: str | None = None
 
 
@@ -181,7 +205,39 @@ def _accept_preset_id(preset_id: object, *, rung: str) -> bool:
     return True
 
 
-def _asset_entry(original: Mapping[str, Any], asset_key: str | None) -> Mapping[str, Any] | None:
+def _first_asset_key(asset_key: str | Sequence[str] | None) -> str | None:
+    """Task-7 review fix (CRITICAL): a band-group record's ``asset_key``
+    is an ORDERED ``list[str]`` (``rasters.mosaic_record``), not a single
+    hashable key -- ``dict.get(asset_key)`` on that list raises
+    ``TypeError: unhashable type: 'list'``, which ``guard.item_guard``
+    swallowed into a warning, silently emptying the record's
+    ``presets`` and dropping it from every downstream document.
+
+    Controller ruling: for PRESET INFERENCE and override-preset
+    VALIDATION, a band group is treated as its FIRST key's asset entry --
+    the bands of a group share one grid/resolution by design (Task 2
+    validates every key against the collection's own ``item_assets``
+    before a group is ever built), and a band group earns a preset only
+    through ``overrides.yaml``, so this first-key entry only ever feeds
+    validation metadata -- never per-band preset logic, which is Task 10's
+    territory, not this fix's.
+
+    That last clause used to cite ``no_rung_can_match`` as the thing
+    enforcing it. It was not: that function gates on ``has_override``, and
+    never on whether the key it was handed is a group at all, so every
+    metadata-shaped rung really could mint a colormap preset out of this
+    one band and have it applied to the whole stacked image (review of
+    #111). ``presets_for`` and ``no_rung_can_match`` now each carry an
+    explicit band-group gate, so the invariant this docstring describes is
+    one the code actually holds."""
+    if asset_key is None or isinstance(asset_key, str):
+        return asset_key
+    return next(iter(asset_key), None)
+
+
+def _asset_entry(
+    original: Mapping[str, Any], asset_key: str | Sequence[str] | None
+) -> Mapping[str, Any] | None:
     """``original["assets"][asset_key]``, or the collection's sole asset
     when ``asset_key`` is omitted and there is exactly one (crawl.py reads
     a raster record's assets from this same top-level ``assets`` mapping).
@@ -194,7 +250,13 @@ def _asset_entry(original: Mapping[str, Any], asset_key: str | None) -> Mapping[
     ``assets`` mapping, which has no entry for them at all (there is no
     SINGLE collection-level COG for a mosaicked asset key to begin with).
     Never consulted when ``asset_key`` is omitted -- ``item_assets`` has
-    no "sole asset" concept, unlike ``assets``."""
+    no "sole asset" concept, unlike ``assets``.
+
+    ``asset_key`` may be a band group's ordered ``list[str]`` (task-7
+    review fix) -- resolved to its first key via ``_first_asset_key``
+    before any lookup, so a band group's entry is never looked up with
+    an unhashable key."""
+    asset_key = _first_asset_key(asset_key)
     assets = original.get("assets")
     if isinstance(assets, Mapping):
         if asset_key is not None:
@@ -274,6 +336,12 @@ def from_override(override: Mapping[str, Mapping[str, Any]] | None) -> dict[str,
             continue
         if not isinstance(spec, Mapping):
             continue
+        if "color_formula" in spec and not _valid_color_formula(spec["color_formula"]):
+            logger.warning(
+                "override preset %r: color_formula must be a non-empty string; preset dropped",
+                preset_id,
+            )
+            continue
         fields = {name: spec[name] for name in _OVERRIDE_FIELDS if name in spec}
         title = spec.get("title") if isinstance(spec.get("title"), str) else None
         out[preset_id] = Preset(title=title, **fields)
@@ -292,7 +360,10 @@ def from_renders(original: Mapping[str, Any], asset_key: str) -> dict[str, Prese
     reading). The key becomes the preset id verbatim (§18 point 2); a key
     outside the grammar, or any render field outside
     ``bidx``/``rescale``/``colormap``/``colormap_name``/``nodata``/
-    ``resampling``, is dropped with a warning rather than guessed at."""
+    ``resampling``/``color_formula``, is dropped with a warning rather than
+    guessed at. A ``color_formula`` present but not a non-empty string
+    (task-10 brief) drops the WHOLE preset, not just that field -- see
+    ``_valid_color_formula``."""
     renders = original.get("renders")
     if not isinstance(renders, Mapping):
         return {}
@@ -304,6 +375,12 @@ def from_renders(original: Mapping[str, Any], asset_key: str) -> dict[str, Prese
         if isinstance(assets, list) and assets and asset_key not in assets:
             continue
         if not _accept_preset_id(preset_id, rung="renders"):
+            continue
+        if "color_formula" in render and not _valid_color_formula(render["color_formula"]):
+            logger.warning(
+                "renders[%r]: color_formula must be a non-empty string; preset dropped",
+                preset_id,
+            )
             continue
         fields: dict[str, Any] = {}
         for name in _PASSTHROUGH_FIELDS:
@@ -573,7 +650,7 @@ _UNSERVABLE_BAND_COUNTS = frozenset({2})
 
 def no_rung_can_match(
     original: Mapping[str, Any],
-    asset_key: str | None,
+    asset_key: str | Sequence[str] | None,
     *,
     has_override: bool = False,
     has_sidecar: bool = False,
@@ -581,6 +658,15 @@ def no_rung_can_match(
     """A reason this asset can earn no preset from any rung, decided from
     METADATA ALONE -- or ``None`` when that cannot be proven without
     probing (#36 G2b follow-up).
+
+    ``asset_key`` accepts a band group's ordered ``Sequence[str]`` as well
+    as a bare ``str`` (carried from task-7's review): ``_asset_entry``
+    resolves either shape to its first key via ``_first_asset_key``,
+    exactly as ``presets_for`` already documents for its own identical
+    parameter. This widens the annotation and this docstring only -- the
+    one call site (``manifest.py``'s ``_attach_raster_mosaics``, through
+    ``_MosaicTarget.asset_key``) passes a bare ``str`` today, and the
+    body's behavior for that case is unchanged.
 
     Exists so an item-level mosaic nobody can serve is refused before its
     scan is paid for, rather than after. ``ftw-global-data-2e``'s nine year
@@ -608,6 +694,15 @@ def no_rung_can_match(
     """
     if has_override or has_sidecar:
         return None
+    if not isinstance(asset_key, str) and asset_key is not None and len(asset_key) > 1:
+        # Review of #111: with no override there is no rung left for a band
+        # group at all (see `presets_for`'s own gate), so refusing it here
+        # saves the whole scan rather than discovering it afterwards --
+        # which is precisely what this function exists to do.
+        return (
+            f"declares a {len(asset_key)}-band group {list(asset_key)!r}, which earns a "
+            "preset only from an overrides.yaml 'presets' block, and this id has none"
+        )
     renders = original.get("renders")
     if isinstance(renders, Mapping) and renders:
         return None
@@ -644,7 +739,7 @@ def presets_for(
     probe: CogProbe | ZarrProbe,
     override: Mapping[str, Mapping[str, Any]] | None,
     *,
-    asset_key: str | None = None,
+    asset_key: str | Sequence[str] | None = None,
     sidecar_rows: Sequence[SidecarRow] | None = None,
 ) -> tuple[dict[str, Preset], list[str]]:
     """The COG-shaped ladder (§18): the first rung below that yields at
@@ -653,7 +748,43 @@ def presets_for(
     (``override``/``rgb``/``statistics``) does not need them, but a
     multi-asset collection's ``renders``/``classes`` rungs do, and
     ``classes_sidecar`` always does (see ``from_classes_sidecar`` for why
-    it takes rows rather than the sidecar's raw bytes)."""
+    it takes rows rather than the sidecar's raw bytes).
+
+    ``asset_key`` accepts a band group's ordered ``list[str]`` (task-7
+    review fix, CRITICAL): resolved to its first key, once, right here
+    (``_first_asset_key``) -- every rung below reads a single ``str``,
+    exactly as before band groups existed. See ``_first_asset_key``'s
+    own docstring for why the first key is the right validation entry
+    and why this is not (and must not become) per-band preset logic."""
+    # Review of #111: a BAND GROUP earns a preset only from the override
+    # rung. `_first_asset_key` below resolves the group to its first key so
+    # the metadata-shaped rungs can read an asset entry at all, but that
+    # entry describes ONE band -- and a preset minted from it is applied to
+    # the N-band image the engine stacks, not to that band. The
+    # `classes`/`classes_sidecar`/`statistics` rungs always carry a colormap,
+    # and `rio_tiler.colormap.apply_cmap` raises `InvalidFormat` for any
+    # `data.shape[0] > 1`, which `render_image` reaches OUTSIDE the mosaic
+    # branch's `allowed_exceptions` -- so such a record would be advertised
+    # with a `default` preset, a TileJSON, a WMTS layer and an OGC
+    # collection, and then 502 on every single tile forever. Degrading to
+    # the documented "no rung matched" outcome instead is 18's own safe
+    # answer: no presets, no tiles, one warning naming the record.
+    #
+    # `_first_asset_key`'s docstring asserted this invariant already
+    # ("a band group earns a preset only through overrides.yaml") but
+    # nothing enforced it -- `no_rung_can_match` gates on `has_override`,
+    # never on the group's width. This is that gate.
+    is_band_group = not isinstance(asset_key, str) and asset_key is not None and len(asset_key) > 1
+    asset_key = _first_asset_key(asset_key)
+    if is_band_group:
+        override_presets = from_override(override)
+        if override_presets:
+            return _finalize(override_presets, reasons=["override rung matched"])
+        return {}, [
+            "no rung matched: a band group earns a preset only from an "
+            "overrides.yaml 'presets' block, because every other rung describes "
+            "one band and would be applied to the whole stacked image"
+        ]
     rungs: tuple[tuple[str, dict[str, Preset]], ...] = (
         ("override", from_override(override)),
         ("renders", from_renders(original, asset_key) if asset_key is not None else {}),

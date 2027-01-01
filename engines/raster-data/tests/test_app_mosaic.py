@@ -18,9 +18,11 @@ one, each still covering the one requested tile exactly.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
@@ -31,11 +33,15 @@ from make_fixtures import (  # noqa: E402
     TILE_Z,
     write_nodata_cog,
     write_rgb_cog,
+    write_single_band_cog,
 )
 
 from portolan_raster_data.app import create_app  # noqa: E402
-from portolan_raster_data.config import load_config  # noqa: E402
-from portolan_raster_data.mosaic import MAX_MOSAIC_ASSETS_PER_TILE, quadkey_for_tile  # noqa: E402
+from portolan_raster_data.config import (  # noqa: E402
+    DEFAULT_DATASET_CACHE_SIZE,
+    load_config,
+)
+from portolan_raster_data.mosaic import MAX_MOSAIC_ITEMS_PER_TILE, quadkey_for_tile  # noqa: E402
 
 MOSAIC_ID = "cat/dem-mosaic"
 #: The request tile this whole module uses: the real descendant of the
@@ -167,11 +173,11 @@ def test_a_tile_outside_every_quadkey_is_204_not_404(tmp_path: Path):
     app.state.cache.close_all()
 
 
-def test_a_tile_reads_at_most_MAX_MOSAIC_ASSETS_PER_TILE_cogs(tmp_path: Path):
+def test_a_tile_reads_at_most_MAX_MOSAIC_ITEMS_PER_TILE_cogs(tmp_path: Path):
     quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
 
     # 10 constituent hrefs for the one requested quadkey -- more than
-    # MAX_MOSAIC_ASSETS_PER_TILE (8). Every one is WHOLLY NODATA
+    # MAX_MOSAIC_ITEMS_PER_TILE (8). Every one is WHOLLY NODATA
     # (write_nodata_cog): rio_tiler's own FirstMethod never reports
     # "is_done" for a fully-masked read, so mosaic_reader tries every
     # asset it is GIVEN -- proving the cap is enforced by this project's
@@ -193,7 +199,7 @@ def test_a_tile_reads_at_most_MAX_MOSAIC_ASSETS_PER_TILE_cogs(tmp_path: Path):
     # SAME 204 a single-reader wholly-nodata COG gets (never a 502: a
     # clean, fully-masked read is not a dataset read error).
     assert resp.status_code == 204
-    assert app.state.cache.opens == MAX_MOSAIC_ASSETS_PER_TILE
+    assert app.state.cache.opens == MAX_MOSAIC_ITEMS_PER_TILE
     app.state.cache.close_all()
 
 
@@ -336,6 +342,26 @@ def test_a_cog_mosaic_tile_renders_real_pixels_through_a_preset(tmp_path: Path):
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "image/png"
     assert int(resp.headers["content-length"]) == len(resp.content)
+
+    # Task 9: the preset's READ-time arguments now reach a mosaic's
+    # constituent reads too (they reached the single-asset path only
+    # before), so this preset's own ``"i"`` is no longer inert here. Asserted
+    # on the image rather than the PNG: a 3-band and a 1-band read both
+    # encode to a plausible PNG, so only the band count can tell them apart.
+    from portolan_raster_data import app as app_module
+
+    for bidx, bands in (([1, 2, 3], 3), ([1], 1)):
+        image, _colormap = app_module._render_mosaic_tile(
+            app.state.cache,
+            app.state.mosaic_cache,
+            {"u": f"file://{tmp_path / 'mosaic.json'}", "k": "cog-mosaic"},
+            {"i": bidx},
+            REQUEST_Z,
+            REQUEST_X,
+            REQUEST_Y,
+            {},
+        )
+        assert image.array.shape[0] == bands
     app.state.cache.close_all()
 
 
@@ -352,7 +378,9 @@ def test_mosaic_tiles_resolve_indices_against_the_items_array_in_order(tmp_path:
         "items": ["first.tif", "second.tif", "third.tif"],
         "tiles": {quadkey: [2, 0]},
     }
-    assert hrefs_for_tile(doc, REQUEST_X, REQUEST_Y, REQUEST_Z) == ["third.tif", "first.tif"]
+    # Task 8: one ITEM comes back as the ordered tuple of its own bands'
+    # hrefs, so a single-asset document's items are 1-tuples.
+    assert hrefs_for_tile(doc, REQUEST_X, REQUEST_Y, REQUEST_Z) == [("third.tif",), ("first.tif",)]
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +505,7 @@ def test_an_unknown_preset_is_still_404_below_the_floor(tmp_path: Path):
 
 def test_a_tile_above_the_mosaics_maxzoom_is_refused_without_any_read(tmp_path: Path):
     # #36 G3's cost control: above the GSD-derived ceiling every tile is
-    # a pure upsample, costing up to MAX_MOSAIC_ASSETS_PER_TILE ranged
+    # a pure upsample, costing up to MAX_MOSAIC_ITEMS_PER_TILE ranged
     # reads into third-party COGs for no new information. 204 (§17's
     # "zoom outside the record's range" row), before any dataset is
     # opened at all.
@@ -612,7 +640,7 @@ def test_a_sharded_mosaic_renders_a_tile_from_its_shard(tmp_path: Path):
     app.state.cache.close_all()
 
 
-def test_a_sharded_mosaic_caps_one_tile_at_MAX_MOSAIC_ASSETS_PER_TILE(tmp_path: Path):
+def test_a_sharded_mosaic_caps_one_tile_at_MAX_MOSAIC_ITEMS_PER_TILE(tmp_path: Path):
     """The 8-assets-per-tile cap is unchanged by sharding: it is applied
     to the SHARD's own quadkey list, which is the same list (and the same
     first-wins order) the monolithic document carried."""
@@ -628,7 +656,7 @@ def test_a_sharded_mosaic_caps_one_tile_at_MAX_MOSAIC_ASSETS_PER_TILE(tmp_path: 
 
     resp = client.get(_request_path())
     assert resp.status_code == 204
-    assert app.state.cache.opens == MAX_MOSAIC_ASSETS_PER_TILE
+    assert app.state.cache.opens == MAX_MOSAIC_ITEMS_PER_TILE
     app.state.cache.close_all()
 
 
@@ -753,8 +781,8 @@ def test_a_monolithic_document_makes_no_shard_fetch_at_all(tmp_path: Path):
 
     cache = MosaicCache(fetch=fetch)
     assert resolve_hrefs(cache, "s3key/mosaic.json", REQUEST_X, REQUEST_Y, REQUEST_Z) == [
-        "a.tif",
-        "b.tif",
+        ("a.tif",),
+        ("b.tif",),
     ]
     assert fetched == ["s3key/mosaic.json"]
     assert cache.fetches == 1
@@ -767,7 +795,7 @@ def test_a_monolithic_document_makes_no_shard_fetch_at_all(tmp_path: Path):
         doc["prefix_len"] = bad
         fresh = MosaicCache(fetch=fetch)
         resolved = resolve_hrefs(fresh, "s3key/mosaic.json", REQUEST_X, REQUEST_Y, REQUEST_Z)
-        assert resolved == ["a.tif", "b.tif"], bad
+        assert resolved == [("a.tif",), ("b.tif",)], bad
         assert fresh.fetches == 1, bad  # the root alone, never a shard
 
 
@@ -1131,3 +1159,641 @@ def test_a_non_default_step_below_the_floor_is_204_never_another_date(tmp_path: 
     assert renderable.status_code == 200
     assert renderable.headers["content-type"] == "image/png"
     app.state.cache.close_all()
+
+
+# ---------------------------------------------------------------------------
+# Task 8 (multi-asset RGB mosaics): the engine resolves ITEM GROUPS.
+#
+# A band-group document (contracts.md §8) carries ``items`` as a dict of
+# equal-length per-band href arrays plus a sibling ``assets`` naming the
+# band order, and ONE shared ``tiles`` index addressing every array at
+# once (``items[assets[n]][i]`` is band n of item i). The resolver
+# therefore yields one ORDERED TUPLE per candidate item; a single-asset
+# document yields 1-tuples, so the shape every caller sees is uniform.
+# The stacking/rendering of a multi-band tuple is Task 9, not this.
+# ---------------------------------------------------------------------------
+
+#: The root URL every resolver test below hands ``resolve_hrefs``: an S3
+#: key, the same shape the real records carry, never fetched for real
+#: (``_cache`` serves the document from memory).
+GROUP_URL = "s3key/mosaic.json"
+#: The band order the fixtures below declare, red-green-blue, which is
+#: deliberately NOT the sorted order of those same keys -- a resolver
+#: that sorted or re-derived the order would pass with ["B02","B03","B04"]
+#: and be wrong on every real Sentinel-2 group.
+GROUP_ASSETS = ["B04", "B03", "B02"]
+
+
+def _cache(doc: dict):
+    """A ``MosaicCache`` serving exactly one document, from memory."""
+    from portolan_raster_data.mosaic import MosaicCache
+
+    return MosaicCache(fetch=lambda _url: json.dumps(doc).encode())
+
+
+def _flat_doc(n_items: int = 2) -> dict:
+    """Today's single-asset document: ``items`` a flat href list."""
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    return _mosaic_doc(quadkey, [f"{chr(ord('a') + i)}.tif" for i in range(n_items)])
+
+
+def _group_doc(n_items: int = 2) -> dict:
+    """A band-group document in ``sync``'s own real shape (contracts.md
+    §8): parallel per-band arrays under ``items``, the band order under
+    ``assets``, and one shared ``tiles`` index into both."""
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    doc = _mosaic_doc(quadkey, [])
+    doc["assets"] = list(GROUP_ASSETS)
+    doc["items"] = {
+        key: [f"{chr(ord('a') + i)}_{key}.tif" for i in range(n_items)] for key in GROUP_ASSETS
+    }
+    doc["tiles"] = {quadkey: list(range(n_items))}
+    doc["item_count"] = n_items
+    return doc
+
+
+def test_a_single_asset_document_resolves_to_one_tuples():
+    from portolan_raster_data.mosaic import resolve_hrefs
+
+    assert resolve_hrefs(_cache(_flat_doc()), GROUP_URL, REQUEST_X, REQUEST_Y, REQUEST_Z) == [
+        ("a.tif",),
+        ("b.tif",),
+    ]
+
+
+def test_a_band_group_document_resolves_to_one_tuple_per_item_in_band_order():
+    from portolan_raster_data.mosaic import resolve_hrefs
+
+    assert resolve_hrefs(_cache(_group_doc()), GROUP_URL, REQUEST_X, REQUEST_Y, REQUEST_Z) == [
+        ("a_B04.tif", "a_B03.tif", "a_B02.tif"),
+        ("b_B04.tif", "b_B03.tif", "b_B02.tif"),
+    ]
+
+
+def test_the_per_tile_cap_counts_items_not_hrefs():
+    # The design's named anti-goal: an 8-HREF cap over a three-band group
+    # would admit 2.67 items and thin coverage silently.
+    from portolan_raster_data import mosaic as mosaic_mod
+
+    groups = mosaic_mod.resolve_hrefs(
+        _cache(_group_doc(n_items=20)), GROUP_URL, REQUEST_X, REQUEST_Y, REQUEST_Z
+    )
+    assert len(groups) == mosaic_mod.MAX_MOSAIC_ITEMS_PER_TILE == 8
+    # ... and it is the FIRST eight in the document's own order, never a
+    # re-sorted or sampled eight.
+    assert groups[0] == ("a_B04.tif", "a_B03.tif", "a_B02.tif")
+    assert groups[-1] == ("h_B04.tif", "h_B03.tif", "h_B02.tif")
+
+
+def _sharded_group(shard: dict) -> tuple:
+    """``(cache, root_url)`` for a sharded band-group mosaic whose one
+    shard is ``shard`` -- the root names the shard and declares the band
+    order, exactly as ``mosaics.shard_mosaic`` writes the pair."""
+    from portolan_raster_data.mosaic import MosaicCache
+
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    prefix = quadkey[:2]
+    root = {
+        "quadkey_zoom": 8,
+        "prefix_len": 2,
+        "minzoom": REQUEST_Z,
+        "maxzoom": 22,
+        "bounds": [-180, -85, 180, 85],
+        "assets": list(GROUP_ASSETS),
+        "item_count": 2,
+        "shard_count": 1,
+        "shards": [prefix],
+    }
+    docs = {GROUP_URL: root, f"s3key/mosaic/{prefix}.json": shard}
+    return MosaicCache(fetch=lambda url: json.dumps(docs[url]).encode()), GROUP_URL
+
+
+def test_a_band_group_shard_is_resolved_through_the_roots_band_order():
+    """The sharded path (#42) carries the band group too -- and the band
+    order comes from the ROOT, which is the only document guaranteed to
+    carry it. The shard below deliberately carries NO ``assets`` of its
+    own, so a resolver that read only the shard's copy resolves nothing
+    at all; review round 1, Important 2 (the first version of this test
+    left the shard's own copy in place and passed either way)."""
+    from portolan_raster_data.mosaic import resolve_hrefs
+
+    shard = _group_doc()
+    del shard["minzoom"], shard["maxzoom"], shard["bounds"], shard["item_count"]
+    del shard["assets"]
+    cache, root_url = _sharded_group(shard)
+
+    assert resolve_hrefs(cache, root_url, REQUEST_X, REQUEST_Y, REQUEST_Z) == [
+        ("a_B04.tif", "a_B03.tif", "a_B02.tif"),
+        ("b_B04.tif", "b_B03.tif", "b_B02.tif"),
+    ]
+    assert cache.fetches == 2
+
+
+def test_a_shards_own_band_order_never_overrides_the_roots():
+    """Authority pinned the other way: a shard whose own ``assets`` is in
+    a DIFFERENT order must still resolve in the root's -- ``sync`` repeats
+    the root's order onto every shard, so a disagreeing copy is a
+    document this build never wrote, and the root is the one to trust."""
+    from portolan_raster_data.mosaic import resolve_hrefs
+
+    shard = _group_doc()
+    del shard["minzoom"], shard["maxzoom"], shard["bounds"], shard["item_count"]
+    shard["assets"] = sorted(GROUP_ASSETS)  # ["B02", "B03", "B04"] -- BGR
+    cache, root_url = _sharded_group(shard)
+
+    assert resolve_hrefs(cache, root_url, REQUEST_X, REQUEST_Y, REQUEST_Z) == [
+        ("a_B04.tif", "a_B03.tif", "a_B02.tif"),
+        ("b_B04.tif", "b_B03.tif", "b_B02.tif"),
+    ]
+
+
+def test_grouped_tiles_resolve_indices_against_the_band_arrays_in_order():
+    """The grouped mirror of
+    ``test_mosaic_tiles_resolve_indices_against_the_items_array_in_order``:
+    a quadkey's own index list is resolved by POSITION, first-wins, never
+    re-sorted -- and every group fixture elsewhere in this section uses
+    ``range(n)``, where index order and iteration order happen to agree,
+    so only this one can catch a resolver that walked the arrays instead
+    of the index list (review round 1, Important 3)."""
+    from portolan_raster_data.mosaic import resolve_hrefs
+
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    doc = _group_doc(n_items=3)
+    doc["tiles"] = {quadkey: [2, 0]}
+
+    assert resolve_hrefs(_cache(doc), GROUP_URL, REQUEST_X, REQUEST_Y, REQUEST_Z) == [
+        ("c_B04.tif", "c_B03.tif", "c_B02.tif"),
+        ("a_B04.tif", "a_B03.tif", "a_B02.tif"),
+    ]
+
+
+def test_a_malformed_band_group_document_is_empty_not_a_crash():
+    """Sync guarantees a declared band order and equal-length arrays, so
+    every shape below is one this build never writes. Each is rejected
+    the way this module has always rejected a malformed document -- an
+    empty list (the caller's 204), never an exception out of a request,
+    and never a half-built group whose bands belong to different items."""
+    from portolan_raster_data.mosaic import resolve_hrefs
+
+    # No ``assets`` at all: nothing says which array is which band.
+    no_assets = _group_doc()
+    del no_assets["assets"]
+    # ``assets`` naming a band the arrays do not carry.
+    missing_band = _group_doc()
+    missing_band["items"] = {"B04": ["a_B04.tif", "b_B04.tif"]}
+    # Ragged arrays: no honest shared index could address these.
+    ragged = _group_doc()
+    ragged["items"]["B02"] = ["a_B02.tif"]
+    # ``assets`` present but ``items`` flat -- the two shapes crossed.
+    flat_with_assets = _flat_doc()
+    flat_with_assets["assets"] = list(GROUP_ASSETS)
+    # ``assets`` itself the wrong type, and an empty one.
+    assets_not_a_list = _group_doc()
+    assets_not_a_list["assets"] = "B04"
+    assets_empty = _group_doc()
+    assets_empty["assets"] = []
+    # A band array that is not a list at all.
+    band_not_a_list = _group_doc()
+    band_not_a_list["items"]["B03"] = "b_B03.tif"
+    # An ``assets`` element that is not a band key at all.
+    assets_non_str_element = _group_doc()
+    assets_non_str_element["assets"] = ["B04", 3, "B02"]
+    # A DUPLICATED band key: the declared order is ambiguous about what
+    # the tuple's positions mean, and nothing sync writes repeats a key.
+    assets_duplicated = _group_doc()
+    assets_duplicated["assets"] = ["B04", "B04", "B02"]
+
+    for doc in (
+        no_assets,
+        missing_band,
+        ragged,
+        flat_with_assets,
+        assets_not_a_list,
+        assets_empty,
+        band_not_a_list,
+        assets_non_str_element,
+        assets_duplicated,
+    ):
+        assert resolve_hrefs(_cache(doc), GROUP_URL, REQUEST_X, REQUEST_Y, REQUEST_Z) == [], doc
+
+
+def test_a_band_group_item_whose_band_is_not_an_href_is_skipped_whole():
+    """Per ITEM, not per band: a group that cannot be completed is
+    dropped entirely, exactly as the flat path has always dropped a
+    non-string ``items`` entry. Serving the bands that ARE present would
+    silently change which band is which for everything after it."""
+    from portolan_raster_data.mosaic import resolve_hrefs
+
+    doc = _group_doc(n_items=2)
+    doc["items"]["B03"] = [None, "b_B03.tif"]
+
+    assert resolve_hrefs(_cache(doc), GROUP_URL, REQUEST_X, REQUEST_Y, REQUEST_Z) == [
+        ("b_B04.tif", "b_B03.tif", "b_B02.tif"),
+    ]
+
+
+def test_a_timed_out_mosaic_read_poisons_every_href_of_every_group():
+    """On a ``TILE_TIMEOUT_S`` expiry every band of every candidate item
+    is poisoned, not just the first: which href actually blocked is not
+    observable from there, which is exactly why the existing code poisons
+    every constituent (``_poison_timed_out_entries``' own docstring)."""
+    from portolan_raster_data import app as app_module
+    from portolan_raster_data.mosaic import MosaicCache
+
+    poisoned: list[tuple] = []
+
+    class _RecordingCache:
+        def poison(self, key):
+            poisoned.append(key)
+
+    doc = _group_doc(n_items=1)
+    app_module._poison_timed_out_entries(
+        _RecordingCache(),
+        MosaicCache(fetch=lambda _url: json.dumps(doc).encode()),
+        {"k": "cog-mosaic", "u": GROUP_URL},
+        {},
+        REQUEST_Z,
+        REQUEST_X,
+        REQUEST_Y,
+    )
+    assert set(poisoned) == {
+        ("a_B04.tif", None, None),
+        ("a_B03.tif", None, None),
+        ("a_B02.tif", None, None),
+    }
+
+
+def test_a_band_group_tile_renders_every_band_of_every_item(tmp_path: Path):
+    """The Task-8 gate's successor (it answered 204 for any group wider
+    than one band, deliberately, until a stack existed). Publishing a band
+    group is a DATA-only edit (an ``assets:`` list in ``sources/
+    overrides.yaml``), so the render path meets one with no code change --
+    and now composites it: every band of every candidate item is read and
+    stacked, never the first band alone under a confident 200."""
+    # REAL COGs, each covering the requested tile exactly.
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    items: dict[str, list[str]] = {}
+    for key in GROUP_ASSETS:
+        hrefs = []
+        for name in ("a", "b"):
+            path = tmp_path / f"{name}_{key}.tif"
+            write_rgb_cog(path)
+            hrefs.append(str(path))
+        items[key] = hrefs
+    doc = _mosaic_doc(quadkey, [])
+    doc["assets"] = list(GROUP_ASSETS)
+    doc["items"] = items
+    doc["tiles"] = {quadkey: [0, 1]}
+    app = _make_app(tmp_path, doc, dataset_cache_size=16, presets={"default": {"i": [1]}})
+    client = TestClient(app)
+
+    resp = client.get(_request_path())
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert len(resp.content) > 0
+    # First-wins across ITEMS still holds: item "a" covers the tile wholly,
+    # so item "b" is never opened -- three opens, one per band of the one
+    # item that answered, never six.
+    assert app.state.cache.opens == 3
+    app.state.cache.close_all()
+
+
+def test_a_single_asset_mosaic_still_renders_through_the_group_path(tmp_path: Path):
+    """The stacking branch is on GROUP WIDTH, never on the document shape:
+    a 1-tuple (every mosaic this service has published) is read exactly as
+    it was before groups existed -- one open, one read, no stack."""
+    rgb_path = tmp_path / "a.tif"
+    write_rgb_cog(rgb_path)
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    app = _make_app(tmp_path, _mosaic_doc(quadkey, [str(rgb_path)]))
+    client = TestClient(app)
+
+    resp = client.get(_request_path())
+    assert resp.status_code == 200
+    assert app.state.cache.opens == 1
+    app.state.cache.close_all()
+
+
+# ---------------------------------------------------------------------------
+# Task 9: stacking a band group, and the preset's read-time arguments
+#
+# A band group's constituents are SINGLE-BAND COGs (one per band of one
+# item), so rendering one means reading N of them and stacking the reads
+# into one N-band image whose mask is the UNION of their invalidity -- a
+# pixel is valid only where EVERY band is. Everything the single-asset
+# path already does (first-wins across items, §17's per-item failure
+# degradation, timeout poisoning) then applies to that stacked image
+# unchanged, because from ``mosaic_reader``'s point of view one item is
+# still one read.
+# ---------------------------------------------------------------------------
+
+
+def _group_items(tmp_path: Path, groups: list[tuple[str, ...]]) -> dict:
+    """A band-group document over ``groups`` (one href tuple per item, in
+    ``GROUP_ASSETS`` order), in sync's own real shape."""
+    quadkey = quadkey_for_tile(REQUEST_X, REQUEST_Y, REQUEST_Z, 8)
+    doc = _mosaic_doc(quadkey, [])
+    doc["assets"] = list(GROUP_ASSETS)
+    doc["items"] = {
+        key: [group[band] for group in groups] for band, key in enumerate(GROUP_ASSETS)
+    }
+    doc["tiles"] = {quadkey: list(range(len(groups)))}
+    doc["item_count"] = len(groups)
+    return doc
+
+
+def _good_group(
+    tmp_path: Path,
+    *,
+    name: str = "a",
+    values: tuple[int, int, int] = (10, 20, 30),
+    nodata: int | None = -32768,
+    fill_values: tuple[int | None, int | None, int | None] = (None, None, None),
+    tile: tuple[int, int, int] | None = None,
+) -> tuple[str, ...]:
+    """One renderable item: three real single-band int16 COGs, each
+    covering the requested tile exactly, in ``GROUP_ASSETS`` band order.
+
+    ``fill_values`` puts the named value in the LOWER HALF of that band
+    (``write_single_band_cog``'s own ``fill_value``); pass ``tile`` the
+    tile under test so "lower half" is the lower half of what is rendered."""
+    hrefs = []
+    for key, value, fill_value in zip(GROUP_ASSETS, values, fill_values, strict=True):
+        path = tmp_path / f"{name}_{key}.tif"
+        write_single_band_cog(
+            path,
+            value=value,
+            nodata=nodata,
+            fill_value=fill_value,
+            **({"tile": tile} if tile is not None else {}),
+        )
+        hrefs.append(str(path))
+    return tuple(hrefs)
+
+
+def _request_mosaic_tile(tmp_path: Path, *, groups: list[tuple[str, ...]], preset=None):
+    """A real request against a band-group mosaic over ``groups``."""
+    app = _make_app(
+        tmp_path,
+        _group_items(tmp_path, groups),
+        dataset_cache_size=32,
+        presets={"default": preset if preset is not None else {}},
+    )
+    try:
+        return TestClient(app).get(_request_path())
+    finally:
+        app.state.cache.close_all()
+
+
+def _render_groups(tmp_path: Path, groups: list[tuple[str, ...]], preset=None):
+    """The merged ``ImageData`` for a band-group mosaic over ``groups`` --
+    the render branch called directly, so a test can assert on the PIXELS
+    and the MASK rather than on PNG bytes."""
+    from portolan_raster_data import app as app_module
+
+    app = _make_app(tmp_path, _group_items(tmp_path, groups), dataset_cache_size=32)
+    record = {"u": f"file://{tmp_path / 'mosaic.json'}", "k": "cog-mosaic"}
+    try:
+        image, _colormap = app_module._render_mosaic_tile(
+            app.state.cache,
+            app.state.mosaic_cache,
+            record,
+            preset if preset is not None else {},
+            REQUEST_Z,
+            REQUEST_X,
+            REQUEST_Y,
+            {},
+        )
+        return image
+    finally:
+        app.state.cache.close_all()
+
+
+def test_a_band_group_tile_fits_the_reader_cache_at_its_production_size(tmp_path: Path):
+    """A band-group tile's readers must still be there on the next request.
+
+    Review of #111: `DATASET_CACHE_SIZE` was 8, sized back when one mosaic
+    item was one COG. A three-band group makes one item THREE reads, so a
+    tile over `MAX_MOSAIC_ITEMS_PER_TILE` items opens 24 readers -- and at
+    8 the cache evicted 16 of them *during the request that opened them*,
+    then scored zero hits on an identical follow-up and re-opened all 24
+    against remote storage. Every band-group test in this file had raised
+    the cache above production (16, or 32), so nothing caught it.
+
+    This test therefore pins the real default, not a test-only one: every
+    item is wholly nodata so `FirstMethod` never reports `is_done` and all
+    eight items are genuinely read, and the SECOND request must be served
+    from the cache rather than re-opening."""
+    groups = [
+        _good_group(tmp_path, name=f"item{i}", values=(-32768, -32768, -32768))
+        for i in range(MAX_MOSAIC_ITEMS_PER_TILE)
+    ]
+    # `_make_app` defaults to 8 -- the value this review found wanting --
+    # so production's own constant is passed explicitly here. Lower
+    # `DEFAULT_DATASET_CACHE_SIZE` below a band-group tile's fan-out and
+    # this test fails, which is the entire point of it.
+    app = _make_app(
+        tmp_path, _group_items(tmp_path, groups), dataset_cache_size=DEFAULT_DATASET_CACHE_SIZE
+    )
+    client = TestClient(app)
+    try:
+        first = client.get(_request_path())
+        assert first.status_code == 204
+        opens_after_first = app.state.cache.opens
+        # 8 items x 3 bands, none of them evicted on the way in.
+        assert opens_after_first == MAX_MOSAIC_ITEMS_PER_TILE * len(GROUP_ASSETS)
+        assert app.state.cache.evictions == 0
+
+        second = client.get(_request_path())
+        assert second.status_code == 204
+        # The whole point: the repeat request re-opened nothing.
+        assert app.state.cache.opens == opens_after_first
+        assert app.state.cache.hits > 0
+    finally:
+        app.state.cache.close_all()
+
+
+def _read_mosaic_tile(tmp_path: Path, *, bands: list[tuple[int, str]], preset=None):
+    """``_render_groups`` over a ONE-item group whose bands hold ``bands``'
+    values.
+
+    Each fixture COG declares **no** nodata of its own: a file-declared
+    ``-32768`` is masked by rio-tiler from the dataset's own metadata, so a
+    nodata test over one would pass whether or not the preset ever reached
+    the read (``write_single_band_cog``'s own docstring)."""
+    assert [key for _value, key in bands] == GROUP_ASSETS
+    group = _good_group(tmp_path, values=tuple(value for value, _key in bands), nodata=None)
+    return _render_groups(tmp_path, [group], preset)
+
+
+def test_three_single_band_cogs_stack_into_one_rgb_tile(tmp_path: Path):
+    """The whole point: three one-band reads become ONE three-band image,
+    in the document's own declared band order -- never three images, and
+    never the first band alone."""
+    image = _read_mosaic_tile(tmp_path, bands=[(10, "B04"), (20, "B03"), (30, "B02")])
+    assert image.array.shape[0] == 3
+    assert [int(image.array[b].compressed()[0]) for b in range(3)] == [10, 20, 30]
+
+
+def test_a_preset_nodata_reaches_the_constituent_reads(tmp_path: Path):
+    """Spec call 3. ``_render_mosaic_tile`` took no preset at all before
+    this task, so ``_part_args``' ``nodata``/``indexes``/``resampling_method``
+    reached the single-asset path only -- and Sentinel-2's own ``-32768``
+    fill rendered as black pixels, not as transparency."""
+    image = _read_mosaic_tile(
+        tmp_path,
+        bands=[(-32768, "B04"), (20, "B03"), (30, "B02")],
+        preset={"d": -32768, "r": [[0, 2500]]},
+    )
+    assert bool(image.array.mask[0].all())
+
+
+def test_a_pixel_is_valid_only_where_every_band_is_valid(tmp_path: Path):
+    """Spec call 3's other half: the mask is the UNION of the bands'
+    invalidity. One band's fill makes the pixel invalid in every band, so
+    the stacked item is not "covering" there at all -- which is what lets
+    first-wins hand the pixel to the next item instead of painting a
+    two-thirds-complete colour."""
+    image = _read_mosaic_tile(
+        tmp_path,
+        bands=[(-32768, "B04"), (20, "B03"), (30, "B02")],
+        preset={"d": -32768},
+    )
+    assert bool(image.array.mask.all())
+
+
+def test_the_mask_union_is_per_pixel_and_first_wins_falls_through_per_pixel(tmp_path: Path):
+    """Review round 2, Important 3. Both mask tests above fill a band
+    WHOLLY, so neither can tell this implementation's per-pixel
+    ``logical_or`` along the band axis from a global "any fill anywhere,
+    drop the whole item" collapse -- and neither exercises first-wins
+    falling through for SOME of a stacked item's pixels, which is the
+    behaviour §17 actually promises.
+
+    Item A's red band is valid over the upper half of the requested tile
+    and fill over the lower half; its other two bands are valid
+    throughout. Item B is valid everywhere, and is second. So the tile must
+    come out: A's triple on top (the union masks nothing there), B's triple
+    below (A is honestly not-covering there), and no masked pixel at all.
+    A global collapse would drop A entirely and paint B's triple on top
+    too; no union at all would paint ``(B's red, A's green, A's blue)``
+    below -- a colour from two different items, which is the anti-goal."""
+    request_tile = (REQUEST_Z, REQUEST_X, REQUEST_Y)
+    half = _good_group(
+        tmp_path,
+        name="a",
+        values=(10, 20, 30),
+        nodata=None,
+        fill_values=(-32768, None, None),
+        tile=request_tile,
+    )
+    whole = _good_group(
+        tmp_path, name="b", values=(100, 110, 120), nodata=None, tile=request_tile
+    )
+
+    array = _render_groups(tmp_path, [half, whole], {"d": -32768}).array
+
+    assert array.shape == (3, 256, 256)
+    # Nothing is left uncovered: B fills in exactly where A dropped out.
+    assert not bool(array.mask.any())
+    assert [int(array[band, 0, 0]) for band in range(3)] == [10, 20, 30]
+    assert [int(array[band, 255, 0]) for band in range(3)] == [100, 110, 120]
+    # ... and the boundary is where the fill is, not somewhere a coarser
+    # rule put it: the last valid row of A and the first row of B.
+    assert [int(array[band, 127, 200]) for band in range(3)] == [10, 20, 30]
+    assert [int(array[band, 128, 200]) for band in range(3)] == [100, 110, 120]
+
+
+def test_a_wholly_nodata_band_group_is_204_not_a_black_tile(tmp_path: Path):
+    """The request-level consequence of the rule above: a group whose red
+    band is all fill answers the same 204 a wholly-nodata single COG does
+    (§17's table), never a confident 200 over black."""
+    group = _good_group(tmp_path, values=(-32768, 20, 30), nodata=None)
+    resp = _request_mosaic_tile(tmp_path, groups=[group], preset={"d": -32768})
+    assert resp.status_code == 204
+    assert resp.content == b""
+
+
+def test_an_item_whose_band_cannot_be_read_degrades_to_the_remaining_items(tmp_path: Path):
+    """§17's per-asset failure rule, at GROUP granularity: a timeout or a
+    404 on ANY band poisons the whole item (a two-thirds item is not an
+    item), and the tile still renders from the items after it -- listed
+    FIRST here, so a path that aborted the tile over one bad group could
+    not pass by accident.
+
+    The broken group's FIRST band is a real, readable COG (review round 2,
+    minor 4): the failure therefore happens MID-STACK -- one band already
+    read and held, the next one raising -- which is the shape a real
+    timeout or a since-deleted item takes, and which a group of three
+    uniformly-missing hrefs never reaches."""
+    real_first = tmp_path / "broken_B04.tif"
+    write_single_band_cog(real_first, value=10)
+    broken = (real_first, *(tmp_path / name for name in ("missing.tif", "also_missing.tif")))
+    resp = _request_mosaic_tile(
+        tmp_path, groups=[tuple(str(href) for href in broken), _good_group(tmp_path)]
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert len(resp.content) > 0
+
+
+def test_a_group_that_cannot_produce_every_band_is_never_rendered_short(tmp_path: Path):
+    """A 2-band image rendered as RGB would silently recolour the world, and
+    a 4-band one is not the group the document declared either. A
+    constituent that does not answer with exactly ONE band fails the whole
+    item, so the only group here leaves nothing renderable: 204, never a
+    200 over a mis-banded stack."""
+    group = list(_good_group(tmp_path))
+    # A real, readable, tile-covering COG -- with THREE bands, so a stack
+    # that merely concatenated whatever each read returned would answer
+    # 200 with five bands in RGB order nobody declared.
+    wrong_width = tmp_path / "a_B03_rgb.tif"
+    write_rgb_cog(wrong_width)
+    group[1] = str(wrong_width)
+
+    resp = _request_mosaic_tile(tmp_path, groups=[tuple(group)])
+    assert resp.status_code == 204
+    assert resp.content == b""
+
+
+def test_a_group_that_cannot_be_stacked_says_so_in_the_log(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """Review of #111: the 204 above is correct, and was also SILENT.
+
+    `_ShortBandGroup` is caught inside `mosaic_reader`'s own per-candidate
+    loop (`_MOSAIC_ALLOWED_EXCEPTIONS`) and reaches no handler of ours, so
+    an operator had no way to tell a genuinely sparse quadkey from a
+    publisher's broken band COG degrading every tile that touches it."""
+    group = list(_good_group(tmp_path))
+    wrong_width = tmp_path / "a_B03_rgb.tif"
+    write_rgb_cog(wrong_width)
+    group[1] = str(wrong_width)
+
+    with caplog.at_level(logging.WARNING, logger="portolan_raster_data.app"):
+        resp = _request_mosaic_tile(tmp_path, groups=[tuple(group)])
+    assert resp.status_code == 204
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("band group not stackable" in message for message in messages), messages
+    # It must name the band that broke, not merely that something did.
+    assert any(str(wrong_width) in message for message in messages), messages
+
+
+def test_the_item_cap_says_when_it_thinned_a_tile(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """Also review of #111: 17 names the cap as a real coverage risk for
+    dense collections, and truncation left no trace either."""
+    groups = [
+        _good_group(tmp_path, name=f"item{i}", values=(-32768, -32768, -32768))
+        for i in range(MAX_MOSAIC_ITEMS_PER_TILE + 3)
+    ]
+    with caplog.at_level(logging.INFO, logger="portolan_raster_data.mosaic"):
+        resp = _request_mosaic_tile(tmp_path, groups=groups)
+    assert resp.status_code == 204
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        f"{len(groups)} items cover this quadkey" in message
+        and f"first {MAX_MOSAIC_ITEMS_PER_TILE}" in message
+        for message in messages
+    ), messages

@@ -44,6 +44,15 @@
         "title": { "type": "string", "minLength": 1 },
         "attribution": { "type": "string", "minLength": 1 },
         "mosaic": { "type": "boolean" },
+        "assets": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9._~:@-]{1,64}\\Z" },
+          "description": "An ordered band group. A width of 1 degenerates to an ordinary single-asset mosaic; 3 is RGB and 4 is RGBA. A width of 2 is refused: a two-band stack has no renderable meaning, and render_image(add_mask=True) appends the mask as a third channel, so it serves 200 OK with the MASK painted into blue and no alpha at all (review of #111). This mirrors presets._UNSERVABLE_BAND_COUNTS, which has always refused 2 for a single asset.",
+          "minItems": 1,
+          "maxItems": 4,
+          "not": { "minItems": 2, "maxItems": 2 }
+        },
+        "quadkey_zoom": { "type": "integer", "minimum": 8, "maximum": 14 },
         "presets": {
           "type": "object",
           "patternProperties": {
@@ -78,7 +87,8 @@
         "colormap_name": { "type": "string", "minLength": 1 },
         "nodata": { "type": ["number", "array", "null"] },
         "resampling": { "type": "string", "minLength": 1 },
-        "sel": { "type": "object" }
+        "sel": { "type": "object" },
+        "color_formula": { "type": "string", "minLength": 1 }
       },
       "additionalProperties": false,
       "minProperties": 1

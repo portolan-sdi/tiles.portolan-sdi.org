@@ -107,6 +107,27 @@ def manifest_doc(fixture_paths) -> dict:
                 "p": {
                     "natural": {"i": [1, 2, 3]},
                     "empty": {},
+                    # task-10 brief: "f" color_formula, applied after any
+                    # rescale -- proven against the same bidx/rescale as
+                    # "stretched" so the only difference is the formula.
+                    "stretched": {"i": [1, 2, 3], "r": [[0, 255]]},
+                    "stretched-gamma": {
+                        "i": [1, 2, 3],
+                        "r": [[0, 255]],
+                        "f": "gamma rgb 0.55",
+                    },
+                    # Review of #111: `gamma rgb G` is `arr ** (1.0 / G)`, so
+                    # G below 1 DARKENS and G above 1 BRIGHTENS. Both
+                    # directions are fixtures here because the original test
+                    # only asserted "the bytes differ", which passes whichever
+                    # way the exponent points -- and the real sentinel-2
+                    # override shipped pointing the wrong way.
+                    "stretched-gamma-bright": {
+                        "i": [1, 2, 3],
+                        "r": [[0, 255]],
+                        "f": "gamma rgb 1.818",
+                    },
+                    "bogus-formula": {"i": [1, 2, 3], "f": "not a real formula"},
                 },
             },
             NODATA_ID: {

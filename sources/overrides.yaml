@@ -290,10 +290,11 @@ rasters:
   # DLR World Settlement Footprint. Colours match the catalog's own
   # overview COGs (tools/make_overview.py in the mirror repo), so the map
   # looks the same above and below the overview switch zoom. Explicit
-  # colormaps, not rescale + nodata: a cog-mosaic tile never passes the
-  # preset's nodata to the reader (app.py _render_mosaic_tile), and these
-  # items declare no nodata of their own, so 0 ("no settlement") is
-  # transparent only because it is not a colormap key.
+  # colormaps, not rescale + nodata: these items declare no nodata of
+  # their own, so 0 ("no settlement") is transparent only because it is
+  # not a colormap key. (These presets carry no nodata key at all, so the
+  # task-9 change that made a cog-mosaic read honour the preset's own
+  # "d"/"i"/"s" -- contracts.md section 17 -- leaves them untouched.)
   dlr-wsf/wsf-2019/mosaic/data:
     presets:
       settlement:
@@ -426,7 +427,7 @@ rasters:
   nbac-canada/most-recent-burn/mosaic/data:
     mosaic: false
   # NOAA Emergency Response Imagery: 61 to 39,432 aerial frames per event, a
-  # median of 57 to 1,458 per z8 quadkey against MAX_MOSAIC_ASSETS_PER_TILE
+  # median of 57 to 1,458 per z8 quadkey against MAX_MOSAIC_ITEMS_PER_TILE
   # (8), so most tiles would draw a few frames and leave the rest blank.
   # They wait for a finer index zoom (#50).
   noaa-eri/hurricane-katrina-2005/mosaic/image:
@@ -533,3 +534,49 @@ rasters:
     mosaic: false
   noaa-eri/hurricane-isaias-2026/mosaic/image:
     mosaic: false
+  # Sentinel-2 quarterly cloudless mosaics (tge-labs, catalog
+  # "sentinel-2-quarterly-cloudless-mosaics", collection "mosaics"):
+  # task-11 brief, multi-asset RGB mosaics. The collection's real unit of
+  # publication is a quarter-Item, not the collection itself -- each
+  # quarter declares its OWN item mirror and overview COG on that
+  # quarter's Item (mosaics.item_mirror_assets), never on the collection
+  # -- so this is the item-level escape hatch
+  # ({catalog}/{collection path}/{item id}/mosaic/{asset segment}), not
+  # auto-detection. §18's rgb rung cannot see this group either way:
+  # each of B04/B03/B02 is its own single-band item asset, so only an
+  # override can declare the group and fix its band order.
+  #
+  # rescale/color_formula are the publisher's own documented transform
+  # (the collection's "overview" asset description, per the design spec
+  # docs/superpowers/specs/2026-12-29-multi-asset-rgb-mosaics-design.md
+  # §5): "Composited from the published B04, B03 and B02 COGs, stretched
+  # 0..2500 reflectance units to 0..255 with exponent 0.55." nodata is
+  # the ITEMS' own int16 DN nodata (-32768, scale 0.0001) -- never the
+  # overview's own baked-in byte render, which has none -- so both sides
+  # of the zoom handoff agree by construction rather than by a probe.
+  # quadkey_zoom raises this one record's own per-quadkey floor to 10
+  # (task-6's per-record floor), aligned with the overview's own native
+  # ceiling (EPSG:3857 zoom 9, 305.75 m/px) one zoom short of where it
+  # runs out of pixels; every other mosaic in this file still floors at
+  # the global MOSAIC_QUADKEY_ZOOM (8).
+  sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02:
+    title: "Sentinel-2 quarterly cloudless mosaic, natural colour (2025 Q4)"
+    mosaic: true
+    assets: [B04, B03, B02]
+    quadkey_zoom: 10
+    presets:
+      natural:
+        title: "Natural colour (2025 Q4)"
+        rescale: [[0, 2500], [0, 2500], [0, 2500]]
+        # The publisher documents "stretched 0..2500 reflectance units to
+        # 0..255 with exponent 0.55" -- a BRIGHTENING power, out =
+        # (DN/2500)**0.55. `color_operations.gamma` (what rio-tiler's
+        # `apply_color_formula` calls) is `arr ** (1.0 / g)`, and its own
+        # docstring says "setting gamma to be greater than 1.0 lightens
+        # it" -- so the publisher's exponent 0.55 is spelled 1/0.55 here.
+        # Writing 0.55 directly applied 1.818 instead and rendered the
+        # mosaic ~2x darker at bright reflectances and ~5-18x darker at
+        # dark ones, a visible step against the z0-9 overview at exactly
+        # the z10 handoff this field exists to smooth (review of #111).
+        color_formula: "gamma rgb 1.818"
+        nodata: -32768

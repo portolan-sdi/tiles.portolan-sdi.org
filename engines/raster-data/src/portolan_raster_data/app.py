@@ -49,6 +49,7 @@ from fastapi import FastAPI, Request
 from rio_tiler.colormap import cmap as DEFAULT_COLORMAPS
 from rio_tiler.errors import EmptyMosaicError, TileOutsideBounds
 from rio_tiler.io import Reader as CogReader
+from rio_tiler.models import ImageData
 from rio_tiler.mosaic import mosaic_reader
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
@@ -196,6 +197,18 @@ def _render_args(preset: Mapping[str, Any]) -> dict[str, Any]:
         kwargs["colormap"] = {int(k): tuple(v) for k, v in preset["m"].items()}
     elif "n" in preset:
         kwargs["colormap"] = DEFAULT_COLORMAPS.get(preset["n"])
+    if "f" in preset:
+        # task-10 brief: rio-tiler's own `render_image` applies `rescale`
+        # (above) before `color_formula` internally (verified against the
+        # installed titiler.core -- see its own `render_image` source),
+        # so passing it through here rather than calling
+        # `image.apply_color_formula` by hand keeps that order correct
+        # without this app re-implementing it. A formula rio-tiler
+        # rejects at render time raises there, not here, and surfaces
+        # through `_render_tile`'s caller's existing blanket `except
+        # Exception` -> 502 (never a crash, never a guess at the
+        # formula's own grammar).
+        kwargs["color_formula"] = preset["f"]
     return kwargs
 
 
@@ -301,7 +314,10 @@ def _poison_timed_out_entries(
     A ``cog-mosaic`` record is never itself a ``ReaderCache`` key (task
     17 review round 1, Important 2): only each CONSTITUENT item href is,
     under its own ``(href, None, None)`` key, inside
-    ``_render_mosaic_tile``'s own ``_read_one``. Poisoning
+    ``_render_mosaic_tile``'s own ``_read_band`` (``_read_one`` is the
+    per-ITEM wrapper above it, which calls ``_read_band`` once per band of
+    a group -- this docstring named the wrapper before task 8 split the
+    two, and `docs/runbook/operations.md` names ``_read_band``). Poisoning
     ``_cache_key_for(record, ...)`` (``record["u"]``, the mosaic.json
     URL) for a mosaic record would be a true no-op -- that key is never
     inserted into ``cache`` at all -- leaving the real stuck constituent
@@ -324,8 +340,17 @@ def _poison_timed_out_entries(
     # (root document plus the one shard this tile's quadkey prefix falls
     # in, both already warm in ``mosaic_cache`` from the very request
     # that just timed out).
-    for href in resolve_hrefs(mosaic_cache, record["u"], x, y, z) or ():
-        cache.poison((href, None, None))
+    #
+    # Task 8: one entry of that list is one ITEM -- the ordered tuple of
+    # every band's href for a band group, a 1-tuple for a single-asset
+    # mosaic -- and EVERY href in EVERY group is poisoned. Each band is
+    # its own ``ReaderCache`` entry under its own ``(href, None, None)``
+    # key, and which one actually blocked is no more observable here
+    # than which ITEM was, which is the same reason this function has
+    # always poisoned every constituent rather than guessing one.
+    for group in resolve_hrefs(mosaic_cache, record["u"], x, y, z) or ():
+        for href in group:
+            cache.poison((href, None, None))
 
 
 def _zarr_opener(record_crs: str | None):
@@ -508,28 +533,107 @@ def _render_single_reader_tile(cache, record, preset, z, x, y, timings):
 _MOSAIC_ALLOWED_EXCEPTIONS = (Exception,)
 
 
-def _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings):
+class _ShortBandGroup(Exception):
+    """A band group's constituent did not answer with exactly one band, so
+    the group cannot be stacked into the image its document declared
+    (task-9 brief). Raised from inside one ``mosaic_reader`` call only, and
+    therefore caught by ``_MOSAIC_ALLOWED_EXCEPTIONS`` like any other
+    per-item read failure: the ITEM is dropped and the tile degrades to
+    the items after it (§17's per-asset failure rule, at group
+    granularity).
+
+    A two-band stack rendered as RGB would silently recolour the world,
+    and a four-band one is not the group the document declared either --
+    so neither is served, whatever the cause (a constituent that is not
+    single-band, or a preset whose ``"i"`` selects several bands out of
+    one)."""
+
+
+def _stack_band_group(images: list[Any], group: tuple[str, ...]) -> Any:
+    """One item's per-band reads, stacked into one N-band ``ImageData``
+    whose mask is the UNION of the bands' invalidity (task-9 brief;
+    contracts.md §17).
+
+    A pixel is valid only where EVERY band is valid: two-thirds of a
+    colour is not a colour, and leaving the per-band masks independent
+    would let ``FirstMethod`` treat such a pixel as covered and paint it
+    from whichever bands happened to read. Unioning instead makes the
+    stacked item honestly "not covering" there, so first-wins hands the
+    pixel to the next item exactly as it does for a single-band one.
+
+    ``ImageData.create_from_list`` is rio-tiler's own concatenation (it
+    carries the georeferencing, band names and scales forward); only the
+    mask rule above is ours."""
+    # Only the per-read band count can be wrong here: the caller builds
+    # ``images`` by comprehension over ``group``, so a failed band raises
+    # out instead of arriving as a short list (review round 2, minor 5 --
+    # a ``len(images) != len(group)`` arm here was dead code that read
+    # like a second, independent guard).
+    if any(image.count != 1 for image in images):
+        # Logged where it is RAISED, because it is caught inside
+        # `mosaic_reader`'s own per-candidate loop (`_MOSAIC_ALLOWED_EXCEPTIONS`)
+        # and never reaches a handler of ours -- so without this line an
+        # operator cannot tell a genuinely sparse quadkey from a publisher's
+        # broken band COG silently degrading every tile that touches it
+        # (review of #111).
+        logger.warning(
+            "band group not stackable, item dropped from this tile: "
+            "%d single-band reads declared, %s bands read (%s)",
+            len(group),
+            [image.count for image in images],
+            ", ".join(group),
+        )
+        raise _ShortBandGroup(
+            f"{len(group)} single-band reads declared, "
+            f"{[image.count for image in images]} bands read"
+        )
+    stacked = ImageData.create_from_list(images)
+    array = stacked.array
+    invalid = numpy.logical_or.reduce(numpy.ma.getmaskarray(array), axis=0)
+    stacked.array = numpy.ma.MaskedArray(
+        array.data, mask=numpy.broadcast_to(invalid, array.shape).copy()
+    )
+    return stacked
+
+
+def _render_mosaic_tile(cache, mosaic_cache, record, preset, z, x, y, timings):
     """The ``cog-mosaic`` branch (task-17 brief): resolve the tile's own
     ancestor quadkey through the record's own mosaic documents
     (``resolve_hrefs``: the cached root, then the one quadkey-prefix
-    shard -- #42), and merge at most ``MAX_MOSAIC_ASSETS_PER_TILE`` item COGs,
+    shard -- #42), and merge at most ``MAX_MOSAIC_ITEMS_PER_TILE`` items,
     first-wins (``rio_tiler.mosaic.mosaic_reader``'s own default
     ``FirstMethod``) -- never a second, inner thread pool (``threads=1``):
-    this project's own executor already parallelizes across requests."""
+    this project's own executor already parallelizes across requests.
+
+    One item is one entry to ``mosaic_reader`` whatever its BAND WIDTH: a
+    single-asset document's 1-tuple is one read, and a band group's
+    N-tuple is N single-band reads stacked into one N-band image
+    (``_stack_band_group``). ``preset`` reaches those reads through
+    ``_part_args``, the same read-time arguments
+    ``_render_single_reader_tile`` gives a single dataset (task-9 brief:
+    the mosaic branch took no preset at all before, so a declared fill
+    could only render as black)."""
     t0 = time.perf_counter()
     # #42 (#36 G5): one call, at most two cached fetches (the small root
     # document, then the one quadkey-prefix shard this tile falls in);
     # ``None`` means a document that has never loaded at all, ``[]``
     # means it loaded and this tile has no coverage.
-    hrefs = resolve_hrefs(mosaic_cache, record["u"], x, y, z)
+    groups = resolve_hrefs(mosaic_cache, record["u"], x, y, z)
     timings["open"] = time.perf_counter() - t0
-    if hrefs is None:
+    if groups is None:
         raise _MosaicUnavailable(record["u"])
 
-    if not hrefs:
+    if not groups:
         raise TileOutsideBounds
 
-    def _read_one(href: str, *args, **kwargs):
+    # Task 8 resolves one ITEM to the ordered tuple of its own bands'
+    # hrefs -- a 1-tuple for every single-asset document (all 101 this
+    # service publishes today), an N-tuple for a band group (§8's
+    # object-shaped ``items``). ``mosaic_reader`` sees ONE item per entry
+    # either way, so first-wins, the per-item failure rule and timeout
+    # poisoning are all unchanged by the width; only what one entry reads
+    # differs, below.
+    def _read_band(href: str, *args, **kwargs):
         entry_key = (href, None, None)
 
         def opener():
@@ -537,12 +641,48 @@ def _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings):
 
         reader, lock = cache.get_or_open(entry_key, opener)
         with lock:
+            # This cache's own entry lock, held for the read as well as
+            # the open -- rasterio readers are not thread-safe (see
+            # ``_render_single_reader_tile``). One band at a time, in the
+            # group's declared order: no inner concurrency is added here,
+            # for the same reason ``threads=1`` below adds none.
             return reader.tile(*args, **kwargs)
+
+    def _read_one(group: tuple[str, ...], *args, **kwargs):
+        # A 1-TUPLE takes exactly the path this branch took before groups
+        # existed: one open, one read, the reader's own ``ImageData``
+        # returned untouched (never through the stacking helper, whose
+        # concatenate-and-rebuild would be a no-op at best).
+        if len(group) == 1:
+            return _read_band(group[0], *args, **kwargs)
+        # A band group: N single-band reads of ONE item, stacked. Worst
+        # case per tile is N x MAX_MOSAIC_ITEMS_PER_TILE reads (§17: "up
+        # to 24 for a three-band group"), and a failure on ANY band --
+        # a 404, a timeout, a band that is not single-band -- propagates
+        # out of this call, so ``_MOSAIC_ALLOWED_EXCEPTIONS`` drops the
+        # whole ITEM rather than serving a partial colour.
+        try:
+            images = [_read_band(href, *args, **kwargs) for href in group]
+        except _ShortBandGroup:
+            raise
+        except Exception as error:
+            # Same invisibility as above: `mosaic_reader` swallows this to
+            # drop the ITEM, which is the right behaviour (17's per-asset
+            # failure rule at group granularity) but left no trace at all of
+            # WHICH band of which item failed (review of #111). Re-raised
+            # unchanged -- this only narrates.
+            logger.warning(
+                "band group read failed, item dropped from this tile: %s (%s)",
+                error,
+                ", ".join(group),
+            )
+            raise
+        return _stack_band_group(images, group)
 
     t0 = time.perf_counter()
     with rasterio.Env(**GDAL_ENV):
         image, _assets_used = mosaic_reader(
-            hrefs,
+            groups,
             _read_one,
             x,
             y,
@@ -550,6 +690,13 @@ def _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings):
             tilesize=256,
             threads=1,
             allowed_exceptions=_MOSAIC_ALLOWED_EXCEPTIONS,
+            # The preset's READ-time arguments (``nodata``, ``indexes``,
+            # ``resampling_method``), forwarded to every constituent read
+            # exactly as ``_render_single_reader_tile`` forwards them to a
+            # single dataset's. Before task 9 the mosaic branch took no
+            # preset at all, so a declared fill (Sentinel-2's -32768)
+            # rendered as black pixels instead of transparency.
+            **_part_args(preset),
         )
     timings["read"] = time.perf_counter() - t0
     return image, None
@@ -562,7 +709,9 @@ def _render_tile(cache, mosaic_cache, record, preset, z, x, y, ext, timings):
     request-derived into ``expression``, ``sel``, or a URL."""
     kind = record.get("k")
     if kind == "cog-mosaic":
-        image, dst_colormap = _render_mosaic_tile(cache, mosaic_cache, record, z, x, y, timings)
+        image, dst_colormap = _render_mosaic_tile(
+            cache, mosaic_cache, record, preset, z, x, y, timings
+        )
     else:
         image, dst_colormap = _render_single_reader_tile(cache, record, preset, z, x, y, timings)
 
@@ -721,7 +870,9 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         # §17's "Zoom ceiling" (#36 G3): above a mosaic's own GSD-derived
         # maxzoom there is no information left to read -- every tile up
         # there is a pure upsample costing up to
-        # MAX_MOSAIC_ASSETS_PER_TILE ranged reads into third-party COGs.
+        # MAX_MOSAIC_ITEMS_PER_TILE ITEMS' worth of ranged reads into
+        # third-party COGs -- up to 24 of them for a three-band group,
+        # since one item is one read per band (contracts.md 17).
         # Mosaic records only: a single-dataset COG record's maxzoom is
         # advertised but not enforced (§17's table says so explicitly),
         # and a Zarr record's own level ladder already refuses below and

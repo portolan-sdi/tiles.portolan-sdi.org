@@ -252,8 +252,11 @@ def test_a_sync_built_sharded_mosaic_resolves_through_the_engines_own_reader():
     for quadkey, indices in payload["tiles"].items():
         x, y = _tile_in(quadkey, quadkey_zoom)
         resolved = rd_mosaic.resolve_hrefs(cache, root_key, x, y, quadkey_zoom)
-        expected = [payload["items"][i] for i in indices][
-            : rd_mosaic.MAX_MOSAIC_ASSETS_PER_TILE
+        # Task 8: the engine resolves one ITEM to the ordered tuple of its
+        # own bands' hrefs, so a single-asset document's items come back as
+        # 1-tuples -- and the cap counts those items, not hrefs.
+        expected = [(payload["items"][i],) for i in indices][
+            : rd_mosaic.MAX_MOSAIC_ITEMS_PER_TILE
         ]
         assert resolved == expected, quadkey
 
@@ -315,7 +318,150 @@ def test_the_engine_still_reads_a_pre_sharding_monolithic_document():
     quadkey, indices = next(iter(payload["tiles"].items()))
     x, y = _tile_in(quadkey, payload["quadkey_zoom"])
     resolved = rd_mosaic.resolve_hrefs(cache, root_key, x, y, payload["quadkey_zoom"])
-    assert resolved == [payload["items"][i] for i in indices][
-        : rd_mosaic.MAX_MOSAIC_ASSETS_PER_TILE
+    assert resolved == [(payload["items"][i],) for i in indices][
+        : rd_mosaic.MAX_MOSAIC_ITEMS_PER_TILE
     ]
     assert fetched == [root_key]
+
+
+# ---------------------------------------------------------------------------
+# Review of #111: the band-group seam. The flat case above is covered, but a
+# band group's document is a DIFFERENT shape -- per-band href arrays keyed by
+# asset key, one shared quadkey index addressing the same position of every
+# array, and an ``assets`` list naming the band order that sync repeats onto
+# every shard. Each side tested that shape only against its own hand-written
+# fixtures, so nothing proved the two agree across the real serialize/
+# deserialize boundary -- exactly the gap this module exists to close.
+# ---------------------------------------------------------------------------
+
+GROUP_KEYS = ("B04", "B03", "B02")
+
+
+def _band_group_payload(
+    item_count: int, *, quadkey_zoom: int = 10, spread: bool = False
+) -> dict:
+    """``mosaic_for``-shaped for a three-band group: equal-length per-band
+    arrays, one shared ``tiles`` index, ``assets`` in declared (NON-sorted)
+    band order.
+
+    ``quadkey_zoom`` is 10, the real sentinel-2 record's own raised floor,
+    so the shard derivation is exercised at a per-record zoom rather than
+    the global default. ``spread`` scatters the items across all four
+    top-level quadrants instead of one region, so the payload really does
+    split into several shard prefixes (a single region shares one prefix
+    and shards into exactly one, which proves nothing about rebasing)."""
+    from portolan_tiles_sync import mosaics
+
+    quad = 360.0 / (2**quadkey_zoom)
+    items_by_key: dict[str, list[str]] = {key: [] for key in GROUP_KEYS}
+    tiles: dict[str, list[int]] = {}
+    for index in range(item_count):
+        if spread:
+            # Walk longitude and latitude across the whole world, so
+            # consecutive items land under different top-level quadkeys.
+            x0 = -180.0 + (index * 360.0 / item_count)
+            y0 = -70.0 + ((index * 37) % 140)
+        else:
+            x0 = -125.0 + (index % 64) * quad
+            y0 = 30.0 + (index // 64) * quad
+        for key in GROUP_KEYS:
+            items_by_key[key].append(
+                f"https://data.source.coop/tge/s2/{index:06d}/{key}.tif"
+            )
+        for quadkey in mosaics.quadkeys_for_bbox([x0, y0, x0 + quad, y0 + quad], quadkey_zoom):
+            tiles.setdefault(quadkey, []).append(index)
+    return {
+        "quadkey_zoom": quadkey_zoom,
+        "minzoom": 10,
+        "maxzoom": 14,
+        "bounds": [-125.0, 30.0, -121.0, 34.0],
+        "assets": list(GROUP_KEYS),
+        "items": items_by_key,
+        "tiles": {key: tiles[key] for key in sorted(tiles)},
+        "item_count": item_count,
+    }
+
+
+def test_a_sync_built_band_group_sharded_mosaic_resolves_through_the_engines_own_reader():
+    from portolan_tiles_sync import mosaics, siteio
+
+    raster_id = "tge/s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    payload = _band_group_payload(600)
+    documents_by_key = mosaics.documents_for(
+        {"rasters": {raster_id: {"kind": "cog-mosaic", "mosaic": payload}}}
+    )
+    bodies = {
+        key: siteio.compact_json_body(doc).encode("utf-8")
+        for key, doc in documents_by_key.items()
+    }
+    root_key = documents.raster_mosaic_url(raster_id)
+    assert root_key in bodies, sorted(bodies)
+    assert len(bodies) > 1, "fixture must shard into at least one shard plus the root"
+
+    # Every shard must carry the band order itself, so a shard is readable
+    # alone -- the root is authoritative, but a shard is not left guessing.
+    for key, doc in documents_by_key.items():
+        if key == root_key:
+            continue
+        assert doc["assets"] == list(GROUP_KEYS), key
+
+    def fetch(key: str) -> bytes:
+        return bodies[key]
+
+    cache = rd_mosaic.MosaicCache(fetch=fetch)
+    quadkey_zoom = payload["quadkey_zoom"]
+    for quadkey, indices in payload["tiles"].items():
+        x, y = _tile_in(quadkey, quadkey_zoom)
+        resolved = rd_mosaic.resolve_hrefs(cache, root_key, x, y, quadkey_zoom)
+        # One ITEM is one ordered tuple of ITS OWN bands' hrefs, in the
+        # document's declared order -- never re-sorted, and never one
+        # item's red beside another's green.
+        expected = [
+            tuple(payload["items"][key][i] for key in GROUP_KEYS) for i in indices
+        ][: rd_mosaic.MAX_MOSAIC_ITEMS_PER_TILE]
+        assert resolved == expected, quadkey
+
+
+def test_a_sync_built_band_groups_shard_indices_are_rebased_not_global():
+    """The defect this would catch: a shard whose per-band arrays hold only
+    its own items while ``tiles`` still carries GLOBAL indices would read
+    past the end of every band array (or, worse, silently resolve the wrong
+    item) for every quadkey outside the first shard.
+
+    Asserting against the UNSHARDED computation is the point -- a shard is
+    only correct if it answers exactly what the whole index would have."""
+    from portolan_tiles_sync import mosaics, siteio
+
+    raster_id = "tge/s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    payload = _band_group_payload(600, spread=True)
+    documents_by_key = mosaics.documents_for(
+        {"rasters": {raster_id: {"kind": "cog-mosaic", "mosaic": payload}}}
+    )
+    root_key = documents.raster_mosaic_url(raster_id)
+    shard_prefixes = documents_by_key[root_key]["shards"]
+    assert len(shard_prefixes) > 1, "fixture must produce more than one shard"
+
+    bodies = {
+        key: siteio.compact_json_body(doc).encode("utf-8")
+        for key, doc in documents_by_key.items()
+    }
+    cache = rd_mosaic.MosaicCache(fetch=lambda key: bodies[key])
+
+    # The same lookup against the whole, unsharded payload.
+    whole = rd_mosaic.MosaicCache(
+        fetch=lambda _key: siteio.compact_json_body(payload).encode("utf-8")
+    )
+
+    checked_prefixes = set()
+    for quadkey in payload["tiles"]:
+        x, y = _tile_in(quadkey, payload["quadkey_zoom"])
+        sharded = rd_mosaic.resolve_hrefs(cache, root_key, x, y, payload["quadkey_zoom"])
+        monolithic = rd_mosaic.resolve_hrefs(
+            whole, "mono.json", x, y, payload["quadkey_zoom"]
+        )
+        assert sharded == monolithic, quadkey
+        assert sharded, quadkey
+        checked_prefixes.add(quadkey[: documents_by_key[root_key]["prefix_len"]])
+    # The equality above must have been exercised across every shard, not
+    # just whichever one happened to hold the first quadkey.
+    assert checked_prefixes == set(shard_prefixes)

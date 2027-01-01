@@ -45,7 +45,7 @@ from . import temporal as temporal_mod
 from .ids import NaturalKey
 from .models import AssetRef, Catalog, Collection, TilesetCandidate
 from .probe import ProbeOutcome
-from .textio import is_http_url
+from .textio import is_http_url, read_text
 
 logger = logging.getLogger(__name__)
 
@@ -1652,15 +1652,329 @@ class _MosaicTarget:
 
     raster_id: str
     collection: Collection
-    #: The RAW STAC asset key the items table is scanned for -- the
-    #: raster ID's own last segment is its sanitized form
-    #: (``rasters.sanitize_asset_key``), which is not always the same
-    #: string.
-    asset_key: str
+    #: The RAW STAC asset keys the items table is scanned for, in the band
+    #: order they composite in (first entry -> band 1 -> red). Exactly one
+    #: entry for every mosaic that predates band groups (task-3 brief);
+    #: several only for an ``overrides.yaml`` entry whose ``assets:``
+    #: names a group. The raster ID's own last segment is
+    #: ``mosaics.band_group_segment``'s answer for these keys, which is
+    #: not always the same string (``rasters.sanitize_asset_key``).
+    asset_keys: tuple[str, ...]
     #: ``"collection"`` (auto-detected from the collection's own
     #: metadata, #36 G2a) or ``"overrides.yaml"`` (the escape hatch) --
     #: warning text only.
     source: str
+    #: The Item id an item-level override named, or ``None`` for a
+    #: collection-level mosaic (task-3 brief). A collection whose real
+    #: unit of publication is a period declares each period's own mirror
+    #: on that period's Item; such an id reads
+    #: ``{catalog}/{collection path}/{item id}/mosaic/{asset segment}``.
+    item_id: str | None = None
+    #: The ABSOLUTE items-table url this target scans, when the target
+    #: itself resolved one -- an item-level target's own Item mirror
+    #: (``mosaics.item_mirror_assets``), which is not the collection's.
+    #: ``None`` for every collection-level target, which resolves the
+    #: collection's own mirror in ``_attach_raster_mosaics`` phase 1 as
+    #: before.
+    items_href: str | None = None
+    #: The ABSOLUTE overview-COG url the SAME Item declares (role
+    #: ``overview`` plus an ``image/tiff`` type, ``mosaics.
+    #: item_mirror_assets``), or ``None`` -- for a collection-level
+    #: target always ``None``, which leaves
+    #: ``_attach_mosaic_overviews``' existing collection-level resolution
+    #: untouched. Carried here rather than recomputed so attaching a
+    #: per-item overview (a later task) costs no second fetch of an Item
+    #: document detection has already read (controller ruling on the
+    #: task-3 report's concern 1).
+    overview_href: str | None = None
+    #: ``overrides.yaml``'s ``quadkey_zoom``, verbatim, for every
+    #: override-built target; ``None`` otherwise. Nothing reads it yet --
+    #: a later task threads it into the mosaic build (controller ruling,
+    #: task-3 brief).
+    quadkey_zoom: int | None = None
+
+    @property
+    def asset_key(self) -> str:
+        """The FIRST of ``asset_keys`` -- every call site that predates
+        band groups reads one asset key and means this one (the group's
+        red band, or the only band there is)."""
+        return self.asset_keys[0]
+
+
+def _fetch_item_document(item_href: str) -> Mapping[str, Any]:
+    """One Item document, through the same https-only, timeout, size-cap
+    and redirect-refusing reader the crawl itself uses
+    (``textio.read_text``). ``_mosaic_targets``' default ``fetch_item``:
+    called for the Item ids an ``overrides.yaml`` entry names and for
+    nothing else, so a run with no item-level override makes no request
+    at all."""
+    return json.loads(read_text(item_href))
+
+
+#: §18's own raster-ID segment bound, the one ``rasters.
+#: sanitize_asset_key`` already enforces on an asset segment, applied to
+#: an override's ITEM segment too (review finding 1). ``ids.
+#: is_valid_segment`` alone allows 200 characters -- §1's bound for a
+#: collection-path segment, which is not this one.
+_MAX_ID_SEGMENT_LENGTH = rasters_mod.MAX_ASSET_KEY_LENGTH
+
+
+class _ItemDocuments:
+    """Every Item document and ``rel="item"`` link map ONE
+    ``_mosaic_targets`` call needs, each read at most once (review
+    finding 3).
+
+    Two band groups on the same quarter are two raster ids and one Item:
+    without this the document was fetched once per id. A FAILURE is
+    memoized too, so a 404 on a quarter three overrides name costs one
+    request -- each id still gets its own warning, because each id is
+    skipped on its own.
+
+    Deliberately per call, not per process: a later run must re-read a
+    document the publisher may have changed.
+    """
+
+    __slots__ = ("_documents", "_fetch", "_links")
+
+    def __init__(self, fetch_item: Callable[[str], Mapping[str, Any]]) -> None:
+        self._fetch = fetch_item
+        self._links: dict[str, dict[str, str]] = {}
+        self._documents: dict[str, Any] = {}
+
+    def href_for(self, collection: Collection, item_id: str) -> str | None:
+        """That Item's own absolute JSON href, from the collection JSON
+        the crawl already holds -- no request, ever."""
+        links = self._links.get(collection.href)
+        if links is None:
+            links = mosaics_mod.item_hrefs(collection.original, collection.href)
+            self._links[collection.href] = links
+        return links.get(item_id)
+
+    def document(self, item_href: str) -> Any:
+        """The Item document at ``item_href``, or the exception reading it
+        raised -- the caller reports that rather than re-raising it
+        (contracts.md §8)."""
+        if item_href not in self._documents:
+            try:
+                self._documents[item_href] = self._fetch(item_href)
+            except Exception as error:  # noqa: BLE001 -- reported, never raised
+                self._documents[item_href] = error
+        return self._documents[item_href]
+
+
+#: Band-group widths a tile renderer can actually serve: 1 degenerates to an
+#: ordinary single-asset mosaic, 3 is RGB and 4 is RGBA. 2 and 5-or-more are
+#: refused -- the same rule `presets._UNSERVABLE_BAND_COUNTS` applies to a
+#: single asset's declared band count (review of #111).
+_SERVABLE_BAND_GROUP_WIDTHS = frozenset({1, 3, 4})
+
+
+def _override_band_group_keys(
+    raster_id: str,
+    asset_segment: str,
+    collection: Collection,
+    entry: sources_mod.RasterOverrideEntry,
+    warnings: list[str],
+) -> tuple[str, ...] | None:
+    """The RAW asset keys ``raster_id`` scans, or ``None`` (warned) when
+    the override's own ``assets:`` cannot be honoured.
+
+    With no ``assets:`` the id's last segment IS the key, exactly as
+    before band groups. With one, every key is checked against the
+    collection's declared ``item_assets`` FIRST (``band_group_segment``'s
+    own collision and length guards run on the pre-sanitize join and
+    cannot tell a typo from a band), then the group must synthesize
+    precisely the segment the id already carries -- a mismatch would
+    publish the group's tiles at a path the override author never wrote.
+    """
+    if entry.assets is None:
+        return (asset_segment,)
+    if len(entry.assets) not in _SERVABLE_BAND_GROUP_WIDTHS:
+        # The schema refuses this too; this arm is what names the raster id
+        # when a hand-edited file slips past, and it is the reason a width
+        # is checked at all (review of #111). A two-band stack has no
+        # renderable meaning: `render_image(add_mask=True)` appends the mask
+        # as a third channel, so such a group served 200 OK with the MASK
+        # painted into blue and no alpha -- silently, with no warning and no
+        # 204. `presets._UNSERVABLE_BAND_COUNTS` has always refused a
+        # two-band SINGLE asset for the same reason; the band-group path had
+        # no equivalent until now.
+        warnings.append(
+            f"overrides.yaml: mosaic raster id {raster_id!r}: assets "
+            f"{list(entry.assets)!r} declares {len(entry.assets)} band(s), which no "
+            f"renderer can serve (servable widths are "
+            f"{', '.join(str(n) for n in sorted(_SERVABLE_BAND_GROUP_WIDTHS))}); "
+            "band group dropped"
+        )
+        return None
+    repeated = sorted({key for key in entry.assets if list(entry.assets).count(key) > 1})
+    if repeated:
+        # A repeat is a typo, never a band order: a group's href arrays
+        # are KEYED by the asset key (contracts.md §8), so the same key
+        # twice is one array of twice the items under an ``assets`` list
+        # claiming two bands. ``mosaic_for`` refuses it too, but reported
+        # here the warning can name the raster id that carries the typo.
+        warnings.append(
+            f"overrides.yaml: mosaic raster id {raster_id!r}: asset(s) "
+            f"{', '.join(repr(key) for key in repeated)} repeat in assets "
+            f"{list(entry.assets)!r}; band group dropped"
+        )
+        return None
+    declared = collection.original.get("item_assets")
+    declared_keys = set(declared) if isinstance(declared, Mapping) else set()
+    missing = [key for key in entry.assets if key not in declared_keys]
+    if missing:
+        warnings.append(
+            f"overrides.yaml: mosaic raster id {raster_id!r} names asset(s) "
+            f"{missing!r} that collection {collection.catalog!r}/{collection.id!r} "
+            "does not declare in item_assets; band group dropped"
+        )
+        return None
+    segment, group_warnings = mosaics_mod.band_group_segment(entry.assets, declared_keys)
+    warnings.extend(
+        f"overrides.yaml: mosaic raster id {raster_id!r}: {warning}"
+        for warning in group_warnings
+    )
+    if segment is None:
+        return None
+    if segment != asset_segment:
+        warnings.append(
+            f"overrides.yaml: mosaic raster id {raster_id!r}: assets "
+            f"{list(entry.assets)!r} synthesize the segment {segment!r}, not the id's "
+            f"own last segment {asset_segment!r}; band group dropped"
+        )
+        return None
+    return tuple(entry.assets)
+
+
+def _override_mosaic_target(
+    override_id: str,
+    entry: sources_mod.RasterOverrideEntry,
+    by_prefix: Mapping[str, Collection],
+    *,
+    items: _ItemDocuments,
+    warnings: list[str],
+) -> _MosaicTarget | None:
+    """The target one ``mosaic: true`` override proposes, or ``None``
+    (warned) when its id names nothing this run can build.
+
+    Two id forms, tried in this order (contracts.md §18):
+
+    1. ``{catalog}/{collection path}/mosaic/{asset segment}`` -- the
+       collection-level escape hatch, unchanged since task 17: the
+       collection's own mirror is scanned for the id's last segment;
+    2. ``{catalog}/{collection path}/{item id}/mosaic/{asset segment}``
+       -- the item-level form (task-3 brief). The collection's own
+       ``rel="item"`` links say where that Item is, its document is read
+       (once per Item per run, whatever it is named by --
+       ``_ItemDocuments``), and the mirror it declares
+       (``mosaics.item_mirror_assets``) is what the target scans -- never
+       the collection's, which for this shape holds a different quarter
+       or nothing at all.
+
+    The longest matching prefix wins the second form, so a collection
+    whose path is a prefix of another's cannot silently claim its ids.
+    """
+    for prefix, collection in by_prefix.items():
+        marker = f"{prefix}/mosaic/"
+        if override_id.startswith(marker) and "/" not in override_id[len(marker) :]:
+            asset_segment = override_id[len(marker) :]
+            if not asset_segment:
+                break
+            asset_keys = _override_band_group_keys(
+                override_id, asset_segment, collection, entry, warnings
+            )
+            if asset_keys is None:
+                return None
+            return _MosaicTarget(
+                raster_id=override_id,
+                collection=collection,
+                asset_keys=asset_keys,
+                source="overrides.yaml",
+                quadkey_zoom=entry.quadkey_zoom,
+            )
+
+    for prefix in sorted(by_prefix, key=lambda prefix: (-len(prefix), prefix)):
+        if not override_id.startswith(f"{prefix}/"):
+            continue
+        item_id, separator, asset_segment = override_id[len(prefix) + 1 :].partition("/mosaic/")
+        if not separator or not item_id or not asset_segment:
+            continue
+        if "/" in item_id or "/" in asset_segment:
+            continue
+        collection = by_prefix[prefix]
+        # §1/§18's own segment grammar, on the segment that reaches the
+        # raster ID and therefore every URL the catalog index advertises
+        # (review finding 1). ``mosaics.item_hrefs`` keys by the item
+        # JSON's filename STEM, so a hive-named ``quarter=2025.Q4.json``
+        # yields the stem ``quarter=2025`` -- an override author copying
+        # the publisher's own stems would otherwise publish a record whose
+        # segment carries ``=``, and the edge refuses every one of its
+        # URLs before origin is consulted. Checked before the link lookup
+        # and the fetch: no request is worth making for an id that cannot
+        # be served.
+        if not ids.is_valid_segment(item_id) or len(item_id) > _MAX_ID_SEGMENT_LENGTH:
+            warnings.append(
+                f"overrides.yaml: mosaic raster id {override_id!r} names item "
+                f"{item_id!r}, which is not a legal raster-ID segment "
+                f"(§18's [A-Za-z0-9._~:@-] grammar, at most "
+                f"{_MAX_ID_SEGMENT_LENGTH} characters); skipped"
+            )
+            return None
+        asset_keys = _override_band_group_keys(
+            override_id, asset_segment, collection, entry, warnings
+        )
+        if asset_keys is None:
+            return None
+        item_href = items.href_for(collection, item_id)
+        if item_href is None:
+            warnings.append(
+                f"overrides.yaml: mosaic raster id {override_id!r} names item "
+                f"{item_id!r}, which collection {collection.catalog!r}/"
+                f"{collection.id!r} does not link (rel=item); skipped"
+            )
+            return None
+        # contracts.md §8: this is a publisher-supplied document fetched
+        # over the network, so one unreachable or malformed Item costs its
+        # own id and nothing else.
+        document = items.document(item_href)
+        if isinstance(document, Exception):
+            warnings.append(
+                f"overrides.yaml: mosaic raster id {override_id!r}: could not read "
+                f"item {item_href!r}: {document}; skipped"
+            )
+            return None
+        if not isinstance(document, Mapping):
+            warnings.append(
+                f"overrides.yaml: mosaic raster id {override_id!r}: item "
+                f"{item_href!r} is not a STAC Item document; skipped"
+            )
+            return None
+        items_href, overview_href = mosaics_mod.item_mirror_assets(document, item_href)
+        if items_href is None:
+            warnings.append(
+                f"overrides.yaml: mosaic raster id {override_id!r}: item "
+                f"{item_href!r} carries no item-mirror asset (role collection-mirror, "
+                "or key geoparquet-items/items/quads/data with the parquet type); "
+                "skipped"
+            )
+            return None
+        return _MosaicTarget(
+            raster_id=override_id,
+            collection=collection,
+            asset_keys=asset_keys,
+            source="overrides.yaml",
+            item_id=item_id,
+            items_href=items_href,
+            overview_href=overview_href,
+            quadkey_zoom=entry.quadkey_zoom,
+        )
+
+    warnings.append(
+        f"overrides.yaml: mosaic raster id {override_id!r} names no known "
+        "collection's items asset; skipped"
+    )
+    return None
 
 
 def _mosaic_targets(
@@ -1668,6 +1982,7 @@ def _mosaic_targets(
     raster_overrides: Mapping[str, sources_mod.RasterOverrideEntry],
     *,
     warnings: list[str],
+    fetch_item: Callable[[str], Mapping[str, Any]] = _fetch_item_document,
 ) -> list[_MosaicTarget]:
     """Every mosaic this run should build, in raster-ID order (#36 G2a).
 
@@ -1683,7 +1998,15 @@ def _mosaic_targets(
       unchanged from task 17: an id naming a collection whose own
       metadata auto-detection cannot read (a mirror with neither the
       role nor a known key, ``item_assets`` with no media types) is
-      still built, exactly as it was before #39;
+      still built, exactly as it was before #39. Since the task-3 brief
+      such an id may also name ONE Item --
+      ``{catalog}/{collection path}/{item id}/mosaic/{asset segment}`` --
+      for a collection that declares each period's own mirror on that
+      period's Item rather than on itself; see
+      ``_override_mosaic_target``. ``fetch_item`` reads those documents,
+      once per Item however many ids name it, and is called for nothing
+      else: a run whose overrides name no Item makes no item request at
+      all;
     - **``overrides.yaml``'s ``mosaic: false``** -- suppresses one id,
       whichever proposer found it. A suppressor that matches nothing
       this run is reported, the same way ``sources.apply_deny`` reports
@@ -1729,7 +2052,7 @@ def _mosaic_targets(
                 targets[raster_id] = _MosaicTarget(
                     raster_id=raster_id,
                     collection=collection,
-                    asset_key=candidate.asset_key,
+                    asset_keys=(candidate.asset_key,),
                     source="collection",
                 )
 
@@ -1737,30 +2060,21 @@ def _mosaic_targets(
         f"{collection.catalog}/{ids.collection_path(collection.id)}": collection
         for collection in run_collections
     }
+    items = _ItemDocuments(fetch_item)
     for override_id in sorted(
         override_id for override_id, entry in raster_overrides.items() if entry.mosaic is True
     ):
         if override_id in targets:
             continue
-        collection = None
-        asset_key = None
-        for prefix, candidate_collection in by_prefix.items():
-            marker = f"{prefix}/mosaic/"
-            if override_id.startswith(marker) and "/" not in override_id[len(marker) :]:
-                collection, asset_key = candidate_collection, override_id[len(marker) :]
-                break
-        if collection is None or not asset_key:
-            warnings.append(
-                f"overrides.yaml: mosaic raster id {override_id!r} names no known "
-                "collection's items asset; skipped"
-            )
-            continue
-        targets[override_id] = _MosaicTarget(
-            raster_id=override_id,
-            collection=collection,
-            asset_key=asset_key,
-            source="overrides.yaml",
+        target = _override_mosaic_target(
+            override_id,
+            raster_overrides[override_id],
+            by_prefix,
+            items=items,
+            warnings=warnings,
         )
+        if target is not None:
+            targets[override_id] = target
 
     for override_id in sorted(
         override_id for override_id, entry in raster_overrides.items() if entry.mosaic is False
@@ -2117,6 +2431,16 @@ def _build_one_mosaic(
         # states the same rule).
         "max_items": mosaics_mod.MAX_MOSAIC_ITEMS,
     }
+    # Task 6: this target's own quadkey floor, carried verbatim from
+    # ``overrides.yaml`` (``_MosaicTarget.quadkey_zoom``) since task 3 but
+    # never read until now. ``None`` (every auto-detected target, and any
+    # override that does not set one) means the global default -- not
+    # passed to ``series_steps`` via ``gates`` above, since a SERIES shape
+    # builds no quadkey index at all (its own docstring) and has no such
+    # keyword.
+    quadkey_zoom = (
+        target.quadkey_zoom if target.quadkey_zoom is not None else mosaics_mod.MOSAIC_QUADKEY_ZOOM
+    )
     # The plan's own warnings are reported once per (collection, mirror)
     # by the planning phase itself, never here: one plan serves every
     # candidate asset key of that mirror, so repeating them per candidate
@@ -2131,7 +2455,7 @@ def _build_one_mosaic(
 
     if shape is temporal_mod.Shape.SERIES:
         step_urls, meta, series_warnings = mosaics_mod.series_steps(
-            items_url, target.asset_key, **gates
+            items_url, target.asset_key, **gates, quadkey_zoom=quadkey_zoom
         )
         warnings.extend(series_warnings)
         labels = list(step_urls)
@@ -2170,10 +2494,11 @@ def _build_one_mosaic(
                     step_filter = {"step": label, "step_column": step_column}
                 payload, step_warnings = mosaics_mod.mosaic_for(
                     step_url,
-                    target.asset_key,
+                    target.asset_keys,
                     bbox,
                     **step_filter,
                     **gates,
+                    quadkey_zoom=quadkey_zoom,
                 )
                 warnings.extend(step_warnings)
                 if payload is not None:
@@ -2204,7 +2529,7 @@ def _build_one_mosaic(
             )
 
     document, build_warnings = mosaics_mod.mosaic_for(
-        items_url, target.asset_key, bbox, **gates
+        items_url, target.asset_keys, bbox, **gates, quadkey_zoom=quadkey_zoom
     )
     warnings.extend(build_warnings)
     return _MosaicOutcome(document=document, warnings=warnings)
@@ -2341,6 +2666,61 @@ def _build_mosaics(
     return _in_pool(sorted(by_id), one, workers=mosaics_mod.MOSAIC_SCAN_WORKERS)
 
 
+def _default_step_overview(
+    collection: Collection,
+    default_step: str,
+    items: _ItemDocuments,
+    raster_id: str,
+    warnings: list[str],
+) -> str | None:
+    """The DEFAULT step's own overview href for a STEPPED item-level
+    mosaic whose axis has moved past the override's own anchor Item
+    (task-11 review, IMPORTANT 1): a step-less request always renders
+    the default step's own pixels (contracts.md R10(a)), so the overview
+    served below this record's floor must be that SAME Item's, never
+    the override's anchor -- which the axis may have moved past (a
+    newer quarter declared since, or the anchor's own build failing so
+    ``steps[-1]`` lands elsewhere). Serving the anchor's overview here
+    would be exactly the stale-pixels-under-a-200 failure R10 exists to
+    prevent.
+
+    ``None`` (no overview at all, each case warned) when the default
+    step names no linked Item, that Item cannot be read, or it declares
+    no overview -- a missing fallback is always safer than a mismatched
+    one. Reads at most one further Item document (memoized by ``items``
+    across every raster id sharing a default step this run)."""
+    default_href = items.href_for(collection, default_step)
+    if default_href is None:
+        warnings.append(
+            f"mosaic {raster_id!r}: default step {default_step!r} is not a linked Item "
+            "(rel=item); the record's overview is suppressed rather than serving a stale "
+            "quarter's pixels"
+        )
+        return None
+    document = items.document(default_href)
+    if isinstance(document, Exception):
+        warnings.append(
+            f"mosaic {raster_id!r}: could not read default step {default_step!r}'s own "
+            f"item {default_href!r}: {document}; the record's overview is suppressed"
+        )
+        return None
+    if not isinstance(document, Mapping):
+        warnings.append(
+            f"mosaic {raster_id!r}: default step {default_step!r}'s own item "
+            f"{default_href!r} is not a STAC Item document; the record's overview is "
+            "suppressed"
+        )
+        return None
+    _, overview_href = mosaics_mod.item_mirror_assets(document, default_href)
+    if overview_href is None:
+        warnings.append(
+            f"mosaic {raster_id!r}: default step {default_step!r}'s own item declares no "
+            "overview; the record's overview is suppressed rather than serving a stale "
+            "quarter's pixels"
+        )
+    return overview_href
+
+
 def _attach_raster_mosaics(
     raster_records: dict[str, dict[str, Any]],
     *,
@@ -2360,6 +2740,14 @@ def _attach_raster_mosaics(
     ``{catalog}/{collection path}/mosaic/{asset key}``, built from that
     collection's own items-table asset (``mosaics.items_asset_href``) --
     mutates ``raster_records`` in place, adding one entry per mosaic.
+
+    Both of those last two clauses have an exception since the task-3
+    brief: an ITEM-level override id reads
+    ``{catalog}/{collection path}/{item id}/mosaic/{asset segment}``, and
+    such a target arrives carrying the items-table url it will scan
+    (``_MosaicTarget.items_href``, that Item's own mirror), so phase 1
+    resolves the collection's mirror only for the targets that did not
+    bring one.
 
     Returns the two href maps the one extra probe batch after this needs
     (``_MosaicProbeHrefs``): the representative item COG per mosaic (#36
@@ -2424,6 +2812,12 @@ def _attach_raster_mosaics(
     probe_hrefs = _MosaicProbeHrefs(representatives={}, overviews={})
     if not targets:
         return probe_hrefs
+    # Task-11 review, IMPORTANT 1: a separate cache from ``_mosaic_targets``'
+    # own (detection-time) one -- this one is read only in phase 4, only
+    # for a stepped item-level mosaic whose default step has moved past
+    # its override's own anchor Item, which is rare enough that sharing
+    # the cache across the two call sites buys nothing.
+    default_step_items = _ItemDocuments(_fetch_item_document)
 
     # Deferred import (styles.py imports manifest.py at module level, and
     # documents.py imports styles.py for PUBLIC_BASE at module level too
@@ -2463,14 +2857,20 @@ def _attach_raster_mosaics(
         with guard.item_guard("raster mosaic", raster_id, warnings):
             collection = target.collection
 
-            items_href = mosaics_mod.items_asset_href(collection.original)
-            if items_href is None:
-                warnings.append(
-                    f"{target.source}: mosaic raster id {raster_id!r}: collection "
-                    f"{collection.catalog!r}/{collection.id!r} has no items-table asset "
-                    "(role collection-mirror, or key geoparquet-items/items/quads); skipped"
-                )
-                continue
+            # An item-level target resolved its own mirror already -- the
+            # Item's, not the collection's (task-3 brief): for that shape
+            # the collection holds a different period's table, or none.
+            items_url = target.items_href
+            if items_url is None:
+                items_href = mosaics_mod.items_asset_href(collection.original)
+                if items_href is None:
+                    warnings.append(
+                        f"{target.source}: mosaic raster id {raster_id!r}: collection "
+                        f"{collection.catalog!r}/{collection.id!r} has no items-table asset "
+                        "(role collection-mirror, or key geoparquet-items/items/quads); skipped"
+                    )
+                    continue
+                items_url = _urljoin(collection.href, items_href)
 
             # Refused BEFORE the scan is paid for when no preset rung can
             # possibly match (#36 G2b follow-up). ftw-global-data-2e's nine
@@ -2511,7 +2911,7 @@ def _attach_raster_mosaics(
             resolved.append(
                 (
                     target,
-                    _urljoin(collection.href, items_href),
+                    items_url,
                     mosaics_mod.collection_bbox(collection.original),
                     # The tier the budget (and, just below, the per-catalog
                     # cap) admits by: an admin-opted id
@@ -2732,7 +3132,6 @@ def _attach_raster_mosaics(
         raster_id = target.raster_id
         with guard.item_guard("raster mosaic", raster_id, warnings):
             collection = target.collection
-            asset_key = target.asset_key
             outcome = outcomes[raster_id]
             # Finding 5: a candidate whose mirror could not be PRICED is
             # admitted free of charge (``admit_within_budget``) and
@@ -2768,7 +3167,7 @@ def _attach_raster_mosaics(
                 catalog=collection.catalog,
                 collection_id=collection.id,
                 collection_href=collection.href,
-                asset_key=asset_key,
+                asset_keys=target.asset_keys,
                 title=collection.title,
                 description=collection.description,
                 license=collection.license,
@@ -2880,18 +3279,74 @@ def _attach_raster_mosaics(
             items = mosaic_doc.get("items")
             if isinstance(items, list) and items and isinstance(items[0], str):
                 probe_hrefs.representatives[raster_id] = items[0]
-            # #36 G3: the collection's own overview COG, gated exactly
-            # like a collection-level COG asset -- ``rasters.
-            # _cog_skip_reason`` itself, not a copy of its two checks, so
-            # an ``http://`` or ``deny.yaml``-denied overview is refused
-            # here rather than handed to GDAL at request time. The
-            # mosaic host ALLOWlist is not applied: an overview href
-            # comes from the collection's own STAC document, which
-            # ``mosaics.item_host_allowlist`` reads to BUILD that
-            # allowlist, so it is a member by construction.
-            overview_href = mosaics_mod.overview_asset_href(collection.original)
-            if overview_href is not None:
-                resolved_overview = _urljoin(collection.href, overview_href)
+            elif isinstance(items, Mapping) and items:
+                # A band group: ``items`` is ``{band key: [href, ...]}``,
+                # never a flat list, so the check above never matches --
+                # the representative here is the FIRST BAND's first
+                # href, in the mosaic DOCUMENT's own declared band order
+                # (its ``assets`` key, set by ``mosaics.mosaic_for``
+                # whenever there is more than one band -- never the
+                # record's ``asset_keys``, which is the override's own
+                # spelling and may not even agree on order). A group of
+                # exactly one key never reaches this branch: ``mosaic_for``
+                # keeps ``items`` a flat list for that case (the 101 live
+                # mosaics' own byte-for-byte shape), which the branch
+                # above already handles.
+                band_order = mosaic_doc.get("assets")
+                band_keys = (
+                    band_order if isinstance(band_order, list) and band_order else list(items)
+                )
+                first_hrefs = items.get(band_keys[0]) if band_keys else None
+                if (
+                    isinstance(first_hrefs, list)
+                    and first_hrefs
+                    and isinstance(first_hrefs[0], str)
+                ):
+                    probe_hrefs.representatives[raster_id] = first_hrefs[0]
+            # #36 G3: the overview COG, gated exactly like a
+            # collection-level COG asset -- ``rasters._cog_skip_reason``
+            # itself, not a copy of its two checks, so an ``http://`` or
+            # ``deny.yaml``-denied overview is refused here rather than
+            # handed to GDAL at request time. The mosaic host ALLOWlist is
+            # not applied: an overview href comes from a STAC document
+            # this run already read (the collection's own, or -- task-11
+            # brief -- the target's own Item for an item-level mosaic),
+            # which ``mosaics.item_host_allowlist`` reads to BUILD that
+            # allowlist, so it is a member by construction either way.
+            #
+            # An item-level target (``target.item_id is not None``)
+            # carries its OWN overview href, already resolved absolute
+            # against that Item's own url by ``mosaics.item_mirror_assets``
+            # at detection time (``_resolve_override_target``) -- never
+            # the collection's ``overview_asset_href``, which for a
+            # collection whose real unit of publication is a period names
+            # at most the NEWEST period's overview, not this record's own.
+            #
+            # But ONLY when that anchor Item is still the DEFAULT step
+            # (task-11 review, IMPORTANT 1): the record's own
+            # ``default_step`` is ``outcome.steps[-1]``, which moves
+            # with the publisher, while ``target.overview_href`` is
+            # frozen to whichever Item the override happened to name.
+            # Once the two diverge -- a newer quarter declared since, or
+            # the anchor's own build failing this run so ``steps[-1]``
+            # lands on a different one -- a step-less request renders
+            # the default step's pixels (R10(a)) and its overview fallback
+            # must match, so it is re-resolved from the default step's
+            # OWN Item rather than reused from the anchor.
+            if target.item_id is not None:
+                default_step = record.get("default_step")
+                if outcome.steps is not None and default_step != target.item_id:
+                    resolved_overview = _default_step_overview(
+                        collection, default_step, default_step_items, raster_id, warnings
+                    )
+                else:
+                    resolved_overview = target.overview_href
+            else:
+                overview_href = mosaics_mod.overview_asset_href(collection.original)
+                resolved_overview = (
+                    _urljoin(collection.href, overview_href) if overview_href is not None else None
+                )
+            if resolved_overview is not None:
                 skip_reason = rasters_mod._cog_skip_reason(
                     AssetRef(key="overview", href=resolved_overview, type=None), denied_hosts
                 )

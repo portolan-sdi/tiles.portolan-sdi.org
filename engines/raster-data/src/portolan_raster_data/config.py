@@ -12,7 +12,24 @@ from dataclasses import dataclass
 from importlib.metadata import version as _package_version
 
 DEFAULT_PUBLIC_BASE = "https://tiles.portolan-sdi.org"
-DEFAULT_DATASET_CACHE_SIZE = 8
+#: KEEP IN STEP with `infra/lib/raster-data-stack.ts`'s `DATASET_CACHE_SIZE`
+#: and with `mosaic.MAX_MOSAIC_ITEMS_PER_TILE`.
+#:
+#: Review of #111: this was 8 when a mosaic tile read at most 8 COGs -- one
+#: per item. A band group makes one item N ranged reads, so a three-band
+#: group's tile opens up to `MAX_MOSAIC_ITEMS_PER_TILE` (8) x 3 = 24
+#: readers. At 8 the cache evicted 16 of those 24 *during the very request
+#: that opened them* and an identical follow-up request scored zero hits,
+#: re-opening all 24 against remote S3 -- which made contracts.md §17's "a
+#: bounded LRU of DATASET_CACHE_SIZE open readers" untrue for band groups
+#: and put every such tile's latency at the mercy of 24 cold opens inside
+#: one `TILE_TIMEOUT_S` budget.
+#:
+#: 32 is that worst case with headroom, and is also exactly what
+#: `cache.DEFAULT_MAX_BYTES` (512 MiB) already admits at
+#: `_ESTIMATED_COG_READER_BYTES` (16 MiB) -- so the byte bound, not this
+#: count, still governs eviction for anything heavier than a COG.
+DEFAULT_DATASET_CACHE_SIZE = 32
 DEFAULT_TILE_TIMEOUT_S = 25
 DEFAULT_MANIFEST_REFRESH_S = 60
 DEFAULT_MAX_IMAGE_BYTES = 4194304

@@ -218,12 +218,19 @@ lists what data exists; this service serves tiles for it.
   render-parameter query string anywhere under `/raster`. A named preset
   is the only way to choose rendering, and any query string is ignored.
 - **A non-default step returns `204` (empty) at low zooms.** Below the
-  zoom where a collection's overview COG takes over from its item
-  mosaic, only the default (newest) step draws. The overview is one
-  date's pixels, so any other step answers empty there rather than
-  serving the wrong date under a `200`. An empty tile from an older step
-  at world view is this rule, not missing data; zoom in to the mosaic's
-  own range and the step renders.
+  zoom where an overview COG takes over from the item mosaic, only the
+  default (newest) step draws. That overview is either the collection's
+  own, or -- when the collection declares none -- the default step's own
+  Item's. Either way it is ONE date's pixels, so any other step answers
+  empty there rather than serving the wrong date under a `200`. An empty
+  tile from an older step at world view is this rule, not missing data;
+  zoom in to the mosaic's own range and the step renders.
+- **Some records draw only from mid zooms up.** A record whose items are
+  full-resolution imagery can carry a raised mosaic floor, so every zoom
+  below it answers `204` for every step but the default. `minzoom` in
+  TileJSON is one number for the whole record and cannot express a
+  per-step floor, so read the `204` as "not at this zoom for this step",
+  never as "no data here".
 - **`manifest/*` is private.** `manifest/full.json` and
   `manifest/gateway.json` are never served; every path under `manifest/`
   404s at the edge by design. Use `/index.json`, a catalog index, or

@@ -107,6 +107,24 @@ test('a step-segment raster tile path still has its query string discarded', () 
                              '/raster/cat/col/natural/2025-Q4/8/1/2.png', { v: { value: '3' } });
 });
 
+// --- The real multi-asset RGB mosaic id (task 12, SDD 2026-12-30) ----------
+// This id has one more path segment than a plain single-asset record (the
+// band-group segment, "B04-B03-B02") in addition to the catalog/collection
+// path -- confirming the Global Constraint for real, rather than trusting
+// that idSegs = segs.slice(0, n - 4) generalizes, since this is the exact
+// production id the IAM glob test (infra/test/raster-data-stack.test.ts)
+// also pins.
+
+test('the real sentinel-2 band-group mosaic id forwards unchanged', () => {
+  const uri = '/raster/sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02/natural/10/512/340.png';
+  return expectForward('GET', uri, uri);
+});
+
+test('the real sentinel-2 band-group mosaic id with an explicit step forwards unchanged', () => {
+  const uri = '/raster/sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02/natural/2025.Q4/10/512/340.png';
+  return expectForward('GET', uri, uri);
+});
+
 // --- Table of route acceptances and rejections --------------------------------
 
 for (const [description, uri, expected] of CASES) {

@@ -52,6 +52,7 @@ document remains in the bucket.
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Mapping
 from threading import Lock
@@ -59,10 +60,21 @@ from typing import Any
 
 from .manifest import fetch_url
 
+logger = logging.getLogger(__name__)
+
 #: task-17 brief (the engine's own constant, parenthetically named in
-#: §17/§18's own text): at most this many of a quadkey's own item hrefs
-#: are ever read for one tile, first-wins by the document's own order.
-MAX_MOSAIC_ASSETS_PER_TILE = 8
+#: §17/§18's own text): at most this many of a quadkey's own ITEMS are
+#: ever read for one tile, first-wins by the document's own order.
+#:
+#: It counts ITEMS, not hrefs (task-8 brief, multi-asset RGB mosaics).
+#: For a single-asset mosaic -- every mosaic this service published
+#: before band groups existed -- the two are the same number. For a
+#: band group they are not: an 8-HREF cap over a three-band group would
+#: admit 2.67 items and thin a tile's coverage silently, which is the
+#: design's named anti-goal. One item therefore costs N ranged reads
+#: (one per band) rather than one, and this bound is on the FAN-OUT of
+#: distinct datasets, not on the read count (contracts.md §17).
+MAX_MOSAIC_ITEMS_PER_TILE = 8
 
 #: How many mosaic documents this process keeps cached at once -- root
 #: documents AND shards share one cache, keyed by URL.
@@ -119,24 +131,57 @@ def hrefs_for_tile(
     z: int,
     *,
     quadkey_zoom: int | None = None,
-) -> list[str]:
-    """The (possibly empty) ordered list of item hrefs covering tile
-    ``(x, y, z)``, truncated to ``MAX_MOSAIC_ASSETS_PER_TILE`` -- first-
+    assets: list[str] | None = None,
+) -> list[tuple[str, ...]]:
+    """The (possibly empty) ordered list of item GROUPS covering tile
+    ``(x, y, z)``, truncated to ``MAX_MOSAIC_ITEMS_PER_TILE`` -- first-
     wins order preserved exactly as the document wrote it.
+
+    One group is one ITEM: the ordered tuple of every band's href for
+    that item. A single-asset document (``items`` a flat href list --
+    every mosaic this service published before band groups existed)
+    yields 1-TUPLES, so the shape every caller sees is uniform and no
+    caller has to branch on the document's own shape. What a multi-band
+    tuple then renders as is the stacking caller's business, not this
+    module's.
 
     ``mosaic_doc`` is either a whole pre-#42 monolithic document or one
     #42 SHARD (both carry the same ``quadkey_zoom``/``items``/``tiles``
     triple; a shard's ``tiles`` just holds the quadkeys of one prefix and
     its ``items`` only their hrefs, indexed shard-locally).
     ``quadkey_zoom`` overrides the document's own field, for a shard that
-    carries none -- the root's value is authoritative there.
+    carries none -- the root's value is authoritative there, and
+    ``assets`` plays exactly that role for the band order.
 
     ``tiles``'s own lists hold small integer indices into the document's
     own ``items`` array, not hrefs directly (``sync``'s own
     ``mosaics.py`` module docstring has the full reasoning: writing every
     item's href out once per quadkey it overlaps, rather than once total,
     measured 4-10x over ``documents.MAX_DOCUMENT_BYTES`` for every one of
-    this phase's three real target collections)."""
+    this phase's three real target collections).
+
+    **Band groups (task-8 brief, contracts.md §8).** ``items`` is
+    polymorphic, exactly as ``sync`` writes it: a flat ``list[str]``, or
+    a dict of EQUAL-LENGTH per-band href arrays keyed by asset key, with
+    a sibling ``assets`` naming the band order (carried on the root AND
+    on every shard, so a shard is readable alone). ONE index addresses
+    the same position of every band array at once, so ``items[assets[n]]
+    [i]`` is band ``n`` of item ``i`` -- which is why the lookup below
+    is by band NAME at one shared index, never by position in the
+    ``items`` dict and never re-sorted.
+
+    Every shape ``sync`` does not write is rejected the way this
+    function has always rejected a malformed document: an EMPTY list
+    (the caller's 204), never an exception out of a request, and never a
+    half-built group whose bands belong to different items. A document
+    whose per-band arrays are ragged, whose ``assets`` is missing/empty/
+    not a list of strings, whose ``assets`` names a band the arrays do
+    not carry, or which crosses the two shapes (an ``assets`` beside a
+    flat ``items``) is refused WHOLE, because in each the shared index
+    cannot be trusted at all. A single item whose own band is not a
+    string is skipped whole, exactly as the flat path has always skipped
+    a non-string entry -- serving the bands that ARE present would
+    change which band is which for the rest of the tuple."""
     if quadkey_zoom is None:
         quadkey_zoom = mosaic_doc.get("quadkey_zoom")
     if not isinstance(quadkey_zoom, int):
@@ -146,16 +191,89 @@ def hrefs_for_tile(
         return []
     tiles = mosaic_doc.get("tiles")
     items = mosaic_doc.get("items")
-    if not isinstance(tiles, Mapping) or not isinstance(items, list):
+    if not isinstance(tiles, Mapping):
+        return []
+    if assets is None:
+        assets = mosaic_doc.get("assets")
+    band_keys: tuple[str, ...] | None = None
+    if isinstance(items, Mapping) or assets is not None:
+        # A band group, or something claiming to be one. ``_band_keys``
+        # refusing it means no shared index here can be trusted -- that
+        # includes the two shapes crossed (an ``assets`` beside a flat
+        # ``items``), which this build never wrote either.
+        band_keys = _band_keys(items, assets)
+        if band_keys is None:
+            return []
+    elif not isinstance(items, list):
         return []
     indices = tiles.get(key)
     if not isinstance(indices, list):
         return []
-    hrefs: list[str] = []
-    for index in indices[:MAX_MOSAIC_ASSETS_PER_TILE]:
-        if isinstance(index, int) and 0 <= index < len(items) and isinstance(items[index], str):
-            hrefs.append(items[index])
-    return hrefs
+    groups: list[tuple[str, ...]] = []
+    if len(indices) > MAX_MOSAIC_ITEMS_PER_TILE:
+        # Review of #111: the cap silently thinned a tile's coverage, with
+        # no way for an operator to tell "this quadkey is genuinely sparse"
+        # from "this quadkey has 40 items and we read 8 of them". 17 names
+        # the thinning as a real risk for dense collections, so it is at
+        # least countable in the logs rather than invisible.
+        logger.info(
+            "mosaic tile %d/%d/%d: %d items cover this quadkey, reading the "
+            "first %d (MAX_MOSAIC_ITEMS_PER_TILE)",
+            z,
+            x,
+            y,
+            len(indices),
+            MAX_MOSAIC_ITEMS_PER_TILE,
+        )
+    # Truncate BEFORE materialising the tuples, so the cap counts items
+    # whatever a group's band count is (``MAX_MOSAIC_ITEMS_PER_TILE``).
+    for index in indices[:MAX_MOSAIC_ITEMS_PER_TILE]:
+        if not isinstance(index, int) or index < 0:
+            continue
+        if band_keys is None:
+            if index < len(items) and isinstance(items[index], str):
+                groups.append((items[index],))
+            continue
+        group = tuple(
+            items[band_key][index]
+            for band_key in band_keys
+            if index < len(items[band_key]) and isinstance(items[band_key][index], str)
+        )
+        if len(group) == len(band_keys):
+            groups.append(group)
+    return groups
+
+
+def _band_keys(items: Any, assets: list[str] | None) -> tuple[str, ...] | None:
+    """``assets`` as a validated band order for an object-shaped
+    ``items``, or ``None`` for anything that is not a usable band group
+    (a flat ``items``, or a shape this build never wrote).
+
+    Structural, and deliberately cheap: it is the whole per-request
+    verification of a band-group document, run once per lookup over the
+    handful of band keys a group holds -- never once per item, and never
+    a re-parse of the arrays themselves (the parsed document is what
+    ``MosaicCache`` caches, exactly as for a flat one)."""
+    if not isinstance(items, Mapping):
+        return None
+    if not isinstance(assets, list) or not assets:
+        return None
+    if not all(isinstance(key, str) for key in assets):
+        return None
+    # A repeated band key leaves what a tuple position MEANS ambiguous,
+    # and nothing ``sync`` writes repeats one (``mosaic_for``'s group is
+    # a de-duplicated key order) -- refused rather than resolved twice.
+    if len(set(assets)) != len(assets):
+        return None
+    arrays = [items.get(key) for key in assets]
+    if not all(isinstance(array, list) for array in arrays):
+        return None
+    # Equal-length arrays are what makes ONE shared ``tiles`` index
+    # legitimate; ragged ones would serve one item's red with another's
+    # green, so they are refused rather than truncated to the shortest.
+    if len({len(array) for array in arrays}) != 1:
+        return None
+    return tuple(assets)
 
 
 class MosaicCache:
@@ -271,10 +389,12 @@ def shard_url(root_url: str, prefix: str) -> str | None:
 
 def resolve_hrefs(
     cache: MosaicCache, root_url: str, x: int, y: int, z: int
-) -> list[str] | None:
-    """Every item href covering tile ``(x, y, z)`` for the mosaic rooted
-    at ``root_url``, through at most two cached fetches (#42, #36 G5) --
-    the one lookup ``app.py``'s mosaic branch makes.
+) -> list[tuple[str, ...]] | None:
+    """Every candidate ITEM covering tile ``(x, y, z)`` for the mosaic
+    rooted at ``root_url``, each as the ordered tuple of its own bands'
+    hrefs (a 1-tuple for a single-asset mosaic -- see
+    ``hrefs_for_tile``), through at most two cached fetches (#42, #36
+    G5) -- the one lookup ``app.py``'s mosaic branch makes.
 
     Three outcomes, mapped by the caller onto contracts.md §17's table:
 
@@ -294,8 +414,13 @@ def resolve_hrefs(
       build never wrote, where no-coverage and a failed read cannot be
       told apart, so it reports the read error rather than inventing
       emptiness.
-    * a non-empty list -- the ancestor quadkey's own first-wins hrefs,
-      truncated to ``MAX_MOSAIC_ASSETS_PER_TILE`` by ``hrefs_for_tile``.
+    * ``[]`` also for a band-group document whose shape this build never
+      wrote (``hrefs_for_tile``'s own structural gate) -- it loaded, so
+      "no coverage" is the honest answer, and no tuple is ever built
+      from an index the document cannot be trusted to share.
+    * a non-empty list -- the ancestor quadkey's own first-wins item
+      groups, truncated to ``MAX_MOSAIC_ITEMS_PER_TILE`` by
+      ``hrefs_for_tile``.
 
     A root whose ``prefix_len`` is absent or is not a POSITIVE INTEGER is
     a pre-#42 monolithic document and is read directly (module docstring:
@@ -338,4 +463,8 @@ def resolve_hrefs(
     shard = cache.get_or_fetch(url)
     if shard is None:
         return None
-    return hrefs_for_tile(shard, x, y, z, quadkey_zoom=quadkey_zoom)
+    # The root's own ``quadkey_zoom`` and band order are authoritative
+    # for every shard under it (``sync`` repeats both onto each shard it
+    # writes, so the shard's own copies are a fallback, not a second
+    # source of truth).
+    return hrefs_for_tile(shard, x, y, z, quadkey_zoom=quadkey_zoom, assets=root.get("assets"))

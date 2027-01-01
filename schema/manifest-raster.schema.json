@@ -20,7 +20,12 @@
       "properties": {
         "u": { "type": "string" },
         "k": { "enum": ["cog", "zarr", "cog-mosaic"] },
-        "a": { "type": "string" },
+        "a": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" }, "minItems": 2 }
+          ]
+        },
         "v": { "type": "string" },
         "c": { "type": "string" },
         "b": {
@@ -102,7 +107,8 @@
         "n": { "type": "string" },
         "d": {},
         "s": { "type": "string" },
-        "e": { "type": "object" }
+        "e": { "type": "object" },
+        "f": { "type": "string" }
       },
       "additionalProperties": false
     }

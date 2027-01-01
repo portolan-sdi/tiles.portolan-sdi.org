@@ -1,9 +1,21 @@
 import { Match, Template } from "aws-cdk-lib/assertions";
 import {
+  MOSAIC_OBJECT_KEY_PATTERN,
+  MOSAIC_SHARD_OBJECT_KEY_PATTERN,
   RASTER_DATA_FUNCTION_NAME,
   RASTER_DATA_REPOSITORY_NAME,
 } from "../lib/raster-data-stack";
 import { buildStacks } from "./helpers/build-app";
+
+// An IAM Resource ARN's "*" is a glob, not a regex "any char" -- but it
+// spans "/" (the reasoning infra/lib/raster-data-stack.ts's own comments
+// give). Convert the suffix literally the way IAM itself matches it:
+// escape every regex-special character, then turn `*` into `.*`, rather
+// than reasoning about the claim.
+function ARN_SUFFIX_MATCHER(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^${escaped.replace(/\*/g, ".*")}$`);
+}
 
 describe("RasterDataStack", () => {
   it("creates the ECR repository with image scanning and a keep-last-10 rule", () => {
@@ -67,7 +79,7 @@ describe("RasterDataStack", () => {
             PUBLIC_BASE: "https://tiles.portolan-sdi.org",
             RASTER_DOCUMENTS_BUCKET: "tiles-portolan-sdi-org-site",
             RASTER_MANIFEST_KEY: "manifest/raster.json",
-            DATASET_CACHE_SIZE: "8",
+            DATASET_CACHE_SIZE: "32",
             TILE_TIMEOUT_S: "25",
             MANIFEST_REFRESH_S: "60",
             MAX_IMAGE_BYTES: "4194304",
@@ -173,6 +185,32 @@ describe("RasterDataStack", () => {
         expect(actions).not.toContain("s3:*");
         expect(actions).not.toContain("s3:ListBucket");
       }
+    });
+
+    // Task 12 step 1: a deep, multi-asset mosaic id (one more path
+    // segment than a plain single-asset record, per the multi-asset RGB
+    // mosaic SDD) must still fall under the mosaic glob -- assert the
+    // IAM "*" really does span "/" for this literal key, rather than
+    // trusting the constant's own docstring reasoning.
+    it("matches a band-group mosaic's deep root and shard keys against the IAM globs", () => {
+      const deepRoot =
+        "raster/sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02/mosaic.json";
+      const deepShard =
+        "raster/sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02/mosaic/3a.json";
+
+      expect(ARN_SUFFIX_MATCHER(MOSAIC_OBJECT_KEY_PATTERN).test(deepRoot)).toBe(
+        true,
+      );
+      expect(
+        ARN_SUFFIX_MATCHER(MOSAIC_SHARD_OBJECT_KEY_PATTERN).test(deepShard),
+      ).toBe(true);
+
+      // A plain single-asset record (one fewer path segment) still
+      // matches too -- the deep id is an extension, not a replacement.
+      const plainRoot = "raster/some-catalog/some-collection/mosaic.json";
+      expect(
+        ARN_SUFFIX_MATCHER(MOSAIC_OBJECT_KEY_PATTERN).test(plainRoot),
+      ).toBe(true);
     });
 
     it("gives the execution role basic logging and that one grant", () => {

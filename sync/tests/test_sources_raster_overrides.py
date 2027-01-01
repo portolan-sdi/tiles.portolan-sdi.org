@@ -59,6 +59,30 @@ def test_overrides_schema_accepts_a_well_formed_raster_override():
     assert errors == []
 
 
+def test_overrides_schema_accepts_a_colour_formula():
+    data = {
+        "rasters": {
+            "cat/col/data": {
+                "presets": {"natural": {"rescale": [[0, 2500]], "color_formula": "gamma rgb 0.55"}}
+            }
+        }
+    }
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors == []
+
+
+def test_overrides_schema_rejects_an_empty_colour_formula():
+    data = {"rasters": {"cat/col/data": {"presets": {"natural": {"color_formula": ""}}}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_overrides_schema_rejects_a_non_string_colour_formula():
+    data = {"rasters": {"cat/col/data": {"presets": {"natural": {"color_formula": 3}}}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
 def test_overrides_schema_rejects_an_unknown_preset_field():
     data = {
         "rasters": {
@@ -114,6 +138,38 @@ def test_overrides_schema_accepts_a_mosaic_flag():
 
 def test_overrides_schema_rejects_a_non_boolean_mosaic_flag():
     data = {"rasters": {"copernicus-dem/glo-30-2024-1/dem": {"mosaic": "yes"}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_overrides_schema_accepts_an_ordered_assets_list():
+    # task-1 brief: an ordered band group -- first entry is band 1 (red).
+    data = {"rasters": {"c/coll/mosaic/B04-B03-B02": {"assets": ["B04", "B03", "B02"]}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors == []
+
+
+def test_overrides_schema_rejects_an_empty_assets_list():
+    data = {"rasters": {"c/coll/mosaic/x": {"assets": []}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_overrides_schema_rejects_an_assets_entry_that_is_not_a_segment():
+    data = {"rasters": {"c/coll/mosaic/x": {"assets": ["B04/B03"]}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors != []
+
+
+def test_overrides_schema_accepts_a_quadkey_zoom_in_range():
+    # task-1 brief (controller ruling): per-record mosaic floor, 8-14.
+    data = {"rasters": {"c/coll/mosaic/x": {"quadkey_zoom": 10}}}
+    errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
+    assert errors == []
+
+
+def test_overrides_schema_rejects_a_quadkey_zoom_outside_the_range():
+    data = {"rasters": {"c/coll/mosaic/x": {"quadkey_zoom": 20}}}
     errors = schema_errors_for(data, "sources-overrides.schema.json", filename="x")
     assert errors != []
 
@@ -246,6 +302,25 @@ def test_load_overrides_file_parses_raster_presets(tmp_path: Path):
     assert entry.presets["field-forecast"]["sel"] == {"time": "2024-01-01", "band": "field"}
 
 
+def test_load_overrides_file_parses_a_colour_formula(tmp_path: Path):
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        rasters:
+          cat/col/data:
+            presets:
+              natural:
+                rescale: [[0, 2500]]
+                color_formula: "gamma rgb 0.55"
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    entry = result.overrides.rasters["cat/col/data"]
+    assert entry.presets["natural"]["color_formula"] == "gamma rgb 0.55"
+
+
 def test_load_overrides_file_parses_the_mosaic_flag(tmp_path: Path):
     path = _write(
         tmp_path,
@@ -280,6 +355,56 @@ def test_load_overrides_file_parses_an_explicit_mosaic_false(tmp_path: Path):
     )
     result = load_overrides_file(path)
     assert result.overrides.rasters["cat/col/mosaic/data"].mosaic is False
+
+
+def test_load_overrides_file_parses_an_ordered_assets_list(tmp_path: Path):
+    # The order IS the band order: first key -> band 1 -> red.
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        rasters:
+          c/coll/mosaic/B04-B03-B02:
+            mosaic: true
+            assets: [B04, B03, B02]
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    entry = result.overrides.rasters["c/coll/mosaic/B04-B03-B02"]
+    assert entry.assets == ("B04", "B03", "B02")
+
+
+def test_load_overrides_file_leaves_an_absent_assets_list_as_none(tmp_path: Path):
+    # Never an empty tuple -- "absent" and "an empty group" are different.
+    path = _write(
+        tmp_path, "overrides.yaml", "rasters:\n  c/coll/mosaic/B04:\n    mosaic: true\n"
+    )
+    result = load_overrides_file(path)
+    assert result.overrides.rasters["c/coll/mosaic/B04"].assets is None
+
+
+def test_load_overrides_file_parses_a_quadkey_zoom(tmp_path: Path):
+    path = _write(
+        tmp_path,
+        "overrides.yaml",
+        """
+        rasters:
+          c/coll/mosaic/data:
+            mosaic: true
+            quadkey_zoom: 10
+        """,
+    )
+    result = load_overrides_file(path)
+    assert result.schema_errors == ()
+    entry = result.overrides.rasters["c/coll/mosaic/data"]
+    assert entry.quadkey_zoom == 10
+
+
+def test_load_overrides_file_leaves_an_absent_quadkey_zoom_as_none(tmp_path: Path):
+    path = _write(tmp_path, "overrides.yaml", "rasters:\n  c/coll/mosaic/data:\n    mosaic: true\n")
+    result = load_overrides_file(path)
+    assert result.overrides.rasters["c/coll/mosaic/data"].quadkey_zoom is None
 
 
 def test_load_overrides_file_parses_tilesets_and_rasters_together(tmp_path: Path):
@@ -356,6 +481,7 @@ def test_the_real_overrides_yaml_still_loads():
         "copernicus-dem/glo-30-2024-1/mosaic/wbm",
         "glc-fcs30d/glc_fcs30d/mosaic/data",
         "gwl-fcs30d/gwl-fcs30d/mosaic/data",
+        "sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02",
     }
 
 

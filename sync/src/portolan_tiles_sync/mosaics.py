@@ -108,7 +108,14 @@ from .ids import is_valid_segment
 from .models import Catalog, Collection
 from .probe import MAX_WEB_MERCATOR_LAT as _MAX_WEB_MERCATOR_LAT
 from .probe import zoom_from_gsd
-from .rasters import COG_TYPE_PREFIX, MAX_RASTER_ZOOM, _denied_host_reason, _is_https
+from .rasters import (
+    COG_TYPE_PREFIX,
+    MAX_ASSET_KEY_LENGTH,
+    MAX_RASTER_ZOOM,
+    _denied_host_reason,
+    _is_https,
+    sanitize_asset_key,
+)
 from .siteio import compact_json_body
 from .textio import is_http_url
 
@@ -176,7 +183,7 @@ MAX_MOSAIC_ITEMS = 1_000_000
 #: mosaic is not servable even when built: measured,
 #: ``global-data/it_1_2020``'s 4,963 items land in **7** quadkeys at
 #: ``MOSAIC_QUADKEY_ZOOM``, and the engine reads at most
-#: ``MAX_MOSAIC_ASSETS_PER_TILE`` (8) of a quadkey's items per tile.
+#: ``MAX_MOSAIC_ITEMS_PER_TILE`` (8) of a quadkey's items per tile.
 #:
 #: **This is a per-run GROWTH budget, not a total** (see
 #: ``_BUDGET_EXEMPT_TIERS``): an admin-opted or already-served mosaic is
@@ -237,7 +244,7 @@ MOSAIC_SHARD_TARGET_BYTES = 4 * 1024 * 1024
 #: touched by #42** (whose scope is the document's SIZE): one z8 quadkey
 #: is ``360/256 ≈ 1.406°`` wide, so a NAIP-shaped 0.0625° scene grid puts
 #: roughly 390 items under a single quadkey, while the engine reads at
-#: most ``MAX_MOSAIC_ASSETS_PER_TILE`` (8) of them per tile, first-wins
+#: most ``MAX_MOSAIC_ITEMS_PER_TILE`` (8) of them per tile, first-wins
 #: by item id. Sharding makes the national document fit; it does not make
 #: per-tile asset SELECTION right at that density -- the index zoom
 #: itself has to move (it is already carried per document in
@@ -253,6 +260,17 @@ MOSAIC_QUADKEY_ZOOM = 8
 #: ``quads`` (NAIP's own table, measured so it is never guessed at twice,
 #: never mosaiced -- see module docstring).
 ITEMS_ASSET_KEYS = ("geoparquet-items", "items", "quads")
+
+#: The one extra key ``item_mirror_assets`` accepts for an ITEM's own
+#: mirror: ``sentinel-2-quarterly-cloudless-mosaics`` keys each quarter's
+#: ``items.parquet`` ``data`` and roles it ``["data"]``, so neither the
+#: spec role nor ``ITEMS_ASSET_KEYS`` claims it. Deliberately NOT in
+#: ``ITEMS_ASSET_KEYS``: ``data`` is what most collections key their one
+#: COLLECTION-level raster asset, whose key fallback is key-only, so a
+#: match there would point the items scan at a GeoTIFF. Every item-level
+#: key fallback, this one included, additionally requires
+#: ``MIRROR_TYPE``.
+ITEM_MIRROR_FALLBACK_KEY = "data"
 
 #: ``portolan-spec`` ``formats.md`` ("Item mirror") makes exactly this
 #: role/type pair a MUST for a scene collection's own item mirror, so it
@@ -360,19 +378,27 @@ def _asset_href(asset: object) -> str | None:
     return href if isinstance(href, str) and href else None
 
 
-def _is_mirror_asset(asset: object) -> bool:
-    """Whether ``asset`` is a spec-conformant item mirror: role
-    ``collection-mirror`` AND media type ``application/vnd.apache.
-    parquet`` (any media-type parameters ignored), with an href."""
+def _is_parquet_asset(asset: object) -> bool:
+    """Whether ``asset`` has an href and media type ``application/vnd.
+    apache.parquet`` (any media-type parameters ignored) -- the type half
+    of ``_is_mirror_asset``, on its own for the item-level ``data`` key
+    fallback in ``item_mirror_assets``."""
     if not isinstance(asset, Mapping) or _asset_href(asset) is None:
-        return False
-    roles = asset.get("roles")
-    if not (isinstance(roles, (list, tuple)) and MIRROR_ROLE in roles):
         return False
     asset_type = asset.get("type")
     if not isinstance(asset_type, str):
         return False
     return asset_type.split(";")[0].strip().lower() == MIRROR_TYPE
+
+
+def _is_mirror_asset(asset: object) -> bool:
+    """Whether ``asset`` is a spec-conformant item mirror: role
+    ``collection-mirror`` AND media type ``application/vnd.apache.
+    parquet`` (any media-type parameters ignored), with an href."""
+    if not (isinstance(asset, Mapping) and _is_parquet_asset(asset)):
+        return False
+    roles = asset.get("roles")
+    return isinstance(roles, (list, tuple)) and MIRROR_ROLE in roles
 
 
 def _mirror_key_rank(key: str) -> tuple[int, str]:
@@ -402,7 +428,26 @@ def items_asset_href(collection_original: Mapping[str, Any]) -> str | None:
        type -- the pre-#39 behaviour, kept because real registry
        catalogs do key their mirror correctly while rolling it wrongly.
     """
-    assets = collection_original.get("assets")
+    return _mirror_href(collection_original, ITEMS_ASSET_KEYS)
+
+
+def _mirror_href(
+    document: Mapping[str, Any], keys: Sequence[str], *, typed_keys: bool = False
+) -> str | None:
+    """``items_asset_href``'s resolution, parameterized by the key
+    fallback so an ITEM's own mirror (``item_mirror_assets``) resolves by
+    the same rules against a different key list.
+
+    ``typed_keys`` makes the KEY fallback require ``MIRROR_TYPE`` too.
+    Off for a collection (``items_asset_href``), whose key-only fallback
+    is load-bearing and must stay byte-for-byte what it was: 3 of the 5
+    catalogs surveyed for #36 key their mirror correctly and role it
+    wrongly, and one declares no media type at all. On for an Item, which
+    no catalog has ever resolved this way, so requiring the type costs
+    nothing and stops an ``items``/``quads``/``data`` key that points at a
+    COG from aiming the DuckDB scan at a GeoTIFF.
+    """
+    assets = document.get("assets")
     if not isinstance(assets, Mapping):
         return None
     by_role = sorted(
@@ -411,8 +456,11 @@ def items_asset_href(collection_original: Mapping[str, Any]) -> str | None:
     )
     if by_role:
         return _asset_href(assets[by_role[0]])
-    for key in ITEMS_ASSET_KEYS:
-        href = _asset_href(assets.get(key))
+    for key in keys:
+        asset = assets.get(key)
+        if typed_keys and not _is_parquet_asset(asset):
+            continue
+        href = _asset_href(asset)
         if href is not None:
             return href
     return None
@@ -463,6 +511,56 @@ def overview_asset_href(collection_original: Mapping[str, Any]) -> str | None:
     return _asset_href(assets[key])
 
 
+def item_mirror_assets(
+    item_document: Mapping[str, Any], item_href: str
+) -> tuple[str | None, str | None]:
+    """``(that Item's own item-mirror href, that Item's own overview COG
+    href)``, each absolute or ``None`` (task-3 brief).
+
+    **Why an ITEM carries a mirror at all.** A collection whose real unit
+    of publication is a period -- ``sentinel-2-quarterly-cloudless-
+    mosaics``' quarters -- puts each period's own ``items.parquet`` and
+    overview COG on that period's Item, not on the collection. Detection
+    therefore gains a second, clearly separated source: the collection's
+    own assets (``items_asset_href``/``overview_asset_href``) for the
+    collection-level mosaics, and this for the one Item an
+    ``overrides.yaml`` id names. Nothing here crawls: the caller has
+    already fetched exactly one Item document, for exactly one id.
+
+    Both hrefs resolve against ``item_href`` -- the Item document's OWN
+    url, not its directory -- which is what ``urljoin`` wants and what
+    ``_resolve_item_href`` already does for an item asset.
+
+    The mirror resolves by the same rules as a collection's
+    (``_mirror_href``: role ``collection-mirror`` with the parquet type
+    first, whatever its key, then ``ITEMS_ASSET_KEYS`` by key), with two
+    differences, both item-only:
+
+    - the key ``ITEM_MIRROR_FALLBACK_KEY`` (``data``) is accepted too.
+      ``sentinel-2-quarterly-cloudless-mosaics`` roles its quarter mirror
+      ``["data"]`` and keys it ``data``, so nothing above claims it;
+    - **every** key fallback requires the parquet media type
+      (``_mirror_href``'s ``typed_keys``). A collection's key-only
+      fallback exists because real catalogs key their mirror right and
+      role it wrong; no Item has ever been resolved this way, so
+      requiring the type costs nothing and stops an ``items``/``quads``/
+      ``data`` key that points at a thumbnail or a COG from aiming the
+      DuckDB scan at something that is not an items table at all.
+
+    The overview resolves through ``overview_asset_href`` unchanged: it
+    reads only ``assets``, and role ``overview`` plus an ``image/tiff``
+    type means the same thing on an Item as on a Collection.
+    """
+    mirror = _mirror_href(
+        item_document, (*ITEMS_ASSET_KEYS, ITEM_MIRROR_FALLBACK_KEY), typed_keys=True
+    )
+    overview = overview_asset_href(item_document)
+    return (
+        urljoin(item_href, mirror) if mirror is not None else None,
+        urljoin(item_href, overview) if overview is not None else None,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class MosaicCandidate:
     """One auto-detected mosaic candidate (#36 G2a): the collection's own
@@ -508,6 +606,53 @@ def candidates_for(collection_original: Mapping[str, Any]) -> list[MosaicCandida
             continue
         out.append(MosaicCandidate(items_href=items_href, asset_key=key, asset_type=asset_type))
     return out
+
+
+def band_group_segment(
+    asset_keys: Sequence[str], declared_keys: AbstractSet[str]
+) -> tuple[str | None, list[str]]:
+    """The raster-id segment for a band group: its ``asset_keys``, in the
+    override author's own order, joined with ``-`` and run through
+    ``rasters.sanitize_asset_key`` -- or ``(None, warnings)`` when the
+    group is refused outright.
+
+    A group of exactly one key returns ``rasters.sanitize_asset_key(key)``
+    unchanged: the 101 global-data mosaics that predate band groups depend
+    on this being byte-identical to the single-asset segment they already
+    carry, so a one-element group is never treated as a "group" at all.
+
+    Two refusals, both checked on the PRE-sanitize join (never the
+    sanitized one):
+
+    - The join is already one of ``declared_keys`` -- some other item
+      asset, or another band group's own segment, already sanitizes (or
+      simply IS) that exact string. The group is DROPPED, never renamed
+      around the collision: a synthesized id silently landing on top of
+      a real asset's raster would serve the wrong bytes at that path, and
+      a renamed one would not match what the override author typed in
+      ``overrides.yaml``.
+    - The join is longer than ``rasters.MAX_ASSET_KEY_LENGTH`` characters.
+      ``sanitize_asset_key`` itself never refuses a long key -- it
+      truncates and appends a hash suffix -- which is exactly wrong here:
+      a synthesized segment with a hash tail is not anything an override
+      author wrote, so it is refused before sanitizing ever sees it
+      rather than silently produced.
+    """
+    joined = "-".join(asset_keys)
+    if len(asset_keys) == 1:
+        return sanitize_asset_key(joined), []
+    if joined in declared_keys:
+        return None, [
+            f"band group {list(asset_keys)!r}: segment {joined!r} collides with an "
+            "existing asset key; dropping the group rather than renaming it"
+        ]
+    if len(joined) > MAX_ASSET_KEY_LENGTH:
+        return None, [
+            f"band group {list(asset_keys)!r}: joined segment {joined!r} is "
+            f"{len(joined)} characters, over the {MAX_ASSET_KEY_LENGTH}-character "
+            "limit; dropping the group"
+        ]
+    return sanitize_asset_key(joined), []
 
 
 def _hostname(href: object) -> str | None:
@@ -603,22 +748,28 @@ def collection_bbox(collection_original: Mapping[str, Any]) -> list[float] | Non
         return None
 
 
-def mosaic_minzoom(bbox: Sequence[float]) -> int:
+def mosaic_minzoom(bbox: Sequence[float], *, floor: int = MOSAIC_QUADKEY_ZOOM) -> int:
     """The zoom whose WebMercator tile span most closely matches one
     item's own bbox span (task-17 brief: "``MOSAIC_MIN_ZOOM`` (from the
     items' resolution)") -- the only resolution proxy available from a
     query that reads an item's ``bbox`` and nothing about its raster
     itself (no pixel size, no shape). Clamped to never go below
-    ``MOSAIC_QUADKEY_ZOOM`` (serving any coarser than the index's own
-    zoom would need the descendant-quadkey union this module and the
-    engine do not implement) and never above ``rasters.MAX_RASTER_ZOOM``.
+    ``floor`` (serving any coarser than the index's own zoom would need
+    the descendant-quadkey union this module and the engine do not
+    implement) and never above ``rasters.MAX_RASTER_ZOOM``.
+
+    ``floor`` defaults to ``MOSAIC_QUADKEY_ZOOM`` -- the global index zoom
+    every mosaic used before task 6 -- so every call site that predates a
+    per-record floor keeps its own behavior byte for byte. A caller that
+    passes a record's own ``quadkey_zoom`` override instead raises the
+    clamp for that one record only; the global constant never moves.
     """
     west, south, east, north = bbox
     span = max(east - west, north - south)
     if span <= 0:
-        return MOSAIC_QUADKEY_ZOOM
+        return floor
     zoom = round(math.log2(360.0 / span))
-    return max(MOSAIC_QUADKEY_ZOOM, min(MAX_RASTER_ZOOM, zoom))
+    return max(floor, min(MAX_RASTER_ZOOM, zoom))
 
 
 def zoom_for_gsd(gsd: float | None, crs: str | None, latitude: float) -> int | None:
@@ -710,9 +861,18 @@ def quadkeys_for_bbox(bbox: Sequence[float], zoom: int) -> list[str]:
     """Every quadkey at ``zoom`` whose tile overlaps ``bbox`` (west,
     south, east, north) -- a short list for one of this phase's grid
     items (a 1 degree DEM tile or a 5 degree land-cover tile is rarely
-    more than a couple of ``MOSAIC_QUADKEY_ZOOM`` tiles wide). An item
-    crossing the antimeridian is not handled -- none of this phase's
-    three target collections' items do."""
+    more than a couple of ``MOSAIC_QUADKEY_ZOOM`` tiles wide).
+
+    An item crossing the antimeridian is not handled HERE, and such an
+    item never reaches this function: ``mosaic_for`` drops a row whose
+    ``xmin > xmax`` with a counted warning before asking for its quadkeys,
+    precisely because naively swapping the corners here indexed the item
+    across the whole globe and poisoned every tile's first-wins composite.
+    This docstring used to say no target collection had such items, which
+    stopped being true when a fourth (the sentinel-2 quarterly mosaics)
+    was added -- the collection whose Alaska/Aleutians items are exactly
+    why that gate exists. Splitting such an item at the seam, rather than
+    dropping it, is #109."""
     west, south, east, north = bbox
     x0, x1 = _tile_x(west, zoom), _tile_x(east, zoom)
     if x0 > x1:
@@ -908,10 +1068,30 @@ def item_bases(
     correcting all 19 that 404ed. The remaining 2 have no such links and
     no absolute base anywhere -- see ``_resolve_item_href``.
     """
+    return {
+        item_id: href.rsplit("/", 1)[0] + "/"
+        for item_id, href in item_hrefs(collection_original, collection_href).items()
+    }
+
+
+def item_hrefs(
+    collection_original: Mapping[str, Any], collection_href: str
+) -> dict[str, str]:
+    """``{item id: that item's own absolute JSON href}``, read from the
+    collection's own ``rel="item"`` links -- ``item_bases``' own map
+    before the directory is taken off each href.
+
+    Detection needs the document itself, not its folder, for the one Item
+    an ``overrides.yaml`` id names (``manifest._mosaic_targets``): that
+    href is the only thing that says where the quarter's own mirror and
+    overview are declared. Keyed by the item JSON's filename stem, first
+    link wins on a duplicate -- every rule in ``item_bases``' docstring,
+    because that function is now this one.
+    """
     links = collection_original.get("links")
     if not isinstance(links, (list, tuple)):
         return {}
-    bases: dict[str, str] = {}
+    hrefs: dict[str, str] = {}
     for link in links:
         if not isinstance(link, Mapping) or link.get("rel") != ITEM_LINK_REL:
             continue
@@ -921,10 +1101,10 @@ def item_bases(
         absolute = urljoin(collection_href, href)
         name = absolute.rsplit("/", 1)[-1]
         stem = name.rsplit(".", 1)[0] if "." in name else name
-        if not stem or stem in bases:
+        if not stem or stem in hrefs:
             continue
-        bases[stem] = absolute.rsplit("/", 1)[0] + "/"
-    return bases
+        hrefs[stem] = absolute
+    return hrefs
 
 
 def _has_scheme(href: str) -> bool:
@@ -1216,6 +1396,8 @@ def admit_within_budget(
     admitted: set[int] = set()
     plain_only: set[int] = set()
     spent = 0
+    exempt_spent = 0
+    exempt_count = 0
     deferred: list[tuple[str, int, int]] = []
     degraded: list[tuple[str, int, int, int]] = []
     oversized: list[tuple[str, int, bool]] = []
@@ -1234,6 +1416,18 @@ def admit_within_budget(
             continue
         if candidate.tier in _BUDGET_EXEMPT_TIERS:
             # Exempt, not merely preferred: see _BUDGET_EXEMPT_TIERS.
+            #
+            # Exempt from the BUDGET, but not from the reckoning: its items
+            # are still scanned every run, and the summary line below is the
+            # one cost number the runbook teaches an operator to read.
+            # Leaving exempt volume out of it under-reported real per-run
+            # scan work by the whole of the largest record on the service
+            # (review of #111 measured ~1.0M items/night for one exempt
+            # band-group record alone), so it is tracked separately and
+            # reported beside `spent` rather than added to it -- adding it
+            # would change what the budget MEANS.
+            exempt_spent += count * max(1, candidate.scan_count)
+            exempt_count += 1
             admitted.add(index)
             continue
         # Per PASS over the mirror, not per mirror: a stepped mosaic
@@ -1325,16 +1519,22 @@ def admit_within_budget(
                 f"this run's remaining mosaic item budget ({spent} of "
                 f"{budget} spent, MAX_MOSAIC_ITEMS_PER_RUN)"
             )
+        exempt = (
+            f"; {exempt_count} budget-exempt mosaic(s) scanned a further "
+            f"{exempt_spent} items"
+            if exempt_count
+            else ""
+        )
         warnings.append(
             f"mosaic item budget: {len(admitted)} mosaic(s) built with {spent} of "
-            f"{budget} items; {len(deferred)} deferred"
+            f"{budget} items; {len(deferred)} deferred{exempt}"
         )
     return decisions, warnings
 
 
 def mosaic_for(
     items_url: str,
-    asset_key: str,
+    asset_keys: Sequence[str],
     bbox: Sequence[float] | None,
     *,
     max_items: int = MAX_MOSAIC_ITEMS,
@@ -1343,19 +1543,67 @@ def mosaic_for(
     item_bases_by_id: Mapping[str, str] | None = None,
     step: str | None = None,
     step_column: str | None = None,
+    quadkey_zoom: int = MOSAIC_QUADKEY_ZOOM,
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    """Build one MosaicJSON-shaped document for ``asset_key`` of every
+    """Build one MosaicJSON-shaped document for ``asset_keys`` of every
     item in ``items_url``'s table (task-17 brief).
+
+    ``quadkey_zoom`` (task-6 brief) is this record's OWN quadkey index
+    floor, keyword-only and defaulting to the global
+    ``MOSAIC_QUADKEY_ZOOM`` so every caller that predates it keeps today's
+    document byte for byte. It becomes the document's own
+    ``"quadkey_zoom"`` field (what the engine's ``resolve_hrefs`` reads to
+    index and serve this one record -- never a global the engine assumes)
+    and the floor ``mosaic_minzoom`` clamps this record's own ``minzoom``
+    to. Raising it for one record never touches another's: the global
+    constant this default comes from is never reassigned.
+
+    ``asset_keys`` is a BAND GROUP in composite order (task-4 brief):
+    one key for every mosaic that predates band groups, several for an
+    ``overrides.yaml`` entry that names a group. There is no
+    str-or-sequence polymorphism -- a single asset is the one-element
+    sequence ``["visual"]``, so every call site says which it means.
+
+    **One scan, never one per band.** The group becomes one href column
+    per key on the ONE ``ORDER BY id`` scan this function already runs,
+    in the declared order, so a three-band group costs exactly what a
+    one-band mosaic costs.
+
+    **Document shape.** A group of ONE key emits today's flat
+    ``items: list[str]`` and no ``assets`` key at all -- byte for byte
+    what the live mosaics already hold. A group of several emits
+    ``items: {asset key: [href, ...]}``, equal-length parallel arrays
+    keyed by the RAW asset key, plus a sibling ``assets`` naming the band
+    order. ``tiles`` is identical in both: its integer indexes address
+    the same position of EVERY band array at once.
 
     Returns ``(None, warnings)`` when the collection has more than
     ``max_items`` items (named in the one warning -- since #42 that
     ceiling is ``MAX_MOSAIC_ITEMS``' own tunable one, about what a sync
     run can afford, not about what one document can hold: the document
     the payload becomes is sharded by ``shard_mosaic``) or when nothing
-    in the table carries a non-null ``asset_key`` href at all (including
-    ``asset_key`` not existing in the table's ``assets`` struct -- a
+    in the table carries a non-null href for the group at all (including
+    a key not existing in the table's ``assets`` struct -- a
     ``duckdb.Error`` there is caught and turned into the same kind of
     warning, never raised).
+
+    **Every band or none** (the design's intersection, applied at INDEX
+    time). A row is written only when every key in the group resolves
+    past the gates below AND its bbox satisfies ``xmin <= xmax``. A
+    partial row cannot be written: a short band array would mis-align the
+    shared ``tiles`` index, so one item's red would be served with
+    another's green. Rows dropped for a missing band are counted per band
+    and reported in ONE warning naming the band; rows dropped for an
+    antimeridian bbox are counted and reported in ONE warning of their
+    own. Never one warning per row -- a mirror can have up to
+    ``max_items`` rows.
+
+    **An antimeridian bbox is dropped, not clamped** (Review Focus 1).
+    ``quadkeys_for_bbox`` is not written for ``xmin > xmax``: it swaps
+    the two, which indexes the item across the whole globe and poisons
+    the engine's first-wins composite for every tile in between. A row no
+    honest index can place is better missing than wrong. A group of ONE
+    key is gated the same way, since the same swap was always wrong.
 
     **Href gate (final review, I1).** Every resolved item href is checked
     with the SAME ``rasters._is_https``/``_denied_host_reason`` gate
@@ -1366,7 +1614,10 @@ def mosaic_for(
     metadata-service/denied-host href is skipped (never written to
     ``items``/``tiles``) rather than handed to GDAL at request time
     inside the Lambda. Sync-time, not request-time: one rule in one
-    module, and it costs nothing on the serving path. Skipped rows are
+    module, and it costs nothing on the serving path. EVERY band's href
+    passes the same gate, and the first band to fail it drops the whole
+    row (there is no half-admitted item), counted once in that gate's own
+    total. Skipped rows are
     folded into ONE summary warning rather than one per row -- an
     attacker-controlled parquet can have up to ``max_items``
     (``MAX_MOSAIC_ITEMS``, 1,000,000) rows, and §8's "one item costs only
@@ -1435,14 +1686,38 @@ def mosaic_for(
     """
     warnings: list[str] = []
     url_literal = _quoted_literal(items_url)
+    keys = tuple(asset_keys)
     # Named in every warning below, so an operator reading a failed run
     # can tell WHICH step of a 264-step collection failed. Empty when
     # there is no step, which keeps the no-step path's warnings byte for
     # byte what they were.
     step_note = f" step {step!r}" if step is not None else ""
+    if not keys:
+        warnings.append(f"mosaic for {items_url!r}{step_note} refused: no asset key to scan for")
+        return None, warnings
+    if len(set(keys)) != len(keys):
+        # There is no honest document for a repeated key: ``items`` is
+        # KEYED by the asset key, so the repeat collapses into one array
+        # holding the same item twice, while ``assets`` claims two bands
+        # -- contracts.md §8's arrays are parallel and equal in length,
+        # and that shape is neither. Refused rather than de-duplicated:
+        # dropping the repeat would silently publish a two-band group
+        # under a three-band id.
+        repeated = sorted({key for key in keys if keys.count(key) > 1})
+        warnings.append(
+            f"mosaic for {items_url!r} asset group {list(keys)!r}{step_note} refused: "
+            f"asset key(s) {', '.join(repr(key) for key in repeated)} repeat, and a "
+            "band group's href arrays are keyed by the asset key, so a repeat has no "
+            "document shape at all"
+        )
+        return None, warnings
+    # One key renders exactly as it did before band groups, so every
+    # warning of a single-asset mosaic is byte for byte what it was; a
+    # group says so and names its whole band order.
+    asset_note = repr(keys[0]) if len(keys) == 1 else f"group {list(keys)!r}"
     if step is not None and step_column is None:
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}{step_note} refused: a step "
+            f"mosaic for {items_url!r} asset {asset_note}{step_note} refused: a step "
             "needs the partition column to filter on (step_column); building it without "
             "one would publish every step's items as this step's mosaic"
         )
@@ -1468,24 +1743,29 @@ def mosaic_for(
 
     if count > max_items:
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}{step_note} refused: {count} items "
+            f"mosaic for {items_url!r} asset {asset_note}{step_note} refused: {count} items "
             f"exceeds MAX_MOSAIC_ITEMS ({max_items})"
         )
         return None, warnings
 
-    asset_ident = _quoted_ident(asset_key)
+    # One href column per band, in the group's declared order, on the ONE
+    # scan -- a three-band group is one query, never three.
+    href_select = "".join(f", assets.{_quoted_ident(key)}.href" for key in keys)
     # #36 G3: whichever resolution columns this mirror actually has, added
     # to the ONE scan this module already runs (never a second query).
     gsd_columns = _present_columns(
         connection, url_literal, (GSD_COLUMN, PROJ_TRANSFORM_COLUMN, PROJ_CODE_COLUMN)
     )
     gsd_select = "".join(f", {_quoted_ident(name)}" for name in gsd_columns)
-    gsd_at = {name: 6 + offset for offset, name in enumerate(gsd_columns)}
+    # The row is ``id`` + four bbox columns (5) + one href per band, so
+    # the resolution tail starts at ``5 + len(keys)`` -- it was a
+    # hardcoded 6 when there was always exactly one href column.
+    gsd_at = {name: 5 + len(keys) + offset for offset, name in enumerate(gsd_columns)}
     try:
         rows = connection.execute(
             f"""
-            SELECT id, bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax,
-                   assets.{asset_ident}.href{gsd_select}
+            SELECT id, bbox.xmin, bbox.ymin, bbox.xmax,
+                   bbox.ymax{href_select}{gsd_select}
             FROM read_parquet({url_literal})
             {where}
             ORDER BY id
@@ -1493,7 +1773,7 @@ def mosaic_for(
         ).fetchall()
     except duckdb.Error as exc:
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}{step_note}: could not read "
+            f"mosaic for {items_url!r} asset {asset_note}{step_note}: could not read "
             f"items table: {exc}"
         )
         return None, warnings
@@ -1503,14 +1783,20 @@ def mosaic_for(
     # quadkeys its bbox overlaps -- each quadkey's own list in "tiles"
     # repeats only this item's small integer position in "items", never
     # its href string again.
-    items: list[str] = []
-    href_index: dict[str, int] = {}
+    #
+    # One list per band, all of them the same length: a row either
+    # appends to EVERY band's list or to none of them, which is what lets
+    # one ``tiles`` index address the whole group.
+    items_by_key: dict[str, list[str]] = {key: [] for key in keys}
+    group_index: dict[tuple[str, ...], int] = {}
     tiles: dict[str, list[int]] = {}
     item_bbox: list[float] | None = None
     used = 0
     denied = 0
     not_allowed = 0
     unresolved = 0
+    antimeridian = 0
+    missing_band: dict[str, int] = dict.fromkeys(keys, 0)
     unresolved_example: str | None = None
     refused_hosts: set[str] = set()
     # #36 G3: the FINEST zoom any surviving row resolves at -- the finest
@@ -1521,52 +1807,78 @@ def mosaic_for(
     # 30 m item resolves at z12 near the equator and z11 at 60°.
     gsd_zoom: int | None = None
     for row in rows:
-        item_id, xmin, ymin, xmax, ymax, href = row[:6]
-        if (
-            href is None
-            or xmin is None
-            or ymin is None
-            or xmax is None
-            or ymax is None
-            or item_id is None
-        ):
+        item_id, xmin, ymin, xmax, ymax = row[:5]
+        row_hrefs = row[5 : 5 + len(keys)]
+        if xmin is None or ymin is None or xmax is None or ymax is None or item_id is None:
+            continue
+        if all(href is None for href in row_hrefs):
+            # Nothing of this group at all -- the pre-band-group "no href
+            # for that asset" row, skipped in silence then and now, and
+            # reported only by the "no item carries that asset" refusal
+            # when EVERY row is like this.
+            continue
+        if any(href is None for href in row_hrefs):
+            # Some bands, not all: the intersection drops it from every
+            # band array, and says which band was missing. Unreachable
+            # for a group of one, where "some" and "all" are the same
+            # row -- so a single-asset mosaic's warnings are unchanged.
+            for key, href in zip(keys, row_hrefs, strict=True):
+                if href is None:
+                    missing_band[key] += 1
+            continue
+        if float(xmin) > float(xmax):
+            # Review Focus 1: an antimeridian-crossing bbox, which
+            # ``quadkeys_for_bbox`` answers by swapping the two and
+            # indexing the item across the globe. Dropped, never clamped.
+            antimeridian += 1
             continue
         row_bbox = [float(xmin), float(ymin), float(xmax), float(ymax)]
-        resolved = _resolve_item_href(items_url, item_id, href, item_bases_by_id)
-        if resolved is None:
-            # Relative, and nothing says where this item is. Counted, not
-            # guessed -- see _resolve_item_href.
-            unresolved += 1
-            if unresolved_example is None:
-                unresolved_example = href
+        resolved_group: list[str] = []
+        for href in row_hrefs:
+            resolved = _resolve_item_href(items_url, item_id, href, item_bases_by_id)
+            if resolved is None:
+                # Relative, and nothing says where this item is. Counted,
+                # not guessed -- see _resolve_item_href.
+                unresolved += 1
+                if unresolved_example is None:
+                    unresolved_example = href
+                break
+            # I1 (final review): the one href path that bypassed
+            # rasters._cog_skip_reason's own https/deny-host gate -- a
+            # hostile or malformed items.parquet row (http://, a metadata-
+            # service host, an absolute-URL override that defeats
+            # urljoin's own resolution) is skipped here, never written to
+            # items/tiles, never handed to GDAL at request time.
+            if not _is_https(resolved) or _denied_host_reason(resolved, denied_hosts) is not None:
+                denied += 1
+                break
+            # #36 "Host safety": the allowlist half of the same gate -- a
+            # denylist cannot keep a million publisher-supplied rows from
+            # naming a host nothing in the registry has ever served.
+            if allowed_hosts is not None:
+                host = _hostname(resolved)
+                # ``host is None`` is reachable even here, where
+                # ``_is_https`` has already passed (review of #39, finding
+                # 5): that check is a scheme prefix test, so a row whose
+                # resolved href is ``https:///a.tif`` -- no authority at
+                # all, which ``urljoin`` preserves -- is https with NO
+                # hostname. Refused like any other host outside the
+                # allowlist, and deliberately not added to
+                # ``refused_hosts``: there is no host to name, and an
+                # empty string in that warning's own list would read as
+                # one.
+                if host is None or host not in allowed_hosts:
+                    not_allowed += 1
+                    if host is not None:
+                        refused_hosts.add(host)
+                    break
+            resolved_group.append(resolved)
+        if len(resolved_group) != len(keys):
+            # One band failed a gate, so the whole row fails it: a
+            # half-admitted item would mis-align every other band array.
+            # Counted once, in that gate's own total, by the ``break``
+            # above.
             continue
-        # I1 (final review): the one href path that bypassed
-        # rasters._cog_skip_reason's own https/deny-host gate -- a
-        # hostile or malformed items.parquet row (http://, a metadata-
-        # service host, an absolute-URL override that defeats
-        # urljoin's own resolution) is skipped here, never written to
-        # items/tiles, never handed to GDAL at request time.
-        if not _is_https(resolved) or _denied_host_reason(resolved, denied_hosts) is not None:
-            denied += 1
-            continue
-        # #36 "Host safety": the allowlist half of the same gate -- a
-        # denylist cannot keep a million publisher-supplied rows from
-        # naming a host nothing in the registry has ever served.
-        if allowed_hosts is not None:
-            host = _hostname(resolved)
-            # ``host is None`` is reachable even here, where ``_is_https``
-            # has already passed (review of #39, finding 5): that check is
-            # a scheme prefix test, so a row whose resolved href is
-            # ``https:///a.tif`` -- no authority at all, which ``urljoin``
-            # preserves -- is https with NO hostname. Refused like any
-            # other host outside the allowlist, and deliberately not added
-            # to ``refused_hosts``: there is no host to name, and an
-            # empty string in that warning's own list would read as one.
-            if host is None or host not in allowed_hosts:
-                not_allowed += 1
-                if host is not None:
-                    refused_hosts.add(host)
-                continue
         # Only now, past EVERY gate (review of this PR, finding 1): this is
         # the first row the mosaic actually serves. It used to be latched
         # before the gates below, so a row that was then skipped -- for an
@@ -1585,13 +1897,18 @@ def mosaic_for(
         # value change beyond this fix.)
         if item_bbox is None:
             item_bbox = row_bbox
-        index = href_index.get(resolved)
+        # De-duplicated on the whole GROUP, not on one band: two rows
+        # sharing every band's href are the same item, and a row sharing
+        # only its red band is not.
+        group = tuple(resolved_group)
+        index = group_index.get(group)
         if index is None:
-            index = len(items)
-            href_index[resolved] = index
-            items.append(resolved)
-        for key in quadkeys_for_bbox(row_bbox, MOSAIC_QUADKEY_ZOOM):
-            tiles.setdefault(key, []).append(index)
+            index = len(items_by_key[keys[0]])
+            group_index[group] = index
+            for key, band_href in zip(keys, group, strict=True):
+                items_by_key[key].append(band_href)
+        for quadkey_at_zoom in quadkeys_for_bbox(row_bbox, quadkey_zoom):
+            tiles.setdefault(quadkey_at_zoom, []).append(index)
         used += 1
         # #36 G3, after every gate above: a row this mosaic does not
         # actually serve never raises its ceiling either.
@@ -1611,7 +1928,7 @@ def mosaic_for(
         # are both allowed", so a relative one is legal and the missing
         # piece is the collection's own rel="item" links.
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}{step_note}: {unresolved} item href(s) "
+            f"mosaic for {items_url!r} asset {asset_note}{step_note}: {unresolved} item href(s) "
             f"skipped -- relative (e.g. {unresolved_example!r}) with no resolvable "
             "base: the collection has no rel=\"item\" link naming the item's own "
             "location, so where the asset lives cannot be known. Relative hrefs are "
@@ -1620,7 +1937,7 @@ def mosaic_for(
         )
     if denied:
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}{step_note}: {denied} item href(s) "
+            f"mosaic for {items_url!r} asset {asset_note}{step_note}: {denied} item href(s) "
             "skipped (not https, or a denied host)"
         )
     if not_allowed:
@@ -1631,29 +1948,55 @@ def mosaic_for(
         # which would read as a host whose name is the empty string.
         named = f"{', '.join(reported)}{suffix}" if reported else "no hostname at all"
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}{step_note}: {not_allowed} item href(s) "
+            f"mosaic for {items_url!r} asset {asset_note}{step_note}: {not_allowed} item href(s) "
             f"skipped (host not in the mosaic host allowlist: {named}) -- "
             "add it under overrides.yaml's mosaic_hosts to allow it"
+        )
+    missing = {key: count for key, count in missing_band.items() if count}
+    if missing:
+        # ONE warning for the whole group, naming each band and its total
+        # -- never one per row, and never one per band either: an
+        # operator reading it wants to know which band the publisher
+        # does not always ship.
+        named_bands = ", ".join(f"{key!r} ({count})" for key, count in missing.items())
+        warnings.append(
+            f"mosaic for {items_url!r} asset {asset_note}{step_note}: item(s) dropped "
+            f"from every band because one band of the group has no href: {named_bands} "
+            "-- a band group serves only items that carry every band, since a short "
+            "band array would mis-align the shared tile index"
+        )
+    if antimeridian:
+        warnings.append(
+            f"mosaic for {items_url!r} asset {asset_note}{step_note}: {antimeridian} "
+            "item(s) skipped -- the bbox crosses the antimeridian (xmin > xmax), which "
+            "no quadkey index here can place without spanning the globe"
         )
 
     if used == 0 or item_bbox is None:
         warnings.append(
-            f"mosaic for {items_url!r} asset {asset_key!r}{step_note}: no item carries "
+            f"mosaic for {items_url!r} asset {asset_note}{step_note}: no item carries "
             "that asset; skipped"
         )
         return None, warnings
 
-    minzoom = mosaic_minzoom(item_bbox)
+    minzoom = mosaic_minzoom(item_bbox, floor=quadkey_zoom)
     document_bounds = list(bbox) if bbox else item_bbox
-    document = {
-        "quadkey_zoom": MOSAIC_QUADKEY_ZOOM,
+    document: dict[str, Any] = {
+        "quadkey_zoom": quadkey_zoom,
         "minzoom": minzoom,
         "maxzoom": mosaic_maxzoom(gsd_zoom, minzoom),
         "bounds": document_bounds,
-        "items": items,
-        "tiles": {key: tiles[key] for key in sorted(tiles)},
+        # A group of one stays the flat array the 101 live mosaics hold,
+        # with no ``assets`` key at all; a group of several becomes
+        # parallel arrays plus the band order (contracts.md §8).
+        "items": (
+            items_by_key[keys[0]] if len(keys) == 1 else {key: items_by_key[key] for key in keys}
+        ),
+        "tiles": {quadkey_at_zoom: tiles[quadkey_at_zoom] for quadkey_at_zoom in sorted(tiles)},
         "item_count": used,
     }
+    if len(keys) > 1:
+        document["assets"] = list(keys)
     return document, warnings
 
 
@@ -1903,6 +2246,7 @@ def series_steps(
     denied_hosts: AbstractSet[str] = frozenset(),
     allowed_hosts: AbstractSet[str] | None = None,
     item_bases_by_id: Mapping[str, str] | None = None,
+    quadkey_zoom: int = MOSAIC_QUADKEY_ZOOM,
 ) -> tuple[dict[str, str], dict[str, Any], list[str]]:
     """``(label -> that step's own asset href, meta, warnings)`` for a
     ``temporal.Shape.SERIES`` -- one footprint, one item per step.
@@ -1921,6 +2265,15 @@ def series_steps(
     columns, in the same single scan. The record's own zoom range must
     not change just because the collection stopped paying for an index.
     ``{}`` when no step survives.
+
+    ``quadkey_zoom`` (task 6 follow-up, controller ruling) is the SAME
+    per-record floor ``mosaic_for`` takes -- never used to build an
+    index here (there is none), only passed straight through as
+    ``mosaic_minzoom``'s own ``floor``, so a target whose time shape
+    happens to classify as SERIES advertises the identical ``minzoom`` a
+    STEPPED or PLAIN build of the same override would. Defaulting to
+    ``MOSAIC_QUADKEY_ZOOM`` keeps every pre-existing call site byte for
+    byte.
 
     Labels are ``step_labels``' rule 2 -- the timestamp normalised to
     MONTH -- and face the same ``ids.is_valid_segment`` gate for the same
@@ -2102,7 +2455,7 @@ def series_steps(
         )
         return {}, {}, warnings
 
-    minzoom = mosaic_minzoom(item_bbox)
+    minzoom = mosaic_minzoom(item_bbox, floor=quadkey_zoom)
     meta = {
         "bounds": item_bbox,
         "minzoom": minzoom,
@@ -2149,13 +2502,14 @@ def step_document_key(raster_id: str, step: str) -> str:
 
 
 def _shards_at(
-    items: Sequence[str],
+    items: Sequence[str] | Mapping[str, Sequence[str]],
     tiles: Mapping[str, Sequence[int]],
     prefix_len: int,
     quadkey_zoom: int = MOSAIC_QUADKEY_ZOOM,
+    assets: Sequence[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Every shard of one mosaic payload at ``prefix_len``, keyed by
-    quadkey prefix (#42).
+    quadkey prefix (#42, #36 G5; task-5 brief for the band-group case).
 
     Each shard is self-contained: its own ``items`` holds only the hrefs
     its own quadkeys reference, and its ``tiles`` lists index into THAT
@@ -2165,14 +2519,47 @@ def _shards_at(
     shards are whole quadkey subtrees, so only an item straddling a
     subtree boundary pays it at all.
 
+    ``items`` is polymorphic exactly as ``mosaic_for``'s own document is
+    (contracts.md §8): a flat ``Sequence[str]`` for a single-asset
+    mosaic, or a ``Mapping[str, Sequence[str]]`` of equal-length per-band
+    arrays for a band group. The two cases share ONE index mapping --
+    built from the whole band TUPLE at an index, never from one band
+    alone -- so a shard's own per-band arrays stay parallel and every
+    ``tiles`` entry re-points into them exactly as it re-points into the
+    unsharded arrays: position ``i`` of every band array a shard carries
+    is still one item's red/green/blue. The flat case is untouched by
+    this: it is the same one-href-per-index mapping as before, in the
+    same code path, so a single-asset mosaic shards byte for byte as it
+    did before band groups existed.
+
     Deterministic: quadkeys are walked in sorted order, so a shard's own
     ``items`` order (and therefore every index in it) is a pure function
     of the payload, and within one quadkey the payload's own first-wins
     index order is preserved exactly -- the engine's
-    ``MAX_MOSAIC_ASSETS_PER_TILE`` truncation sees the same first 8 items
-    it saw before sharding."""
+    ``MAX_MOSAIC_ITEMS_PER_TILE`` truncation sees the same first 8 items
+    it saw before sharding.
+
+    ``assets`` is ``shard_mosaic``'s own resolved band order (contracts.md
+    §8), carried verbatim onto every shard this call creates that holds a
+    band group -- never re-derived from one shard's own ``items`` dict,
+    since a client holding only a shard has nowhere else to learn it."""
+    # ``band_keys`` is either ``None`` (flat ``items``) or a non-empty
+    # tuple: ``shard_mosaic`` never calls this with an empty-dict
+    # ``items`` (its own gate returns unsharded, never reaching here, for
+    # an empty or otherwise malformed band-group ``items``), so the
+    # ``else: length = 0`` branch below is unreachable by construction --
+    # kept only because a directly-called, hand-built ``items == {}``
+    # must not raise ``IndexError`` on ``band_keys[0]``.
+    band_keys = tuple(items) if isinstance(items, Mapping) else None
+    if band_keys is None:
+        length = len(items)
+    elif band_keys:
+        length = len(items[band_keys[0]])
+    else:
+        length = 0
+
     shards: dict[str, dict[str, Any]] = {}
-    local_indices: dict[str, dict[str, int]] = {}
+    local_indices: dict[str, dict[Any, int]] = {}
     # Non-string keys and non-string hrefs are dropped rather than
     # carried: ``mosaic_for`` never writes either, the engine's own
     # ``hrefs_for_tile`` already refuses both, and this function runs
@@ -2184,23 +2571,40 @@ def _shards_at(
         prefix = key[:prefix_len]
         shard = shards.get(prefix)
         if shard is None:
-            shard = {"quadkey_zoom": quadkey_zoom, "items": [], "tiles": {}}
+            shard = {
+                "quadkey_zoom": quadkey_zoom,
+                "items": ({band_key: [] for band_key in band_keys} if band_keys else []),
+                "tiles": {},
+            }
+            if band_keys and assets is not None:
+                shard["assets"] = list(assets)
             shards[prefix] = shard
             local_indices[prefix] = {}
         index_map = local_indices[prefix]
-        shard_items: list[str] = shard["items"]
         local: list[int] = []
         for index in tiles[key]:
-            if not (isinstance(index, int) and 0 <= index < len(items)):
+            if not (isinstance(index, int) and 0 <= index < length):
                 continue
-            href = items[index]
-            if not isinstance(href, str):
-                continue
-            local_index = index_map.get(href)
+            if band_keys:
+                group = tuple(items[band_key][index] for band_key in band_keys)
+                if not all(isinstance(href, str) for href in group):
+                    continue
+                dedup_key: Any = group
+            else:
+                href = items[index]
+                if not isinstance(href, str):
+                    continue
+                dedup_key = href
+            local_index = index_map.get(dedup_key)
             if local_index is None:
-                local_index = len(shard_items)
-                index_map[href] = local_index
-                shard_items.append(href)
+                if band_keys:
+                    local_index = len(shard["items"][band_keys[0]])
+                    for band_key, href in zip(band_keys, dedup_key, strict=True):
+                        shard["items"][band_key].append(href)
+                else:
+                    local_index = len(shard["items"])
+                    shard["items"].append(dedup_key)
+                index_map[dedup_key] = local_index
             local.append(local_index)
         shard["tiles"][key] = local
     return shards
@@ -2239,14 +2643,53 @@ def shard_mosaic(
     alone exceeds the cap is a per-tile-selection problem --
     ``MOSAIC_QUADKEY_ZOOM``'s own note -- not one more shard can fix).
 
+    **``items`` is polymorphic** (task-5 brief, contracts.md §8), exactly
+    as ``mosaic_for`` builds it: a flat ``list[str]`` for a single-asset
+    mosaic, carrying no ``assets`` key anywhere in the split output
+    either (the 101 live mosaics regression constraint -- byte for byte
+    what this function produced before band groups existed); or, for a
+    band group, ``items`` is a ``dict[str, list[str]]`` of EQUAL-LENGTH
+    per-band arrays, and the root, AND every shard that carries ``items``
+    (never only the root), carries a sibling ``assets`` naming the band
+    order -- a client holding one shard never needs the root to learn it.
+    The root's own ``assets`` is the mosaic's declared order when present
+    and non-empty, else ``items``' own key order (defensive only; every
+    document ``mosaic_for`` builds always sets ``assets`` for a group of
+    more than one key).
+
     A payload without a usable ``items``/``tiles`` pair (a malformed or
-    hand-written record) is returned unsharded: ``(dict(mosaic), {})``,
-    exactly the pre-#42 single document, so nothing in the documents step
-    can be made to raise by a shape this function did not expect.
+    hand-written record -- including a band group whose per-band arrays
+    are not all the same length, which no honest ``tiles`` index could
+    address) is returned unsharded: ``(dict(mosaic), {})``, exactly the
+    pre-#42 single document, so nothing in the documents step can be made
+    to raise by a shape this function did not expect.
     """
     items = mosaic.get("items")
     tiles = mosaic.get("tiles")
-    if not isinstance(items, list) or not isinstance(tiles, Mapping):
+    if not isinstance(tiles, Mapping):
+        return dict(mosaic), {}
+
+    assets: list[str] | None = None
+    if isinstance(items, Mapping):
+        if (
+            not items
+            or not all(
+                isinstance(key, str) and isinstance(value, list) for key, value in items.items()
+            )
+            or len({len(value) for value in items.values()}) != 1
+        ):
+            return dict(mosaic), {}
+        # The mosaic's OWN declared order wins over ``items``' dict key
+        # order (the ``list(items)`` fallback is defensive only -- every
+        # document ``mosaic_for`` builds always sets ``assets``). The two
+        # are never required to agree: every lookup below is by band key
+        # NAME, never by position in the ``items`` dict, so a caller
+        # whose ``items`` dict iterates in a different order than its own
+        # declared ``assets`` still gets the declared order published,
+        # correctly.
+        declared = mosaic.get("assets")
+        assets = list(declared) if isinstance(declared, list) and declared else list(items)
+    elif not isinstance(items, list):
         return dict(mosaic), {}
 
     quadkey_zoom = mosaic.get("quadkey_zoom")
@@ -2256,14 +2699,14 @@ def shard_mosaic(
     shards: dict[str, dict[str, Any]] = {}
     prefix_len = quadkey_zoom
     for candidate in range(1, quadkey_zoom + 1):
-        shards = _shards_at(items, tiles, candidate, quadkey_zoom)
+        shards = _shards_at(items, tiles, candidate, quadkey_zoom, assets=assets)
         prefix_len = candidate
         if candidate == quadkey_zoom:
             break
         if max((_shard_bytes(shard) for shard in shards.values()), default=0) <= target_bytes:
             break
 
-    root = {
+    root: dict[str, Any] = {
         "quadkey_zoom": quadkey_zoom,
         "prefix_len": prefix_len,
         "minzoom": mosaic.get("minzoom"),
@@ -2273,6 +2716,8 @@ def shard_mosaic(
         "shard_count": len(shards),
         "shards": sorted(shards),
     }
+    if assets is not None:
+        root["assets"] = assets
     return root, shards
 
 

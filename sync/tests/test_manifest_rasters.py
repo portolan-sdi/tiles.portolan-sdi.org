@@ -26,7 +26,8 @@ import jsonschema
 from _pmtiles_fixtures import build_archive
 from _raster_fixtures import build_cog_bytes
 
-from portolan_tiles_sync import manifest
+from portolan_tiles_sync import manifest, sources
+from portolan_tiles_sync import temporal as temporal_mod
 from portolan_tiles_sync.models import Collection
 
 FIXTURES = Path(__file__).parent / "fixtures" / "rasters"
@@ -874,6 +875,942 @@ def test_mosaic_targets_resolves_a_dot_collapse_collision_with_a_warning():
     ), warnings
 
 
+# ---------------------------------------------------------------------------
+# Item-level mirror detection (task-3 brief)
+#
+# The sentinel-2 quarterly shape: the collection carries no mirror of its
+# own, and each quarter is an Item whose assets hold that quarter's
+# items.parquet and overview COG. An override id names the quarter BEFORE
+# ``/mosaic/`` -- the form ``_mosaic_targets`` used to reject outright.
+# ---------------------------------------------------------------------------
+
+_ITEM_MIRROR_DOC = {
+    "type": "Feature",
+    "id": "2025.Q4",
+    "assets": {
+        "data": {
+            "href": "./items.parquet",
+            "type": "application/vnd.apache.parquet",
+            "roles": ["data"],
+        },
+        "overview": {
+            "href": "./overview.tif",
+            "type": "image/tiff; application=geotiff",
+            "roles": ["overview"],
+        },
+    },
+}
+
+
+def _item_mosaic_collection(
+    *,
+    catalog: str = "s2",
+    collection_id: str = "mosaics",
+    asset_keys: tuple[str, ...] = ("B04", "B03", "B02"),
+    item_ids: tuple[str, ...] = ("2025.Q4",),
+    with_own_mirror: bool = False,
+) -> Collection:
+    """A collection whose quarters are Items: ``item_assets`` naming the
+    bands, one ``rel="item"`` link per quarter, and (unless
+    ``with_own_mirror``) no mirror asset of its own -- so auto-detection
+    proposes nothing and a test's target list is exactly the override's."""
+    original = _collection_original(
+        links=[
+            {"rel": "item", "href": f"./quarter={item_id}/{item_id}.json"}
+            for item_id in item_ids
+        ],
+        assets=(
+            {
+                "geoparquet-items": {
+                    "href": "./items.parquet",
+                    "type": "application/vnd.apache.parquet",
+                    "roles": ["collection-mirror"],
+                }
+            }
+            if with_own_mirror
+            else {}
+        ),
+    )
+    original["item_assets"] = {
+        key: {"type": "image/tiff; application=geotiff; profile=cloud-optimized"}
+        for key in asset_keys
+    }
+    original["extent"] = {"spatial": {"bbox": [[0.0, 0.0, 1.0, 1.0]]}}
+    return Collection(
+        catalog=catalog,
+        id=collection_id,
+        href=f"https://example.com/{catalog}/{collection_id}/collection.json",
+        title=None,
+        description=None,
+        license=None,
+        tilesets=(),
+        styles=(),
+        raster_assets=(),
+        zarr_assets=(),
+        original=original,
+    )
+
+
+def _band_group_override(
+    assets: tuple[str, ...], *, quadkey_zoom: int | None = None
+) -> sources.RasterOverrideEntry:
+    return sources.RasterOverrideEntry(
+        title=None,
+        attribution=None,
+        presets=None,
+        mosaic=True,
+        assets=assets,
+        quadkey_zoom=quadkey_zoom,
+    )
+
+
+def test_an_item_level_override_id_resolves_to_its_collection_and_band_group():
+    # The regression this task exists for: the quarter sits BEFORE /mosaic/.
+    fetched: list[str] = []
+
+    def fetch_item(href: str):
+        fetched.append(href)
+        return _ITEM_MIRROR_DOC
+
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {
+            "s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(
+                ("B04", "B03", "B02"), quadkey_zoom=10
+            )
+        },
+        warnings=warnings,
+        fetch_item=fetch_item,
+    )
+
+    assert [(t.raster_id, t.item_id, t.asset_keys) for t in targets] == [
+        ("s2/mosaics/2025.Q4/mosaic/B04-B03-B02", "2025.Q4", ("B04", "B03", "B02"))
+    ]
+    assert warnings == []
+    # The ITEM's own mirror, not the collection's -- the downstream build
+    # must scan that quarter's parquet and no other.
+    assert targets[0].items_href == (
+        "https://example.com/s2/mosaics/quarter=2025.Q4/items.parquet"
+    )
+    # The SAME Item's overview COG, resolved by role -- carried so
+    # attaching it costs no second fetch of this document.
+    assert targets[0].overview_href == (
+        "https://example.com/s2/mosaics/quarter=2025.Q4/overview.tif"
+    )
+    # Controller ruling: carried verbatim from the override entry.
+    assert targets[0].quadkey_zoom == 10
+    # ``asset_key`` stays readable for every untouched call site.
+    assert targets[0].asset_key == "B04"
+    assert fetched == ["https://example.com/s2/mosaics/quarter=2025.Q4/2025.Q4.json"]
+
+
+def test_an_item_level_override_coexists_with_the_collections_own_mosaics():
+    """The realistic shape: the collection ALSO carries a mirror, so
+    auto-detection proposes one single-band mosaic per item asset and the
+    item-level band group is an addition, not a replacement. Each
+    collection-level target keeps the collection's own mirror."""
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection(with_own_mirror=True)],
+        {
+            "s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(
+                ("B04", "B03", "B02")
+            )
+        },
+        warnings=[],
+        fetch_item=lambda href: _ITEM_MIRROR_DOC,
+    )
+
+    assert [target.raster_id for target in targets] == [
+        "s2/mosaics/2025.Q4/mosaic/B04-B03-B02",
+        "s2/mosaics/mosaic/B02",
+        "s2/mosaics/mosaic/B03",
+        "s2/mosaics/mosaic/B04",
+    ]
+    assert [target.items_href for target in targets[1:]] == [None, None, None]
+    # A collection-level target resolves its mirror AND its overview the
+    # way it always has, in phase 1 and ``_attach_mosaic_overviews`` --
+    # neither is carried on the target.
+    assert [target.overview_href for target in targets[1:]] == [None, None, None]
+    assert targets[0].item_id == "2025.Q4"
+
+
+def test_an_item_level_override_is_built_when_the_item_declares_no_overview():
+    """A missing overview is not a refusal: the mosaic still builds, and
+    the target simply carries no overview href for a later task to
+    attach."""
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(("B04", "B03", "B02"))},
+        warnings=[],
+        fetch_item=lambda href: {
+            "assets": {k: v for k, v in _ITEM_MIRROR_DOC["assets"].items() if k == "data"}
+        },
+    )
+
+    assert len(targets) == 1
+    assert targets[0].items_href is not None
+    assert targets[0].overview_href is None
+
+
+def test_an_override_naming_an_undeclared_band_warns_and_drops_the_group():
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/B4-B03-B02": _band_group_override(("B4", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=lambda href: _ITEM_MIRROR_DOC,
+    )
+
+    assert targets == []
+    assert any("B4" in warning for warning in warnings), warnings
+
+
+def test_an_override_repeating_a_band_warns_and_drops_the_group():
+    """A duplicate key is a typo, not a band order: the scan would emit
+    one href array of three times the items and an ``assets`` list
+    claiming three bands, a shape contracts.md §8 says cannot exist.
+    Reported HERE, where the raster id that carries the typo is known."""
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/B04-B04-B02": _band_group_override(("B04", "B04", "B02"))},
+        warnings=warnings,
+        fetch_item=lambda href: _ITEM_MIRROR_DOC,
+    )
+
+    assert targets == []
+    assert any("'B04'" in warning and "repeat" in warning for warning in warnings), warnings
+
+
+def test_an_item_level_override_is_dropped_when_the_segment_is_not_the_band_group():
+    """The id's last segment must BE what ``band_group_segment``
+    synthesizes: a mismatch would publish the group's tiles at a path the
+    override author never wrote."""
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/rgb": _band_group_override(("B04", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=lambda href: _ITEM_MIRROR_DOC,
+    )
+
+    assert targets == []
+    assert any("'B04-B03-B02'" in warning and "'rgb'" in warning for warning in warnings), warnings
+
+
+def test_an_item_level_override_refuses_an_item_id_outside_the_segment_grammar():
+    """Review finding 1. ``item_hrefs`` keys by the item JSON's filename
+    stem, so a hive-named file ``quarter=2025.Q4.json`` yields the stem
+    ``quarter=2025`` -- an override author copying the publisher's own
+    stems would otherwise build a raster id carrying ``=``, outside §18's
+    ``^[A-Za-z0-9._~:@-]{1,64}$``, and the edge would refuse every URL the
+    catalog index then advertises."""
+    fetched: list[str] = []
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection(item_ids=("quarter=2025",))],
+        {
+            "s2/mosaics/quarter=2025/mosaic/B04-B03-B02": _band_group_override(
+                ("B04", "B03", "B02")
+            )
+        },
+        warnings=warnings,
+        fetch_item=fetched.append,
+    )
+
+    assert targets == []
+    # Refused on the id alone: no link lookup, no request.
+    assert fetched == []
+    assert any(
+        "'quarter=2025'" in warning and "segment" in warning for warning in warnings
+    ), warnings
+
+
+def test_an_item_level_override_refuses_an_over_long_item_id():
+    long_id = "q" * 65
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection(item_ids=(long_id,))],
+        {f"s2/mosaics/{long_id}/mosaic/B04-B03-B02": _band_group_override(("B04", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=lambda href: _ITEM_MIRROR_DOC,
+    )
+
+    assert targets == []
+    assert any("segment" in warning for warning in warnings), warnings
+
+
+def test_two_band_groups_on_one_quarter_fetch_that_item_once():
+    """Review finding 3: the Item document and the collection's own
+    ``rel="item"`` map are memoized per ``_mosaic_targets`` call, so N
+    band groups on one quarter cost one GET, not N."""
+    fetched: list[str] = []
+
+    def fetch_item(href: str):
+        fetched.append(href)
+        return _ITEM_MIRROR_DOC
+
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {
+            "s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(
+                ("B04", "B03", "B02")
+            ),
+            "s2/mosaics/2025.Q4/mosaic/B03-B04-B02": _band_group_override(
+                ("B03", "B04", "B02")
+            ),
+        },
+        warnings=warnings,
+        fetch_item=fetch_item,
+    )
+
+    assert [target.raster_id for target in targets] == [
+        "s2/mosaics/2025.Q4/mosaic/B03-B04-B02",
+        "s2/mosaics/2025.Q4/mosaic/B04-B03-B02",
+    ]
+    assert warnings == []
+    assert fetched == ["https://example.com/s2/mosaics/quarter=2025.Q4/2025.Q4.json"]
+
+
+def test_an_item_whose_read_failed_is_not_retried_for_a_second_band_group():
+    """The memo remembers a FAILURE too: a 404 on one quarter costs one
+    request however many groups name it, and each id still gets its own
+    warning."""
+    fetched: list[str] = []
+
+    def fetch_item(href: str):
+        fetched.append(href)
+        raise OSError("not found")
+
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {
+            "s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(
+                ("B04", "B03", "B02")
+            ),
+            "s2/mosaics/2025.Q4/mosaic/B03-B04-B02": _band_group_override(
+                ("B03", "B04", "B02")
+            ),
+        },
+        warnings=warnings,
+        fetch_item=fetch_item,
+    )
+
+    assert targets == []
+    assert len(fetched) == 1
+    assert len([w for w in warnings if "not found" in w]) == 2, warnings
+
+
+def test_an_item_level_override_naming_an_unlinked_item_warns_and_fetches_nothing():
+    fetched: list[str] = []
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection(item_ids=("2025.Q4",))],
+        {"s2/mosaics/2024.Q1/mosaic/B04-B03-B02": _band_group_override(("B04", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=fetched.append,
+    )
+
+    assert targets == []
+    assert fetched == []
+    assert any("2024.Q1" in warning for warning in warnings), warnings
+
+
+def test_an_item_level_override_whose_item_cannot_be_read_warns_and_is_skipped():
+    def fetch_item(href: str):
+        raise OSError("connection reset")
+
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(("B04", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=fetch_item,
+    )
+
+    assert targets == []
+    assert any("connection reset" in warning for warning in warnings), warnings
+
+
+def test_an_item_level_override_whose_item_carries_no_mirror_warns():
+    warnings: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(("B04", "B03", "B02"))},
+        warnings=warnings,
+        fetch_item=lambda href: {"type": "Feature", "assets": {}},
+    )
+
+    assert targets == []
+    assert any("no item-mirror asset" in warning for warning in warnings), warnings
+
+
+def test_detection_fetches_no_item_document_for_a_collection_with_no_item_override():
+    # The crawl fetches zero item documents today; this must stay true for
+    # the other 460 collections -- including one carrying a plain
+    # COLLECTION-level mosaic override, which names no item at all.
+    fetches: list[str] = []
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection(catalog="other", collection_id="coll", with_own_mirror=True)],
+        {
+            "other/coll/mosaic/B04": sources.RasterOverrideEntry(
+                title=None, attribution=None, presets=None, mosaic=True
+            )
+        },
+        warnings=[],
+        fetch_item=fetches.append,
+    )
+
+    assert fetches == []
+    assert [target.raster_id for target in targets] == [
+        "other/coll/mosaic/B02",
+        "other/coll/mosaic/B03",
+        "other/coll/mosaic/B04",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Task 11: an item-level band group's OWN overview, at its own raised floor
+# ---------------------------------------------------------------------------
+
+
+def _item_level_overview_fixture(tmp_path: Path, *, quadkey_zoom: int | None = None):
+    """A realistic ``sentinel-2-quarterly-cloudless-mosaics`` shape: the
+    collection carries no mirror/overview of its own at all -- each
+    quarter is an Item that carries its OWN items-table mirror (a real
+    local parquet, so ``mosaic_for`` actually scans it) and its OWN
+    overview COG (served over https and probed for real, through
+    ``httpx.MockTransport``, the same way ``test_mosaics.py``'s
+    ``_naip_fixture`` probes a collection-level one). Returns everything
+    a test needs to drive ``_prepare``/``_run`` and then check the
+    record it produces."""
+    directory = tmp_path / "quarter"
+    directory.mkdir()
+    items_path = directory / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": f"tile-{index}",
+                "bbox": (float(index), 0.0, float(index) + 1.0, 1.0),
+                "assets": {
+                    "B04": f"https://example.com/{index}-B04.tif",
+                    "B03": f"https://example.com/{index}-B03.tif",
+                    "B02": f"https://example.com/{index}-B02.tif",
+                },
+            }
+            for index in range(2)
+        ],
+    )
+    item_href = "https://example.com/s2/mosaics/quarter=2025.Q4/2025.Q4.json"
+    overview_href = "https://example.com/s2/mosaics/quarter=2025.Q4/overview.tif"
+    item_document = {
+        "type": "Feature",
+        "id": "2025.Q4",
+        "assets": {
+            "data": {
+                "href": f"file://{items_path.as_posix()}",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["collection-mirror"],
+            },
+            "overview": {
+                "href": overview_href,
+                "type": "image/tiff; application=geotiff",
+                "roles": ["overview"],
+            },
+        },
+    }
+
+    original = _collection_original(
+        links=[{"rel": "item", "href": item_href}],
+    )
+    original["item_assets"] = {
+        key: {"type": "image/tiff; application=geotiff; profile=cloud-optimized"}
+        for key in ("B04", "B03", "B02")
+    }
+    original["extent"] = {"spatial": {"bbox": [[0.0, 0.0, 2.0, 1.0]]}}
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "s2",
+                "id": "mosaics",
+                "href": "https://example.com/s2/mosaics/collection.json",
+                "original": original,
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["s2"])
+
+    overview_blob = build_cog_bytes(band_count=3, nodata=None, overview_count=1)
+    served = {overview_href: overview_blob}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url not in served:
+            return httpx.Response(404)
+        range_header = request.headers.get("Range", "bytes=0-16383")
+        start_s, end_s = range_header[len("bytes=") :].split("-")
+        start = int(start_s)
+        end = min(int(end_s), len(served[url]) - 1)
+        return httpx.Response(
+            206,
+            content=served[url][start : end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(served[url])}"},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    quadkey_line = f"    quadkey_zoom: {quadkey_zoom}\n" if quadkey_zoom is not None else ""
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n"
+        "  s2/mosaics/2025.Q4/mosaic/B04-B03-B02:\n"
+        "    mosaic: true\n"
+        "    assets: [B04, B03, B02]\n"
+        f"{quadkey_line}"
+        "    presets:\n"
+        "      natural:\n"
+        "        rescale: [[0, 2500], [0, 2500], [0, 2500]]\n"
+        "        nodata: -32768\n"
+    )
+
+    return {
+        "parquet_path": parquet_path,
+        "catalogs_path": catalogs_path,
+        "client": client,
+        "sources_dir": sources_dir,
+        "item_href": item_href,
+        "item_document": item_document,
+        "overview_href": overview_href,
+    }
+
+
+def _patch_item_fetch(monkeypatch, documents: dict[str, dict]) -> None:
+    """Route ``_fetch_item_document``'s own ``read_text`` call to canned
+    documents, keyed by item href -- never a real request -- the same
+    network boundary ``textio.read_text`` itself is, patched as the
+    module-level name ``manifest.py`` looks it up through. Covers both
+    detection's own item fetch and (task-11 review, IMPORTANT 1)
+    ``_default_step_overview``'s further fetch of a DIFFERENT item, when
+    a test's axis extends past the override's own anchor."""
+
+    def fake_read_text(source: str) -> str:
+        assert source in documents, (source, sorted(documents))
+        return json.dumps(documents[source])
+
+    monkeypatch.setattr(manifest, "read_text", fake_read_text)
+
+
+def test_a_band_group_record_takes_its_overview_from_its_own_item(tmp_path, monkeypatch):
+    # Not the collection-level overview -- there is none here at all, so
+    # the record's overview can only have come from the ITEM's own
+    # ``mosaics.item_mirror_assets`` resolution, carried on the target
+    # since detection (task-3 brief) and, until this task, never read by
+    # the record-building phase.
+    fixture = _item_level_overview_fixture(tmp_path)
+    _patch_item_fetch(monkeypatch, {fixture["item_href"]: fixture["item_document"]})
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    raster_id = "s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    assert raster_id in result.full["rasters"], result.warnings
+    record = result.full["rasters"][raster_id]
+    assert record["overview_href"] == fixture["overview_href"]
+    assert record["overview_href"].endswith("quarter=2025.Q4/overview.tif")
+    assert record["minzoom"] == 0
+
+
+def test_a_band_group_representative_probe_is_attempted_and_warns_when_it_fails(
+    tmp_path, monkeypatch
+):
+    """Review finding: ``manifest.py``'s representative-probe wiring
+    (#36 G2b) only ever set ``probe_hrefs.representatives[raster_id]``
+    when ``mosaic_doc["items"]`` was a flat list of strings; for a band
+    group ``items`` is a dict, so the representative was silently never
+    set at all. Two consequences this guards against: (1) the
+    "representative item could not be probed" warning could never fire
+    for a band group, and (2) the overview shape comparison below ran
+    with ``representative_probe=None`` always, never a real probe.
+
+    The representative is now the first band's first href -- the
+    document's own ``assets`` order (``B04`` here), never the record's
+    ``asset_keys`` -- which this fixture's transport does not serve (only
+    the overview is), so the probe must fail and the warning must fire.
+
+    The sentinel-2-shaped case itself must NOT change its published
+    shape: a failed probe is not a ``CogProbe``, so ``same_shape`` is
+    still False and the record still takes the neutral-overview branch
+    (``overview_preset`` the derived ``natural``/``bidx [1, 2, 3]``
+    preset, ``overview_href`` and ``minzoom`` unchanged from before this
+    fix -- see ``test_a_band_group_record_takes_its_overview_from_its_own_item``
+    above for the pre-existing assertions this one does not disturb)."""
+    fixture = _item_level_overview_fixture(tmp_path)
+    _patch_item_fetch(monkeypatch, {fixture["item_href"]: fixture["item_document"]})
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    raster_id = "s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    assert raster_id in result.full["rasters"], result.warnings
+    record = result.full["rasters"][raster_id]
+
+    assert any(
+        "representative item" in warning
+        and "0-B04.tif" in warning
+        and "could not be probed" in warning
+        for warning in result.warnings
+    ), result.warnings
+
+    # Unchanged by this fix: still the neutral-overview branch.
+    assert record["overview_href"] == fixture["overview_href"]
+    assert record["overview_preset"] is not None
+    assert record["overview_preset"]["bidx"] == [1, 2, 3]
+    assert record["minzoom"] == 0
+
+
+def test_the_overview_switch_zoom_equals_the_records_raised_floor(tmp_path, monkeypatch):
+    from portolan_tiles_sync import documents
+
+    fixture = _item_level_overview_fixture(tmp_path, quadkey_zoom=10)
+    _patch_item_fetch(monkeypatch, {fixture["item_href"]: fixture["item_document"]})
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    raster_id = "s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    record = result.full["rasters"][raster_id]
+    assert record["mosaic_minzoom"] == 10
+
+    manifest_doc = documents.build_raster_manifest(
+        result.full, "2026-12-07T12:00:00Z", warnings=[]
+    )
+    compact = manifest_doc["rasters"][raster_id]
+    assert compact["o"]["z"] == 10
+
+
+def _extended_axis_overview_fixture(tmp_path: Path):
+    """The regression task-11 review IMPORTANT 1 exists for: the SAME
+    item-level override as ``_item_level_overview_fixture``, but the
+    collection also declares a ``cube:dimensions`` temporal axis whose
+    ``values`` name a SECOND quarter, ``2026.Q1``, past the override's
+    own anchor (``2025.Q4``) -- so ``temporal.step_url_overrides``
+    extends the record's axis and ``default_step`` becomes ``2026.Q1``,
+    the LAST declared label, never the anchor. Both quarters are real
+    Items, each with its own local parquet mirror and its own overview
+    COG (served for real, over ``httpx.MockTransport``) -- so a test can
+    tell whether the record's overview tracks the axis's actual default
+    or stays frozen to the id's own anchor segment.
+
+    One band href (task-11 review, minor take) is ALSO served as a real
+    single-band COG, so the fixture does not reach its assertions merely
+    because nothing else was ever probed -- a band group never carries a
+    representative href (`mosaic_for`'s ``items`` entries are lists, not
+    bare strings, for a group), so ``same_shape`` can never be true here
+    regardless; this proves that by giving the probe something real to
+    find, not by leaving the lookup empty."""
+    directory = tmp_path / "two-quarters"
+    directory.mkdir()
+    quarters = {}
+    for label in ("2025.Q4", "2026.Q1"):
+        partition = directory / f"quarter={label}"
+        partition.mkdir()
+        items_path = partition / "items.parquet"
+        _write_items_parquet(
+            items_path,
+            [
+                {
+                    "id": f"{label}-tile-{index}",
+                    "bbox": (float(index), 0.0, float(index) + 1.0, 1.0),
+                    "assets": {
+                        "B04": f"https://example.com/{label}-{index}-B04.tif",
+                        "B03": f"https://example.com/{label}-{index}-B03.tif",
+                        "B02": f"https://example.com/{label}-{index}-B02.tif",
+                    },
+                }
+                for index in range(2)
+            ],
+        )
+        quarters[label] = {
+            "items_path": items_path,
+            "item_href": f"https://example.com/s2/mosaics/quarter={label}/{label}.json",
+            "overview_href": f"https://example.com/s2/mosaics/quarter={label}/overview.tif",
+        }
+
+    documents = {}
+    served = {}
+    for label, info in quarters.items():
+        documents[info["item_href"]] = {
+            "type": "Feature",
+            "id": label,
+            "assets": {
+                "data": {
+                    "href": f"file://{info['items_path'].as_posix()}",
+                    "type": "application/vnd.apache.parquet",
+                    "roles": ["collection-mirror"],
+                },
+                "overview": {
+                    "href": info["overview_href"],
+                    "type": "image/tiff; application=geotiff",
+                    "roles": ["overview"],
+                },
+            },
+        }
+        served[info["overview_href"]] = build_cog_bytes(
+            band_count=3, nodata=None, overview_count=1
+        )
+    # The minor take: a real single-band COG behind one of the fixture's
+    # own item-asset hrefs, so a representative probe -- if one were ever
+    # attempted for a band group, which it is not -- would find real
+    # bytes rather than a 404.
+    served["https://example.com/2025.Q4-0-B04.tif"] = build_cog_bytes(
+        band_count=1, nodata="-32768", overview_count=1
+    )
+
+    original = _collection_original(
+        links=[{"rel": "item", "href": info["item_href"]} for info in quarters.values()],
+    )
+    original["item_assets"] = {
+        key: {"type": "image/tiff; application=geotiff; profile=cloud-optimized"}
+        for key in ("B04", "B03", "B02")
+    }
+    original["extent"] = {"spatial": {"bbox": [[0.0, 0.0, 2.0, 1.0]]}}
+    original["partition:strategy"] = "temporal"
+    original["partition:keys"] = [{"name": "quarter"}]
+    original["cube:dimensions"] = {
+        "time": {
+            "type": "temporal",
+            "extent": ["2025-10-01T00:00:00Z", "2026-01-01T00:00:00Z"],
+            "values": ["2025.Q4", "2026.Q1"],
+        }
+    }
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "s2",
+                "id": "mosaics",
+                "href": "https://example.com/s2/mosaics/collection.json",
+                "original": original,
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["s2"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url not in served:
+            return httpx.Response(404)
+        range_header = request.headers.get("Range", "bytes=0-16383")
+        start_s, end_s = range_header[len("bytes=") :].split("-")
+        start = int(start_s)
+        end = min(int(end_s), len(served[url]) - 1)
+        return httpx.Response(
+            206,
+            content=served[url][start : end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(served[url])}"},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n"
+        "  s2/mosaics/2025.Q4/mosaic/B04-B03-B02:\n"
+        "    mosaic: true\n"
+        "    assets: [B04, B03, B02]\n"
+        "    quadkey_zoom: 10\n"
+        "    presets:\n"
+        "      natural:\n"
+        "        rescale: [[0, 2500], [0, 2500], [0, 2500]]\n"
+        "        nodata: -32768\n"
+    )
+
+    return {
+        "parquet_path": parquet_path,
+        "catalogs_path": catalogs_path,
+        "client": client,
+        "sources_dir": sources_dir,
+        "documents": documents,
+        "overview_href_by_step": {
+            label: info["overview_href"] for label, info in quarters.items()
+        },
+    }
+
+
+def test_the_overview_follows_the_default_step_past_its_own_anchor(tmp_path, monkeypatch):
+    """Task-11 review, IMPORTANT 1: when the axis extends past the
+    override's own anchor Item, the record's overview must follow
+    ``default_step`` -- the SAME Item a step-less request actually
+    renders (R10(a)) -- never stay frozen to the id's own anchor
+    segment (``2025.Q4``), which would serve a stale quarter's pixels
+    under a 200 once the publisher has moved on."""
+    fixture = _extended_axis_overview_fixture(tmp_path)
+    _patch_item_fetch(monkeypatch, fixture["documents"])
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    raster_id = "s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    assert raster_id in result.full["rasters"], result.warnings
+    record = result.full["rasters"][raster_id]
+    assert record["steps"] == ["2025.Q4", "2026.Q1"]
+    assert record["default_step"] == "2026.Q1"
+    # The load-bearing assertion: NOT the anchor's own overview (what the
+    # pre-fix code would have frozen to), but the default step's.
+    assert record["overview_href"] == fixture["overview_href_by_step"]["2026.Q1"]
+    assert record["overview_href"] != fixture["overview_href_by_step"]["2025.Q4"]
+    assert record["minzoom"] == 0
+
+
+def test_the_overrides_entry_declares_the_quarter_group():
+    overrides = sources.load_overrides_file(
+        Path(__file__).resolve().parents[2] / "sources" / "overrides.yaml"
+    ).overrides
+    entry = overrides.rasters[
+        "sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    ]
+    assert entry.mosaic is True
+    assert entry.assets == ("B04", "B03", "B02")
+    assert entry.presets["natural"]["rescale"] == [[0, 2500], [0, 2500], [0, 2500]]
+    # `color_operations.gamma` is `arr ** (1.0 / g)`, so the publisher's
+    # documented exponent 0.55 ("stretched 0..2500 reflectance units to
+    # 0..255 with exponent 0.55") is spelled as its RECIPROCAL here.
+    # Writing 0.55 directly applied 1.818 and rendered the mosaic several
+    # times too dark against its own overview (review of #111), so this
+    # asserts the exponent is a BRIGHTENING one rather than just matching a
+    # string.
+    formula = entry.presets["natural"]["color_formula"]
+    assert formula == "gamma rgb 1.818"
+    assert float(formula.rsplit(" ", 1)[1]) > 1.0
+    assert entry.presets["natural"]["nodata"] == -32768
+
+
+def test_a_band_group_survives_the_preset_ladder_end_to_end(tmp_path):
+    """Task-7 review, CRITICAL finding: a genuine multi-key band group
+    used to crash ``presets.presets_for``'s "classes" rung
+    (``_asset_entry``'s ``dict.get(list)`` -- ``TypeError: unhashable
+    type: 'list'``), which ``guard.item_guard`` swallows into a warning
+    -- so the record silently kept its seeded empty ``presets`` and
+    dropped out of ``manifest/raster.json``, every per-preset TileJSON,
+    WMTS and OGC, with no other signal than that one warning line.
+
+    Drives a REAL 3-key band group all the way through
+    ``_attach_raster_mosaics`` -> ``_attach_raster_presets`` ->
+    ``rasters.mosaic_record`` (the override form, never item-level, so
+    no network fetch is needed) and checks the record survives with its
+    override preset AND its ordered ``asset_key`` list intact."""
+    from portolan_tiles_sync import documents
+
+    directory = tmp_path / "grid"
+    directory.mkdir()
+    _write_items_parquet(
+        directory / "items.parquet",
+        [
+            {
+                "id": f"tile-{index}",
+                "bbox": (float(index), 0.0, float(index) + 1.0, 1.0),
+                "assets": {
+                    "B04": f"https://example.com/{index}-B04.tif",
+                    "B03": f"https://example.com/{index}-B03.tif",
+                    "B02": f"https://example.com/{index}-B02.tif",
+                },
+            }
+            for index in range(2)
+        ],
+    )
+    original = _collection_original(assets={"geoparquet-items": {"href": "./items.parquet"}})
+    original["item_assets"] = {
+        key: {"type": "image/tiff; application=geotiff; profile=cloud-optimized"}
+        for key in ("B04", "B03", "B02")
+    }
+    original["extent"] = {"spatial": {"bbox": [[0.0, 0.0, 2.0, 1.0]]}}
+    parquet_path = tmp_path / "collections.parquet"
+    catalogs_path = tmp_path / "catalogs.json"
+    _write_registry_parquet(
+        parquet_path,
+        [
+            {
+                "catalog": "s2",
+                "id": "mosaics",
+                "href": f"file://{directory.as_posix()}/collection.json",
+                "original": original,
+            }
+        ],
+    )
+    _write_catalogs_json(catalogs_path, ["s2"])
+    sources_dir = tmp_path / "sources"
+    sources_dir.mkdir()
+    (sources_dir / "overrides.yaml").write_text(
+        "rasters:\n"
+        "  s2/mosaics/mosaic/B04-B03-B02:\n"
+        "    mosaic: true\n"
+        "    assets: [B04, B03, B02]\n"
+        "    presets:\n"
+        "      rgb:\n"
+        "        bidx: [1, 2, 3]\n"
+    )
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(parquet_path),
+            registry_catalogs=str(catalogs_path),
+            client=_no_network_client(),
+            sources_dir=sources_dir,
+        )
+    )
+
+    raster_id = "s2/mosaics/mosaic/B04-B03-B02"
+    assert not any(
+        "TypeError" in warning and raster_id in warning for warning in result.warnings
+    ), result.warnings
+    assert raster_id in result.full["rasters"], result.warnings
+    record = result.full["rasters"][raster_id]
+    assert record["asset_key"] == ["B04", "B03", "B02"]
+    assert "rgb" in record["presets"], record["warnings"]
+
+    jsonschema.validate(result.full, _load_schema("manifest-full.schema.json"))
+
+    manifest_doc = documents.build_raster_manifest(result.full, "2026-12-07T12:00:00Z", warnings=[])
+    assert raster_id in manifest_doc["rasters"], "the record must still be renderable"
+    assert manifest_doc["rasters"][raster_id]["a"] == ["B04", "B03", "B02"]
+    jsonschema.validate(manifest_doc, _load_schema("manifest-raster.schema.json"))
+
+
 def _prepare_two_mosaic_collections(tmp_path, *, small_rows: int, big_rows: int):
     """Two auto-detected single-asset mosaic collections in one synthetic
     registry: ``big`` (``big_rows`` items) and ``small`` (``small_rows``),
@@ -1259,6 +2196,176 @@ def test_per_catalog_build_log_counts_each_mirror_once(tmp_path, caplog):
     assert "mosaics=3" in lines[0]
     assert "mirrors=1" in lines[0]
     assert "items=4" in lines[0]
+
+
+# ---------------------------------------------------------------------------
+# Task 6: a target's own ``quadkey_zoom`` override reaches the built document
+#
+# ``_MosaicTarget.quadkey_zoom`` was already carried verbatim from
+# ``overrides.yaml`` by task 3 (see ``test_an_item_level_override_id_
+# resolves_to_its_collection_and_band_group`` above) but nothing read it --
+# this is that later task.
+# ---------------------------------------------------------------------------
+
+
+def test_a_targets_quadkey_zoom_override_reaches_the_built_document(tmp_path):
+    collection = _mosaic_collection(catalog="cat", collection_id="col", asset_keys=("data",))
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": "a",
+                "bbox": (-180.0, -85.0, 180.0, 85.0),
+                "assets": {"data": "https://example.com/a.tif"},
+            }
+        ],
+    )
+    target = manifest._MosaicTarget(
+        raster_id="cat/col/mosaic/data",
+        collection=collection,
+        asset_keys=("data",),
+        source="overrides.yaml",
+        quadkey_zoom=10,
+    )
+
+    outcomes = manifest._build_mosaics(
+        [(target, str(items_path), None)],
+        denied_hosts=frozenset(),
+        allowed_item_hosts=None,
+    )
+
+    document = outcomes[target.raster_id].document
+    assert document is not None
+    assert document["quadkey_zoom"] == 10
+    assert document["minzoom"] == 10
+
+
+def test_a_target_with_no_override_keeps_the_global_floor(tmp_path):
+    """The other half of the controller ruling: untouched records stay
+    byte-for-byte today's behavior."""
+    collection = _mosaic_collection(catalog="cat", collection_id="col", asset_keys=("data",))
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": "a",
+                "bbox": (-180.0, -85.0, 180.0, 85.0),
+                "assets": {"data": "https://example.com/a.tif"},
+            }
+        ],
+    )
+    target = manifest._MosaicTarget(
+        raster_id="cat/col/mosaic/data",
+        collection=collection,
+        asset_keys=("data",),
+        source="collection",
+    )
+
+    outcomes = manifest._build_mosaics(
+        [(target, str(items_path), None)],
+        denied_hosts=frozenset(),
+        allowed_item_hosts=None,
+    )
+
+    document = outcomes[target.raster_id].document
+    assert document is not None
+    assert document["quadkey_zoom"] == 8
+    assert document["minzoom"] == 8
+
+
+def test_a_series_targets_quadkey_zoom_override_reaches_its_minzoom(tmp_path):
+    """Review finding (controller ruling): a SERIES target builds no
+    quadkey index at all, but its ``minzoom`` must still honor the same
+    ``quadkey_zoom`` override a STEPPED/PLAIN build of the same mirror
+    would -- the target's time SHAPE must not silently decide whether
+    its own override takes effect."""
+    collection = _mosaic_collection(catalog="cat", collection_id="col", asset_keys=("data",))
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": f"a-{month}",
+                "bbox": (5.0, 45.0, 6.0, 46.0),
+                "assets": {"data": f"https://example.com/a-{month}.tif"},
+                "start_datetime": f"2000-{month}-15T00:00:00Z",
+            }
+            for month in ("01", "02")
+        ],
+        temporal_columns=("start_datetime",),
+    )
+    target = manifest._MosaicTarget(
+        raster_id="cat/col/mosaic/data",
+        collection=collection,
+        asset_keys=("data",),
+        source="overrides.yaml",
+        quadkey_zoom=10,
+    )
+    plan_key = manifest._plan_key(collection, str(items_path))
+    plans = {plan_key: manifest._TimeAxisPlan(shape=temporal_mod.Shape.SERIES)}
+
+    outcomes = manifest._build_mosaics(
+        [(target, str(items_path), None)],
+        denied_hosts=frozenset(),
+        allowed_item_hosts=None,
+        plans=plans,
+    )
+
+    outcome = outcomes[target.raster_id]
+    assert outcome.document is None
+    assert outcome.series_meta is not None
+    assert outcome.series_meta["minzoom"] == 10
+
+
+def test_a_stepped_targets_quadkey_zoom_override_reaches_every_step(tmp_path):
+    """The minor finding: a multi-step STEPPED target must apply the same
+    override to EVERY step's own document, not just the first."""
+    collection = _mosaic_collection(catalog="cat", collection_id="col", asset_keys=("data",))
+    items_path = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items_path,
+        [
+            {
+                "id": f"a-{label}",
+                "bbox": (5.0, 45.0, 6.0, 46.0),
+                "assets": {"data": f"https://example.com/a-{label}.tif"},
+                "step": label,
+            }
+            for label in ("2025.Q3", "2025.Q4")
+        ],
+        extra_columns={"step": "VARCHAR"},
+    )
+    target = manifest._MosaicTarget(
+        raster_id="cat/col/mosaic/data",
+        collection=collection,
+        asset_keys=("data",),
+        source="overrides.yaml",
+        quadkey_zoom=10,
+    )
+    plan_key = manifest._plan_key(collection, str(items_path))
+    plans = {
+        plan_key: manifest._TimeAxisPlan(
+            shape=temporal_mod.Shape.STEPPED,
+            step_column="step",
+            labels=("2025.Q3", "2025.Q4"),
+        )
+    }
+
+    outcomes = manifest._build_mosaics(
+        [(target, str(items_path), None)],
+        denied_hosts=frozenset(),
+        allowed_item_hosts=None,
+        plans=plans,
+    )
+
+    outcome = outcomes[target.raster_id]
+    assert outcome.steps == ["2025.Q3", "2025.Q4"]
+    assert set(outcome.step_mosaics) == {"2025.Q3", "2025.Q4"}
+    for label, step_document in outcome.step_mosaics.items():
+        assert step_document["quadkey_zoom"] == 10, label
+        assert step_document["minzoom"] == 10, label
 
 
 # ---------------------------------------------------------------------------
@@ -2067,3 +3174,57 @@ def test_a_collapsed_step_axis_keeps_its_bounds_when_the_payload_has_none():
     manifest._refuse_colliding_step_axes(records, warnings=warnings)
 
     assert records["synthcat/grid/mosaic/visual"]["bounds"] == [0.0, 1.0, 2.0, 3.0]
+
+
+def _band_group_keys(assets: tuple[str, ...], warnings: list[str]):
+    """``_override_band_group_keys`` over a collection that declares every
+    key in ``assets``, so only the group's own shape is under test."""
+    collection = _item_mosaic_collection(asset_keys=assets or ("B04",))
+    raster_id = f"s2/mosaics/2025.Q4/mosaic/{'-'.join(assets)}"
+    return manifest._override_band_group_keys(
+        raster_id,
+        "-".join(assets),
+        collection,
+        _band_group_override(assets),
+        warnings,
+    )
+
+
+def test_a_two_band_group_is_refused_with_a_warning():
+    """Review of #111: a two-band stack has no renderable meaning.
+    ``render_image(add_mask=True)`` appends the mask as a third channel, so
+    such a group served 200 OK with the MASK painted into blue and no alpha
+    -- silently, no warning and no 204. The single-asset ladder has always
+    refused a declared count of 2 (``presets._UNSERVABLE_BAND_COUNTS``);
+    the band-group path had no equivalent."""
+    warnings: list[str] = []
+    assert _band_group_keys(("B08", "B04"), warnings) is None
+    assert len(warnings) == 1
+    assert "declares 2 band(s)" in warnings[0]
+    assert "band group dropped" in warnings[0]
+    # The warning must name the id, so an operator can find the entry.
+    assert "s2/mosaics/2025.Q4/mosaic/B08-B04" in warnings[0]
+
+
+def test_a_five_band_group_is_refused_too():
+    """5-or-more is outside every renderer the same way 2 is."""
+    warnings: list[str] = []
+    assert _band_group_keys(("B01", "B02", "B03", "B04", "B05"), warnings) is None
+    assert "declares 5 band(s)" in warnings[0]
+
+
+def test_one_three_and_four_band_groups_are_admitted():
+    """1 degenerates to an ordinary single-asset mosaic, 3 is RGB, 4 RGBA."""
+    for assets in (("B04",), ("B04", "B03", "B02"), ("B08", "B04", "B03", "B02")):
+        warnings: list[str] = []
+        assert _band_group_keys(assets, warnings) == assets, assets
+        assert warnings == [], assets
+
+
+def test_a_repeated_asset_key_is_refused_with_a_warning():
+    """Adjacent arm, previously untested: a repeat leaves what a tuple
+    position MEANS ambiguous, so it is a typo rather than a band order."""
+    warnings: list[str] = []
+    assert _band_group_keys(("B04", "B04", "B02"), warnings) is None
+    assert len(warnings) == 1
+    assert "repeat in assets" in warnings[0]

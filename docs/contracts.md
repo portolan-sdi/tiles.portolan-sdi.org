@@ -605,7 +605,8 @@ Authority for generated documents; never read by a Lambda.
                                     "bidx": [1,2,3], "rescale": [[0,255]],
                                     "colormap": {}, "colormap_name": null,
                                     "nodata": null, "resampling": "nearest",
-                                    "sel": {"time": "2024-01-01", "band": "field"} } },
+                                    "sel": {"time": "2024-01-01", "band": "field"},
+                                    "color_formula": null } },
       "attribution": "…", "license": "…",
       "status": "ok|degraded|unavailable|retired",
       "first_seen": "…", "last_ok": "…", "last_probed": "…",
@@ -950,8 +951,13 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   (`app.py`'s `if parsed.z < zmin` gate precedes `_overview_target`), so
   raising it to the mosaic floor would stop the default step -- and the
   step-less URL, the common path -- getting its overview, trading a
-  wrong advertisement for a real loss of coverage. No live record is
-  both multi-step and overviewed today;
+  wrong advertisement for a real loss of coverage. `sentinel-2-quarterly-
+  cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02` is a live record
+  both multi-step and overviewed (task-11): `minzoom: 0` is true only of
+  whichever quarter is `default_step` when a step-less request renders
+  it, and every OTHER quarter 204s between z0 and the record's own
+  floor, exactly as above -- this is the known limitation actually
+  reached in production, not a hypothetical.
   `bounds` is the record's own `bounds` when it has one, else
   web-mercator's full extent (`DEFAULT_RASTER_BOUNDS`), and `center` is
   derived from `bounds` and the zoom pair, the only derived numbers in the
@@ -978,7 +984,12 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   `MAX_DOCUMENT_BYTES` (8 MiB) apply to them unchanged: one unreadable COG,
   one oversized mosaic, or one raster record with a write error costs only
   its own document.
-- `lookup.json`: `{"schema":1,"generated":"…","by_href":{"<publisher archive URL>":["<tileset ID>", …]},"by_raster_href":{"<publisher COG/Zarr or item-mirror URL>":[{"id":"<raster ID>","kind":"cog|zarr|cog-mosaic","asset_key":"…","presets":["<preset id>", …]}, …]},"by_collection":{"<catalog>|<original collection id>":["<tileset ID>", …]}}`.
+- `lookup.json`: `{"schema":1,"generated":"…","by_href":{"<publisher archive URL>":["<tileset ID>", …]},"by_raster_href":{"<publisher COG/Zarr or item-mirror URL>":[{"id":"<raster ID>","kind":"cog|zarr|cog-mosaic","asset_key":"…"|["…", …],"presets":["<preset id>", …]}, …]},"by_collection":{"<catalog>|<original collection id>":["<tileset ID>", …]}}`.
+  `asset_key` is a bare string for every record that predates band
+  groups (task-7 brief) and an ORDERED `list[str]` -- the band order,
+  verbatim from `mosaics.band_group_segment`'s own input -- for a band
+  group; a client tells the two apart by the JSON type, never by
+  re-parsing the raster ID's own joined segment.
   `by_href` is keyed on the tileset record's `href` field: the absolute
   URL `crawl._resolve` produced (`urllib.parse.urljoin` of a relative
   STAC asset href against its collection's own href), then
@@ -1054,9 +1065,14 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   2026-12-15: nine scene hrefs checked, all absent), and, for a temporal
   SERIES (§6's one exception, already identified by two hrefs), every
   value of its `step_urls`, since each is itself a declared per-step item
-  href. Never keyed: a STEPPED mosaic's per-step overview COGs -- STAC
-  never declares those, so no client can ever discover one to look up,
-  and keying them would only bloat the shards for nothing. Nor are the
+  href. Never keyed: a STEPPED mosaic's per-step overview COGs -- a
+  publisher's own STAC Items can and do declare one per step
+  (`sentinel-2-quarterly-cloudless-mosaics`'s quarters each carry their
+  own `overview`-role asset, task-11), but this service's build only
+  ever CONSUMES the `default_step`'s (docs/contracts.md's "overview
+  dataset" section, §18), so only that one href is ever resolved to key
+  here; consuming and keying the REST is a follow-up, not a STAC
+  limitation. Nor are the
   per-step `items.parquet` URLs of a **partition-per-file** STEPPED
   record (one parquet per partition, the steps being separate item
   mirrors rather than values of one column): a stepped record's
@@ -1065,12 +1081,25 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   was discovered through -- its `items_url`, keyed as its primary href
   above -- resolves. So `step_urls` is the lookup's only per-step source,
   and it belongs to a SERIES alone.
+  **A band group (task-7 brief) is ALSO keyed under its collection's own
+  href.** A band group's raster ID ends in a synthesized segment
+  (`mosaics.band_group_segment`, e.g. `B04-B03-B02`) that names no real
+  STAC asset key, so -- unlike a single-asset mosaic, whose item-mirror
+  URL is discoverable from the collection's own `collection-mirror`
+  asset the ordinary way -- there is nothing in STAC naming this
+  record's mirror AS this record's. The collection's own href (spec call
+  5) is the one handle a client holding only the collection (never the
+  raster ID, never the mirror) can still resolve the record through.
+  Every single-asset mosaic keeps exactly the hrefs it already had.
   Each value is a LIST of typed entries, sorted by `id`, never bare id
   strings: `id` (the raster ID), `kind`, `asset_key` (present when the
   record has one -- load-bearing for a mosaic, since one item mirror
   carries one mosaic per COG item asset key, and informational for a
-  plain COG; omitted entirely, never `null`, when the record has none)
-  and `presets`, the preset ids that record publishes. `presets` is the
+  plain COG; omitted entirely, never `null`, when the record has none;
+  an ORDERED `list[str]`, never re-joined into a string, for a band
+  group -- the only way a client can tell apart several band-group
+  records that share one mirror/collection href) and `presets`, the
+  preset ids that record publishes. `presets` is the
   part a client cannot derive: a raster TileJSON URL names a preset
   (`/raster/{raster ID}/{preset}/tilejson.json`) where a vector one does
   not, so a resolver that stopped at the raster ID would leave the client
@@ -1815,9 +1844,58 @@ record's own `read_url` ("u") names its ROOT `mosaic.json` document
    serving until the next sync rewrites them.
 
 The resolved quadkey's own item list, truncated to
-`MAX_MOSAIC_ASSETS_PER_TILE` (8) hrefs in the document's own first-wins
+`MAX_MOSAIC_ITEMS_PER_TILE` (8) **items** in the document's own first-wins
 order, is what `rio_tiler.mosaic.mosaic_reader` opens and composites --
-never the whole item list, never re-sorted. Three outcomes, layered onto
+never the whole item list, never re-sorted. The cap counts **items, not
+hrefs**: for a single-asset mosaic the two are the same number, but for a
+band group (§8's object-shaped `items`) one item is an ordered TUPLE of
+one href per band, and one such item therefore costs N ranged reads
+rather than one. The bound is on how many distinct ITEMS a tile may
+fan out to, because an 8-href cap over a three-band group would admit
+2.67 items and thin a tile's coverage silently. raster-data resolves a
+band group by indexing every band array of `items` at the one shared
+index its `tiles` entry names, in the order the document's own `assets`
+declares (never re-sorted, never re-derived from the `items` dict's key
+order) — and a document whose arrays are ragged, whose `assets` is
+absent, repeats a band key, or does not name arrays the document
+carries, or which crosses the two shapes answers 204 (the "loaded, no
+coverage" row), never an error and never a group whose bands belong to
+different items. A resolved group of more than one band is then
+**stacked**: each band's href is read on its own (its own `ReaderCache`
+entry, keyed by its own URL, read serially — no inner concurrency, for
+the same reason `threads=1` adds none across items), and the N
+single-band reads become ONE N-band image whose mask is the **union** of
+the bands' invalidity, so **a pixel is valid only where every band is
+valid**. Two-thirds of a colour is not a colour: leaving the per-band
+masks independent would let first-wins treat such a pixel as covered and
+paint it from whichever bands happened to read, where unioning makes the
+stacked item honestly not-covering there and hands the pixel to the next
+item. A constituent that does not answer with exactly one band (a
+multi-band COG, or a preset whose `bidx` selects several bands out of
+one) fails the whole **item**, not the tile: a two-band stack rendered as
+RGB would silently recolour the world, and a four-band one is not the
+group the document declared either. Everything else is unchanged by the
+width — `mosaic_reader` sees one item per entry either way, so first-wins
+across items, the per-asset failure rule (a 404 or a timeout on ANY band
+drops that item and the tile degrades to the items after it) and timeout
+poisoning (every href of every candidate group) all apply to the stacked
+image exactly as they do to a single-band one.
+
+A mosaic read — single-asset or band group — receives the resolved
+preset's **read-time** arguments (`nodata`, `bidx`, `resampling`), passed
+to every constituent read exactly as a single-dataset record's are passed
+to its one read. This is what makes a declared fill (Sentinel-2 L2A's
+`-32768`) transparent rather than black. **This is a render change for
+already-published single-asset mosaics too** (task-9 review, Important
+2): before it, a `cog-mosaic` record's preset was applied at render time
+only, so its `nodata`, `bidx` and `resampling` were silently *ignored* at
+read time — a `bidx` preset over a multi-band item mosaic reached the
+colormap step with more bands than it could map (an error, not a wrong
+picture), and a `nodata` preset could only render the fill as data. Both
+now behave as the same preset does on a single-dataset record, so a
+mosaic preset carrying any of the three renders differently (correctly)
+from the next sync run's tiles onward. Three
+outcomes, layered onto
 the table below: the root document, or the one shard this tile needs, was
 never fetched successfully (no "last good copy" exists yet) → 502, the
 same "dataset read error" row a plain COG open-failure gets, for the same
@@ -1855,8 +1933,12 @@ Three rules govern what a resolved step then renders. (a) The **default**
 step is the step-less URL — that URL's own document already *is* the
 default step's — so naming it behaves identically at every zoom, overview
 substitution included. (b) Any **other** step **suppresses** the overview
-substitution: the collection's overview COG is one date's pixels (nothing
-in STAC declares a per-step overview, §18), so below the switch zoom such a
+substitution: the record's overview COG is the `default_step`'s own
+pixels (one date's, whether resolved from the collection, §18, or —
+task-11 — from that step's own Item), and the build only ever resolves
+that one; consuming the OTHER steps' own declared overviews, when a
+publisher's STAC declares one per step, is a follow-up, not something
+STAC is incapable of. So below the switch zoom a non-default step's
 request answers **204**, never another date's pixels under a 200. (c) A
 known step whose derived document carries no coverage for the tile answers
 204, like any other empty mosaic read; a derived document that does not
@@ -1872,8 +1954,10 @@ this section's "never request-derived text" rule applies unchanged).
 `maxzoom` — derived from the items' real ground sample distance (§18) —
 raster-data answers 204 without opening anything. Over-zoom there is not a
 rendering question but an egress one: one such tile is up to
-`MAX_MOSAIC_ASSETS_PER_TILE` (8) fresh ranged reads into third-party COGs
-purely to upsample pixels the previous zoom already carried. The ceiling
+`MAX_MOSAIC_ITEMS_PER_TILE` (8) items' worth of fresh ranged reads into
+third-party COGs — one read per band of each, so up to 24 for a
+three-band group — purely to upsample pixels the previous zoom already
+carried. The ceiling
 is enforced for `cog-mosaic` records **only**: a single-dataset COG
 record's `maxzoom` stays advertised-but-not-enforced (one upsampling read
 of a dataset this service already resolved, with no fan-out), and a Zarr
@@ -1921,11 +2005,22 @@ Task 8/10's job, not a change to this table.
 - Tile size is **256×256**; `info`'s self-links are built from
   `PUBLIC_BASE`, never from the function URL host (`docs/plan.md`
   component 5, and the Phase 3 check's "no `lambda-url` hostnames").
-- The dataset cache is a **bounded LRU** of `DATASET_CACHE_SIZE` (default 8)
+- The dataset cache is a **bounded LRU** of `DATASET_CACHE_SIZE`
+  (default 32 — one band-group tile opens up to
+  `MAX_MOSAIC_ITEMS_PER_TILE` x 3 = 24 readers, and at the former 8 such a
+  tile evicted its own readers as it opened them; review of #111)
   open readers, never rio-tiler's or titiler's own unbounded cache; it is
   keyed by `(read_url, group, sel)` and evicts on both count and a byte
   estimate.
 - raster-data holds the raster manifest only, and emits no `X-Portolan-Build`.
+- **A raster 5xx can be replayed from CloudFront's error cache for up to
+  5 s**, whatever `Cache-Control: no-store` says, exactly as 4 records for
+  the gateway: `errorResponses` maps `500/502/503/504` to a 5 s TTL at the
+  DISTRIBUTION level, so it covers every origin behind it, raster-data
+  included. A tile that 502s once can therefore answer 502 to other
+  requesters for the same path for those 5 s (review of #111 -- the
+  mechanism predates this change; only its absence from this section
+  did).
 
 **Latency honesty (Task 1 R3/R5).** This phase's binding bound is the Phase
 3 check's hard ceiling, `TILE_TIMEOUT_S` (25 s): every advertised tile must
@@ -1984,11 +2079,24 @@ documents the public edge forwards either. Shape:
 raster records** (measured in Task 3 step 5; 600 records is the expected
 Phase 3 number).
 
-**Compact preset shape (fix round 1, I1).** Each value of `"p"` above is a
-single-letter-keyed object, exhaustively: `"i"` bidx (the band-index list),
-`"r"` rescale, `"m"` colormap (the explicit map), `"n"` colormap_name (a
-named colormap), `"d"` nodata, `"s"` resampling, `"e"` sel (the Zarr
-`time`/`band` pin dict, `null` for a COG preset). A key with an empty/null
+**`"a"` is polymorphic (task-7 brief).** For every record that predates
+band groups it is `asset_key` verbatim, a bare string. For a band-group
+record it is the ordered `list[str]` of the group's asset keys, in the
+same composite order (`mosaics.mosaic_for`'s own `asset_keys`) the
+mosaic document's root `assets` array names -- reused rather than given
+its own short key, since it costs no manifest bytes beyond what the key
+already held for a single asset, and a reader already has to branch on
+its JSON type to read `items`/`assets` the same way.
+
+**Compact preset shape (fix round 1, I1; `"f"` added by task-10 brief).**
+Each value of `"p"` above is a single-letter-keyed object, exhaustively:
+`"i"` bidx (the band-index list), `"r"` rescale, `"m"` colormap (the
+explicit map), `"n"` colormap_name (a named colormap), `"d"` nodata, `"s"`
+resampling, `"e"` sel (the Zarr `time`/`band` pin dict, `null` for a COG
+preset), `"f"` color_formula (rio-tiler's render-time colour stretch,
+e.g. `"gamma rgb 0.55"` -- applied by the engine AFTER `"r"` rescale; a
+non-empty string or the field is dropped entirely, never a guess at the
+formula's own grammar, which stays rio-tiler's). A key with an empty/null
 value is omitted rather than written `null`, as §8's style `sources`
 entries already omit an empty `attribution` rather than write it. `title`
 and `source` do **not** survive into the compact form:
@@ -2141,6 +2249,20 @@ agree):
 6. a single band with `statistics` → one `default` preset with `rescale`
    from the statistics and `colormap_name: viridis`.
 
+**A band group's `asset_key` (task-7 brief/review) is its FIRST key for
+every rung above that reads one** (`renders`, `classes`, `statistics`,
+and `no_rung_can_match`'s own metadata check below) — never the whole
+group, and never per-band. The bands of a group share one grid/
+resolution by design (Task 2 validates every key against the
+collection's own `item_assets` before a group is ever built), and a
+band group earns a preset almost exclusively through its own
+`overrides.yaml` entry (`no_rung_can_match`'s gate already requires a
+non-empty override for one to be built at all) — the `override` rung,
+which never reads `asset_key`, is what actually renders it. So the
+first-key entry only ever feeds validation metadata for the other
+rungs; it is not, and must not become, per-band preset inference (that
+would be new scope, left to a later task).
+
 No rung matching means **no presets, no tiles, no TileJSON, no WMTS layer
 and no OGC collection**, and the catalog page says which field is missing.
 Note the gap this leaves between points 5 and 6: `rgb` takes 3 or 4 bands
@@ -2185,7 +2307,7 @@ that bare id), for the large grid catalogs whose collection-level asset is
 a national/continental overview rather than per-item COGs.
 `copernicus-dem/glo-30-2024-1`, `glc-fcs30d` and `gwl-fcs30d` get item-level
 mosaics this phase. NAIP (`nthh-data-publications`, 245,554 items) does
-**not**: it is refused by `mosaics.MAX_MOSAIC_ITEMS` (50,000) before a
+**not**: it is refused by `mosaics.MAX_MOSAIC_ITEMS` before a
 document is even built — NAIP serves its collection's own national
 overview COG only (`kind: "cog"`), with item-level NAIP depth an explicit
 opt-in follow-up for a later phase.
@@ -2205,8 +2327,8 @@ advertised is everything else: its collection declares no `item_assets`
 entry with a COG media type, so auto-detection (G2a) proposes no
 candidate at all; its time dimension needs per-slice mosaics (#43); and
 at `MOSAIC_QUADKEY_ZOOM` 8 a 0.0625° scene grid indexes roughly 380 items
-per quadkey against a `MAX_MOSAIC_ASSETS_PER_TILE` of 8, so per-tile
-asset SELECTION — not document size — is the next real limit for a
+per quadkey against a `MAX_MOSAIC_ITEMS_PER_TILE` of 8, so per-tile
+item SELECTION — not document size — is the next real limit for a
 collection that dense.
 
 **Collection-declared mosaics (#39, issue #36 G2a — amends the paragraph
@@ -2257,6 +2379,71 @@ types), `false` **suppresses** one it did find, and the key's absence means
 neither. A `mosaic: false` that matches nothing this run is reported, the
 same way `deny.yaml`'s own unmatched entries are.
 
+**Item-level mirror detection (multi-asset RGB mosaics, task 3).** A
+`mosaic: true` override id takes one of two forms, and
+`manifest._override_mosaic_target` tries them in this order:
+
+- `{catalog}/{collection path}/mosaic/{asset segment}` — the
+  collection-level form above, scanning the collection's own item mirror
+  (`mosaics.items_asset_href`);
+- `{catalog}/{collection path}/{item id}/mosaic/{asset segment}` — the
+  **item-level** form, for a collection whose real unit of publication is
+  a period (`sentinel-2-quarterly-cloudless-mosaics`' quarters): each
+  period's own `items.parquet` and overview COG are declared on that
+  period's **Item**, not on the collection. The item id is one segment,
+  sits before the literal `mosaic` segment, and must already satisfy this
+  section's own segment grammar — `ids.is_valid_segment` and at most
+  `rasters.MAX_ASSET_KEY_LENGTH` (64) characters, checked before any
+  lookup or request, because that segment reaches the raster ID and so
+  every URL the catalog index advertises. (An id is never *sanitized*
+  into shape here: `mosaics.item_hrefs` keys items by their JSON's
+  filename stem — `name.rsplit(".", 1)[0]`, the LAST dot only — so a
+  hive-named `quarter=2025.Q4.json` offers the stem `quarter=2025.Q4`,
+  which is refused with a warning (the `=` is outside
+  `ids.is_valid_segment`) rather than silently renamed to something the
+  publisher does not link.) The longest matching
+  collection path wins, so one collection cannot claim another's ids.
+  The item id in the override's own id names this target's **anchor**
+  Item only — it never moves once declared — while the record's derived
+  step axis (below, and task-11) can extend past it as the publisher
+  adds periods, so `default_step` and the anchor segment are two
+  different things that usually, but not always, agree.
+  Such a target scans the mirror that Item declares
+  (`mosaics.item_mirror_assets` — role `collection-mirror` with the
+  parquet type first, then `mosaics.ITEMS_ASSET_KEYS` or the key `data`,
+  every one of those key fallbacks *requiring* the parquet type, unlike a
+  collection's key-only fallback), never the collection's, which for
+  this shape holds some other period's table or none. The **same** Item's
+  overview COG (role `overview`, an `image/tiff` type) is read from that
+  one document at the same time and carried on the target, so attaching a
+  per-item coarse-zoom fallback never fetches the Item twice. A
+  collection-level target carries neither, and resolves the collection's
+  own mirror and overview exactly as before.
+
+**An Item document is fetched only for an item id an override names.**
+Detection reads the collection JSON the crawl already holds and nothing
+else; the item-level form adds one `rel="item"` lookup
+(`mosaics.item_hrefs`) and **one GET per Item named by at least one
+override id**, through the same https-only, timeout, size-capped reader
+as the crawl (`manifest._fetch_item_document`). Both the link map and the
+document are memoized for the length of one `_mosaic_targets` call
+(`manifest._ItemDocuments`), so two band groups on one quarter are two
+records and one request, and a failed read is not retried — never across
+runs, since a publisher may have changed the document. An id whose item
+the collection does not link, or whose item segment is not a legal one,
+is skipped before any request; an unreachable, non-mapping, or
+mirror-less Item is skipped with a warning and costs that id alone, each
+id getting its own warning (§8).
+
+An override's `assets:` (the ordered band group) is checked against the
+collection's declared `item_assets` **before**
+`mosaics.band_group_segment` runs, and the group must synthesize
+precisely the id's own last segment — a band the collection does not
+declare, a segment collision, an over-long join, or a mismatch between
+the synthesized segment and the id drops the group with a warning rather
+than serving a band group at a path nobody wrote. This applies to both id
+forms.
+
 **Host allowlist for mosaic item hrefs (#39, issue #36 "Host safety").**
 `deny.yaml`'s `hosts` is a denylist, which is the right shape for a
 collection-level asset an admin has seen; up to `MAX_MOSAIC_ITEMS`
@@ -2291,7 +2478,12 @@ OGC collection". The ladder now runs against the `CogProbe` of ONE
 `mosaic.json`'s own `items` (so, the `ORDER BY id` scan's first surviving
 row — as deterministic as the document itself), probed in its own
 `probe.probe_many_rasters` batch after the mosaic documents exist, sharing
-this run's one `Limiter` and wall-clock deadline. One item is assumed
+this run's one `Limiter` and wall-clock deadline. For a **band group**
+— `items` a dict of per-band arrays rather than a flat list — the
+representative is the FIRST BAND's first href instead: `items[assets[0]][0]`,
+read from the mosaic DOCUMENT's own declared `assets` (band order), never
+the record's own `asset_keys`, which is the `overrides.yaml` entry's
+spelling and is not guaranteed to agree on order. One item is assumed
 representative of a uniform scene grid; a missing or failed probe falls
 back to `_NEUTRAL_MOSAIC_PROBE` (the pre-#39 behaviour), and rungs 1 and 2
 (`overrides.yaml`, then the collection's own `renders`) still outrank
@@ -2320,6 +2512,24 @@ resolved href passes the SAME `rasters._cog_skip_reason` gate (https,
 reads the collection's own `assets` to build that allowlist, so an
 overview href is a member of it by construction.
 
+*The item-level branch (task-11).* A collection whose real unit of
+publication is a period — `sentinel-2-quarterly-cloudless-mosaics`'
+quarters — declares no collection-level overview at all; each quarter's
+own Item carries its own `overview`-role COG instead
+(`mosaics.item_mirror_assets`). For such a mosaic the overview is
+resolved from an Item, never `overview_asset_href`, and it MUST be the
+record's own `default_step`'s Item, not the `overrides.yaml` id's own
+anchor segment: `default_step` is `steps[-1]`, which moves with the
+publisher (a newer quarter declared, or a transient build failure
+shifting it), while the anchor is frozen to whatever Item the override
+happened to name. Once the two diverge, the overview is re-resolved from
+the default step's own Item document; if that Item is not linked, cannot
+be read, or declares no overview, the record gets none at all rather
+than the anchor's mismatched one — serving a stale quarter's pixels under
+a step-less 200 is exactly what R10 (§17) exists to prevent. The same
+`_cog_skip_reason` gate and allowlist-by-construction rule above apply
+to either branch identically.
+
 *When it is used at all.* Only when its own probe succeeded AND it is a
 real cloud-optimized COG — internal tiling and at least one overview
 level, `rasters.records`' own `is_confirmed_cog` rule. That gate is not
@@ -2340,15 +2550,18 @@ properties — §17's "a named preset, never a query string"):
 
 - **same shape → same preset.** When the overview's probe reports the
   same `band_count`, `dtype` and `nodata` as the mosaic's own
-  representative item COG (the one G2b already probes), every preset
-  parameter (`bidx`, `rescale`, `colormap`, `nodata`) means the same
-  thing on both datasets, and raster-data renders the overview with
-  whichever preset the request named. `nodata` is part of the test
-  because a preset's own `nodata` is a pixel VALUE: an override tuned to
-  the items would punch holes in an overview that uses a different
-  sentinel, or paint that sentinel as data. `overview_preset` stays
-  `null` and `"o"` carries no `"p"`, so a colormapped DEM or land-cover
-  mosaic looks the same above and below the switch zoom.
+  representative item COG (the one G2b already probes — for a band
+  group, the FIRST BAND's first href, never a whole-group probe, so a
+  multi-band overview is compared against a single-band item and
+  practically never matches), every preset parameter (`bidx`, `rescale`,
+  `colormap`, `nodata`) means the same thing on both datasets, and
+  raster-data renders the overview with whichever preset the request
+  named. `nodata` is part of the test because a preset's own `nodata` is
+  a pixel VALUE: an override tuned to the items would punch holes in an
+  overview that uses a different sentinel, or paint that sentinel as
+  data. `overview_preset` stays `null` and `"o"` carries no `"p"`, so a
+  colormapped DEM or land-cover mosaic looks the same above and below the
+  switch zoom.
 - **different shape → one neutral treatment.** Otherwise the record
   carries a single preset derived from the overview's OWN probe through
   this ladder's existing `rgb` rung (point 5: `natural`, `bidx [1, 2,
@@ -2428,10 +2641,29 @@ it):
  "tiles": {"<quadkey>": [<index into items>, …]},
  "item_count": int}
 ```
-- `quadkey_zoom`: always `mosaics.MOSAIC_QUADKEY_ZOOM` (8) this phase —
-  the zoom every `tiles` key's quadkey string is encoded at (never the
-  request zoom; §17's "Mosaic resolution" paragraph's ancestor-quadkey
-  lookup at serve time is unaffected by this).
+`items` is **polymorphic**, and `assets` appears only in its second
+form. A mosaic of ONE asset key — every mosaic that predates band
+groups — holds the flat array above and carries no `assets` key at all.
+A mosaic of a BAND GROUP (several keys, in composite order) holds
+instead one equal-length array per band, keyed by the RAW STAC asset
+key, plus a sibling `assets` naming the band order:
+```
+ "items": {"<asset key>": ["<resolved href>", …], …},
+ "assets": ["<asset key>", …],
+```
+- `quadkey_zoom`: `mosaic_for`'s own `quadkey_zoom` argument, written
+  verbatim — the zoom every `tiles` key's quadkey string is ACTUALLY
+  encoded at (never the request zoom; §17's "Mosaic resolution"
+  paragraph's ancestor-quadkey lookup at serve time is unaffected by
+  this), so this field is never merely descriptive of a global
+  constant. A collection- or item-level target `_mosaic_targets` builds
+  with no override, and every call site that predates task 6, still
+  gets `mosaics.MOSAIC_QUADKEY_ZOOM` (8) — unchanged. An
+  `overrides.yaml` `rasters.{id}.quadkey_zoom` entry (8–14, validated at
+  parse time) instead raises THIS ONE record's own floor, both here and
+  in `minzoom` below (`mosaic_minzoom`'s own `floor` keyword, same
+  default): the global constant itself never moves, and every other
+  record's document is unaffected (task 6).
 - `minzoom`/`maxzoom`: `mosaic_minzoom(item_bbox)` / `mosaic_maxzoom`
   of the finest surviving row's own GSD-derived zoom (the paragraph
   above; `rasters.MAX_RASTER_ZOOM`, 22, when the mirror carries no
@@ -2451,13 +2683,47 @@ it):
   FIRST-APPEARANCE order under
   `SELECT id, bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax,
   assets.{asset_key}.href FROM read_parquet({items_url}) ORDER BY id`
+  (one such `assets.{asset_key}.href` column per key of a band group, in
+  the group's own order, on this same single statement — see the
+  `assets` bullet below)
   — walk those `id`-sorted rows once; append a row's resolved href
   string to `items` only the FIRST time that exact string is seen (a
   `dict[str, int]` of resolved href → its own index in `items` is the
   de-dup map every later occurrence looks up instead of appending
   again). A row with a null `id`, any null bbox corner, or a null
   `href` for this asset key is skipped entirely — it contributes to
-  `items`, `tiles` AND `item_count` nowhere.
+  `items`, `tiles` AND `item_count` nowhere. A row whose bbox crosses
+  the **antimeridian** (`xmin > xmax`) is skipped the same way, counted,
+  and reported in one summary warning: `quadkeys_for_bbox` answers such
+  a bbox by swapping the two corners, which indexes the item across the
+  whole globe and poisons §17's first-wins composite for every tile in
+  between, so a row no honest index can place is dropped rather than
+  clamped.
+- `assets` and a **band group** (several asset keys, in the order they
+  composite — first key is band 1). The scan selects one
+  `assets.{key}.href` column per key, in that order, on the SAME single
+  `ORDER BY id` scan (never one scan per band), and a row is admitted
+  only when EVERY band's href survives every gate below — the
+  intersection, applied at INDEX time. A partial row is dropped from
+  every band array, counted per band, and reported in ONE warning naming
+  the band, because a short band array would mis-align the shared
+  `tiles` index and serve one item's red with another item's green. Band
+  arrays are therefore always equal in length, and de-duplication is on
+  the whole group (two rows are the same item only when every band's
+  resolved href matches), so `items[assets[n]][i]` is band `n` of item
+  `i` for every `n`. `assets` is omitted entirely for a group of one,
+  whose `items` stays the flat array — byte for byte what the live
+  single-asset mosaics already hold. A group that **repeats** a key is
+  refused outright, with a warning naming the repeat, at both layers:
+  where the override is read (`manifest._override_band_group_keys`, so
+  the warning can name the raster id carrying the typo) and in
+  `mosaic_for` itself. Keying the arrays by the asset key means a repeat
+  collapses into one array holding the item twice under an `assets` list
+  claiming two bands — not a shape this section permits — and
+  de-duplicating it silently instead would publish a two-band group
+  under a three-band id. `mosaics.shard_mosaic`/`_shards_at` carry
+  `assets` through the split (task-5 brief) — see the "Sharded by
+  quadkey prefix" paragraphs below, which this used to note as a gap.
 - Href resolution — the one step a client cannot skip or substitute
   another URL join for. A STAC item's asset href is relative to the
   **item**, and `items.parquet` does not say where the item is, so the
@@ -2489,7 +2755,7 @@ it):
   `portolan-spec` requires absolute — so the warning names the missing
   item links, never a spec violation.
 - **Href gate (final review, I1).** `items.parquet` is third-party,
-  publisher-supplied data, up to `MAX_MOSAIC_ITEMS` (50,000) rows of it
+  publisher-supplied data, up to `MAX_MOSAIC_ITEMS` (1,000,000) rows of it
   per collection — the single most attacker-influenced input this phase
   reads. Every RESOLVED href (after the join above — including one a
   hostile row forged as an absolute URL specifically to override
@@ -2503,8 +2769,8 @@ it):
   `_cog_skip_reason`'s one-warning-per-asset, skipped mosaic rows are
   folded into ONE summary warning per `mosaic_for` call (`"N item
   href(s) skipped (not https, or a denied host)"`) — a handful of
-  collection-level assets can afford one warning each, but up to 50,000
-  attacker-controlled parquet rows cannot. If every row for an asset key
+  collection-level assets can afford one warning each, but up to
+  `MAX_MOSAIC_ITEMS` attacker-controlled parquet rows cannot. If every row for an asset key
   is skipped this way, `mosaic_for` returns `None` with that same "no
   item carries that asset" warning used for an all-null asset key.
 - `tiles`: one entry per quadkey (at `quadkey_zoom`) any surviving
@@ -2512,7 +2778,10 @@ it):
   MosaicJSON quadkey encoding — `quadkey(x, y, z)` turns each bit pair
   of `(x, y)` from bit `z` down to bit `1` into one base-4 digit,
   most-significant first), each value a list of INTEGER INDICES into
-  `items` — never hrefs directly (a live-verification finding during
+  `items` — one index addresses the same position of EVERY band array at
+  once when `items` is a band group's object, so `tiles` is identical in
+  both shapes and nothing about it is per-band — never hrefs directly
+  (a live-verification finding during
   Task 17, not anticipated by this plan's original ≈3 MB-per-collection
   estimate: a grid item's bbox routinely spans more than one
   `MOSAIC_QUADKEY_ZOOM` tile, since a WebMercator z8 tile is
@@ -2536,25 +2805,40 @@ it):
 is never published as one document. `mosaics.documents_for` writes, per
 mosaic record:
 
-- `raster/{id}/mosaic.json` — the **root**, exactly these eight keys and
-  nothing else: `quadkey_zoom`, `prefix_len`, `minzoom`, `maxzoom`,
-  `bounds`, `item_count` (all carried straight from the payload above)
-  plus `shard_count` and `shards` (the sorted list of prefixes that were
-  actually written). No `items`, no `tiles`: this is the document every
-  request fetches first, and it stays small — 354 bytes for national
-  NAIP, under 4 KiB for anything measured.
+- `raster/{id}/mosaic.json` — the **root**, exactly these eight keys for
+  a single-asset mosaic and nothing else: `quadkey_zoom`, `prefix_len`,
+  `minzoom`, `maxzoom`, `bounds`, `item_count` (all carried straight from
+  the payload above) plus `shard_count` and `shards` (the sorted list of
+  prefixes that were actually written). For a **band group** it carries
+  one ninth key, `assets` (the payload's own band order, task-5 brief) —
+  so a client can learn the composite order before fetching a single
+  shard. No `items`, no `tiles`: this is the document every request
+  fetches first, and it stays small — 354 bytes for national NAIP, under
+  4 KiB for anything measured.
 - `raster/{id}/mosaic/{prefix}.json` — one **shard** per quadkey prefix
-  present, exactly three keys: `quadkey_zoom` (the root's own value,
-  repeated so a shard reads standalone), `items` and `tiles`. A shard's
-  `tiles` holds only the quadkeys under its prefix, and its `items` only
-  the hrefs those quadkeys reference, indexed **shard-locally** — an
-  href referenced from two shards is written once in each. Within one
-  quadkey the payload's own first-wins index order is preserved exactly,
-  so §17's `MAX_MOSAIC_ASSETS_PER_TILE` truncation sees the same first 8
-  hrefs it saw before sharding. A prefix is base-4 digits only, so it
-  needs no escaping and has no case convention (unlike
-  `lookup/{prefix}.json`'s two hex characters, whose pattern this
-  otherwise mirrors).
+  present, exactly three keys for a single-asset mosaic: `quadkey_zoom`
+  (the root's own value, repeated so a shard reads standalone), `items`
+  and `tiles`. `items` is the same polymorphic shape the unsharded
+  payload carries (the `assets` bullet above): a flat array for a
+  single-asset mosaic, or, for a band group, a `dict[str, list[str]]` of
+  equal-length per-band arrays — and such a shard carries a fourth key,
+  `assets`, the root's own band order repeated (`mosaics._shards_at`),
+  so one shard is readable on its own with no round trip to the root to
+  learn which array is which band. A shard's `tiles` holds only the
+  quadkeys under its prefix; its `items` (every band's array alike) holds
+  only the hrefs those quadkeys reference, indexed **shard-locally** —
+  ONE index shared across every band array, so `items[assets[n]][i]` is
+  still band `n` of item `i` after the split exactly as it was before it.
+  An href referenced from two shards is written once in each, and for a
+  band group that de-duplication is on the whole band TUPLE at an index,
+  never on one band's href alone — two rows are the same item in one
+  shard only when every band's resolved href matches, the unsharded
+  payload's own rule. Within one quadkey the payload's own first-wins
+  index order is preserved exactly, so §17's `MAX_MOSAIC_ITEMS_PER_TILE`
+  truncation sees the same first 8 items (hrefs, or band-tuples) it saw
+  before sharding. A prefix is base-4 digits only, so it needs no escaping and
+  has no case convention (unlike `lookup/{prefix}.json`'s two hex
+  characters, whose pattern this otherwise mirrors).
 
 `prefix_len` is chosen **per mosaic**, not fixed: the smallest length
 from 1 up to `quadkey_zoom` whose largest shard fits

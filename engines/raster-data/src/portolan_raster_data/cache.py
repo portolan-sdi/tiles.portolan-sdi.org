@@ -1,5 +1,5 @@
 """The bounded reader cache (task 6 brief; ``docs/contracts.md`` §17: "a
-bounded LRU of ``DATASET_CACHE_SIZE`` (default 8) open readers, never
+bounded LRU of ``DATASET_CACHE_SIZE`` (default 32) open readers, never
 rio-tiler's or titiler's own unbounded cache; it is keyed by ``(read_url,
 group, sel)`` and evicts on both count and a byte estimate").
 
@@ -32,7 +32,8 @@ logger = logging.getLogger(__name__)
 #: A conservative placeholder, not a measured figure: task 1 R5 measured
 #: real per-store RSS up to 582 MB for a *process* holding several open
 #: readers, not a per-reader byte estimate, so there is no single "right"
-#: number here yet. Chosen to let ``DATASET_CACHE_SIZE`` (8) readers coexist
+#: number here yet. Chosen to let ``DATASET_CACHE_SIZE`` (32 since #111's
+#: review; 8 before it) COG readers coexist
 #: comfortably inside the smallest Lambda memory tier task 1 considered
 #: (1,536 MB) with headroom for the read itself; revisit once a later task
 #: measures real per-reader byte costs.

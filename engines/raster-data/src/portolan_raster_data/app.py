@@ -715,11 +715,22 @@ def _render_tile(cache, mosaic_cache, record, preset, z, x, y, ext, timings):
     else:
         image, dst_colormap = _render_single_reader_tile(cache, record, preset, z, x, y, timings)
 
-    if bool(image.array.mask.all()):
-        raise _WhollyNodata
-
+    # The RGBA fold comes FIRST, and the wholly-nodata gate reads the
+    # mask it produced (issue #113). A Zarr store that encodes "no data
+    # here" as alpha == 0 -- which is every ArcGIS-derived RGBA store,
+    # the Italy AGEA one included -- declares no nodata value at all, so
+    # the mask rio-tiler hands back is all-false even where the source is
+    # entirely transparent. Gating on that raw mask let a tile that is
+    # 100% transparent escape §17's "wholly nodata" row and be encoded
+    # instead: a 334-byte all-(0,0,0,0) PNG answered 200, which every
+    # client then paints as an empty layer rather than skipping. Folding
+    # before the gate makes the two agree on what "nodata" means for this
+    # kind of store.
     if kind == "zarr" and image.array.shape[0] == 4 and ext in _PNG_WEBP_EXTS:
         image = _drop_zarr_rgba_alpha_band(image)
+
+    if bool(image.array.mask.all()):
+        raise _WhollyNodata
 
     render_args = _render_args(preset)
     # Fall back to the dataset's own embedded colormap exactly as

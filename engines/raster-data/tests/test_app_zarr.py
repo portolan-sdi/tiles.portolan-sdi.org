@@ -90,6 +90,31 @@ def test_the_crs_override_fixes_a_group_wrongly_declaring_epsg_4326(loaded_app):
     assert len(coarse.content) > 0
 
 
+def test_a_wholly_transparent_rgba_zarr_tile_is_204_not_a_transparent_png(loaded_app):
+    """Issue #113: a Zarr RGBA read whose every pixel is alpha == 0
+    carries no mask of its own (the store declares no nodata, so
+    rio-tiler's mask is all-false), so the wholly-nodata gate has to see
+    the FOLDED mask -- the one ``_drop_zarr_rgba_alpha_band`` builds from
+    the source's own alpha -- rather than the raw one. Before the fix
+    this answered a 334-byte fully transparent PNG with HTTP 200, which
+    §17's table gives no row for: "wholly nodata" is a 204.
+
+    The tile is ``GOOD_TILE``'s bottom-right child, which is exactly
+    ``write_zarr_rgba_store``'s own alpha == 0 quadrant."""
+    client = TestClient(loaded_app)
+    z, x, y = GOOD_TILE
+
+    blank = client.get(f"/raster/{ZARR_RGBA_ID}/natural/{z + 1}/{2 * x + 1}/{2 * y + 1}.png")
+    assert blank.status_code == 204
+    assert blank.content == b""
+
+    # Control: the opaque top-left child of the same tile still renders,
+    # so the gate closed on transparency alone, not on the whole store.
+    opaque = client.get(f"/raster/{ZARR_RGBA_ID}/natural/{z + 1}/{2 * x}/{2 * y}.png")
+    assert opaque.status_code == 200
+    assert len(opaque.content) > 0
+
+
 def test_a_4band_rgba_zarr_variable_renders_under_the_real_bidx_free_preset(loaded_app):
     """review round 1, Critical: sync's real Zarr ``rgb`` preset rung
     emits ``{"natural": Preset()}`` -- no ``bidx`` at all (Task 4's C2

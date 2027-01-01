@@ -648,6 +648,37 @@ naming the missing field (`docs/plan.md` component 5). `raster_warnings` is
 the raster-discovery run's own warning list, parallel to the top-level
 `warnings` tilesets and styles already share.
 
+**`bounds` is WGS84 degrees, whatever `crs` says (issue #112).** The two
+fields answer different questions and are never in the same units:
+`crs` is the dataset's own projection, which the engine writes back onto
+every Zarr group it opens (`app._zarr_opener`), while `bounds` is
+`[w, s, e, n]` in degrees — because every consumer of it wants degrees
+(TileJSON 3.0's `bounds`/`center`, the catalog index entry, WMTS's
+`TileMatrixSetLimits`, OGC API's `bbox`). A Zarr store states its own
+bbox in its own units (the Italy store declares `EPSG:3857` and a
+`spatial:bbox` in metres), so `probe.wgs84_bounds` converts at the
+probe, the one place the declared bbox and the declared CRS are both in
+hand: a geographic CRS passes through, Web Mercator is inverted
+closed-form (no projection library in this package), and any other CRS
+yields `null` — no bounds rather than wrong bounds, exactly what every
+`kind: "cog"` record already carries and what `DEFAULT_RASTER_BOUNDS`
+already covers downstream. Before this rule, AGEA's metres reached
+TileJSON unconverted and every client that frames a layer from `bounds`
+framed empty ocean.
+
+**Either spelling of the CRS, and `crs` is always an openable string.** A
+store may declare its projection as `proj:code` (`"EPSG:3857"`) or as an
+Esri `spatial_reference` object (`{"wkid": 102100, "latestWkid": 3857}`);
+both state the same thing, and both feed the rule above. `latestWkid`
+wins over `wkid` when they disagree, because that is where Esri puts the
+modern EPSG code. The recorded `crs` is always a string a CRS parser can
+open — an Esri object becomes `EPSG:<code>`, never the `str()` of a
+dict, which rasterio refuses as invalid JSON and which would therefore
+502 every tile of a store whose `bounds` had converted perfectly well.
+Esri's own Web Mercator aliases (`102100`, `900913`) resolve to
+`EPSG:3857`, the code they alias, since neither names anything in the
+EPSG database.
+
 `items_url` (issue #41) is present on a `kind: "cog-mosaic"` record, and
 on the **one** `kind: "cog"` record that carries a `step_urls` time axis
 (a time series — see below, and the exception stated there), and only once
@@ -1976,7 +2007,7 @@ parameters.
 |---|---|---|---|
 | tile rendered | 200 | image bytes | `public, max-age=300, s-maxage=86400, stale-while-revalidate=86400, stale-if-error=604800` |
 | `If-None-Match` matches | 304 | empty | same |
-| tile outside the dataset's bounds, or wholly nodata | 204 | empty | same (the gateway's rule, §4) |
+| tile outside the dataset's bounds, or wholly nodata | 204 | empty | same (the gateway's rule, §4). "Wholly nodata" is read AFTER a 4-band Zarr RGBA read is folded down to 3 bands plus a mask (issue #113, `app._drop_zarr_rgba_alpha_band`): such a store encodes absence as `alpha == 0` and declares no nodata value, so a tile that is 100% transparent has an all-false raw mask and would otherwise be encoded and answered 200 as a 334-byte blank PNG |
 | zoom below the record's `minzoom` | 204 | empty | same (kind-agnostic, fix round 1, I4: a hard floor for COG and Zarr alike, never an over-zoom-out fallback for either — §18. The one documented exception is a `cog-mosaic` record carrying an overview COG, above: that is a *different dataset*, not a resampled one) |
 | zoom above a `cog-mosaic` record's `maxzoom` | 204 | empty | same (#40, issue #36 G3 — mosaic records only; see "Zoom ceiling" above) |
 | path not matching §2, `z > 22`, bad coordinates, unsupported extension, unknown raster ID, unknown preset, unknown step (Task 7, above) | 404 | short JSON | `public, max-age=300` |

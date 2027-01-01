@@ -42,7 +42,7 @@ const MANIFEST_OBJECT_KEY = "manifest/raster.json";
  * boundaries, so this one pattern covers every mosaic regardless of how
  * many path segments its own id has.
  */
-const MOSAIC_OBJECT_KEY_PATTERN = "raster/*/mosaic.json";
+export const MOSAIC_OBJECT_KEY_PATTERN = "raster/*/mosaic.json";
 
 /**
  * Every quadkey-prefix SHARD of a mosaic, at
@@ -68,7 +68,7 @@ const MOSAIC_OBJECT_KEY_PATTERN = "raster/*/mosaic.json";
  * asserts -- is that it is never `grantRead`, never `s3:*` and never a
  * `"*"` resource.
  */
-const MOSAIC_SHARD_OBJECT_KEY_PATTERN = "raster/*/mosaic/*.json";
+export const MOSAIC_SHARD_OBJECT_KEY_PATTERN = "raster/*/mosaic/*.json";
 
 /**
  * Environment for the raster-data Lambda (docs/contracts.md §17/§18;

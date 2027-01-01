@@ -2486,6 +2486,16 @@ it):
  "tiles": {"<quadkey>": [<index into items>, …]},
  "item_count": int}
 ```
+`items` is **polymorphic**, and `assets` appears only in its second
+form. A mosaic of ONE asset key — every mosaic that predates band
+groups — holds the flat array above and carries no `assets` key at all.
+A mosaic of a BAND GROUP (several keys, in composite order) holds
+instead one equal-length array per band, keyed by the RAW STAC asset
+key, plus a sibling `assets` naming the band order:
+```
+ "items": {"<asset key>": ["<resolved href>", …], …},
+ "assets": ["<asset key>", …],
+```
 - `quadkey_zoom`: always `mosaics.MOSAIC_QUADKEY_ZOOM` (8) this phase —
   the zoom every `tiles` key's quadkey string is encoded at (never the
   request zoom; §17's "Mosaic resolution" paragraph's ancestor-quadkey
@@ -2515,7 +2525,30 @@ it):
   de-dup map every later occurrence looks up instead of appending
   again). A row with a null `id`, any null bbox corner, or a null
   `href` for this asset key is skipped entirely — it contributes to
-  `items`, `tiles` AND `item_count` nowhere.
+  `items`, `tiles` AND `item_count` nowhere. A row whose bbox crosses
+  the **antimeridian** (`xmin > xmax`) is skipped the same way, counted,
+  and reported in one summary warning: `quadkeys_for_bbox` answers such
+  a bbox by swapping the two corners, which indexes the item across the
+  whole globe and poisons §17's first-wins composite for every tile in
+  between, so a row no honest index can place is dropped rather than
+  clamped.
+- `assets` and a **band group** (several asset keys, in the order they
+  composite — first key is band 1). The scan selects one
+  `assets.{key}.href` column per key, in that order, on the SAME single
+  `ORDER BY id` scan (never one scan per band), and a row is admitted
+  only when EVERY band's href survives every gate below — the
+  intersection, applied at INDEX time. A partial row is dropped from
+  every band array, counted per band, and reported in ONE warning naming
+  the band, because a short band array would mis-align the shared
+  `tiles` index and serve one item's red with another item's green. Band
+  arrays are therefore always equal in length, and de-duplication is on
+  the whole group (two rows are the same item only when every band's
+  resolved href matches), so `items[assets[n]][i]` is band `n` of item
+  `i` for every `n`. `assets` is omitted entirely for a group of one,
+  whose `items` stays the flat array — byte for byte what the live
+  single-asset mosaics already hold. (`mosaics.shard_mosaic`'s root is
+  an explicit allowlist and does not carry `assets`, so a band-group
+  payload is not publishable until it does.)
 - Href resolution — the one step a client cannot skip or substitute
   another URL join for. A STAC item's asset href is relative to the
   **item**, and `items.parquet` does not say where the item is, so the
@@ -2570,7 +2603,10 @@ it):
   MosaicJSON quadkey encoding — `quadkey(x, y, z)` turns each bit pair
   of `(x, y)` from bit `z` down to bit `1` into one base-4 digit,
   most-significant first), each value a list of INTEGER INDICES into
-  `items` — never hrefs directly (a live-verification finding during
+  `items` — one index addresses the same position of EVERY band array at
+  once when `items` is a band group's object, so `tiles` is identical in
+  both shapes and nothing about it is per-band — never hrefs directly
+  (a live-verification finding during
   Task 17, not anticipated by this plan's original ≈3 MB-per-collection
   estimate: a grid item's bbox routinely spans more than one
   `MOSAIC_QUADKEY_ZOOM` tile, since a WebMercator z8 tile is

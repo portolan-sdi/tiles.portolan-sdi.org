@@ -2446,7 +2446,7 @@ def _build_one_mosaic(
                     step_filter = {"step": label, "step_column": step_column}
                 payload, step_warnings = mosaics_mod.mosaic_for(
                     step_url,
-                    target.asset_key,
+                    target.asset_keys,
                     bbox,
                     **step_filter,
                     **gates,
@@ -2480,7 +2480,7 @@ def _build_one_mosaic(
             )
 
     document, build_warnings = mosaics_mod.mosaic_for(
-        items_url, target.asset_key, bbox, **gates
+        items_url, target.asset_keys, bbox, **gates
     )
     warnings.extend(build_warnings)
     return _MosaicOutcome(document=document, warnings=warnings)

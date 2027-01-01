@@ -647,6 +647,24 @@ naming the missing field (`docs/plan.md` component 5). `raster_warnings` is
 the raster-discovery run's own warning list, parallel to the top-level
 `warnings` tilesets and styles already share.
 
+**`bounds` is WGS84 degrees, whatever `crs` says (issue #112).** The two
+fields answer different questions and are never in the same units:
+`crs` is the dataset's own projection, which the engine writes back onto
+every Zarr group it opens (`app._zarr_opener`), while `bounds` is
+`[w, s, e, n]` in degrees — because every consumer of it wants degrees
+(TileJSON 3.0's `bounds`/`center`, the catalog index entry, WMTS's
+`TileMatrixSetLimits`, OGC API's `bbox`). A Zarr store states its own
+bbox in its own units (the Italy store declares `EPSG:3857` and a
+`spatial:bbox` in metres), so `probe.wgs84_bounds` converts at the
+probe, the one place the declared bbox and the declared CRS are both in
+hand: a geographic CRS passes through, Web Mercator is inverted
+closed-form (no projection library in this package), and any other CRS
+yields `null` — no bounds rather than wrong bounds, exactly what every
+`kind: "cog"` record already carries and what `DEFAULT_RASTER_BOUNDS`
+already covers downstream. Before this rule, AGEA's metres reached
+TileJSON unconverted and every client that frames a layer from `bounds`
+framed empty ocean.
+
 `items_url` (issue #41) is present on a `kind: "cog-mosaic"` record, and
 on the **one** `kind: "cog"` record that carries a `step_urls` time axis
 (a time series — see below, and the exception stated there), and only once

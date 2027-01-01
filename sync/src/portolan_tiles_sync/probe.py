@@ -1138,6 +1138,70 @@ def _is_geographic_crs(crs: str | None) -> bool:
     return crs is not None and crs.upper() in _GEOGRAPHIC_CRS_CODES
 
 
+#: Every spelling of Web Mercator a real store has been seen to declare
+#: (``proj:code``/``spatial_reference``): the EPSG code, Esri's own
+#: ``102100`` alias for it, and the long-deprecated ``900913``. Matched
+#: case-insensitively, bare digits included, because ``spatial_reference``
+#: carries ``{"wkid": 102100, "latestWkid": 3857}`` rather than a code
+#: string (the Italy store's own shape).
+_WEB_MERCATOR_CRS_CODES = frozenset(
+    {"EPSG:3857", "EPSG:102100", "EPSG:900913", "3857", "102100", "900913"}
+)
+
+#: The northing of ``MAX_WEB_MERCATOR_LAT`` -- the same square extent
+#: ``wmts.py``'s own ``_TOP_LEFT_CORNER`` states, derived here from the
+#: one latitude limit this module already defines rather than restated as
+#: a second literal. Only a clamp: a store whose declared bbox runs past
+#: the projection's own valid range must not make ``atan``/``exp`` below
+#: produce a latitude no tile grid has.
+_HALF_WEB_MERCATOR_EXTENT_M = (_WEB_MERCATOR_CIRCUMFERENCE_M / (2 * math.pi)) * math.log(
+    math.tan(math.pi / 4.0 + math.radians(MAX_WEB_MERCATOR_LAT) / 2.0)
+)
+
+
+def _is_web_mercator_crs(crs: str | None) -> bool:
+    return crs is not None and crs.upper() in _WEB_MERCATOR_CRS_CODES
+
+
+def wgs84_bounds(
+    bounds: tuple[float, float, float, float] | None, crs: str | None
+) -> tuple[float, float, float, float] | None:
+    """``bounds``, stated in ``crs``'s own units, as WGS84 degrees
+    ``(w, s, e, n)`` -- ``docs/contracts.md`` §18's rule that a raster
+    record's ``bounds`` is always degrees, whatever its ``crs`` says
+    (issue #112: the Italy Zarr store declares ``EPSG:3857`` and a
+    ``spatial:bbox`` in METRES, which reached TileJSON 3.0's
+    degrees-only ``bounds``/``center`` unconverted, so every client that
+    frames a layer from them framed empty ocean).
+
+    Handled without a projection library, because only two families of
+    CRS need handling and both are closed-form: a geographic CRS
+    (``_GEOGRAPHIC_CRS_CODES``) is already degrees and passes through,
+    and Web Mercator inverts analytically. ``None`` for anything else --
+    a store in, say, a UTM zone gets no bounds at all rather than wrong
+    ones, which is exactly what every ``kind: "cog"`` record already
+    carries (``rasters._build_record`` writes ``bounds=None`` there) and
+    what ``documents.DEFAULT_RASTER_BOUNDS`` already covers.
+    """
+    if bounds is None:
+        return None
+    west, south, east, north = bounds
+    if _is_geographic_crs(crs):
+        return bounds
+    if not _is_web_mercator_crs(crs):
+        return None
+    radius = _WEB_MERCATOR_CIRCUMFERENCE_M / (2 * math.pi)
+
+    def _lon(x: float) -> float:
+        return max(-180.0, min(180.0, math.degrees(x / radius)))
+
+    def _lat(y: float) -> float:
+        clamped = max(-_HALF_WEB_MERCATOR_EXTENT_M, min(_HALF_WEB_MERCATOR_EXTENT_M, y))
+        return math.degrees(2.0 * math.atan(math.exp(clamped / radius)) - math.pi / 2.0)
+
+    return (_lon(west), _lat(south), _lon(east), _lat(north))
+
+
 def _gsd_in_meters(gsd: float, crs: str | None, latitude: float | None = None) -> float:
     """``gsd`` in metres on the ground.
 
@@ -1235,7 +1299,13 @@ class ZarrProbe:
 
     zarr_format: int | None
     consolidated: bool
+    #: The store's own declared CRS, verbatim -- what the engine writes
+    #: back onto every group it opens (``app._zarr_opener``).
     crs: str | None
+    #: WGS84 degrees ``(w, s, e, n)``, NEVER ``crs``'s own units (issue
+    #: #112): the store's declared bbox run through ``wgs84_bounds``, and
+    #: ``None`` when the store declares none or declares one in a CRS
+    #: this module cannot invert without a projection library.
     bounds: tuple[float, float, float, float] | None
     levels: tuple[ZarrLevel, ...]
     #: Names of the store's own data variables -- consolidated-metadata
@@ -1852,6 +1922,12 @@ async def probe_zarr(
             bounds = tuple(float(v) for v in bounds_raw)  # type: ignore[assignment]
         except (TypeError, ValueError):
             bounds = None
+    # Issue #112: the store states its bbox in its OWN CRS's units, and
+    # every consumer of a record's ``bounds`` -- TileJSON 3.0, the
+    # catalog index, WMTS's tile-matrix limits, OGC API's bbox -- wants
+    # WGS84 degrees. Converted here, at the one place a store's own
+    # declared bbox and its own declared CRS are both in hand.
+    bounds = wgs84_bounds(bounds, crs)
 
     levels = _levels_from_multiscales(attributes.get("multiscales"), default_crs=crs)
     if levels is None:

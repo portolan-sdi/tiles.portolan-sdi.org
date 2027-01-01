@@ -21,7 +21,7 @@ import httpx
 import pytest
 from _raster_fixtures import build_cog_bytes
 
-from portolan_tiles_sync import ids, probe, rasters
+from portolan_tiles_sync import documents, ids, probe, rasters
 from portolan_tiles_sync.models import AssetRef, Collection
 from portolan_tiles_sync.probe import CogProbe, Limiter, ProbeFailure, ZarrProbe
 
@@ -417,11 +417,14 @@ def test_probe_zarr_reads_the_object_form_of_multiscales():
     result = _run_probe_zarr(body)
     assert isinstance(result, ZarrProbe)
     assert result.crs == "EPSG:3857"
-    assert result.bounds == (
-        732113.8597653955,
-        4227273.410113395,
-        2072513.5879580292,
-        5959030.723179791,
+    # Issue #112: the store's own ``spatial:bbox`` is in EPSG:3857 METRES
+    # (732113.86, 4227273.41, 2072513.59, 5959030.72); a record's bounds
+    # are always WGS84 degrees, so the probe converts.
+    # The expected values are pyproj's own EPSG:3857 -> EPSG:4326
+    # transform of that bbox, which this module's closed-form inverse
+    # reproduces to 1e-11.
+    assert result.bounds == pytest.approx(
+        (6.576690699429908, 35.46514406990912, 18.617706326080857, 47.10378385917487)
     )
     assert len(result.levels) == 12
     assert result.levels[0].zoom == 18
@@ -447,6 +450,61 @@ def test_probe_zarr_with_no_multiscales_records_one_level():
     assert isinstance(result, ZarrProbe)
     assert len(result.levels) == 1
     assert result.levels[0].zoom == 14
+
+
+def test_italy_zarr_record_and_tilejson_carry_degrees_not_metres():
+    """Issue #112, end to end: the real Italy store's record, its catalog
+    index entry and its TileJSON all frame Italy in WGS84 degrees. Before
+    the fix every one of them carried EPSG:3857 metres, which put
+    ``center`` at (1402313.72, 5093152.07) and made every client that
+    frames a layer from bounds show nothing."""
+    asset = AssetRef(
+        key="data", href="https://example.com/italy.zarr", type=rasters.ZARR_TYPE_PREFIX
+    )
+    collection = _collection(
+        catalog="agea-it-aerial-ortho", id="orthophoto-mosaic", zarr_assets=(asset,)
+    )
+    found, _ = rasters.candidates(collection)
+    probes = {asset.href: _run_probe_zarr((FIXTURES / "italy_zarr.json").read_bytes())}
+    built, warnings = rasters.records(found, probes, previous={}, now="2026-01-01T00:00:00Z")
+    assert warnings == []
+    record = built["agea-it-aerial-ortho/orthophoto-mosaic"]
+    record["presets"] = {"natural": {"title": "Natural colour", "source": "rgb"}}
+
+    west, south, east, north = record["bounds"]
+    assert (6.0, 35.0) < (west, south) and (east, north) < (19.0, 48.0)
+
+    tilejson = documents.build_raster_tilejson(
+        "agea-it-aerial-ortho/orthophoto-mosaic", "natural", record
+    )
+    assert tilejson["bounds"] == record["bounds"]
+    lon, lat, _zoom = tilejson["center"]
+    assert 6.0 < lon < 19.0 and 35.0 < lat < 48.0
+
+    entry = documents._catalog_raster_entry("agea-it-aerial-ortho/orthophoto-mosaic", record)
+    assert entry["bounds"] == record["bounds"]
+
+
+@pytest.mark.parametrize(
+    ("crs", "bounds", "expected"),
+    [
+        ("EPSG:4326", (6.5, 35.4, 18.6, 47.0), (6.5, 35.4, 18.6, 47.0)),
+        ("EPSG:32633", (300000.0, 3900000.0, 700000.0, 5200000.0), None),
+        (None, (1.0, 2.0, 3.0, 4.0), None),
+    ],
+)
+def test_wgs84_bounds_passes_through_degrees_and_refuses_what_it_cannot_invert(
+    crs, bounds, expected
+):
+    """A geographic CRS is already degrees; a CRS this module cannot
+    invert without a projection library yields no bounds at all rather
+    than wrong ones (the same ``None`` every COG record carries)."""
+    assert probe.wgs84_bounds(bounds, crs) == expected
+
+
+def test_wgs84_bounds_clamps_a_bbox_past_the_projection_limit():
+    converted = probe.wgs84_bounds((-3e7, -3e7, 3e7, 3e7), "EPSG:3857")
+    assert converted == pytest.approx((-180.0, -85.0511, 180.0, 85.0511), abs=1e-3)
 
 
 def test_probe_zarr_refuses_metadata_over_the_byte_cap():

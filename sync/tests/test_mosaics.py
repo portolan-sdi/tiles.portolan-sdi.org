@@ -2932,6 +2932,47 @@ def test_admit_within_budget_defers_what_does_not_fit_and_names_each_one():
     )
 
 
+def test_a_budget_exempt_mosaics_scan_volume_is_still_reported():
+    """Review of #111: `ADMIT_OPTED_IN`/`ADMIT_SERVING` are exempt from the
+    BUDGET, and deliberately so -- but their items are still scanned every
+    run, and this summary line is the one cost number the runbook teaches
+    an operator to read. Counting an exempt record among "N mosaic(s)
+    built" while leaving its items out of the figure beside it
+    under-reported real per-run scan work by the whole of the largest
+    record on the service (one exempt band-group record measured ~1.0M
+    items a night). Reported BESIDE `spent`, never added to it: adding it
+    would change what the budget means."""
+    decisions, warnings = mosaics.admit_within_budget(
+        _priced(
+            ("budgeted", 10, mosaics.ADMIT_NEW),
+            ("opted-in", 1000, mosaics.ADMIT_OPTED_IN),
+            ("serving", 500, mosaics.ADMIT_SERVING),
+            ("deferred", 5000, mosaics.ADMIT_NEW),
+        ),
+        budget=100,
+    )
+    assert [(d.key, d.admitted) for d in decisions] == [
+        ("budgeted", True),
+        ("opted-in", True),
+        ("serving", True),
+        ("deferred", False),
+    ]
+    # `spent` still counts only what the budget governs...
+    assert "3 mosaic(s) built with 10 of 100 items" in warnings[-1]
+    # ...and the exempt volume is visible rather than silent.
+    assert "2 budget-exempt mosaic(s) scanned a further 1500 items" in warnings[-1]
+
+
+def test_a_run_with_no_exempt_mosaic_says_nothing_about_exemption():
+    """The clause is absent, not zeroed -- a run that fits still says
+    nothing, exactly as before."""
+    _decisions, warnings = mosaics.admit_within_budget(
+        _priced(("small", 10, mosaics.ADMIT_NEW), ("huge", 500, mosaics.ADMIT_NEW)),
+        budget=100,
+    )
+    assert "budget-exempt" not in warnings[-1]
+
+
 def test_a_stepped_candidate_too_big_for_the_whole_budget_degrades_to_plain():
     """Task 3's deferred minor, now in scope: a stepped candidate whose
     ``count x scan_count`` exceeds the WHOLE budget used to be "deferred

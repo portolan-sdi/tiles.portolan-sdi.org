@@ -567,6 +567,19 @@ def _stack_band_group(images: list[Any], group: tuple[str, ...]) -> Any:
     # a ``len(images) != len(group)`` arm here was dead code that read
     # like a second, independent guard).
     if any(image.count != 1 for image in images):
+        # Logged where it is RAISED, because it is caught inside
+        # `mosaic_reader`'s own per-candidate loop (`_MOSAIC_ALLOWED_EXCEPTIONS`)
+        # and never reaches a handler of ours -- so without this line an
+        # operator cannot tell a genuinely sparse quadkey from a publisher's
+        # broken band COG silently degrading every tile that touches it
+        # (review of #111).
+        logger.warning(
+            "band group not stackable, item dropped from this tile: "
+            "%d single-band reads declared, %s bands read (%s)",
+            len(group),
+            [image.count for image in images],
+            ", ".join(group),
+        )
         raise _ShortBandGroup(
             f"{len(group)} single-band reads declared, "
             f"{[image.count for image in images]} bands read"
@@ -645,7 +658,23 @@ def _render_mosaic_tile(cache, mosaic_cache, record, preset, z, x, y, timings):
         # a 404, a timeout, a band that is not single-band -- propagates
         # out of this call, so ``_MOSAIC_ALLOWED_EXCEPTIONS`` drops the
         # whole ITEM rather than serving a partial colour.
-        return _stack_band_group([_read_band(href, *args, **kwargs) for href in group], group)
+        try:
+            images = [_read_band(href, *args, **kwargs) for href in group]
+        except _ShortBandGroup:
+            raise
+        except Exception as error:
+            # Same invisibility as above: `mosaic_reader` swallows this to
+            # drop the ITEM, which is the right behaviour (17's per-asset
+            # failure rule at group granularity) but left no trace at all of
+            # WHICH band of which item failed (review of #111). Re-raised
+            # unchanged -- this only narrates.
+            logger.warning(
+                "band group read failed, item dropped from this tile: %s (%s)",
+                error,
+                ", ".join(group),
+            )
+            raise
+        return _stack_band_group(images, group)
 
     t0 = time.perf_counter()
     with rasterio.Env(**GDAL_ENV):

@@ -18,9 +18,11 @@ one, each still covering the one requested tile exactly.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
@@ -1752,3 +1754,46 @@ def test_a_group_that_cannot_produce_every_band_is_never_rendered_short(tmp_path
     resp = _request_mosaic_tile(tmp_path, groups=[tuple(group)])
     assert resp.status_code == 204
     assert resp.content == b""
+
+
+def test_a_group_that_cannot_be_stacked_says_so_in_the_log(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """Review of #111: the 204 above is correct, and was also SILENT.
+
+    `_ShortBandGroup` is caught inside `mosaic_reader`'s own per-candidate
+    loop (`_MOSAIC_ALLOWED_EXCEPTIONS`) and reaches no handler of ours, so
+    an operator had no way to tell a genuinely sparse quadkey from a
+    publisher's broken band COG degrading every tile that touches it."""
+    group = list(_good_group(tmp_path))
+    wrong_width = tmp_path / "a_B03_rgb.tif"
+    write_rgb_cog(wrong_width)
+    group[1] = str(wrong_width)
+
+    with caplog.at_level(logging.WARNING, logger="portolan_raster_data.app"):
+        resp = _request_mosaic_tile(tmp_path, groups=[tuple(group)])
+    assert resp.status_code == 204
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("band group not stackable" in message for message in messages), messages
+    # It must name the band that broke, not merely that something did.
+    assert any(str(wrong_width) in message for message in messages), messages
+
+
+def test_the_item_cap_says_when_it_thinned_a_tile(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """Also review of #111: 17 names the cap as a real coverage risk for
+    dense collections, and truncation left no trace either."""
+    groups = [
+        _good_group(tmp_path, name=f"item{i}", values=(-32768, -32768, -32768))
+        for i in range(MAX_MOSAIC_ITEMS_PER_TILE + 3)
+    ]
+    with caplog.at_level(logging.INFO, logger="portolan_raster_data.mosaic"):
+        resp = _request_mosaic_tile(tmp_path, groups=groups)
+    assert resp.status_code == 204
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        f"{len(groups)} items cover this quadkey" in message
+        and f"first {MAX_MOSAIC_ITEMS_PER_TILE}" in message
+        for message in messages
+    ), messages

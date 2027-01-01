@@ -1387,6 +1387,8 @@ def admit_within_budget(
     admitted: set[int] = set()
     plain_only: set[int] = set()
     spent = 0
+    exempt_spent = 0
+    exempt_count = 0
     deferred: list[tuple[str, int, int]] = []
     degraded: list[tuple[str, int, int, int]] = []
     oversized: list[tuple[str, int, bool]] = []
@@ -1405,6 +1407,18 @@ def admit_within_budget(
             continue
         if candidate.tier in _BUDGET_EXEMPT_TIERS:
             # Exempt, not merely preferred: see _BUDGET_EXEMPT_TIERS.
+            #
+            # Exempt from the BUDGET, but not from the reckoning: its items
+            # are still scanned every run, and the summary line below is the
+            # one cost number the runbook teaches an operator to read.
+            # Leaving exempt volume out of it under-reported real per-run
+            # scan work by the whole of the largest record on the service
+            # (review of #111 measured ~1.0M items/night for one exempt
+            # band-group record alone), so it is tracked separately and
+            # reported beside `spent` rather than added to it -- adding it
+            # would change what the budget MEANS.
+            exempt_spent += count * max(1, candidate.scan_count)
+            exempt_count += 1
             admitted.add(index)
             continue
         # Per PASS over the mirror, not per mirror: a stepped mosaic
@@ -1496,9 +1510,15 @@ def admit_within_budget(
                 f"this run's remaining mosaic item budget ({spent} of "
                 f"{budget} spent, MAX_MOSAIC_ITEMS_PER_RUN)"
             )
+        exempt = (
+            f"; {exempt_count} budget-exempt mosaic(s) scanned a further "
+            f"{exempt_spent} items"
+            if exempt_count
+            else ""
+        )
         warnings.append(
             f"mosaic item budget: {len(admitted)} mosaic(s) built with {spent} of "
-            f"{budget} items; {len(deferred)} deferred"
+            f"{budget} items; {len(deferred)} deferred{exempt}"
         )
     return decisions, warnings
 

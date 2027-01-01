@@ -52,12 +52,15 @@ document remains in the bucket.
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Mapping
 from threading import Lock
 from typing import Any
 
 from .manifest import fetch_url
+
+logger = logging.getLogger(__name__)
 
 #: task-17 brief (the engine's own constant, parenthetically named in
 #: §17/§18's own text): at most this many of a quadkey's own ITEMS are
@@ -207,6 +210,21 @@ def hrefs_for_tile(
     if not isinstance(indices, list):
         return []
     groups: list[tuple[str, ...]] = []
+    if len(indices) > MAX_MOSAIC_ITEMS_PER_TILE:
+        # Review of #111: the cap silently thinned a tile's coverage, with
+        # no way for an operator to tell "this quadkey is genuinely sparse"
+        # from "this quadkey has 40 items and we read 8 of them". 17 names
+        # the thinning as a real risk for dense collections, so it is at
+        # least countable in the logs rather than invisible.
+        logger.info(
+            "mosaic tile %d/%d/%d: %d items cover this quadkey, reading the "
+            "first %d (MAX_MOSAIC_ITEMS_PER_TILE)",
+            z,
+            x,
+            y,
+            len(indices),
+            MAX_MOSAIC_ITEMS_PER_TILE,
+        )
     # Truncate BEFORE materialising the tuples, so the cap counts items
     # whatever a group's band count is (``MAX_MOSAIC_ITEMS_PER_TILE``).
     for index in indices[:MAX_MOSAIC_ITEMS_PER_TILE]:

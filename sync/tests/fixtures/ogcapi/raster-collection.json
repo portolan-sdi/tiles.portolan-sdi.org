@@ -30,6 +30,18 @@
       "type": "application/json",
       "title": "Tiles",
       "href": "https://tiles.portolan-sdi.org/ogc/trimet/collections/trimet%2Fimagery/tiles"
+    },
+    {
+      "rel": "describedby",
+      "type": "application/json",
+      "title": "TileJSON for preset 'classes' (lists steps and default_step)",
+      "href": "https://tiles.portolan-sdi.org/raster/trimet/imagery/classes/tilejson.json"
+    },
+    {
+      "rel": "describedby",
+      "type": "application/json",
+      "title": "TileJSON for preset 'natural' (lists steps and default_step)",
+      "href": "https://tiles.portolan-sdi.org/raster/trimet/imagery/natural/tilejson.json"
     }
   ]
 }

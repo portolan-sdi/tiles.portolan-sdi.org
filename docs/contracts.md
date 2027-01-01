@@ -1727,7 +1727,13 @@ document families or in neither.
 `/raster/{raster ID}/{preset}/{datetime}/{tileMatrix}/{tileCol}/{tileRow}.png`
 — a legal RFC 6570 template (`ogcapi._raster_item_links`), so the one href
 a client already holds also covers every declared step, not just the
-default. Unlike §15's WMTS `<Dimension>`, this collection's `extent`
+default. **The values valid to substitute for `{datetime}` are this
+record's own step labels, exactly as its per-preset TileJSON's `steps`
+array lists them (§8) — never an RFC 3339 instant, despite the
+placeholder's name** (finding 7b, 2027-01-01 adversarial review): a
+client that builds `2025-10-01T00:00:00Z` from the name alone 404s; one
+built from a `steps` entry like `"2025.Q4"` resolves. Unlike §15's WMTS
+`<Dimension>`, this collection's `extent`
 carries **no** `temporal` member: a declared step label (`"2025.Q4"`) is a
 publisher partition, not a verified RFC 3339 date-time, and
 `extent.temporal.interval` is a position strict OGC API clients parse as

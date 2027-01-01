@@ -622,21 +622,38 @@ def _raster_collection_entry(
         preserve_newlines=True,
     )
     base = f"{PUBLIC_BASE}/ogc/{catalog}/collections/{encoded_collection_id(raster_id)}"
+    links = [
+        {"rel": "self", "type": "application/json", "title": title, "href": base},
+        {
+            "rel": _RASTER_TILESETS_LINK_REL,
+            "type": "application/json",
+            "title": "Tiles",
+            "href": f"{base}/tiles",
+        },
+    ]
+    # F7a (2027-01-01 adversarial review, finding 7): extent.temporal is
+    # deliberately omitted above (R13) and the item link's {datetime}
+    # segment is templated, not enumerated, so without this a step-aware
+    # OGC-JSON agent has no way to discover this record's step values
+    # short of parsing WMTS XML. One describedby link per preset, pointing
+    # at that preset's own TileJSON -- which carries steps/default_step,
+    # contracts.md §8 -- closes the dead end.
+    for preset_id in sorted(record["presets"]):
+        links.append(
+            {
+                "rel": "describedby",
+                "type": "application/json",
+                "title": f"TileJSON for preset '{preset_id}' (lists steps and default_step)",
+                "href": documents.raster_tilejson_url(raster_id, preset_id),
+            }
+        )
     return {
         "id": collection_id(raster_id),
         "title": title,
         "description": description,
         "extent": {"spatial": {"bbox": [bbox], "crs": CRS84}},
         "crs": [CRS_3857],
-        "links": [
-            {"rel": "self", "type": "application/json", "title": title, "href": base},
-            {
-                "rel": _RASTER_TILESETS_LINK_REL,
-                "type": "application/json",
-                "title": "Tiles",
-                "href": f"{base}/tiles",
-            },
-        ],
+        "links": links,
     }
 
 

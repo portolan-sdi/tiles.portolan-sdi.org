@@ -240,9 +240,9 @@ lists what data exists; this service serves tiles for it.
   own imagery under your own provider's terms.
 - **Keyless, CORS-open, rate-limited.** There is no account or API key.
   Every response carries `Access-Control-Allow-Origin: *`. A WAF rule
-  returns `429` above 3,000 requests per 5 minutes from one IP. Two
+  returns `429` above 12,000 requests per 5 minutes from one IP. Two
   exceptions matter when budgeting a crawl: the limit for `/rendered/*`
-  is 600, and the limit for `/raster/*` is 12,000.
+  is 2,400, and the limit for `/raster/*` is 48,000.
 
 ## What not to do
 

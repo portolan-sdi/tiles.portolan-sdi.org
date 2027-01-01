@@ -1585,6 +1585,201 @@ def test_a_payload_with_odd_key_or_href_types_cannot_raise_out_of_the_step():
 
 
 # ---------------------------------------------------------------------------
+# shard_mosaic / _shards_at: a band-group (polymorphic ``items``) payload
+# ---------------------------------------------------------------------------
+
+_single_asset_mosaic = _naip_shaped_mosaic
+
+# Captured (2027-01-01) from ``mosaics.shard_mosaic(_naip_shaped_mosaic(29_738))``
+# against the pre-task-5 code, before ``_shards_at``/``shard_mosaic`` learned
+# about band groups at all -- the oracle for "a single-asset mosaic shards
+# exactly as before", not a number chosen to make the test pass.
+_EXPECTED_SINGLE_ASSET_SHARDING_SHA256 = (
+    "cc22d9bd4c8b8c1891d68b4b644048d3773c1cc0ab0874753ab3a4c93c45897d"
+)
+
+
+def _band_group_mosaic(
+    n_items: int, *, asset_keys: tuple[str, ...] = ("B04", "B03", "B02")
+) -> dict:
+    """A built-``mosaic_for``-shaped BAND-GROUP payload with ``n_items``
+    Sentinel-2-shaped items across ``asset_keys`` (composite order) --
+    synthesized in memory for the same reason ``_naip_shaped_mosaic`` is:
+    the thing under test is how ``shard_mosaic`` splits a payload, never a
+    real parquet scan. Laid out across the same CONUS-shaped grid as that
+    fixture so the quadkey distribution (and therefore the shard count at
+    a given item count) is directly comparable to the flat case."""
+    west, south, north = -125.0, 24.5, 49.0
+    columns = int(59 / _NAIP_QUAD_DEGREES)
+    items_by_key: dict[str, list[str]] = {asset_key: [] for asset_key in asset_keys}
+    tiles: dict[str, list[int]] = {}
+    index = 0
+    count = 0
+    while count < n_items:
+        x0 = west + (index % columns) * _NAIP_QUAD_DEGREES
+        y0 = south + (index // columns) * _NAIP_QUAD_DEGREES
+        if y0 > north:
+            break
+        for asset_key in asset_keys:
+            items_by_key[asset_key].append(
+                "https://data.source.coop/tge-labs/sentinel-2-quarterly-cloudless-mosaics/"
+                f"2025.Q4/{asset_key}/"
+                f"{int((x0 + 180) * 100):05d}_{int((y0 + 90) * 100):05d}.tif"
+            )
+        for quadkey in mosaics.quadkeys_for_bbox(
+            [x0, y0, x0 + _NAIP_QUAD_DEGREES, y0 + _NAIP_QUAD_DEGREES],
+            mosaics.MOSAIC_QUADKEY_ZOOM,
+        ):
+            tiles.setdefault(quadkey, []).append(count)
+        count += 1
+        index += 1
+    return {
+        "quadkey_zoom": mosaics.MOSAIC_QUADKEY_ZOOM,
+        "minzoom": 12,
+        "maxzoom": 22,
+        "bounds": [west, south, -66.0, north],
+        "items": {asset_key: items_by_key[asset_key] for asset_key in asset_keys},
+        "assets": list(asset_keys),
+        "tiles": {quadkey: tiles[quadkey] for quadkey in sorted(tiles)},
+        "item_count": count,
+    }
+
+
+def test_a_single_asset_mosaic_shards_exactly_as_before():
+    """The 101 live mosaics regression constraint: teaching ``shard_mosaic``/
+    ``_shards_at`` about band groups must not change one byte of a flat
+    (single-asset) mosaic's sharded output."""
+    import hashlib
+
+    from portolan_tiles_sync.siteio import compact_json_body
+
+    mosaic = _single_asset_mosaic(29_738)
+    root, shards = mosaics.shard_mosaic(mosaic)
+    assert "assets" not in root
+    for shard in shards.values():
+        assert set(shard) == {"quadkey_zoom", "items", "tiles"}
+    payload = {"root": root, "shards": {key: shards[key] for key in sorted(shards)}}
+    digest = hashlib.sha256(compact_json_body(payload).encode("utf-8")).hexdigest()
+    assert digest == _EXPECTED_SINGLE_ASSET_SHARDING_SHA256
+
+
+def test_a_sharded_band_group_root_declares_band_order():
+    root, shards = mosaics.shard_mosaic(_band_group_mosaic(5_000), target_bytes=4096)
+    assert root["assets"] == ["B04", "B03", "B02"]
+    assert shards
+    for shard in shards.values():
+        assert set(shard["items"]) == {"B04", "B03", "B02"}
+        # contracts.md §8: ``assets`` rides on every shard that carries
+        # ``items``, not only on the root, so a client holding one shard
+        # never needs to re-fetch the root just to learn the band order.
+        assert shard["assets"] == ["B04", "B03", "B02"]
+
+
+def test_prefix_len_accounts_for_three_bands_of_hrefs():
+    """Sentinel-2's own shape: 29,738 items x 3 bands. Measured, not
+    assumed -- the search widens ``prefix_len`` to account for three href
+    columns per row rather than the one the adaptive loop was tuned
+    against."""
+    from portolan_tiles_sync.siteio import compact_json_body
+
+    mosaic = _band_group_mosaic(29_738)
+    assert mosaic["item_count"] == 29_738
+    root, shards = mosaics.shard_mosaic(mosaic)
+    assert shards, "a 29,738-item band group must actually be sharded, not a no-op"
+    assert all(
+        len(compact_json_body(shard).encode("utf-8")) <= mosaics.MOSAIC_SHARD_TARGET_BYTES
+        for shard in shards.values()
+    )
+    assert root["shard_count"] == len(shards)
+
+
+def test_a_sharded_band_group_resolves_byte_for_byte_the_same_band_hrefs():
+    """The band-group analogue of
+    ``test_a_sharded_mosaic_resolves_byte_for_byte_the_same_hrefs``: for
+    EVERY quadkey and EVERY band, the shard now owning that quadkey
+    resolves the identical href list, in the identical order, as the
+    unsharded payload -- the shared index used to slice every band array
+    really does stay shared across the split."""
+    mosaic = _band_group_mosaic(3_000)
+    root, shards = mosaics.shard_mosaic(mosaic)
+    prefix_len = root["prefix_len"]
+    assert mosaic["tiles"], "fixture must index at least one quadkey"
+    for quadkey, indices in mosaic["tiles"].items():
+        shard = shards[quadkey[:prefix_len]]
+        local_indices = shard["tiles"][quadkey]
+        for asset_key in mosaic["assets"]:
+            resolved = [shard["items"][asset_key][i] for i in local_indices]
+            expected = [mosaic["items"][asset_key][i] for i in indices]
+            assert resolved == expected
+
+
+def test_a_band_group_payload_with_mismatched_array_lengths_is_published_unsharded():
+    """A hand-written or carried-forward band-group payload whose per-band
+    arrays are not all the same length is not a shape ``mosaic_for`` ever
+    emits -- published unsharded rather than risking a misaligned slice,
+    exactly ``test_a_malformed_mosaic_payload_is_published_unsharded``'s
+    rule for the flat case."""
+    payload = {
+        "quadkey_zoom": 2,
+        "minzoom": 2,
+        "maxzoom": 22,
+        "bounds": [0, 0, 1, 1],
+        "items": {"B04": ["https://example.com/r.tif"], "B03": []},
+        "assets": ["B04", "B03"],
+        "tiles": {"00": [0]},
+        "item_count": 1,
+    }
+    root, shards = mosaics.shard_mosaic(payload)
+    assert root == payload
+    assert shards == {}
+
+
+def test_a_band_group_payload_with_a_null_band_href_drops_that_index():
+    """Defensive, matching the flat-array rule
+    (``test_a_payload_with_odd_key_or_href_types_cannot_raise_out_of_the_step``):
+    an index whose href is missing or non-string in ANY band is dropped
+    from every band's shard array, never raising mid-split."""
+    payload = {
+        "quadkey_zoom": 2,
+        "minzoom": 2,
+        "maxzoom": 22,
+        "bounds": [0, 0, 1, 1],
+        "items": {
+            "B04": ["https://example.com/r.tif", None],
+            "B03": ["https://example.com/g.tif", "https://example.com/g2.tif"],
+        },
+        "assets": ["B04", "B03"],
+        "tiles": {"00": [0, 1]},
+        "item_count": 2,
+    }
+    root, shards = mosaics.shard_mosaic(payload)
+    assert root["assets"] == ["B04", "B03"]
+    assert shards["0"]["tiles"]["00"] == [0]
+    assert shards["0"]["items"] == {
+        "B04": ["https://example.com/r.tif"],
+        "B03": ["https://example.com/g.tif"],
+    }
+    assert shards["0"]["assets"] == ["B04", "B03"]
+
+
+def test_band_group_documents_for_carries_assets_through_every_document():
+    """End to end through ``documents_for``: the root AND every shard key
+    the record publishes carry ``assets``, closing the gap the preflight
+    recon found (``shard_mosaic``'s root allowlist and ``_shards_at``'s
+    per-shard carry-over used to drop it silently)."""
+    mosaic = _band_group_mosaic(40)
+    docs = mosaics.documents_for(
+        {"rasters": {"cat/col/mosaic/B04-B03-B02": {"kind": "cog-mosaic", "mosaic": mosaic}}}
+    )
+    root_key = "raster/cat/col/mosaic/B04-B03-B02/mosaic.json"
+    assert docs[root_key]["assets"] == ["B04", "B03", "B02"]
+    shard_docs = {key: doc for key, doc in docs.items() if key != root_key}
+    assert shard_docs
+    for doc in shard_docs.values():
+        assert doc["assets"] == ["B04", "B03", "B02"]
+
+
+# ---------------------------------------------------------------------------
 # End-to-end through manifest.prepare_manifests: opt-in, absent by default
 # ---------------------------------------------------------------------------
 

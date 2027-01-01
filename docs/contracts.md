@@ -2557,9 +2557,9 @@ key, plus a sibling `assets` naming the band order:
   collapses into one array holding the item twice under an `assets` list
   claiming two bands — not a shape this section permits — and
   de-duplicating it silently instead would publish a two-band group
-  under a three-band id. (`mosaics.shard_mosaic`'s root is
-  an explicit allowlist and does not carry `assets`, so a band-group
-  payload is not publishable until it does.)
+  under a three-band id. `mosaics.shard_mosaic`/`_shards_at` carry
+  `assets` through the split (task-5 brief) — see the "Sharded by
+  quadkey prefix" paragraphs below, which this used to note as a gap.
 - Href resolution — the one step a client cannot skip or substitute
   another URL join for. A STAC item's asset href is relative to the
   **item**, and `items.parquet` does not say where the item is, so the
@@ -2641,25 +2641,40 @@ key, plus a sibling `assets` naming the band order:
 is never published as one document. `mosaics.documents_for` writes, per
 mosaic record:
 
-- `raster/{id}/mosaic.json` — the **root**, exactly these eight keys and
-  nothing else: `quadkey_zoom`, `prefix_len`, `minzoom`, `maxzoom`,
-  `bounds`, `item_count` (all carried straight from the payload above)
-  plus `shard_count` and `shards` (the sorted list of prefixes that were
-  actually written). No `items`, no `tiles`: this is the document every
-  request fetches first, and it stays small — 354 bytes for national
-  NAIP, under 4 KiB for anything measured.
+- `raster/{id}/mosaic.json` — the **root**, exactly these eight keys for
+  a single-asset mosaic and nothing else: `quadkey_zoom`, `prefix_len`,
+  `minzoom`, `maxzoom`, `bounds`, `item_count` (all carried straight from
+  the payload above) plus `shard_count` and `shards` (the sorted list of
+  prefixes that were actually written). For a **band group** it carries
+  one ninth key, `assets` (the payload's own band order, task-5 brief) —
+  so a client can learn the composite order before fetching a single
+  shard. No `items`, no `tiles`: this is the document every request
+  fetches first, and it stays small — 354 bytes for national NAIP, under
+  4 KiB for anything measured.
 - `raster/{id}/mosaic/{prefix}.json` — one **shard** per quadkey prefix
-  present, exactly three keys: `quadkey_zoom` (the root's own value,
-  repeated so a shard reads standalone), `items` and `tiles`. A shard's
-  `tiles` holds only the quadkeys under its prefix, and its `items` only
-  the hrefs those quadkeys reference, indexed **shard-locally** — an
-  href referenced from two shards is written once in each. Within one
-  quadkey the payload's own first-wins index order is preserved exactly,
-  so §17's `MAX_MOSAIC_ASSETS_PER_TILE` truncation sees the same first 8
-  hrefs it saw before sharding. A prefix is base-4 digits only, so it
-  needs no escaping and has no case convention (unlike
-  `lookup/{prefix}.json`'s two hex characters, whose pattern this
-  otherwise mirrors).
+  present, exactly three keys for a single-asset mosaic: `quadkey_zoom`
+  (the root's own value, repeated so a shard reads standalone), `items`
+  and `tiles`. `items` is the same polymorphic shape the unsharded
+  payload carries (the `assets` bullet above): a flat array for a
+  single-asset mosaic, or, for a band group, a `dict[str, list[str]]` of
+  equal-length per-band arrays — and such a shard carries a fourth key,
+  `assets`, the root's own band order repeated (`mosaics._shards_at`),
+  so one shard is readable on its own with no round trip to the root to
+  learn which array is which band. A shard's `tiles` holds only the
+  quadkeys under its prefix; its `items` (every band's array alike) holds
+  only the hrefs those quadkeys reference, indexed **shard-locally** —
+  ONE index shared across every band array, so `items[assets[n]][i]` is
+  still band `n` of item `i` after the split exactly as it was before it.
+  An href referenced from two shards is written once in each, and for a
+  band group that de-duplication is on the whole band TUPLE at an index,
+  never on one band's href alone — two rows are the same item in one
+  shard only when every band's resolved href matches, the unsharded
+  payload's own rule. Within one quadkey the payload's own first-wins
+  index order is preserved exactly, so §17's `MAX_MOSAIC_ASSETS_PER_TILE`
+  truncation sees the same first 8 hrefs (or band-tuples) it saw before
+  sharding. A prefix is base-4 digits only, so it needs no escaping and
+  has no case convention (unlike `lookup/{prefix}.json`'s two hex
+  characters, whose pattern this otherwise mirrors).
 
 `prefix_len` is chosen **per mosaic**, not fixed: the smallest length
 from 1 up to `quadkey_zoom` whose largest shard fits

@@ -2446,13 +2446,14 @@ def step_document_key(raster_id: str, step: str) -> str:
 
 
 def _shards_at(
-    items: Sequence[str],
+    items: Sequence[str] | Mapping[str, Sequence[str]],
     tiles: Mapping[str, Sequence[int]],
     prefix_len: int,
     quadkey_zoom: int = MOSAIC_QUADKEY_ZOOM,
+    assets: Sequence[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Every shard of one mosaic payload at ``prefix_len``, keyed by
-    quadkey prefix (#42).
+    quadkey prefix (#42, #36 G5; task-5 brief for the band-group case).
 
     Each shard is self-contained: its own ``items`` holds only the hrefs
     its own quadkeys reference, and its ``tiles`` lists index into THAT
@@ -2462,14 +2463,40 @@ def _shards_at(
     shards are whole quadkey subtrees, so only an item straddling a
     subtree boundary pays it at all.
 
+    ``items`` is polymorphic exactly as ``mosaic_for``'s own document is
+    (contracts.md §8): a flat ``Sequence[str]`` for a single-asset
+    mosaic, or a ``Mapping[str, Sequence[str]]`` of equal-length per-band
+    arrays for a band group. The two cases share ONE index mapping --
+    built from the whole band TUPLE at an index, never from one band
+    alone -- so a shard's own per-band arrays stay parallel and every
+    ``tiles`` entry re-points into them exactly as it re-points into the
+    unsharded arrays: position ``i`` of every band array a shard carries
+    is still one item's red/green/blue. The flat case is untouched by
+    this: it is the same one-href-per-index mapping as before, in the
+    same code path, so a single-asset mosaic shards byte for byte as it
+    did before band groups existed.
+
     Deterministic: quadkeys are walked in sorted order, so a shard's own
     ``items`` order (and therefore every index in it) is a pure function
     of the payload, and within one quadkey the payload's own first-wins
     index order is preserved exactly -- the engine's
     ``MAX_MOSAIC_ASSETS_PER_TILE`` truncation sees the same first 8 items
-    it saw before sharding."""
+    it saw before sharding.
+
+    ``assets`` is ``shard_mosaic``'s own resolved band order (contracts.md
+    §8), carried verbatim onto every shard this call creates that holds a
+    band group -- never re-derived from one shard's own ``items`` dict,
+    since a client holding only a shard has nowhere else to learn it."""
+    band_keys = tuple(items) if isinstance(items, Mapping) else None
+    if band_keys is None:
+        length = len(items)
+    elif band_keys:
+        length = len(items[band_keys[0]])
+    else:
+        length = 0
+
     shards: dict[str, dict[str, Any]] = {}
-    local_indices: dict[str, dict[str, int]] = {}
+    local_indices: dict[str, dict[Any, int]] = {}
     # Non-string keys and non-string hrefs are dropped rather than
     # carried: ``mosaic_for`` never writes either, the engine's own
     # ``hrefs_for_tile`` already refuses both, and this function runs
@@ -2481,23 +2508,40 @@ def _shards_at(
         prefix = key[:prefix_len]
         shard = shards.get(prefix)
         if shard is None:
-            shard = {"quadkey_zoom": quadkey_zoom, "items": [], "tiles": {}}
+            shard = {
+                "quadkey_zoom": quadkey_zoom,
+                "items": ({band_key: [] for band_key in band_keys} if band_keys else []),
+                "tiles": {},
+            }
+            if band_keys and assets is not None:
+                shard["assets"] = list(assets)
             shards[prefix] = shard
             local_indices[prefix] = {}
         index_map = local_indices[prefix]
-        shard_items: list[str] = shard["items"]
         local: list[int] = []
         for index in tiles[key]:
-            if not (isinstance(index, int) and 0 <= index < len(items)):
+            if not (isinstance(index, int) and 0 <= index < length):
                 continue
-            href = items[index]
-            if not isinstance(href, str):
-                continue
-            local_index = index_map.get(href)
+            if band_keys:
+                group = tuple(items[band_key][index] for band_key in band_keys)
+                if not all(isinstance(href, str) for href in group):
+                    continue
+                dedup_key: Any = group
+            else:
+                href = items[index]
+                if not isinstance(href, str):
+                    continue
+                dedup_key = href
+            local_index = index_map.get(dedup_key)
             if local_index is None:
-                local_index = len(shard_items)
-                index_map[href] = local_index
-                shard_items.append(href)
+                if band_keys:
+                    local_index = len(shard["items"][band_keys[0]])
+                    for band_key, href in zip(band_keys, dedup_key, strict=True):
+                        shard["items"][band_key].append(href)
+                else:
+                    local_index = len(shard["items"])
+                    shard["items"].append(dedup_key)
+                index_map[dedup_key] = local_index
             local.append(local_index)
         shard["tiles"][key] = local
     return shards
@@ -2536,14 +2580,45 @@ def shard_mosaic(
     alone exceeds the cap is a per-tile-selection problem --
     ``MOSAIC_QUADKEY_ZOOM``'s own note -- not one more shard can fix).
 
+    **``items`` is polymorphic** (task-5 brief, contracts.md §8), exactly
+    as ``mosaic_for`` builds it: a flat ``list[str]`` for a single-asset
+    mosaic, carrying no ``assets`` key anywhere in the split output
+    either (the 101 live mosaics regression constraint -- byte for byte
+    what this function produced before band groups existed); or, for a
+    band group, ``items`` is a ``dict[str, list[str]]`` of EQUAL-LENGTH
+    per-band arrays, and the root, AND every shard that carries ``items``
+    (never only the root), carries a sibling ``assets`` naming the band
+    order -- a client holding one shard never needs the root to learn it.
+    The root's own ``assets`` is the mosaic's declared order when present
+    and non-empty, else ``items``' own key order (defensive only; every
+    document ``mosaic_for`` builds always sets ``assets`` for a group of
+    more than one key).
+
     A payload without a usable ``items``/``tiles`` pair (a malformed or
-    hand-written record) is returned unsharded: ``(dict(mosaic), {})``,
-    exactly the pre-#42 single document, so nothing in the documents step
-    can be made to raise by a shape this function did not expect.
+    hand-written record -- including a band group whose per-band arrays
+    are not all the same length, which no honest ``tiles`` index could
+    address) is returned unsharded: ``(dict(mosaic), {})``, exactly the
+    pre-#42 single document, so nothing in the documents step can be made
+    to raise by a shape this function did not expect.
     """
     items = mosaic.get("items")
     tiles = mosaic.get("tiles")
-    if not isinstance(items, list) or not isinstance(tiles, Mapping):
+    if not isinstance(tiles, Mapping):
+        return dict(mosaic), {}
+
+    assets: list[str] | None = None
+    if isinstance(items, Mapping):
+        if (
+            not items
+            or not all(
+                isinstance(key, str) and isinstance(value, list) for key, value in items.items()
+            )
+            or len({len(value) for value in items.values()}) != 1
+        ):
+            return dict(mosaic), {}
+        declared = mosaic.get("assets")
+        assets = list(declared) if isinstance(declared, list) and declared else list(items)
+    elif not isinstance(items, list):
         return dict(mosaic), {}
 
     quadkey_zoom = mosaic.get("quadkey_zoom")
@@ -2553,14 +2628,14 @@ def shard_mosaic(
     shards: dict[str, dict[str, Any]] = {}
     prefix_len = quadkey_zoom
     for candidate in range(1, quadkey_zoom + 1):
-        shards = _shards_at(items, tiles, candidate, quadkey_zoom)
+        shards = _shards_at(items, tiles, candidate, quadkey_zoom, assets=assets)
         prefix_len = candidate
         if candidate == quadkey_zoom:
             break
         if max((_shard_bytes(shard) for shard in shards.values()), default=0) <= target_bytes:
             break
 
-    root = {
+    root: dict[str, Any] = {
         "quadkey_zoom": quadkey_zoom,
         "prefix_len": prefix_len,
         "minzoom": mosaic.get("minzoom"),
@@ -2570,6 +2645,8 @@ def shard_mosaic(
         "shard_count": len(shards),
         "shards": sorted(shards),
     }
+    if assets is not None:
+        root["assets"] = assets
     return root, shards
 
 

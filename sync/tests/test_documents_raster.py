@@ -258,8 +258,9 @@ def test_a_presets_bloated_single_step_record_is_removed_not_mutilated():
     """Finding 2: an over-cap record whose size is NOT step-driven is
     removed from ``full["rasters"]`` in the trim pass -- so full.json,
     TileJSON, WMTS, OGC and manifest/raster.json stop advertising it
-    together -- with its time axis left intact rather than mutilated for
-    nothing."""
+    together. Its single-step axis cannot be trimmed at all (the record's
+    own ``read_url`` names that step), so it comes out untouched, and the
+    record's one warning is the removal."""
     record = _series_record(
         steps=["2000-01"],
         default_step="2000-01",
@@ -271,13 +272,46 @@ def test_a_presets_bloated_single_step_record_is_removed_not_mutilated():
     documents.trim_raster_time_axes(rasters, warnings=warnings)
 
     assert rasters == {}
-    # The axis is untouched -- nothing was gained by shortening it.
+    # The axis is untouched -- there was nothing to shorten.
     assert record["steps"] == ["2000-01"]
     assert list(record["step_urls"]) == ["2000-01"]
     assert len(warnings) == 1, warnings
     assert "synthcat/lst/mosaic/lst" in warnings[0]
     assert "removed" in warnings[0]
-    assert "oldest step(s)" not in warnings[0]
+    assert "0 oldest step(s) dropped" in warnings[0]
+    # Never the kept-record warning: nothing advertises this record now,
+    # so "every step still advertised is still servable" would be false.
+    assert "still servable" not in warnings[0]
+
+
+def test_a_trimmed_preset_less_record_still_reports_the_steps_it_lost():
+    """An over-cap record with NO preset is kept (nothing advertises it,
+    and the catalog index's ``rasters_unrenderable`` array still has to
+    name it) -- but the steps it lost on the way must still be reported,
+    or the axis shrinks in full.json with no record of it anywhere."""
+    labels, step_urls = _long_href_series(400)
+    record = _series_record(
+        steps=labels, default_step=labels[-1], step_urls=step_urls, presets={}
+    )
+    # Over the cap for a reason trimming cannot fix, so the record never
+    # reaches the under-cap branch: the trim grinds its axis to one step
+    # and it is kept anyway, having no preset to advertise.
+    record["levels"] = [{"zoom": index, "href": "x" * 200} for index in range(400)]
+    rasters = {"synthcat/lst/mosaic/lst": record}
+    warnings: list[str] = []
+    documents.trim_raster_time_axes(rasters, warnings=warnings)
+
+    assert set(rasters) == {"synthcat/lst/mosaic/lst"}
+    assert (
+        len(json.dumps(documents._compact_raster_record(record)).encode("utf-8"))
+        > documents.MAX_RASTER_RECORD_BYTES
+    )
+    kept = record["steps"]
+    assert len(kept) < len(labels)
+    assert list(record["step_urls"]) == kept
+    assert len(warnings) == 1, warnings
+    assert "synthcat/lst/mosaic/lst" in warnings[0]
+    assert f"the {len(labels) - len(kept)} oldest step(s)" in warnings[0]
 
 
 def test_an_over_cap_record_is_advertised_by_nothing_at_all(tmp_path):

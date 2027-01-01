@@ -1456,12 +1456,19 @@ def trim_raster_time_axes(
     its byte size. ``build_raster_manifest``'s own cap check then becomes a
     pure assertion -- it can no longer be reached.
 
-    The trim loop also stops as soon as an iteration fails to reduce the
-    serialized size, so a non-step-driven oversize falls through to that
-    removal with its axis intact rather than being mutilated for nothing;
-    and a removed record gets the removal warning ALONE, never the
-    "every step still advertised is still servable" one, which would be
-    false of a record nothing advertises.
+    The trim loop stops when trimming cannot help: at one remaining step,
+    or -- the belt-and-braces case -- when an iteration fails to reduce
+    the serialized size at all. Be honest about what that buys: the
+    compact form really does shrink by a few bytes per label while steps
+    remain, so a colormap-bloated MULTI-step record is still ground down
+    to one step before it is removed. What the removal fixes is the
+    outcome, not the grinding: the record goes whole, with whatever axis
+    it has left, instead of staying half-advertised.
+
+    A removed record gets the removal warning ALONE, never the "every
+    step still advertised is still servable" one, which would be false of
+    a record nothing advertises; a KEPT record that lost steps always gets
+    that one, whether or not it ended up under the cap.
 
     Only a RENDERABLE record (one with presets, ``renderable_rasters``) is
     ever removed: a record with no preset is already excluded from
@@ -1509,12 +1516,28 @@ def trim_raster_time_axes(
             dropped += 1
             after = _compact_size(record)
             if after is not None and after >= size:
-                # Dropping a step bought nothing: whatever is over the cap
-                # is not the axis, so stop before mutilating it further.
+                # Dropping a step bought literally nothing, so nothing
+                # more is to be had from this axis. Rare: a label always
+                # costs a few bytes while steps remain, so in practice the
+                # loop stops at one step instead (see the docstring).
                 size = after
                 break
             size = after
-        if size is None or size <= MAX_RASTER_RECORD_BYTES:
+        # A record is KEPT when it now fits, when its compact form could
+        # not be measured at all, or when it has no preset -- the last
+        # because nothing advertises a preset-less record anyway, while
+        # the catalog index's ``rasters_unrenderable`` array still has to
+        # name it and why.
+        kept_record = (
+            size is None
+            or size <= MAX_RASTER_RECORD_BYTES
+            or not record.get("presets")
+        )
+        if kept_record:
+            # One warning per record: a kept record that lost steps says
+            # so, whether or not it ended up under the cap -- dropping
+            # steps silently would be the same unrecorded mutation this
+            # ruling exists to stop.
             if dropped:
                 kept = list(record.get("steps") or ())
                 collected.append(
@@ -1525,16 +1548,14 @@ def trim_raster_time_axes(
                     "still servable"
                 )
             continue
-        if not record.get("presets"):
-            # Not advertised by any of the four writers in the first place.
-            continue
         rasters.pop(raster_id, None)
         collected.append(
             f"raster {raster_id!r}: its compact manifest record is still {size} bytes "
-            f"after step-trimming, over the {MAX_RASTER_RECORD_BYTES}-byte per-record "
-            "cap, so the whole record is removed -- full.json, its TileJSONs, WMTS and "
-            "OGC stop advertising it together with manifest/raster.json, rather than "
-            "advertising what the engine cannot load"
+            f"after step-trimming ({dropped} oldest step(s) dropped), over the "
+            f"{MAX_RASTER_RECORD_BYTES}-byte per-record cap, so the whole record is "
+            "removed -- full.json, its TileJSONs, WMTS and OGC stop advertising it "
+            "together with manifest/raster.json, rather than advertising what the "
+            "engine cannot load"
         )
 
 

@@ -1922,6 +1922,19 @@ read by raster-data at cold start and refreshed every `MANIFEST_REFRESH_S`
 (60) in the background — the same contract `gateway.json` has (§3), with the
 same "a refresh failure keeps the last good copy" rule.
 
+**Published last, never before the documents it references.** Like
+`manifest/gateway.json` (§3), `manifest/raster.json` is uploaded in
+`publish.py`'s late manifest phase — after every ordinary object of the run,
+in the order `manifest/full.json`, `manifest/raster.json`,
+`manifest/published.json`, `manifest/gateway.json` — so the engine's 60-second
+refresh can never pick up a manifest that advertises a mosaic shard, per-step
+root or per-preset TileJSON this run had not finished uploading. A refused
+delete guard does not change this: it withholds the deletions and nothing
+else, so the late manifests are still published and the invalidation for
+what was uploaded is still created (exit code 3 plus a warning naming
+`--force` still report the refusal, and the withheld keys stay deletion
+candidates for the next run).
+
 **Read via S3, never through the public edge (final review, C1).**
 `manifest/raster.json` is not reachable at `PUBLIC_BASE` -- the edge's own
 route allowlist (§2/§5) never forwards `/manifest/*`, and the site bucket's
@@ -2016,23 +2029,27 @@ record and how many steps were dropped. Skipping the record instead was
 the bug this rule fixes: the compact record vanished while the full one
 stayed, and TileJSON, WMTS and OGC went on advertising a record and an
 axis the engine had never loaded — advertise-then-404. An axis of one step
-is never trimmed away (the record's own `read_url` names it), and the trim
-loop stops as soon as dropping a step does not reduce the serialized size
-— an oversize that is not step-driven (an oversized classification
-colormap in `presets` is the live cause) must not cost the axis, which
-shortening it would not save.
+is never trimmed away (the record's own `read_url` names it), which is
+where the loop stops when trimming cannot close the gap — a label costs a
+few bytes while steps remain, so an oversize that is not step-driven (an
+oversized classification colormap in `presets` is the live cause) is
+ground down to that one step first, and then removed whole.
 
 A **renderable** record (§6/§18: one with at least one preset) that is
 still over the cap when there is nothing left to trim is **removed from
-`full["rasters"]` in that same pass**, with one warning naming the record
-and its byte size. So `full.json`, that record's per-preset TileJSONs
+`full["rasters"]` in that same pass**, with one warning naming the record,
+its byte size and how many steps the trim dropped on the way. So
+`full.json`, that record's per-preset TileJSONs
 (§8), its WMTS layer (§15), its OGC collection (§16) and
 `manifest/raster.json` stop advertising it together: the alternative —
 skipping it from the runtime manifest alone — is the same
 advertise-then-404, made permanent, since the record does not shrink on
 its own and every nightly sync repeats it. A record with no preset is not
 removed: nothing advertises it anyway, and the catalog index's
-`rasters_unrenderable` array still has to name it and why.
+`rasters_unrenderable` array still has to name it and why — it keeps
+whatever axis the trim left it, and that trim is warned about exactly as a
+record that ended up under the cap would be, since dropping steps without
+saying so is the same unrecorded mutation.
 `build_raster_manifest`'s own per-record cap check therefore becomes a
 pure assertion — it can only fire on a `full` that never went through this
 pass, and its warning says so.

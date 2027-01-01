@@ -1728,7 +1728,11 @@ def step_labels(
     declaration and issues no SQL). A table whose distinct-label count
     runs past ``_STEP_LABEL_CEILING_FACTOR`` times ``max_steps`` has no
     axis this service would serve anyway, so it is refused with a warning
-    and ``([], warnings)`` -- no axis, a plain mosaic, never a crash.
+    and ``([], warnings)`` -- no axis, a plain mosaic, never a crash. The
+    probe that decides it is itself bounded (a ``LIMIT`` around a
+    ``DISTINCT``, not a ``count(DISTINCT ...)`` that would materialise the
+    whole distinct set to count it), so it cannot be the unbounded read
+    it is guarding against.
     ``max_steps`` is passed in rather than read here for the reason
     ``manifest._capped_steps`` documents: every caller reads
     ``rasters.MAX_STEPS_PER_RASTER`` once per run at its own call site.
@@ -1785,21 +1789,35 @@ def step_labels(
         # aggregate runs either). A label count a small multiple past
         # the cap cannot yield an axis this service would serve anyway
         # -- ``_capped_steps`` keeps the newest ``max_steps`` -- so the
-        # whole table is refused here, while the count is still one
-        # bounded aggregate instead of millions of rows in memory. Same
-        # guard, same reason, as ``mosaic_for``'s and ``series_steps``'
-        # own count refusals (the 2026-12-30 OOM).
+        # whole table is refused here.
+        #
+        # ``LIMIT ceiling + 1`` around the DISTINCT, never
+        # ``count(DISTINCT ...)``: the aggregate would build the whole
+        # distinct set to count it, which is the unbounded read this
+        # guard exists to prevent. The LIMIT makes the probe's own memory
+        # the thing it is asserting about -- at most ``ceiling + 1``
+        # labels of at most ``_MAX_STEP_LABEL_LENGTH`` characters -- so
+        # the answer is "more than the ceiling" rather than a true total,
+        # which is all the decision needs. Same guard, same reason, as
+        # ``mosaic_for``'s and ``series_steps``' own count refusals (the
+        # 2026-12-30 OOM).
         ceiling = max_steps * _STEP_LABEL_CEILING_FACTOR
-        distinct_labels = int(
+        probed_labels = int(
             connection.execute(
-                f"SELECT count(DISTINCT {label_select}) FROM read_parquet({url_literal})"
+                f"""
+                SELECT count(*) FROM (
+                    SELECT DISTINCT {label_select}
+                    FROM read_parquet({url_literal})
+                    LIMIT {ceiling + 1}
+                )
+                """
             ).fetchone()[0]
         )
-        if distinct_labels > ceiling:
+        if probed_labels > ceiling:
             return [], [
                 *warnings,
-                f"steps for {items_url!r}: {distinct_labels} distinct step label(s) is "
-                f"more than {_STEP_LABEL_CEILING_FACTOR}x MAX_STEPS_PER_RASTER "
+                f"steps for {items_url!r}: more than {ceiling} distinct step label(s), "
+                f"which is {_STEP_LABEL_CEILING_FACTOR}x MAX_STEPS_PER_RASTER "
                 f"({max_steps}); the step labels are not read and the collection is "
                 "served as a plain mosaic with no time axis",
             ]

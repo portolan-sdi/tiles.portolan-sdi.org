@@ -3619,14 +3619,52 @@ def test_step_labels_refuse_a_table_with_far_too_many_distinct_labels(tmp_path: 
     )
     labels, warnings = mosaics.step_labels(str(items), partition_key="quarter", max_steps=1)
     assert labels == []
-    assert any("MAX_STEPS_PER_RASTER" in w and "5" in w for w in warnings), warnings
+    refusal = [w for w in warnings if "MAX_STEPS_PER_RASTER" in w]
+    assert len(refusal) == 1, warnings
+    # The probe is bounded, so it reports "more than the ceiling" rather
+    # than a true total: a count it could only know by building the whole
+    # distinct set is the read this guard exists to prevent.
+    assert "more than 4 distinct step label(s)" in refusal[0]
+    assert "plain mosaic with no time axis" in refusal[0]
 
 
 def test_step_labels_bound_the_length_of_a_label_in_sql(tmp_path: Path):
-    """A label is a third-party string of any length, and it is reported
-    in a warning that lands in ``full.json``. The SQL itself cuts each
-    one, so no single label can carry megabytes into the run's
-    warnings."""
+    """A label is a third-party string of any length, and the SQL cuts
+    each one at ``_MAX_STEP_LABEL_LENGTH``. Two things only that cut
+    produces: a label within the bound comes back INTACT, and two labels
+    differing only PAST the bound collapse into one group -- so exactly
+    one of them is reported, not both."""
+    long_legal = "a" * 150
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _quarter_rows(
+            quarters=(
+                (long_legal, "2025-04-01T00:00:00Z"),
+                ("x" * 201 + "A", "2025-07-01T00:00:00Z"),
+                ("x" * 201 + "B", "2025-08-01T00:00:00Z"),
+                ("2025.Q4", "2025-10-01T00:00:00Z"),
+            )
+        ),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    labels, warnings = mosaics.step_labels(
+        str(items), partition_key="quarter", max_steps=MAX_STEPS_PER_RASTER
+    )
+    # Within the bound: served under the publisher's own name, uncut.
+    assert labels == [long_legal, "2025.Q4"]
+    dropped = [w for w in warnings if "dropped" in w]
+    assert len(dropped) == 1, warnings
+    # The two 202-character labels are ONE group after the cut, so the
+    # warning names one label, not two.
+    assert dropped[0].count("'x") == 1, dropped[0]
+    assert "A'" not in dropped[0] and "B'" not in dropped[0]
+
+
+def test_step_labels_keep_a_warning_short_whatever_the_label(tmp_path: Path):
+    """The label in that warning is reported in ``full.json``, so it is
+    clipped on the way out as well as on the way in."""
     items = tmp_path / "items.parquet"
     _write_items_parquet(
         items,
@@ -3642,7 +3680,41 @@ def test_step_labels_bound_the_length_of_a_label_in_sql(tmp_path: Path):
     # Too long to be a legal URL segment even cut, so it is dropped for
     # the reason it was always dropped -- but the warning is short.
     assert labels == ["2025.Q4"]
-    assert all("a" * 202 not in w for w in warnings), [len(w) for w in warnings]
+    assert all(len(w) < 400 for w in warnings), [len(w) for w in warnings]
+    assert all("a" * 90 not in w for w in warnings), [len(w) for w in warnings]
+
+
+def test_the_scene_archive_refusal_names_a_single_partition(tmp_path: Path):
+    """The wording is load-bearing, which is why it was wrong: it used to
+    say a table held "many timestamps inside one temporal partition" when
+    the table it was judging held EVERY partition. A glob mirror is
+    refused only when one partition of it really does span several
+    dates, and the warning a publisher reads has to say so."""
+    items = tmp_path / "items.parquet"
+    # One partition, many footprints, many dates: a scene archive.
+    _write_items_parquet(
+        items,
+        _quarter_rows(
+            quarters=(("2025.Q3", "2025-07-01T00:00:00Z"), ("2025.Q3", "2025-08-02T00:00:00Z"))
+        ),
+        temporal_columns=("start_datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    collection = _collection(
+        original={
+            "id": "col",
+            "partition:keys": [{"name": "quarter"}],
+            "partition:strategy": "temporal",
+        }
+    )
+    plan = manifest._plan_time_axis(collection, str(items), max_steps=MAX_STEPS_PER_RASTER)
+
+    assert plan.shape is manifest.temporal_mod.Shape.SCENES
+    refusal = [w for w in plan.warnings if "scene archive" in w]
+    assert len(refusal) == 1, plan.warnings
+    assert "single temporal partition" in refusal[0]
+    assert "not one complete view per partition" in refusal[0]
+    assert str(items) in refusal[0]
 
 
 def test_step_document_key_nests_the_step_under_the_raster_id():

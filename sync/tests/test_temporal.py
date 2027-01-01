@@ -72,20 +72,32 @@ def _tiled_rows(*, count: int) -> list[dict]:
     ]
 
 
-def _glob_rows(*, bboxes: int, quarters: Sequence[str], per_quarter_days: int = 1) -> list[dict]:
+def _glob_rows(
+    *,
+    bboxes: int,
+    quarters: Sequence[str],
+    per_quarter_days: int = 1,
+    partition_value: str | None = "",
+) -> list[dict]:
     """A WHOLE-COLLECTION hive glob of quarterly mosaics
     (``.../quarter=*/items.parquet``): ``bboxes`` footprints in each of
     ``quarters``, and ``per_quarter_days`` distinct timestamps inside each
     quarter -- one day being the mosaic shape (every footprint of a
     quarter at that quarter's one instant), more being the scene-archive
-    shape."""
+    shape.
+
+    ``partition_value`` is what the ``quarter`` COLUMN holds: ``""``
+    (the default) writes the quarter itself, and ``None`` writes a NULL
+    for every row -- a column that is present and says nothing."""
     return [
         {
             "id": f"{quarter}-tile-{index}-{day}",
             "bbox": (float(index), 0.0, float(index + 1), 1.0),
             "assets": {"data": f"https://example.com/{quarter}-{index}-{day}.tif"},
-            "datetime": f"{quarter[:4]}-0{int(quarter[-1]) * 3}-0{day + 1}T00:00:00Z",
-            "quarter": quarter,
+            "datetime": (
+                f"{quarter[:4]}-{int(quarter[-1]) * 3:02d}-{day + 1:02d}T00:00:00Z"
+            ),
+            **({} if partition_value is None else {"quarter": partition_value or quarter}),
         }
         for quarter in quarters
         for index in range(bboxes)
@@ -217,6 +229,29 @@ def test_a_partition_column_whose_partition_spans_many_timestamps_is_scenes(tmp_
     _write_items_parquet(
         items,
         _glob_rows(bboxes=4, quarters=("2025.Q1", "2025.Q2"), per_quarter_days=3),
+        temporal_columns=("datetime",),
+        extra_columns={"quarter": "VARCHAR"},
+    )
+    original = _collection_original(partition_keys=["quarter"], partition_strategy="temporal")
+    shape, _ = temporal.classify(str(items), original)
+    assert shape is temporal.Shape.SCENES
+
+
+def test_a_partition_column_holding_only_nulls_is_judged_as_a_whole(tmp_path):
+    """A column that is PRESENT and says nothing: there are no partitions
+    to judge one at a time, and the per-partition rule would be comparing
+    zero against zero and calling every such table a step. The
+    whole-table rule decides instead, which for many footprints at many
+    timestamps is the scene archive it was before."""
+    items = tmp_path / "items.parquet"
+    _write_items_parquet(
+        items,
+        _glob_rows(
+            bboxes=4,
+            quarters=("2025.Q1", "2025.Q2"),
+            per_quarter_days=3,
+            partition_value=None,
+        ),
         temporal_columns=("datetime",),
         extra_columns={"quarter": "VARCHAR"},
     )
@@ -547,15 +582,22 @@ def test_declared_values_are_capped_before_any_url_is_built(monkeypatch):
     are the ones served) are considered at all now, with one warning
     naming how many were dropped."""
     monkeypatch.setattr(temporal.rasters_mod, "MAX_STEPS_PER_RASTER", 2)
+    # The first value is ILLEGAL as a URL segment. It is outside the kept
+    # tail, so nothing may validate it or report it: that is what "before
+    # anything is validated or built" means, and a warning about it would
+    # prove the cap ran too late.
     urls, warnings = temporal.step_url_overrides(
-        _MIRROR, _partitioned(["2025.Q1", "2025.Q2", "2025.Q3", "2025.Q4"])
+        _MIRROR, _partitioned(["../etc", "2025.Q2", "2025.Q3", "2025.Q4"])
     )
 
     assert list(urls) == ["2025.Q3", "2025.Q4"]
+    assert not any("legal URL segment" in w for w in warnings), warnings
+    assert not any("../etc" in w for w in warnings), warnings
     capped = [w for w in warnings if "MAX_STEPS_PER_RASTER" in w]
     assert len(capped) == 1, warnings
     assert "4 declared step value(s)" in capped[0]
-    assert "2" in capped[0]
+    assert "the 2 newest declared value(s) are served" in capped[0]
+    assert "2 older one(s) are not" in capped[0]
 
 
 def test_a_reported_label_is_truncated_in_the_warning():

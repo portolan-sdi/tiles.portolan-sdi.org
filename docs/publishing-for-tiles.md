@@ -170,13 +170,12 @@ What each shape gets:
   `.../quarter=*/items.parquet` — is judged one partition at a time, so a glob
   holding every quarter of a stepped mosaic is a stepped mosaic, not a scene
   archive; only a partition that itself spans several dates is one. There is
-  no single correct
-  composite of overlapping scenes at different dates, and first-wins would
-  publish an arbitrary patchwork. Scene search belongs to a client reading
-  the collection's own STAC-GeoParquet. The one thing that still draws for
-  such a collection is a collection-level `overview` COG served through the
-  preset path above — "show something" comes from there, never from the
-  mosaic.
+  no single correct composite of overlapping scenes at different dates, and
+  first-wins would publish an arbitrary patchwork. Scene search belongs to a
+  client reading the collection's own STAC-GeoParquet. The one thing that
+  still draws for such a collection is a collection-level `overview` COG
+  served through the preset path above — "show something" comes from there,
+  never from the mosaic.
 
 Keep publishing item-level `datetime`, or `start_datetime` and `end_datetime`,
 either way. `datetime: null` with a start/end pair is correct for an item
@@ -197,8 +196,8 @@ In rough order of how often each one bites:
 - **A scene archive.** Many footprints at many timestamps inside one temporal
   partition — a whole-collection glob is judged per partition, so only a
   partition that itself spans several dates counts: no mosaic is built, with a
-  warning saying why (above). A
-  collection-level `overview` COG is what still draws.
+  warning saying why (above). A collection-level `overview` COG is what still
+  draws.
 - **`http://` hrefs.** Refused, not downgraded. Serve over HTTPS.
 - **Per-catalog ceiling.** One catalog may hold at most 1000 raster records.
   Past that, its remaining mosaic candidates are dropped with a warning. A

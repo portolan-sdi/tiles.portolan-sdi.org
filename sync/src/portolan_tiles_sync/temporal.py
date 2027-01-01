@@ -301,15 +301,16 @@ def step_url_overrides(
         # declaration's own order is its tail. Read per run at this call
         # site, never bound at import (``manifest._capped_steps``' rule).
         cap = rasters_mod.MAX_STEPS_PER_RASTER
-        considered = list(values)
-        if len(considered) > cap:
+        declared_count = len(values)
+        considered: Sequence[Any] = values
+        if declared_count > cap:
             warnings.append(
-                f"steps for {items_url!r}: {len(considered)} declared step value(s) "
+                f"steps for {items_url!r}: {declared_count} declared step value(s) "
                 f"exceeds MAX_STEPS_PER_RASTER ({cap}); the {cap} newest declared "
-                f"value(s) are served and the {len(considered) - cap} older one(s) are "
+                f"value(s) are served and the {declared_count - cap} older one(s) are "
                 "not"
             )
-            considered = considered[-cap:]
+            considered = values[-cap:]
         non_strings: list[Any] = []
         dropped: list[str] = []
         for value in considered:
@@ -519,8 +520,16 @@ def classify(items_url: str, collection_original: Mapping[str, Any]) -> tuple[Sh
         return Shape.PLAIN, []
     distinct_bbox, distinct_time = int(row[1]), int(row[2])
     if keys and distinct_bbox > 1:
-        if step_column is not None:
-            distinct_partitions, distinct_pairs = int(row[3]), int(row[4])
+        distinct_partitions = int(row[3]) if step_column is not None else 0
+        # ``distinct_partitions == 0`` is a column that is PRESENT and
+        # holds nothing usable -- every value NULL, or every row missing
+        # a timestamp. There are no partitions to judge one at a time, so
+        # the per-partition rule would be comparing 0 against 0 and
+        # calling every such table a step; the whole-table rule below is
+        # the honest answer for a table whose partition column tells us
+        # nothing.
+        if step_column is not None and distinct_partitions > 0:
+            distinct_pairs = int(row[4])
             return (Shape.SCENES if distinct_pairs > distinct_partitions else Shape.STEPPED), []
         return (Shape.SCENES if distinct_time > 1 else Shape.STEPPED), []
     if distinct_time <= 1:

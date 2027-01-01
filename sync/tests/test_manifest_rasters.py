@@ -992,6 +992,11 @@ def test_an_item_level_override_id_resolves_to_its_collection_and_band_group():
     assert targets[0].items_href == (
         "https://example.com/s2/mosaics/quarter=2025.Q4/items.parquet"
     )
+    # The SAME Item's overview COG, resolved by role -- carried so
+    # attaching it costs no second fetch of this document.
+    assert targets[0].overview_href == (
+        "https://example.com/s2/mosaics/quarter=2025.Q4/overview.tif"
+    )
     # Controller ruling: carried verbatim from the override entry.
     assert targets[0].quadkey_zoom == 10
     # ``asset_key`` stays readable for every untouched call site.
@@ -1022,7 +1027,29 @@ def test_an_item_level_override_coexists_with_the_collections_own_mosaics():
         "s2/mosaics/mosaic/B04",
     ]
     assert [target.items_href for target in targets[1:]] == [None, None, None]
+    # A collection-level target resolves its mirror AND its overview the
+    # way it always has, in phase 1 and ``_attach_mosaic_overviews`` --
+    # neither is carried on the target.
+    assert [target.overview_href for target in targets[1:]] == [None, None, None]
     assert targets[0].item_id == "2025.Q4"
+
+
+def test_an_item_level_override_is_built_when_the_item_declares_no_overview():
+    """A missing overview is not a refusal: the mosaic still builds, and
+    the target simply carries no overview href for a later task to
+    attach."""
+    targets = manifest._mosaic_targets(
+        [_item_mosaic_collection()],
+        {"s2/mosaics/2025.Q4/mosaic/B04-B03-B02": _band_group_override(("B04", "B03", "B02"))},
+        warnings=[],
+        fetch_item=lambda href: {
+            "assets": {k: v for k, v in _ITEM_MIRROR_DOC["assets"].items() if k == "data"}
+        },
+    )
+
+    assert len(targets) == 1
+    assert targets[0].items_href is not None
+    assert targets[0].overview_href is None
 
 
 def test_an_override_naming_an_undeclared_band_warns_and_drops_the_group():

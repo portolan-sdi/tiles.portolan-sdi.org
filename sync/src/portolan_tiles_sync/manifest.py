@@ -1677,6 +1677,16 @@ class _MosaicTarget:
     #: collection's own mirror in ``_attach_raster_mosaics`` phase 1 as
     #: before.
     items_href: str | None = None
+    #: The ABSOLUTE overview-COG url the SAME Item declares (role
+    #: ``overview`` plus an ``image/tiff`` type, ``mosaics.
+    #: item_mirror_assets``), or ``None`` -- for a collection-level
+    #: target always ``None``, which leaves
+    #: ``_attach_mosaic_overviews``' existing collection-level resolution
+    #: untouched. Carried here rather than recomputed so attaching a
+    #: per-item overview (a later task) costs no second fetch of an Item
+    #: document detection has already read (controller ruling on the
+    #: task-3 report's concern 1).
+    overview_href: str | None = None
     #: ``overrides.yaml``'s ``quadkey_zoom``, verbatim, for every
     #: override-built target; ``None`` otherwise. Nothing reads it yet --
     #: a later task threads it into the mosaic build (controller ruling,
@@ -1833,7 +1843,7 @@ def _override_mosaic_target(
                 f"{item_href!r} is not a STAC Item document; skipped"
             )
             return None
-        items_href, _overview_href = mosaics_mod.item_mirror_assets(document, item_href)
+        items_href, overview_href = mosaics_mod.item_mirror_assets(document, item_href)
         if items_href is None:
             warnings.append(
                 f"overrides.yaml: mosaic raster id {override_id!r}: item "
@@ -1849,6 +1859,7 @@ def _override_mosaic_target(
             source="overrides.yaml",
             item_id=item_id,
             items_href=items_href,
+            overview_href=overview_href,
             quadkey_zoom=entry.quadkey_zoom,
         )
 

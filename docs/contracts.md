@@ -2275,7 +2275,12 @@ same way `deny.yaml`'s own unmatched entries are.
   (`mosaics.item_mirror_assets` — role `collection-mirror` with the
   parquet type first, then `mosaics.ITEMS_ASSET_KEYS` by key, then the key
   `data` *carrying* the parquet type), never the collection's, which for
-  this shape holds some other period's table or none.
+  this shape holds some other period's table or none. The **same** Item's
+  overview COG (role `overview`, an `image/tiff` type) is read from that
+  one document at the same time and carried on the target, so attaching a
+  per-item coarse-zoom fallback never fetches the Item twice. A
+  collection-level target carries neither, and resolves the collection's
+  own mirror and overview exactly as before.
 
 **An Item document is fetched only for an item id an override names.**
 Detection reads the collection JSON the crawl already holds and nothing

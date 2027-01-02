@@ -1514,7 +1514,14 @@ def test_the_overview_switch_zoom_equals_the_records_raised_floor(tmp_path, monk
     assert compact["o"]["z"] == 10
 
 
-def _extended_axis_overview_fixture(tmp_path: Path):
+def _extended_axis_overview_fixture(
+    tmp_path: Path,
+    *,
+    labels: tuple[str, ...] = ("2025.Q4", "2026.Q1"),
+    steps_without_overview: tuple[str, ...] = (),
+    shared_overview: bool = False,
+    steps_with_insecure_overview: tuple[str, ...] = (),
+):
     """The regression task-11 review IMPORTANT 1 exists for: the SAME
     item-level override as ``_item_level_overview_fixture``, but the
     collection also declares a ``cube:dimensions`` temporal axis whose
@@ -1533,11 +1540,26 @@ def _extended_axis_overview_fixture(tmp_path: Path):
     representative href (`mosaic_for`'s ``items`` entries are lists, not
     bare strings, for a group), so ``same_shape`` can never be true here
     regardless; this proves that by giving the probe something real to
-    find, not by leaving the lookup empty."""
+    find, not by leaving the lookup empty.
+
+    ``labels`` extends the axis past two quarters (issue #108's per-step
+    overviews need three to tell "one step missing" from "all but the
+    default missing"); ``steps_without_overview`` names the labels whose
+    Item declares no ``overview`` asset at all.
+
+    ``shared_overview`` makes every step's Item declare the SAME
+    overview href -- what a publisher gets for free by writing a
+    RELATIVE ``overview.tif`` into flat sibling Item JSON, and the one
+    layout in which per-step resolution succeeds for every step while
+    still being one date's pixels. ``steps_with_insecure_overview``
+    names labels whose overview href is ``http://``, so the per-step
+    half of the ``_cog_skip_reason`` host/scheme gate gets exercised
+    rather than only the default step's. The defaults are the original
+    two-quarter shape, byte for byte."""
     directory = tmp_path / "two-quarters"
     directory.mkdir()
     quarters = {}
-    for label in ("2025.Q4", "2026.Q1"):
+    for label in labels:
         partition = directory / f"quarter={label}"
         partition.mkdir()
         items_path = partition / "items.parquet"
@@ -1559,31 +1581,41 @@ def _extended_axis_overview_fixture(tmp_path: Path):
         quarters[label] = {
             "items_path": items_path,
             "item_href": f"https://example.com/s2/mosaics/quarter={label}/{label}.json",
-            "overview_href": f"https://example.com/s2/mosaics/quarter={label}/overview.tif",
+            "overview_href": (
+                "https://example.com/s2/mosaics/overview.tif"
+                if shared_overview
+                else (
+                    f"http://example.com/s2/mosaics/quarter={label}/overview.tif"
+                    if label in steps_with_insecure_overview
+                    else f"https://example.com/s2/mosaics/quarter={label}/overview.tif"
+                )
+            ),
         }
 
     documents = {}
     served = {}
     for label, info in quarters.items():
+        assets = {
+            "data": {
+                "href": f"file://{info['items_path'].as_posix()}",
+                "type": "application/vnd.apache.parquet",
+                "roles": ["collection-mirror"],
+            },
+        }
+        if label not in steps_without_overview:
+            assets["overview"] = {
+                "href": info["overview_href"],
+                "type": "image/tiff; application=geotiff",
+                "roles": ["overview"],
+            }
+            served[info["overview_href"]] = build_cog_bytes(
+                band_count=3, nodata=None, overview_count=1
+            )
         documents[info["item_href"]] = {
             "type": "Feature",
             "id": label,
-            "assets": {
-                "data": {
-                    "href": f"file://{info['items_path'].as_posix()}",
-                    "type": "application/vnd.apache.parquet",
-                    "roles": ["collection-mirror"],
-                },
-                "overview": {
-                    "href": info["overview_href"],
-                    "type": "image/tiff; application=geotiff",
-                    "roles": ["overview"],
-                },
-            },
+            "assets": assets,
         }
-        served[info["overview_href"]] = build_cog_bytes(
-            band_count=3, nodata=None, overview_count=1
-        )
     # The minor take: a real single-band COG behind one of the fixture's
     # own item-asset hrefs, so a representative probe -- if one were ever
     # attempted for a band group, which it is not -- would find real
@@ -1606,7 +1638,7 @@ def _extended_axis_overview_fixture(tmp_path: Path):
         "time": {
             "type": "temporal",
             "extent": ["2025-10-01T00:00:00Z", "2026-01-01T00:00:00Z"],
-            "values": ["2025.Q4", "2026.Q1"],
+            "values": list(labels),
         }
     }
     parquet_path = tmp_path / "collections.parquet"
@@ -1663,6 +1695,10 @@ def _extended_axis_overview_fixture(tmp_path: Path):
         "overview_href_by_step": {
             label: info["overview_href"] for label, info in quarters.items()
         },
+        # Stop serving one declared href's bytes, so its probe fails the
+        # way an unreachable publisher URL does (the transport 404s every
+        # url it does not hold).
+        "unserve": served.pop,
     }
 
 
@@ -1695,6 +1731,200 @@ def test_the_overview_follows_the_default_step_past_its_own_anchor(tmp_path, mon
     assert record["overview_href"] == fixture["overview_href_by_step"]["2026.Q1"]
     assert record["overview_href"] != fixture["overview_href_by_step"]["2025.Q4"]
     assert record["minzoom"] == 0
+
+
+def test_every_step_resolves_its_own_overview_onto_the_record(tmp_path, monkeypatch):
+    """Issue #108, the sync half: a STEPPED item-level mosaic resolves an
+    overview per step, not only for the default one. The default's still
+    lands in ``overview_href`` (``o.u``); every OTHER step's lands in
+    ``step_overview_hrefs`` (``o.s``), so the engine can serve that
+    quarter's own pixels below the switch zoom instead of R10(b)'s 204."""
+    fixture = _extended_axis_overview_fixture(
+        tmp_path, labels=("2025.Q4", "2026.Q1", "2026.Q2")
+    )
+    _patch_item_fetch(monkeypatch, fixture["documents"])
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    raster_id = "s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    assert raster_id in result.full["rasters"], result.warnings
+    record = result.full["rasters"][raster_id]
+    assert record["steps"] == ["2025.Q4", "2026.Q1", "2026.Q2"]
+    assert record["default_step"] == "2026.Q2"
+    # Unchanged by this task: the default step's own overview, and the
+    # floor it drops to 0.
+    assert record["overview_href"] == fixture["overview_href_by_step"]["2026.Q2"]
+    assert record["minzoom"] == 0
+    # The new half: the other two steps, each its OWN url.
+    assert record["step_overview_hrefs"] == {
+        "2025.Q4": fixture["overview_href_by_step"]["2025.Q4"],
+        "2026.Q1": fixture["overview_href_by_step"]["2026.Q1"],
+    }
+    assert len(set(record["step_overview_hrefs"].values())) == 2
+    assert record["overview_href"] not in record["step_overview_hrefs"].values()
+
+
+def test_a_step_whose_item_declares_no_overview_gets_no_per_step_entry(
+    tmp_path, monkeypatch
+):
+    """A missing fallback beats a wrong one (R10(b)): the step with no
+    overview of its own simply has no entry, and the other steps keep
+    theirs rather than the whole map being suppressed."""
+    fixture = _extended_axis_overview_fixture(
+        tmp_path,
+        labels=("2025.Q4", "2026.Q1", "2026.Q2"),
+        steps_without_overview=("2026.Q1",),
+    )
+    _patch_item_fetch(monkeypatch, fixture["documents"])
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    raster_id = "s2/mosaics/2025.Q4/mosaic/B04-B03-B02"
+    record = result.full["rasters"][raster_id]
+    assert record["step_overview_hrefs"] == {
+        "2025.Q4": fixture["overview_href_by_step"]["2025.Q4"]
+    }
+    assert record["overview_href"] == fixture["overview_href_by_step"]["2026.Q2"]
+    assert record["minzoom"] == 0
+    # One aggregate line at most, never one warning per step -- a
+    # collection with 36 quarters would otherwise spend the whole of
+    # ``guard.MAX_WARNINGS_PER_KIND`` saying the same thing.
+    per_step_warnings = [w for w in result.warnings if "2026.Q1" in w]
+    assert len(per_step_warnings) <= 1, result.warnings
+
+
+def test_a_plain_mosaic_resolves_no_per_step_overviews(tmp_path, monkeypatch):
+    # No time axis at all (one quarter, no ``cube:dimensions``): the
+    # record carries no per-step map, so ``o`` stays exactly §18's
+    # pre-#108 three keys.
+    fixture = _item_level_overview_fixture(tmp_path)
+    _patch_item_fetch(monkeypatch, {fixture["item_href"]: fixture["item_document"]})
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    record = result.full["rasters"]["s2/mosaics/2025.Q4/mosaic/B04-B03-B02"]
+    assert not record.get("steps")
+    assert not record.get("step_overview_hrefs")
+
+
+def test_a_per_step_overview_that_cannot_be_probed_is_dropped(tmp_path, monkeypatch):
+    """The probe gate, mirroring the default overview's own: an
+    unprobeable per-step URL published into ``o.s`` would be a 502 at
+    request time, so it gets no entry. Here the older quarter's overview
+    is declared but its bytes are never served (404), while the default
+    step's are."""
+    fixture = _extended_axis_overview_fixture(tmp_path)
+    _patch_item_fetch(monkeypatch, fixture["documents"])
+    stale = fixture["overview_href_by_step"]["2025.Q4"]
+    fixture["unserve"](stale)
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    record = result.full["rasters"]["s2/mosaics/2025.Q4/mosaic/B04-B03-B02"]
+    assert record["overview_href"] == fixture["overview_href_by_step"]["2026.Q1"]
+    assert record.get("step_overview_hrefs", {}) == {}
+    assert any(
+        "per-step overview COG(s) could not be probed" in warning and "2025.Q4" in warning
+        for warning in result.warnings
+    ), result.warnings
+
+
+def test_steps_sharing_one_overview_href_get_no_per_step_entries(tmp_path, monkeypatch):
+    """Review of PR #117: per-step resolution SUCCEEDING for every step is
+    not the same as every step having its own pixels. A publisher whose
+    Items sit as flat siblings and declare a relative ``overview.tif``
+    resolves all three quarters to ONE url -- each from its own Item's own
+    asset, so every gate upstream of this one passes. Publishing that map
+    would answer all three quarters below the floor with one date's pixels
+    under a confident 200, which is the stale-pixels failure R10 exists to
+    prevent and strictly worse than the 204 it replaces. So the shared
+    href is refused and those steps keep their 204."""
+    fixture = _extended_axis_overview_fixture(
+        tmp_path, labels=("2025.Q4", "2026.Q1", "2026.Q2"), shared_overview=True
+    )
+    _patch_item_fetch(monkeypatch, fixture["documents"])
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    record = result.full["rasters"]["s2/mosaics/2025.Q4/mosaic/B04-B03-B02"]
+    # The default step still gets its overview and its floor of 0: o.u is
+    # one known date's pixels for a step-less request, which is R10(a) and
+    # exactly right.
+    assert record["overview_href"] == "https://example.com/s2/mosaics/overview.tif"
+    assert record["minzoom"] == 0
+    # The load-bearing assertion: NOT {"2025.Q4": <that same url>, ...}.
+    assert record.get("step_overview_hrefs", {}) == {}
+    assert any(
+        "one COG cannot be two dates' own pixels" in warning for warning in result.warnings
+    ), result.warnings
+
+
+def test_a_per_step_overview_on_a_refused_scheme_is_dropped(tmp_path, monkeypatch):
+    """The per-step half of the ``_cog_skip_reason`` host/scheme gate,
+    which the default step's own overview has had a test since task-11.
+    An ``http://`` overview never reaches the probe batch, so the step
+    keeps its hard floor rather than publishing a url the engine would
+    refuse to open."""
+    fixture = _extended_axis_overview_fixture(
+        tmp_path,
+        labels=("2025.Q4", "2026.Q1", "2026.Q2"),
+        steps_with_insecure_overview=("2025.Q4",),
+    )
+    _patch_item_fetch(monkeypatch, fixture["documents"])
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    record = result.full["rasters"]["s2/mosaics/2025.Q4/mosaic/B04-B03-B02"]
+    # The https step keeps its entry; the http one has none.
+    assert record["step_overview_hrefs"] == {
+        "2026.Q1": fixture["overview_href_by_step"]["2026.Q1"]
+    }
+    assert any(
+        "per-step overview asset(s) skipped (refused host or scheme)" in warning
+        for warning in result.warnings
+    ), result.warnings
 
 
 def test_the_overrides_entry_declares_the_quarter_group():

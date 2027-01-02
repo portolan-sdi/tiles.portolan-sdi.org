@@ -76,7 +76,12 @@
       "properties": {
         "u": { "type": "string" },
         "z": { "type": "integer", "minimum": 0, "maximum": 30 },
-        "p": { "$ref": "#/$defs/preset" }
+        "p": { "$ref": "#/$defs/preset" },
+        "s": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "minProperties": 1
+        }
       },
       "additionalProperties": false
     },

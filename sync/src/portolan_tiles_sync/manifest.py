@@ -1637,13 +1637,24 @@ class _MosaicProbeHrefs:
     whose probe stands in for the mosaic in the preset ladder.
     ``overviews``: the collection's own ``overview``-role COG (#36 G3),
     whose probe decides whether it can serve below the mosaic's floor
-    and with which preset (``_attach_mosaic_overviews``)."""
+    and with which preset (``_attach_mosaic_overviews``).
+    ``step_overviews``: issue #108 -- for a STEPPED item-level mosaic,
+    each NON-default step's own overview href, keyed raster id -> step
+    label. Probed in the same batch and for the same reason: a URL
+    published into the compact record's ``o.s`` that cannot be opened
+    would be a 502 at request time, and R10(b)'s whole principle is that
+    a missing fallback beats a wrong one."""
 
     representatives: dict[str, str]
     overviews: dict[str, str]
+    step_overviews: dict[str, dict[str, str]] = dataclasses.field(default_factory=dict)
 
     def hrefs(self) -> set[str]:
-        return {*self.representatives.values(), *self.overviews.values()}
+        return {
+            *self.representatives.values(),
+            *self.overviews.values(),
+            *(href for per_step in self.step_overviews.values() for href in per_step.values()),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -2721,6 +2732,82 @@ def _default_step_overview(
     return overview_href
 
 
+def _non_default_step_overviews(
+    collection: Collection,
+    steps: Sequence[str],
+    default_step: str,
+    items: _ItemDocuments,
+    raster_id: str,
+    warnings: list[str],
+) -> dict[str, str]:
+    """Every NON-default step's own overview href, keyed by step label
+    (issue #108) -- the per-step half of R10(b), which the compact
+    record publishes as ``o.s``.
+
+    The default step is deliberately absent: ``o.u`` is already its
+    answer, and the engine only ever looks ``o.s`` up for a step that is
+    not the default (``app._overview_target``). Resolution is exactly
+    ``_default_step_overview``'s -- that step's own linked Item, that
+    Item's own ``overview``-role asset -- so the pixels a stepped
+    request gets below the floor are that step's, never another date's.
+
+    **Warnings are aggregated, never per step.** A step with no usable
+    overview simply has no entry, which costs that step its fallback and
+    nothing else; the per-record warnings ``_default_step_overview``
+    writes are for the DEFAULT step, whose absence costs the whole
+    record its fallback. A quarterly collection nine years deep would
+    otherwise spend the whole of ``guard.MAX_WARNINGS_PER_KIND`` saying
+    the same sentence 36 times, burying the default-step half it exists
+    to surface. So: at most one line, naming the steps.
+
+    That line COUNTS THE THREE CAUSES SEPARATELY (review of PR #117).
+    ``_default_step_overview`` writes three differently-worded warnings
+    here for a reason: a step that is not linked at all, a step whose
+    Item could not be READ, and a step whose Item honestly declares no
+    overview mean different things to an operator -- the middle one may
+    be a transient fetch or auth failure worth chasing, the last is
+    simply what the publisher's data says. Folding all three into "declare
+    no readable overview" would let a read failure masquerade as benign
+    absence, 35 steps at a time. One line, three counts."""
+    resolved: dict[str, str] = {}
+    unlinked: list[str] = []
+    unreadable: list[str] = []
+    no_overview: list[str] = []
+    for step in steps:
+        if step == default_step:
+            continue
+        item_href = items.href_for(collection, step)
+        if item_href is None:
+            unlinked.append(step)
+            continue
+        # A read FAILURE is an ``Exception``, never a ``Mapping``, so one
+        # check covers both it and a document that is not a STAC Item.
+        document = items.document(item_href)
+        if not isinstance(document, Mapping):
+            unreadable.append(step)
+            continue
+        _, overview_href = mosaics_mod.item_mirror_assets(document, item_href)
+        if overview_href is None:
+            no_overview.append(step)
+            continue
+        resolved[step] = overview_href
+    clauses = [
+        (f"{len(unlinked)} not linked as Items (rel=item)", unlinked),
+        (f"{len(unreadable)} whose own Item could not be read", unreadable),
+        (f"{len(no_overview)} whose own Item declares no overview", no_overview),
+    ]
+    present = [(text, labels) for text, labels in clauses if labels]
+    if present:
+        detail = "; ".join(f"{text}: {', '.join(labels)}" for text, labels in present)
+        total = sum(len(labels) for _, labels in present)
+        warnings.append(
+            f"mosaic {raster_id!r}: {total} of {len(steps)} step(s) have no usable "
+            f"overview of their own -- {detail}; those steps answer 204 below the "
+            "record's item floor rather than another date's pixels"
+        )
+    return resolved
+
+
 def _attach_raster_mosaics(
     raster_records: dict[str, dict[str, Any]],
     *,
@@ -3358,6 +3445,43 @@ def _attach_raster_mosaics(
                 else:
                     probe_hrefs.overviews[raster_id] = resolved_overview
 
+            # Issue #108: the same resolution, for every OTHER step of a
+            # stepped item-level mosaic -- each step's own Item declares
+            # its own overview, and until this task only the default
+            # step's was ever read, so every other step 204ed below the
+            # floor. Item-level only: a collection-level mosaic has one
+            # collection-level overview by construction, which is what
+            # §18's "One overview per collection" is about. Each href
+            # goes through the SAME ``_cog_skip_reason`` gate the default
+            # one does, then into the probe batch -- publishing an
+            # unopenable URL into ``o.s`` would be a 502 at request time.
+            if target.item_id is not None and outcome.steps is not None:
+                per_step = _non_default_step_overviews(
+                    collection,
+                    outcome.steps,
+                    record["default_step"],
+                    default_step_items,
+                    raster_id,
+                    warnings,
+                )
+                admitted = {
+                    step: href
+                    for step, href in per_step.items()
+                    if rasters_mod._cog_skip_reason(
+                        AssetRef(key="overview", href=href, type=None), denied_hosts
+                    )
+                    is None
+                }
+                if len(admitted) != len(per_step):
+                    warnings.append(
+                        f"mosaic {raster_id!r}: "
+                        f"{len(per_step) - len(admitted)} per-step overview asset(s) "
+                        "skipped (refused host or scheme); those steps keep the hard "
+                        "minzoom floor"
+                    )
+                if admitted:
+                    probe_hrefs.step_overviews[raster_id] = admitted
+
     return probe_hrefs
 
 
@@ -3426,6 +3550,16 @@ def _attach_mosaic_overviews(
     string"), and it cannot know an overview's band count without
     opening it anyway.
 
+    **Per-step overviews (issue #108).** A STEPPED item-level mosaic
+    arrives here with each NON-default step's own overview href already
+    resolved and probed (``probe_hrefs.step_overviews``). Gates 1 and 2
+    above are applied per step -- an unprobeable or pyramid-less one gets
+    no entry, aggregated into one warning rather than one per step -- and
+    the survivors land on ``record["step_overview_hrefs"]``, which
+    ``documents._compact_overview`` publishes as ``o.s``. Gate 3 has no
+    per-step half: ``overview_preset`` is one decision per record, taken
+    from the default step's overview above.
+
     An overview is a COLLECTION-level asset, so every one of a
     collection's per-asset-key mosaics shares the same one -- see
     contracts.md §18 ("One overview per collection, not per asset key")
@@ -3492,6 +3626,62 @@ def _attach_mosaic_overviews(
 
             record["overview_href"] = href
             record["overview_preset"] = overview_preset
+            # Issue #108: the NON-default steps' own overviews, through
+            # gates 1 and 2 above applied per step -- an unprobeable or
+            # pyramid-less per-step overview gets no entry, exactly as it
+            # would cost the default step its whole fallback. Gate 3 is
+            # NOT re-run: ``overview_preset`` is one decision per record
+            # (``o.p`` has no per-step half), taken from the default
+            # overview above, and a publisher who renders one quarter's
+            # overview differently from the next is a case this contract
+            # does not model.
+            per_step = probe_hrefs.step_overviews.get(raster_id) or {}
+            step_hrefs: dict[str, str] = {}
+            # Gate 4, and the one that makes R10(b)'s promise true rather
+            # than merely intended (review of PR #117): a per-step href
+            # is only that step's OWN pixels if it is distinct. A
+            # publisher whose Items each declare a RELATIVE
+            # ``overview.tif`` while sitting as flat sibling JSON -- an
+            # ordinary STAC layout -- resolves every step to one
+            # identical URL, and nothing upstream of here notices,
+            # because each step did resolve its own Item's own asset.
+            # Publishing that map would answer every quarter below the
+            # floor with ONE date's pixels under a confident 200: the
+            # exact stale-pixels failure R10 exists to prevent, and
+            # worse than the 204 it replaces. So an href that repeats
+            # another step's, or that IS the default step's own
+            # ``overview_href`` (one known date's pixels), is refused and
+            # that step keeps its 204.
+            seen_hrefs: dict[str, str] = {}
+            shared: list[str] = []
+            for step in sorted(per_step):
+                step_href = per_step[step]
+                step_probe = raster_probes.get(step_href)
+                if not isinstance(step_probe, probe_mod.CogProbe):
+                    continue
+                if not (step_probe.has_internal_tiling and step_probe.overview_count >= 1):
+                    continue
+                if step_href == href or step_href in seen_hrefs:
+                    shared.append(step)
+                    continue
+                seen_hrefs[step_href] = step
+                step_hrefs[step] = step_href
+            if shared:
+                warnings.append(
+                    f"mosaic {raster_id!r}: {len(shared)} step(s) resolve an overview "
+                    f"another step or the default step already claims "
+                    f"({', '.join(shared)}); one COG cannot be two dates' own pixels, so "
+                    "those steps answer 204 below the record's item floor rather than "
+                    "another date's pixels"
+                )
+            unusable = sorted(set(per_step) - set(step_hrefs) - set(shared))
+            if unusable:
+                warnings.append(
+                    f"mosaic {raster_id!r}: {len(unusable)} per-step overview COG(s) "
+                    f"could not be probed or carry no pyramid ({', '.join(unusable)}); "
+                    "those steps keep the hard minzoom floor"
+                )
+            record["step_overview_hrefs"] = step_hrefs
             # §18's kind-agnostic "minzoom is the lowest zoom this record
             # serves": with an overview behind it, that is 0, and every
             # document built from this record (its TileJSON, its WMTS

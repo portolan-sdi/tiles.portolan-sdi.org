@@ -393,8 +393,26 @@ def _open_zarr_reader(
     )
 
 
+def _overview_for_zoom(record: Mapping[str, Any], z: int) -> Mapping[str, Any] | None:
+    """The record's own ``"o"`` when it carries an overview fallback that
+    covers zoom ``z``, else ``None`` -- the precondition shared by the
+    substitution itself and by R10(b)'s 204 for a step that has no
+    overview of its own (issue #108). One definition, so the two can
+    never disagree about when an overview is in play."""
+    overview = record.get("o")
+    if record.get("k") != "cog-mosaic" or not isinstance(overview, Mapping):
+        return None
+    switch_zoom = overview.get("z")
+    if not isinstance(switch_zoom, int) or z >= switch_zoom:
+        return None
+    return overview
+
+
 def _overview_target(
-    record: Mapping[str, Any], preset: Mapping[str, Any], z: int
+    record: Mapping[str, Any],
+    preset: Mapping[str, Any],
+    z: int,
+    step: str | None = None,
 ) -> tuple[Mapping[str, Any], Mapping[str, Any]] | None:
     """The ``(record, preset)`` pair to render tile zoom ``z`` with when
     it falls below a ``cog-mosaic`` record's own item-index floor (#36
@@ -409,20 +427,31 @@ def _overview_target(
     ``_poison_timed_out_entries``' plain (non-mosaic) branch, which that
     key is correct for.
 
+    ``step`` names the resolved step when it is NOT the record's default
+    (issue #108). The substitute is then that step's own overview, from
+    ``o.s``'s per-step map, and ``None`` -- R10(b)'s 204 -- when the
+    build published none for it. A ``None`` ``step`` is every step-less
+    request and the default step alike, both of which the record's own
+    ``o.u`` already answers.
+
     The preset is the request's own unless the record carries ``o.p`` --
     sync's verdict that this overview's bands cannot carry the mosaic's
     preset parameters (§18's "overview preset rule"), in which case that
     neutral preset is used for every preset id the record advertises.
     Nothing here is request-derived: both the URL and the preset come
     from the manifest."""
-    overview = record.get("o")
-    if record.get("k") != "cog-mosaic" or not isinstance(overview, Mapping):
+    overview = _overview_for_zoom(record, z)
+    if overview is None:
         return None
     url = overview.get("u")
-    switch_zoom = overview.get("z")
-    if not isinstance(url, str) or not url or not isinstance(switch_zoom, int):
-        return None
-    if z >= switch_zoom:
+    if step is not None:
+        # Issue #108: a non-default step is served its OWN quarter's
+        # overview or nothing -- never the default's, which is the
+        # stale-pixels-under-a-200 failure R10(b) exists to prevent. The
+        # caller turns this ``None`` into that 204.
+        per_step = overview.get("s")
+        url = per_step.get(step) if isinstance(per_step, Mapping) else None
+    if not isinstance(url, str) or not url:
         return None
     overview_preset = overview.get("p")
     # Exactly the two fields the COG render path reads (``"k"`` to pick
@@ -897,22 +926,22 @@ def create_app(config: Config) -> FastAPI:  # noqa: C901
         # the preset here, before any of the render path runs, is what
         # keeps the rest of this route (the timeout handler, the
         # poisoning, the error table) identical for both datasets.
-        overview_target = _overview_target(record, compact_preset, parsed.z)
+        overview_target = _overview_target(
+            record, compact_preset, parsed.z, parsed.preset if non_default_step else None
+        )
         if overview_target is not None:
-            if non_default_step:
-                # Review round 1, R10. The collection's overview COG is ONE
-                # date's pixels -- sync declares a single collection-level
-                # overview and nothing in STAC declares a per-step one
-                # (§18). The step-less URL already IS the default step (its
-                # "u" is that step's own document), so substituting the
-                # overview for a DEFAULT-step request answers exactly what
-                # the step-less request answers, at every zoom. For any
-                # OTHER step it would answer a different date's pixels
-                # under a confident 200 -- every step of a quarterly
-                # mosaic byte-identical below the switch zoom. §17's
-                # standard no-data answer instead.
-                return _empty_204(start)
             record, compact_preset = overview_target
+        elif non_default_step and _overview_for_zoom(record, parsed.z) is not None:
+            # Review round 1, R10(b), as amended by issue #108. The
+            # overview COG is ONE date's pixels, so it may stand in for
+            # the DEFAULT step -- which is exactly what the step-less URL
+            # already serves -- and for no other. Where the publisher's
+            # own Items declare a per-step overview the build now
+            # publishes it (``o.s``) and the substitution above serves
+            # that quarter's own pixels; where it does not, §17's
+            # standard no-data answer stands rather than another date's
+            # pixels under a confident 200.
+            return _empty_204(start)
 
         # §18's minzoom floor, enforced a second time at the level-ladder
         # layer itself (defense in depth, not redundant policy): a Zarr

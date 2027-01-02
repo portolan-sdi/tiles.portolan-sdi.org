@@ -236,6 +236,45 @@ def test_a_long_href_series_over_the_cap_is_trimmed_from_the_oldest_end():
     assert "synthcat/lst/mosaic/lst" in warnings[0]
 
 
+def test_per_step_overviews_are_trimmed_in_lockstep_with_the_axis():
+    """Review of PR #117. ``o.s`` is the one per-step map whose entries
+    are pure compact-record WEIGHT, so leaving it out of R14's lockstep
+    trim is not untidiness -- it is the loop shedding the labels it can
+    see while keeping the ~200-byte urls it cannot. A 400-step mosaic of
+    long per-step overview hrefs would then be ground down step by step,
+    still not fit, and be REMOVED from ``full["rasters"]`` outright:
+    every reader loses a record that trimming could have saved, for
+    bytes no reader could ever have requested."""
+    labels, step_urls = _long_href_series(400)
+    record = _series_record(steps=labels, default_step=labels[-1], step_urls=step_urls)
+    # A mosaic's overview fallback, plus one long per-step overview href
+    # per step -- the shape the live sentinel-2 record has at 36 steps.
+    record["kind"] = "cog-mosaic"
+    record["overview_href"] = _OVERVIEW_URL
+    record["mosaic_minzoom"] = 10
+    padding = "deeply/nested/publisher/prefix" * 7
+    record["step_overview_hrefs"] = {
+        label: f"https://publisher.example.com/{padding}/{label}/overview.tif"
+        for label in labels[:-1]
+    }
+
+    rasters = {"synthcat/lst/mosaic/lst": record}
+    warnings: list[str] = []
+    documents.trim_raster_time_axes(rasters, warnings=warnings)
+
+    # The record SURVIVES: trimming converged rather than grinding the
+    # axis away and removing it.
+    assert "synthcat/lst/mosaic/lst" in rasters, warnings
+    compact = documents._compact_raster_record(record)
+    assert len(json.dumps(compact).encode("utf-8")) <= documents.MAX_RASTER_RECORD_BYTES
+    kept = record["steps"]
+    assert len(kept) > 1
+    # Lockstep, the assertion this test exists for: no ``o.s`` entry
+    # names a step the axis no longer advertises.
+    assert set(record["step_overview_hrefs"]) <= set(kept)
+    assert set(compact.get("o", {}).get("s", {})) <= set(compact["t"]["s"])
+
+
 def test_a_trimmed_series_is_then_written_to_the_manifest_not_skipped():
     """The point of trimming rather than skipping: the record survives
     into manifest/raster.json, so the engine can serve every step the
@@ -1391,6 +1430,59 @@ def test_a_record_without_an_overview_has_no_o_key_at_all(tmp_path):
 
     manifest = json.loads((tmp_path / "manifest/raster.json").read_text())
     assert "o" not in manifest["rasters"]["unosat/fwi-rp10"]
+
+
+_STEP_OVERVIEWS = {
+    "2025.Q3": "https://publisher.example.com/2025.Q3/overview.tif",
+    "2025.Q4": "https://publisher.example.com/2025.Q4/overview.tif",
+}
+
+
+def test_the_compact_overview_carries_the_per_step_map(tmp_path):
+    # Issue #108: ``o.u`` stays the DEFAULT step's own overview and
+    # ``o.s`` carries every OTHER step the build resolved one for, so the
+    # engine can serve a non-default step's own pixels below the switch
+    # zoom instead of 204ing (contracts.md R10(b)).
+    record = _overview_mosaic_record()
+    record["steps"] = ["2025.Q3", "2025.Q4", "2026.Q1"]
+    record["default_step"] = "2026.Q1"
+    record["step_overview_hrefs"] = dict(_STEP_OVERVIEWS)
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: record})
+    documents.write_documents(tmp_path, full, gateway)
+
+    manifest = json.loads((tmp_path / "manifest/raster.json").read_text())
+    compact = manifest["rasters"][_MOSAIC_RASTER_ID]
+    assert compact["o"]["u"] == _OVERVIEW_URL
+    assert compact["o"]["s"] == _STEP_OVERVIEWS
+    # The default step is NOT repeated in the map -- ``o.u`` is already
+    # its answer, and the engine only ever looks ``o.s`` up for a step
+    # that is not the default.
+    assert "2026.Q1" not in compact["o"]["s"]
+    jsonschema.validate(manifest, json.loads(SCHEMA_PATH.read_text()))
+
+
+def test_the_compact_overview_omits_an_empty_per_step_map(tmp_path):
+    # Never ``"s": {}`` -- the presence-gated rule §18 states for every
+    # key in this shape, the same one ``"p"`` and ``"t"`` already follow.
+    record = _overview_mosaic_record()
+    record["steps"] = ["2025.Q4", "2026.Q1"]
+    record["default_step"] = "2026.Q1"
+    record["step_overview_hrefs"] = {}
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: record})
+    documents.write_documents(tmp_path, full, gateway)
+
+    manifest = json.loads((tmp_path / "manifest/raster.json").read_text())
+    assert "s" not in manifest["rasters"][_MOSAIC_RASTER_ID]["o"]
+
+
+def test_a_record_with_no_time_axis_carries_no_per_step_overview_map(tmp_path):
+    full, gateway = _full_with_rasters({_MOSAIC_RASTER_ID: _overview_mosaic_record()})
+    documents.write_documents(tmp_path, full, gateway)
+
+    manifest = json.loads((tmp_path / "manifest/raster.json").read_text())
+    compact = manifest["rasters"][_MOSAIC_RASTER_ID]
+    assert "t" not in compact
+    assert "s" not in compact["o"]
 
 
 def test_the_overview_tilejson_advertises_the_whole_range(tmp_path):

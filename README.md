@@ -146,10 +146,11 @@ Known gotchas, so you don't waste a round trip rediscovering them:
 - `manifest/full.json` and `manifest/gateway.json` are private; don't
   try to fetch them. Use `/index.json`, a catalog index, or
   `/lookup.json` instead.
-- `portolan-hybrid` and `portolan-paper-hybrid` ship no imagery; if you
-  use their preview pattern, the stand-in Sentinel-2 imagery (EOX
-  EOxCloudless) is CC BY-NC-SA 4.0, non-commercial only, and you must
-  supply your own imagery for anything but a non-commercial preview.
+- `portolan-hybrid` and `portolan-paper-hybrid` ship no imagery of their
+  own; their preview pattern draws this service's Sentinel-2 quarterly
+  cloudless mosaic beneath them. That imagery is Copernicus Sentinel data,
+  free and open, commercial use allowed — attribute it, and expect no
+  detail past zoom 14.
 
 Do not invent endpoints outside what /index.json and /llms.txt
 advertise, and do not assume a URL works just because it matches the
@@ -268,26 +269,26 @@ like this one.
     for drawing on top of satellite or aerial imagery. White marks with
     dark halos, yellow-green administrative boundaries, road fills slightly
     transparent so imagery reads through. It ships **no imagery and no
-    background**: add your own raster source beneath it. This service does
-    not proxy or re-host third-party imagery, so which imagery you use —
-    and its terms of use — stays with you.
+    background**: add a raster source beneath it.
 
     ```js
-    map.addSource("imagery", { type: "raster", tiles: ["https://…/{z}/{x}/{y}.jpg"], tileSize: 256 });
+    map.addSource("imagery", { type: "raster", tiles: ["https://tiles.portolan-sdi.org/raster/sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02/natural/{z}/{x}/{y}.png"], tileSize: 256, maxzoom: 14 });
     map.addLayer({ id: "imagery", type: "raster", source: "imagery" }, map.getStyle().layers[0].id);
     ```
 
-    This page's own preview, and each overlay style's detail page, stand
-    that imagery in with EOX's EOxCloudless Sentinel-2 mosaic so the style
-    is visible at all. **That imagery is licensed CC BY-NC-SA 4.0
-    ([creativecommons.org/licenses/by-nc-sa/4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/))
-    — non-commercial use only** — and EOX states this binds direct use of
-    its service endpoints. Required attribution for it: *EOxCloudless
-    https://cloudless.eox.at by EOX IT Services GmbH (Contains modified
-    Copernicus Sentinel data 2025)*. This is not this service's license —
-    it governs only that specific stand-in imagery; if you use either
-    overlay style yourself, you supply your own imagery under your own
-    provider's terms, not EOX's.
+    That URL is this service's own Sentinel-2 quarterly cloudless mosaic,
+    which is what this page's preview and each overlay style's detail page
+    draw beneath the overlay. It carries **no time step**, so it serves the
+    newest published quarter; the record also serves all 36 quarters
+    individually, a step at a time (see the catalog page's time-step
+    picker). The imagery is Copernicus Sentinel data under the
+    [Copernicus Sentinel Data Legal Notice](https://sentinels.copernicus.eu/documents/247904/690755/Sentinel_Data_Legal_Notice)
+    — free, open, **commercial use allowed**. Required attribution:
+    *Contains modified Copernicus Sentinel data, processed by Sinergise and
+    CloudFerro, hosted by Taylor Geospatial Engine*. It is Sentinel-2
+    resolution, so it has no detail past zoom 14; for street-level work,
+    put higher-resolution imagery of your own underneath instead. That is
+    the imagery licence, not this service's own.
 
   - **`portolan-paper`** — the cartography of the redesigned Portolan Browser
     interface, carried onto the map. Every neutral is the browser's one ink

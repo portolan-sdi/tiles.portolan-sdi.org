@@ -100,14 +100,13 @@ ALLOWED_HOSTS = {
     # tracking issue (basemapmeta.OVERTURE_TRACKING_ISSUE_URL) on every
     # build, regardless of what basemaps the manifest publishes.
     "github.com",
-    # portolan-hybrid's pages link the EOX imagery's licence text itself
-    # (pages.EOX_IMAGERY["license_url"]) as a real <a href> -- the one EOX
-    # fact shown as a link rather than plain text, since it is the licence
-    # a reader actually needs to go read. This is a navigation link, not a
-    # resource load, so it is not in CSP_CONTENT_WITH_EOX's img-src/
-    # connect-src (that widening is for tiles.maps.eox.at only); it only
-    # needs acknowledging here.
-    "creativecommons.org",
+    # portolan-hybrid's pages link the imagery licence text itself
+    # (pages.HYBRID_IMAGERY["license_url"]) as a real <a href> -- the one
+    # imagery fact shown as a link rather than plain text, since it is the
+    # licence a reader actually needs to go read. A navigation link, not a
+    # resource load: the imagery tiles themselves are same-origin, so no
+    # page's CSP names any host but this one.
+    "sentinels.copernicus.eu",
 }
 
 
@@ -215,6 +214,132 @@ def test_catalog_page_shows_a_raster_tile_url_and_the_preset_list(tmp_path):
     assert f"{PUBLIC_BASE}/raster/unosat/cog-asset/{{preset}}/{{z}}/{{x}}/{{y}}.png" in html
     assert f"{PUBLIC_BASE}/raster/unosat/cog-asset/{{preset}}/tilejson.json" in html
     assert "natural" in html
+
+
+# --- a temporal raster's time axis on the catalog page ------------------------
+
+
+def _temporal_raster_record(**overrides: object) -> dict:
+    """A ``cog-mosaic`` record carrying a time axis (contracts.md §18's
+    ``"t"``), shaped like the Sentinel-2 quarterly mosaics this service
+    mirrors: a band group for ``asset_key``, and ``steps`` oldest-first
+    with ``default_step`` the newest of them."""
+    record: dict = {
+        "catalog": "unosat",
+        "collection_id": "cog-asset",
+        "collection_href": "https://registry.example.com/collection.json",
+        "title": "A Quarterly Mosaic",
+        "description": None,
+        "kind": "cog-mosaic",
+        "asset_key": ["B04", "B03", "B02"],
+        "variable": None,
+        "href": "https://unosat.example.org/data/cog.tif",
+        "read_url": "https://unosat.example.org/data/cog.tif",
+        "size": 1,
+        "etag": '"e"',
+        "last_modified": None,
+        "crs": "EPSG:3857",
+        "bounds": [-180.0, -90.0, 180.0, 90.0],
+        "minzoom": 0,
+        "maxzoom": 14,
+        "band_count": 3,
+        "dtype": "uint16",
+        "nodata": None,
+        "overview_count": 11,
+        "levels": None,
+        "presets": {"natural": {"title": None, "source": "rgb", "bidx": [1, 2, 3]}},
+        "attribution": None,
+        "license": None,
+        "status": "ok",
+        "first_seen": NOW_ISO,
+        "last_ok": NOW_ISO,
+        "last_probed": NOW_ISO,
+        "fail_count": 0,
+        "fail_reason": None,
+        "warnings": [],
+        "steps": ["2024.Q3", "2024.Q4", "2025.Q1"],
+        "default_step": "2025.Q1",
+    }
+    record.update(overrides)
+    return record
+
+
+def _catalog_html_for_rasters(tmp_path: Path, rasters: dict) -> str:
+    full, _gateway = build_full_and_gateway()
+    full = dict(full)
+    full["rasters"] = rasters
+    pages.write_pages(tmp_path, full)
+    return (tmp_path / "catalogs" / "unosat" / "index.html").read_text()
+
+
+# The page used to say nothing at all about a record's time axis: every step
+# but the default was reachable only by reading §17 and guessing where the
+# segment goes. The option now carries the pattern itself, so the picker can
+# offer the steps and the page can show a reader the URL to paste.
+def test_a_temporal_raster_option_carries_its_step_url_pattern(tmp_path):
+    html = _catalog_html_for_rasters(tmp_path, {"unosat/cog-asset": _temporal_raster_record()})
+    assert 'data-temporal="1"' in html
+    expected = f"{PUBLIC_BASE}/raster/unosat/cog-asset/natural/" + "{step}/{z}/{x}/{y}.png"
+    assert f'data-step-tiles-url="{expected}"' in html
+
+
+def test_a_non_temporal_raster_option_carries_no_time_axis_attributes(tmp_path):
+    html = _catalog_html_for_rasters(
+        tmp_path,
+        {"unosat/cog-asset": _temporal_raster_record(steps=None, default_step=None)},
+    )
+    assert "data-temporal" not in html
+    assert "data-step-tiles-url" not in html
+
+
+# Mirrors the style picker's own row -- hidden until the selected option has
+# something to put in it -- so a catalog with no temporal raster looks exactly
+# as it did.
+def test_the_catalog_page_ships_a_hidden_step_picker_and_pattern_explainer(tmp_path):
+    html = _catalog_html_for_rasters(tmp_path, {"unosat/cog-asset": _temporal_raster_record()})
+    assert 'id="step-picker"' in html
+    assert 'id="step-picker-row"' in html
+    assert 'id="step-pattern"' in html
+
+
+# --- naming the asset a raster record renders --------------------------------
+
+
+# Every raster record of one collection inherits that collection's title
+# verbatim, so a collection published as several band records read
+# identically in the picker and only the preset id told them apart. The
+# option now names the record's own asset keys.
+def test_a_band_group_option_names_the_bands_it_renders(tmp_path):
+    html = _catalog_html_for_rasters(
+        tmp_path, {"unosat/cog-asset": _temporal_raster_record()}
+    )
+    assert (
+        "A Quarterly Mosaic &mdash; bands B04, B03, B02 (cog-mosaic, preset natural)"
+        in html
+    )
+
+
+def test_a_single_asset_option_names_that_one_asset(tmp_path):
+    html = _catalog_html_for_rasters(
+        tmp_path,
+        {
+            "unosat/cog-asset": _temporal_raster_record(
+                asset_key="B02", presets={"blue": {"title": None, "bidx": [1]}}
+            )
+        },
+    )
+    assert "A Quarterly Mosaic &mdash; asset B02 (cog-mosaic, preset blue)" in html
+
+
+def test_an_option_for_a_record_with_no_asset_key_reads_as_it_always_did(tmp_path):
+    # No asset key and no variable: nothing to name, and the option keeps
+    # exactly the text it had before this field existed.
+    html = _catalog_html_for_rasters(
+        tmp_path, {"unosat/cog-asset": _temporal_raster_record(asset_key=None)}
+    )
+    assert "A Quarterly Mosaic (cog-mosaic, preset natural)" in html
+    assert "&mdash; asset" not in html
+    assert "&mdash; bands" not in html
 
 
 def test_write_pages_produces_the_expected_files(built_pages):

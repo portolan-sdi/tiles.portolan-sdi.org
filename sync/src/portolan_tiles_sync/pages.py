@@ -120,80 +120,80 @@ CSP_CONTENT = (
     "form-action 'none'"
 )
 
-#: ``portolan-hybrid`` is overlayOnly (lines and symbols, no background, no
-#: fill: basemaps/portolan-flavors.mjs's comment on ``PORTOLAN_HYBRID``) --
-#: a map of it alone is nearly blank, so selecting it on ``/basemaps/`` (on
-#: either side of a compare mode) and its own detail page both draw EOX's
-#: EOxCloudless Sentinel-2 imagery underneath.
+#: The raster record whose tiles the hybrid basemaps draw beneath
+#: themselves. ``portolan-hybrid`` is overlayOnly (lines and symbols, no
+#: background, no fill: basemaps/portolan-flavors.mjs's comment on
+#: ``PORTOLAN_HYBRID``) -- a map of it alone is nearly blank, so selecting
+#: it on ``/basemaps/`` (on either side of a compare mode) and its own
+#: detail page both draw imagery underneath.
 #:
-#: This is a stopgap, not a recommendation (basemaps-pages design doc
-#: override, 2026-12-17): once the Source Cooperative Sentinel-2 quarterly
-#: cloudless mosaics this service mirrors are served as raster tiles of
-#: their own, the hybrid pages' imagery should move to those instead. Every
-#: fact about the imagery actually shown -- its tile URL, tile size, max
-#: zoom, attribution and licence -- lives in this one dict, so that swap is
-#: a one-place change: replace the values below; nothing in the rest of
-#: this module, the templates, or ``site.js`` needs to change shape, since
-#: they all read ``eox.*`` rather than hard-coding any of this.
+#: Until 2027-01-02 that imagery was EOX's EOxCloudless service, a stopgap
+#: the basemaps-pages design doc (2026-12-17) said should move to this
+#: service's own Sentinel-2 quarterly cloudless mosaics "once those are
+#: served as raster tiles". #111 made them renderable and #108 gave every
+#: quarter an overview, so this is that move. Three things get better as
+#: a result:
 #:
-#: Verified facts (2026-12-17), not assumed:
-#: - URL axis order is ``{z}/{y}/{x}`` (row before column) -- NOT the usual
-#:   ``{z}/{x}/{y}``. MapLibre substitutes a raster "tiles" template by
-#:   placeholder *name*, not position, so writing the template with the
-#:   placeholders in this literal order is correct, not a bug.
-#: - 256x256 JPEG tiles exist through z18; native Sentinel-2 ground detail
-#:   runs out around z13-14, same as it would for any Sentinel-2 mosaic.
-#: - Licence is CC BY-NC-SA 4.0 and EOX states this binds direct use of the
-#:   service endpoints (non-commercial only) -- this service hosts and
-#:   proxies none of it, so every page that shows this imagery also says,
-#:   plainly, that a reader supplies their own imagery under their own
-#:   terms.
-EOX_IMAGERY = {
-    "tile_url": "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg",
-    "tile_size": 256,
-    "max_zoom": 18,
-    "attribution": (
-        "EOxCloudless https://cloudless.eox.at by EOX IT Services GmbH "
-        "(Contains modified Copernicus Sentinel data 2025)"
-    ),
-    "license": "CC BY-NC-SA 4.0",
-    "license_url": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
-}
-
-#: Host EOX's imagery tiles load from -- only ever added to the CSP of the
-#: two pages that can show ``portolan-hybrid`` with imagery under it
-#: (its own detail page, and ``/basemaps/`` when the manifest actually
-#: built that style): every other page keeps ``CSP_CONTENT`` untouched.
-_EOX_HOST = "https://tiles.maps.eox.at"
-
-#: Widened CSP for the hybrid detail page and, conditionally, the
-#: ``/basemaps/`` landing page (design doc, "The hybrid page" bullet):
-#: identical to ``CSP_CONTENT`` except ``connect-src`` also allows
-#: ``_EOX_HOST`` -- NOT ``img-src`` (review fix round 6, item 1; do not
-#: "restore" it there). Verified against the maplibre-gl 3.6.2 bundle this
-#: service pins (``MAPLIBRE_VERSION``): ``RasterTileSource.loadTile`` calls
-#: ``ImageRequest.getImage(params, cb)`` with no third argument, so
-#: ``supportImageRefresh`` defaults ``true``, ``canUseHTMLImageElement`` is
-#: ``false``, and every raster tile -- EOX's included -- is fetched via
-#: ``makeRequest`` (``fetch``/XHR, governed by ``connect-src``) and decoded
-#: with ``createImageBitmap``; a raster source never reaches ``new
-#: Image()``, the one path that would need ``_EOX_HOST`` in ``img-src``.
-#: The decoded bitmap itself is then drawn from a ``blob:`` object URL,
-#: already covered by ``CSP_CONTENT``'s ``img-src 'self' data: blob:``. So
-#: ``_EOX_HOST`` belongs only in ``connect-src``; adding it to ``img-src``
-#: as well would be a needless widening with nothing in this bundle that
-#: uses it.
-CSP_CONTENT_WITH_EOX = (
-    "default-src 'none'; "
-    f"script-src 'self' {CDN_ORIGIN}; "
-    f"style-src 'self' {CDN_ORIGIN}; "
-    "img-src 'self' data: blob:; "
-    f"connect-src 'self' {_EOX_HOST}; "
-    "worker-src blob:; "
-    "child-src blob:; "
-    "base-uri 'none'; "
-    "form-action 'none'"
+#: - **Licence.** EOX's tiles are CC BY-NC-SA 4.0, non-commercial only, so
+#:   every page showing them had to tell a reader to supply their own
+#:   imagery under their own terms. These are Copernicus Sentinel data
+#:   under the Copernicus Sentinel Data Legal Notice: free, open, and
+#:   commercial use allowed. The warning goes away because the constraint
+#:   it warned about does.
+#: - **CSP.** The tiles are same-origin, so ``connect-src 'self'`` already
+#:   covers them and every page keeps the strict ``CSP_CONTENT``. The
+#:   widened ``CSP_CONTENT_WITH_EOX`` and its ``_EOX_HOST`` are gone
+#:   rather than left allowing a host nothing loads from any more.
+#: - **Staleness.** The URL carries NO step segment, which is not an
+#:   oversight: a step-less raster URL serves the record's default step by
+#:   contract (§17 R10(a)), and the default step is the newest one
+#:   (``documents``). So this tracks the latest published quarter for ever
+#:   without this file, or any page, naming a quarter at all.
+#:
+#: Verified facts (2027-01-02), not assumed, against the live service:
+#: - The record's own per-preset TileJSON reports ``minzoom`` 0,
+#:   ``maxzoom`` 14 and 36 steps; ``max_zoom`` below is that 14, NOT EOX's
+#:   18. Native Sentinel-2 ground detail runs out around z13-14 either
+#:   way, so what changes is that MapLibre now overzooms honestly instead
+#:   of requesting tiles the publisher interpolated.
+#: - ``{z}/{x}/{y}`` is the ordinary axis order here. EOX's WMTS needed
+#:   ``{z}/{y}/{x}`` (row before column); do not carry that over.
+#: - The collection declares no ``attribution`` string of its own, so the
+#:   one below is written from its STAC ``providers`` (ESA as producer,
+#:   the European Commission as licensor).
+#:
+#: Every fact about the imagery shown lives in this one dict, which is
+#: what made this swap a small change; keep it that way. Nothing in the
+#: rest of this module, the templates, or ``site.js`` hard-codes any of
+#: it -- they all read ``imagery.*``.
+#:
+#: ``HYBRID_IMAGERY_RASTER_ID`` is pinned in ``sources/overrides.yaml``
+#: (which is also where the record's title and its ``natural`` preset come
+#: from), and ``test_basemaps_pages`` asserts the two still agree -- so if
+#: that key is ever renamed, CI says so rather than the hybrid pages
+#: quietly serving 404s.
+HYBRID_IMAGERY_RASTER_ID = (
+    "sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/B04-B03-B02"
 )
+HYBRID_IMAGERY_PRESET = "natural"
+
+HYBRID_IMAGERY = {
+    "tile_url": (
+        f"{PUBLIC_BASE}/raster/{HYBRID_IMAGERY_RASTER_ID}"
+        f"/{HYBRID_IMAGERY_PRESET}/{{z}}/{{x}}/{{y}}.png"
+    ),
+    "tile_size": 256,
+    "max_zoom": 14,
+    "attribution": (
+        "Contains modified Copernicus Sentinel data, processed by "
+        "Sinergise and CloudFerro, hosted by Taylor Geospatial Engine"
+    ),
+    "license": "Copernicus Sentinel Data Legal Notice",
+    "license_url": (
+        "https://sentinels.copernicus.eu/documents/247904/690755/"
+        "Sentinel_Data_Legal_Notice"
+    ),
+}
 
 #: How much of a catalog a page renders server-side (review fix round 5,
 #: ruling 4): sections are added until either of these is reached, and the
@@ -488,15 +488,17 @@ def _maplibre_snippet(tileset: Mapping[str, Any]) -> str:
     return json.dumps({"sources": {source_id: _maplibre_source(tileset)}}, indent=2)
 
 
-#: The generic "add your own imagery" snippet README.md's own "basemap
-#: style URLs" section shows for ``portolan-hybrid`` -- repeated here
-#: (never re-derived from EOX_IMAGERY) because it is deliberately generic:
-#: a reader's own imagery is not EOX's, and showing EOX's concrete URL here
-#: would read as "this is where you get imagery from", which is exactly
-#: the claim this service does not make (non-goal: "no imagery hosted or
-#: proxied by this service"). The placeholder host is the same one
-#: README.md uses.
-_HYBRID_IMAGERY_PLACEHOLDER_TILE_URL = "https://…/{z}/{x}/{y}.jpg"
+#: The imagery tile URL the "Use in MapLibre" snippet tells a reader to
+#: put beneath ``portolan-hybrid``. This used to be a deliberately
+#: generic placeholder: the preview's own imagery was EOX's, under a
+#: non-commercial licence, so naming it here would have read as "this is
+#: where you get imagery from" -- a claim this service could not make.
+#: It can now. The imagery is this service's own raster tiles, openly
+#: licensed (``HYBRID_IMAGERY``), so the snippet names the real URL and a
+#: reader can paste it and have a working map, which is the whole point
+#: of a snippet. README.md's "basemap style URLs" section shows the same
+#: one.
+_HYBRID_IMAGERY_SNIPPET_TILE_URL = HYBRID_IMAGERY["tile_url"]
 
 
 def _basemap_maplibre_snippet(
@@ -522,14 +524,15 @@ def _basemap_maplibre_snippet(
         lines += [
             "",
             f"// {style_name} ships no imagery or background of its own --",
-            "// add your own raster source beneath it (replace the URL below",
-            "// with your own imagery; this page's own preview uses EOX's",
-            "// EOxCloudless Sentinel-2 mosaic, CC BY-NC-SA 4.0, non-commercial",
-            "// only -- see the licence note on this page before reusing it):",
+            "// add a raster source beneath it. This is the same Sentinel-2",
+            "// quarterly cloudless mosaic this page's own preview draws, and",
+            "// it serves the newest published quarter: the URL carries no",
+            "// time step, and a step-less raster URL is the default step,",
+            "// which is the newest one. Swap in any imagery you like.",
             "map.on('load', () => {",
             "  map.addSource('imagery', {",
             "    type: 'raster',",
-            f"    tiles: [{lit(_HYBRID_IMAGERY_PLACEHOLDER_TILE_URL)}],",
+            f"    tiles: [{lit(_HYBRID_IMAGERY_SNIPPET_TILE_URL)}],",
             "    tileSize: 256,",
             "  });",
             "  map.addLayer(",
@@ -703,6 +706,43 @@ MAX_INLINE_RASTER_PREVIEWS = 50
 MAX_INLINE_RASTER_PREVIEW_BYTES = 25_000
 
 
+#: Where a step segment sits in a raster tile path (contracts.md §17): it
+#: is the segment IMMEDIATELY before ``{z}/{x}/{y}``, never anywhere else,
+#: and never a query parameter. Matched against the catalog index entry's
+#: own ``tiles_url`` template rather than rebuilt from parts, so the
+#: step-bearing pattern this page shows and the step-less one it already
+#: showed can never drift apart.
+_TILE_XYZ_SUFFIX = "/{z}/{x}/{y}."
+
+
+def _step_tiles_url_template(entry: Mapping[str, Any], preset: str) -> str | None:
+    """The ready-to-paste TEMPORAL tile-URL pattern for a raster entry that
+    has a time axis, or ``None`` for one that has not (issue: "the page
+    exposes nothing about the temporal stuff").
+
+    The entry's own ``tiles_url`` is a ``{preset}``/``{z}``/``{x}``/``{y}``
+    template; this substitutes the concrete preset the picker will use --
+    the same one ``tilejson_url`` gets, so a reader who pastes either lands
+    on the same record -- and inserts a literal ``{step}`` in the one place
+    §17 accepts one. ``{step}`` is left UNFILLED on purpose: the step
+    labels are the per-preset TileJSON's ``steps``/``default_step`` (§8),
+    which is their one exhaustive list, and the picker fills it in the
+    browser from exactly that document rather than from a copy baked into
+    this page.
+
+    ``None`` whenever the entry is not temporal or its template is not the
+    expected shape, so a record whose URL shape this function does not
+    recognise shows no pattern rather than a wrong one."""
+    if not entry.get("temporal"):
+        return None
+    template = entry.get("tiles_url")
+    if not isinstance(template, str) or _TILE_XYZ_SUFFIX not in template:
+        return None
+    return template.replace("{preset}", preset).replace(
+        _TILE_XYZ_SUFFIX, "/{step}" + _TILE_XYZ_SUFFIX
+    )
+
+
 def _raster_previews(
     catalog_doc: Mapping[str, Any], *, template: Template
 ) -> tuple[list[dict[str, Any]], int]:
@@ -756,6 +796,13 @@ def _raster_previews(
                 "title": entry.get("title") or entry.get("id"),
                 "kind": entry.get("kind"),
                 "preset": preset,
+                # Which asset(s) of the collection this record renders
+                # (``documents._raster_entry_assets``): without it every
+                # record of one collection reads identically here, since
+                # they all inherit the collection's own title.
+                "assets": [a for a in (entry.get("assets") or []) if isinstance(a, str)],
+                "temporal": bool(entry.get("temporal")),
+                "step_tiles_url": _step_tiles_url_template(entry, preset),
                 # A preset id is ``presets.PRESET_ID_RE`` (``[A-Za-z0-9.
                 # _~:@-]``) and a raster ID is sanitized to the §1 segment
                 # grammar, so substituting one into the other's own
@@ -1078,7 +1125,8 @@ def _pick_contrasting_card(
 #: ``"portolan-hybrid"`` in two places, which meant the second overlay
 #: (portolan-paper-hybrid, 2026-12-23) drew its lines and labels over
 #: nothing on ``/basemaps/`` and in the customizer, even though the CSP and
-#: the data-eox-* attributes had already been made overlay-generic. Derived
+#: the data-imagery-* attributes had already been made overlay-generic.
+#: Derived
 #: from ``basemapmeta.OVERLAY_STYLE_IDS``, so a third overlay needs no
 #: client change at all. Sorted only so the attribute is deterministic.
 #: Small counts spelled out, because the pages write prose ("the seven
@@ -1116,9 +1164,9 @@ def _basemaps_index_context(
     style grouped into its family section, Portolan first, Protomaps
     second (design doc: "Portolan styles first... then Protomaps
     styles") -- plus the shared compare map's default style(s) and
-    whatever ``site.js`` needs to draw EOX imagery under
-    ``portolan-hybrid`` when a reader selects it, on either side of a
-    compare mode.
+    whatever ``site.js`` needs to draw this service's own Sentinel-2
+    imagery under ``portolan-hybrid`` when a reader selects it, on either
+    side of a compare mode.
 
     ``sources`` is ``_basemap_style_sources(full, warnings)``'s result,
     computed once by ``write_pages`` and passed in here rather than
@@ -1164,7 +1212,7 @@ def _basemaps_index_context(
 
     default_card = families[0]["styles"][0] if families and families[0]["styles"] else None
     default_right_card = _pick_contrasting_card(default_card, families)
-    needs_eox = any(
+    needs_imagery = any(
         card["is_hybrid"] for family in families for card in family["styles"]
     )
     overlay_style_names = _overlay_style_names(
@@ -1172,7 +1220,7 @@ def _basemaps_index_context(
     )
 
     return {
-        "csp": CSP_CONTENT_WITH_EOX if needs_eox else CSP_CONTENT,
+        "csp": CSP_CONTENT,
         "maplibre_js_url": MAPLIBRE_JS_URL,
         "maplibre_css_url": MAPLIBRE_CSS_URL,
         "maplibre_js_integrity": MAPLIBRE_JS_INTEGRITY,
@@ -1183,17 +1231,16 @@ def _basemaps_index_context(
         "overture_note": basemapmeta.OVERTURE_NOTE,
         "overture_tracking_issue_url": basemapmeta.OVERTURE_TRACKING_ISSUE_URL,
         # Review fix round 6, item 7: used to be unconditional, which
-        # contradicted site.js's own eoxSourceFromElement comment ("that
-        # absence is exactly what tells this code never to touch the
-        # map's sources") -- on this page the attributes were never
-        # absent, even with portolan-hybrid not published (needs_eox
-        # False) and the CSP correctly staying narrow. Matching that same
-        # ``needs_eox`` gate here is what makes the comment true again,
-        # and it's one fewer EOX-pointing attribute on a page that will
-        # never load EOX's imagery anyway.
-        "eox": EOX_IMAGERY if needs_eox else None,
-        # Travels with ``eox`` for the same reason the comment above gives:
-        # the attribute is only useful on a page that can show imagery.
+        # contradicted site.js's own imagerySourceFromElement comment
+        # ("that absence is exactly what tells this code never to touch
+        # the map's sources") -- on this page the attributes were never
+        # absent, even with portolan-hybrid not published
+        # (``needs_imagery`` False). Matching that same gate here is what
+        # makes the comment true again, and it is one fewer attribute on
+        # a page that will never draw imagery anyway.
+        "imagery": HYBRID_IMAGERY if needs_imagery else None,
+        # Travels with ``imagery`` for the same reason the comment above
+        # gives: the attribute is only useful on a page that can show it.
         "overlay_style_names": overlay_style_names,
         # The "these style documents are generated" paragraph names how many
         # flavors the source repository defines, per family. Counted, not
@@ -1247,7 +1294,7 @@ def _basemaps_openlayers_context(
     list, so the three basemap page kinds -- landing, per style, and this
     one -- can never disagree about which styles exist.
 
-    No EOX imagery here, unlike the landing and detail pages:
+    No raster imagery here, unlike the landing and detail pages:
     ``portolan-hybrid`` is shown over a plain dark CSS background instead
     (``.ol-map.is-overlay-only`` in site.css), the page says so in as many
     words, and the CSP therefore stays ``CSP_CONTENT`` untouched -- this
@@ -1495,12 +1542,13 @@ def _basemaps_customize_context(
     Nothing here is server-side rendering of a *customised* style: the page
     fetches the committed ``/basemaps/styles/{name}.json`` and its token map
     (``TOKENMAP_ASSET_TEMPLATE``) from this same origin and does all the work
-    client-side. ``connect-src 'self'`` covers both fetches, so the CSP is
-    ``CSP_CONTENT`` -- except when ``portolan-hybrid`` is among the offered
-    styles, which (exactly as on ``/basemaps/`` and the hybrid detail page)
-    widens it to ``CSP_CONTENT_WITH_EOX`` and passes ``EOX_IMAGERY`` through,
-    so the customizer can draw the same imagery under hybrid that every
-    other page showing it does.
+    client-side. ``connect-src 'self'`` covers both fetches -- and, since
+    2027-01-02, the hybrid imagery too, which is this service's own raster
+    tiles rather than a third party's -- so every one of these pages keeps
+    the strict ``CSP_CONTENT``. When ``portolan-hybrid`` is among the
+    offered styles the page also passes ``HYBRID_IMAGERY`` through, so the
+    customizer draws the same imagery under hybrid that every other page
+    showing it does.
 
     Only styles with a committed token map are offered
     (``_customizable_style_names``): without one there is nowhere to write a
@@ -1528,13 +1576,11 @@ def _basemaps_customize_context(
         cards[0] if cards else None,
     )
     # Hybrid among the offered styles is what turns the imagery machinery
-    # on, mirroring _basemaps_index_context's needs_eox: the CSP widening
-    # and the data-eox-* attributes always travel together, so the page can
-    # never hold imagery config its CSP would then block.
-    needs_eox = any(basemapmeta.is_overlay_style(card["name"]) for card in cards)
+    # on, mirroring _basemaps_index_context's own ``needs_imagery``.
+    needs_imagery = any(basemapmeta.is_overlay_style(card["name"]) for card in cards)
     return {
-        "csp": CSP_CONTENT_WITH_EOX if needs_eox else CSP_CONTENT,
-        "eox": EOX_IMAGERY if needs_eox else None,
+        "csp": CSP_CONTENT,
+        "imagery": HYBRID_IMAGERY if needs_imagery else None,
         "overlay_style_names": _overlay_style_names(card["name"] for card in cards),
         "maplibre_js_url": MAPLIBRE_JS_URL,
         "maplibre_css_url": MAPLIBRE_CSS_URL,
@@ -1566,7 +1612,7 @@ def _basemap_detail_context(style_name: str, info: Mapping[str, Any]) -> dict[st
     is_hybrid = card["is_hybrid"]
     style_url = card["style_url"]
     return {
-        "csp": CSP_CONTENT_WITH_EOX if is_hybrid else CSP_CONTENT,
+        "csp": CSP_CONTENT,
         "maplibre_js_url": MAPLIBRE_JS_URL,
         "maplibre_css_url": MAPLIBRE_CSS_URL,
         "maplibre_js_integrity": MAPLIBRE_JS_INTEGRITY,
@@ -1588,7 +1634,7 @@ def _basemap_detail_context(style_name: str, info: Mapping[str, Any]) -> dict[st
         "openlayers_snippet": _basemap_openlayers_snippet(
             style_url, is_hybrid=is_hybrid, style_name=style_name
         ),
-        "eox": EOX_IMAGERY if is_hybrid else None,
+        "imagery": HYBRID_IMAGERY if is_hybrid else None,
     }
 
 
@@ -1673,6 +1719,31 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
     basemap_sources = _basemap_style_sources(full, warnings)
     _warn_unknown_basemap_styles(list(basemap_sources), warnings)
     basemaps_context = _basemaps_index_context(full, basemap_sources)
+    # The hybrid basemaps' imagery is one PINNED raster id (review of
+    # PR #121). ``test_basemaps_pages`` asserts that id still has an
+    # ``overrides.yaml`` entry, which catches the override being RENAMED
+    # -- but not the record going away. ``overrides.yaml`` is
+    # admin-edited and does not drop its own entry when the upstream Item
+    # is archived, so that test keeps passing while all three basemap
+    # pages request tiles from a route that answers 404, discovered in
+    # production. This says so in the run's warnings instead.
+    #
+    # Gated on the context's OWN ``imagery``, not on the id alone: a run
+    # that publishes no overlay style draws no imagery and does not need
+    # the record, so warning there would be noise. Reusing the gate the
+    # pages themselves took means the two can never disagree.
+    #
+    # A WARNING, not a build failure: one absent record must not cost the
+    # whole site its build, and the pages degrade to a missing backdrop.
+    if basemaps_context.get("imagery") is not None and HYBRID_IMAGERY_RASTER_ID not in (
+        full.get("rasters") or {}
+    ):
+        warnings.append(
+            f"the hybrid basemaps' pinned imagery record "
+            f"{HYBRID_IMAGERY_RASTER_ID!r} is not in this run's rasters, so every "
+            "basemap page showing an overlay style will request tiles from a route "
+            "that answers 404; re-pin it in pages.HYBRID_IMAGERY_RASTER_ID"
+        )
     basemaps_index_html = env.get_template("basemaps_index.html").render(**basemaps_context)
     _write_page(
         out_dir,
@@ -1807,7 +1878,7 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
 
     llms_txt = llmstxt.build_llms_txt(
         basemap_sources,
-        eox_imagery=EOX_IMAGERY,
+        imagery=HYBRID_IMAGERY,
         font_families=HOSTED_FONT_FAMILIES,
     )
     siteio.write_site_file(out_dir, "llms.txt", llms_txt)
@@ -1822,7 +1893,6 @@ __all__ = [
     "BASEMAPS_REPO_URL",
     "CDN_ORIGIN",
     "CSP_CONTENT",
-    "CSP_CONTENT_WITH_EOX",
     "CUSTOMIZE_COLOR_GROUPS",
     "CUSTOMIZE_DEFAULT_STYLE_NAME",
     "CUSTOMIZE_FONT_CUTS",
@@ -1830,7 +1900,9 @@ __all__ = [
     "CUSTOMIZE_VIEW",
     "DEFAULT_BASEMAP_STYLE_NAME",
     "DEFAULT_TOKENMAPS_DIR",
-    "EOX_IMAGERY",
+    "HYBRID_IMAGERY",
+    "HYBRID_IMAGERY_PRESET",
+    "HYBRID_IMAGERY_RASTER_ID",
     "HOSTED_FONT_FAMILIES",
     "MAPLIBRE_CSS_INTEGRITY",
     "MAPLIBRE_CSS_URL",

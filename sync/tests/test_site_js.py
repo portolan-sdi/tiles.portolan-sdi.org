@@ -870,6 +870,66 @@ def test_build_outline_style_for_a_raster_record_option_needs_no_layer_ids():
     }
 
 
+def test_a_raster_option_on_a_chosen_step_renders_that_step_tiles_directly():
+    # A step's tiles have no TileJSON of their own (contracts.md §8
+    # publishes one document per preset, not per step), so the chosen step
+    # goes in as a "tiles" array. minzoom/maxzoom then have to be stated:
+    # in the "url" form MapLibre reads them from the document, and left
+    # unset here the preview would request zooms the record does not serve.
+    option = {
+        "kind": "raster",
+        "tilejsonUrl": "https://tiles.portolan-sdi.org/raster/c/r/natural/tilejson.json",
+        "layers": [],
+        "stepTiles": "https://tiles.portolan-sdi.org/raster/c/r/natural/2024.Q3/{z}/{x}/{y}.png",
+        "stepZoom": {"minzoom": 0, "maxzoom": 14},
+    }
+    result = _run_node(f"console.log(JSON.stringify(m.buildOutlineStyle({json.dumps(option)})));")
+    assert result["sources"]["preview"] == {
+        "type": "raster",
+        "tiles": [option["stepTiles"]],
+        "tileSize": 256,
+        "minzoom": 0,
+        "maxzoom": 14,
+    }
+    assert result["layers"] == [{"id": "preview-raster", "type": "raster", "source": "preview"}]
+
+
+def test_a_raster_option_on_its_default_step_still_uses_the_tilejson_url():
+    # The default step and the step-less URL are the same tiles (§17
+    # R10(a)), so the common case must stay on the TileJSON branch it used
+    # before the step picker existed -- same document, same caching, and
+    # the zoom range read from the document rather than restated.
+    option = {
+        "kind": "raster",
+        "tilejsonUrl": "https://tiles.portolan-sdi.org/raster/c/r/natural/tilejson.json",
+        "layers": [],
+        "stepTiles": None,
+        "stepZoom": {"minzoom": 0, "maxzoom": 14},
+    }
+    result = _run_node(f"console.log(JSON.stringify(m.buildOutlineStyle({json.dumps(option)})));")
+    assert result["sources"]["preview"] == {
+        "type": "raster",
+        "url": option["tilejsonUrl"],
+        "tileSize": 256,
+    }
+
+
+def test_a_chosen_step_with_no_zoom_range_known_omits_the_zooms():
+    option = {
+        "kind": "raster",
+        "tilejsonUrl": "https://tiles.portolan-sdi.org/raster/c/r/natural/tilejson.json",
+        "layers": [],
+        "stepTiles": "https://tiles.portolan-sdi.org/raster/c/r/natural/2024.Q3/{z}/{x}/{y}.png",
+        "stepZoom": None,
+    }
+    result = _run_node(f"console.log(JSON.stringify(m.buildOutlineStyle({json.dumps(option)})));")
+    assert result["sources"]["preview"] == {
+        "type": "raster",
+        "tiles": [option["stepTiles"]],
+        "tileSize": 256,
+    }
+
+
 def test_a_vector_tileset_option_with_no_layers_still_has_no_preview():
     # The companion rule the raster branch must not have disturbed: a
     # vector option with no known layer ids yields no style at all, so the
@@ -879,7 +939,7 @@ def test_a_vector_tileset_option_with_no_layers_still_has_no_preview():
     assert result is None
 
 
-# --- /basemaps/ switcher: click interception and the EOX imagery source
+# --- /basemaps/ switcher: click interception and the hybrid imagery source
 # (basemaps-pages design doc, 2026-12-17 switcher override) ----------------
 
 
@@ -902,7 +962,7 @@ def test_should_intercept_click_only_hijacks_a_plain_left_click(event, expected)
 
 def _fake_map_element(attrs):
     """A JS object literal standing in for the ``<div data-basemap-*>``
-    element ``eoxSourceFromElement`` reads -- just enough of the DOM
+    element ``imagerySourceFromElement`` reads -- just enough of the DOM
     element API (``getAttribute``) for the pure function under test,
     without a real DOM (this project's Node tests never pull one in)."""
     return (
@@ -912,39 +972,147 @@ def _fake_map_element(attrs):
     )
 
 
-def test_eox_source_from_element_is_null_with_no_tile_url_attribute():
+def test_imagery_source_from_element_is_null_with_no_tile_url_attribute():
     result = _run_node(
-        f"console.log(JSON.stringify(m.eoxSourceFromElement({_fake_map_element({})})));"
+        f"console.log(JSON.stringify(m.imagerySourceFromElement({_fake_map_element({})})));"
     )
     assert result is None
 
 
-def test_eox_source_from_element_builds_a_raster_source():
+def test_imagery_source_from_element_builds_a_raster_source():
     attrs = {
-        "data-eox-tile-url": "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg",
-        "data-eox-tile-size": "256",
-        "data-eox-max-zoom": "18",
-        "data-eox-attribution": "EOxCloudless https://cloudless.eox.at by EOX IT Services GmbH",
+        "data-imagery-tile-url": (
+            "https://tiles.portolan-sdi.org/raster/"
+            "sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/"
+            "B04-B03-B02/natural/{z}/{x}/{y}.png"
+        ),
+        "data-imagery-tile-size": "256",
+        "data-imagery-max-zoom": "14",
+        "data-imagery-attribution": "Contains modified Copernicus Sentinel data",
     }
     result = _run_node(
-        f"console.log(JSON.stringify(m.eoxSourceFromElement({_fake_map_element(attrs)})));"
+        f"console.log(JSON.stringify(m.imagerySourceFromElement({_fake_map_element(attrs)})));"
     )
     assert result == {
         "type": "raster",
-        "tiles": [attrs["data-eox-tile-url"]],
+        "tiles": [attrs["data-imagery-tile-url"]],
         "tileSize": 256,
-        "attribution": attrs["data-eox-attribution"],
-        "maxzoom": 18,
+        "attribution": attrs["data-imagery-attribution"],
+        "maxzoom": 14,
     }
 
 
-def test_eox_source_from_element_defaults_tile_size_when_malformed():
-    attrs = {"data-eox-tile-url": "https://tiles.maps.eox.at/{z}/{y}/{x}.jpg"}
+def test_imagery_source_from_element_defaults_tile_size_when_malformed():
+    attrs = {"data-imagery-tile-url": "https://tiles.portolan-sdi.org/r/{z}/{x}/{y}.png"}
     result = _run_node(
-        f"console.log(JSON.stringify(m.eoxSourceFromElement({_fake_map_element(attrs)})));"
+        f"console.log(JSON.stringify(m.imagerySourceFromElement({_fake_map_element(attrs)})));"
     )
     assert result["tileSize"] == 256
     assert "maxzoom" not in result
+
+
+# --- a temporal raster's step picker (issue: expose the time axis) -----------
+
+_STEP_TEMPLATE = (
+    "https://tiles.portolan-sdi.org/raster/c/r/natural/{step}/{z}/{x}/{y}.png"
+)
+
+
+def test_step_choices_from_tilejson_reads_the_axis_the_document_declares():
+    doc = {"steps": ["2024.Q3", "2024.Q4", "2025.Q1"], "default_step": "2025.Q1"}
+    result = _run_node(
+        f"console.log(JSON.stringify(m.stepChoicesFromTileJson({json.dumps(doc)})));"
+    )
+    assert result == {"steps": ["2024.Q3", "2024.Q4", "2025.Q1"], "defaultStep": "2025.Q1"}
+
+
+def test_step_choices_from_tilejson_is_null_for_a_record_with_no_axis():
+    # A non-temporal preset's TileJSON carries neither field (contracts.md
+    # §8), so there is nothing to put in the picker and it stays hidden.
+    for doc in ({}, {"steps": []}, {"steps": "2025.Q1"}, None):
+        result = _run_node(
+            f"console.log(JSON.stringify(m.stepChoicesFromTileJson({json.dumps(doc)})));"
+        )
+        assert result is None, doc
+
+
+def test_step_choices_falls_back_to_the_newest_step_with_no_default_declared():
+    # ``default_step`` is the newest of an oldest-first ``steps`` array
+    # (documents.py). A document missing it still gets a usable picker
+    # rather than one with nothing selected.
+    doc = {"steps": ["2024.Q3", "2025.Q1"]}
+    result = _run_node(
+        f"console.log(JSON.stringify(m.stepChoicesFromTileJson({json.dumps(doc)})));"
+    )
+    assert result["defaultStep"] == "2025.Q1"
+
+
+def test_step_choices_drops_a_default_that_is_not_one_of_the_steps():
+    doc = {"steps": ["2024.Q3", "2025.Q1"], "default_step": "1999.Q9"}
+    result = _run_node(
+        f"console.log(JSON.stringify(m.stepChoicesFromTileJson({json.dumps(doc)})));"
+    )
+    assert result["defaultStep"] == "2025.Q1"
+
+
+def test_step_tiles_url_substitutes_the_step_segment():
+    result = _run_node(
+        "console.log(JSON.stringify(m.stepTilesUrl("
+        f"{json.dumps(_STEP_TEMPLATE)}, {json.dumps('2024.Q3')})));"
+    )
+    assert result == (
+        "https://tiles.portolan-sdi.org/raster/c/r/natural/2024.Q3/{z}/{x}/{y}.png"
+    )
+
+
+def test_step_tiles_url_is_null_without_both_a_template_and_a_step():
+    for template, step in ((_STEP_TEMPLATE, ""), ("", "2024.Q3"), (None, "2024.Q3")):
+        result = _run_node(
+            "console.log(JSON.stringify(m.stepTilesUrl("
+            f"{json.dumps(template)}, {json.dumps(step)})));"
+        )
+        assert result is None, (template, step)
+
+
+def test_step_tiles_url_refuses_a_step_that_could_smuggle_a_path_segment():
+    # The step goes into a URL path. A label is §17's own step grammar, but
+    # this function never trusts that its caller checked: a value carrying a
+    # slash, a dot-run or a query would otherwise reshape the request.
+    #
+    # The bare dot runs are the cases this list promised and did not cover
+    # (review of PR #121): "../../etc" is refused for its SLASHES, so it
+    # passed while a plain ".." -- which the edge rejects outright, issue
+    # #94 -- was still accepted and built a URL with a literal "/../" in
+    # it. A dot is legal inside a label ("2025.Q4"), so only the runs are.
+    for step in (
+        "../../etc",
+        "2024.Q3/9",
+        "2024.Q3?x=1",
+        "a#b",
+        "a%2fb",
+        ".",
+        "..",
+        "...",
+        "2024..Q3",
+    ):
+        result = _run_node(
+            "console.log(JSON.stringify(m.stepTilesUrl("
+            f"{json.dumps(_STEP_TEMPLATE)}, {json.dumps(step)})));"
+        )
+        assert result is None, step
+
+
+def test_step_tiles_url_still_accepts_an_ordinary_dotted_label():
+    # The other half of the dot-run guard: every real quarter label carries
+    # a dot, so a guard that refused dots outright would refuse the whole
+    # live sentinel-2 axis. These must still build a URL.
+    for step in ("2025.Q4", "2000-01", "x.y.z", "1999.12.31"):
+        result = _run_node(
+            "console.log(JSON.stringify(m.stepTilesUrl("
+            f"{json.dumps(_STEP_TEMPLATE)}, {json.dumps(step)})));"
+        )
+        assert result is not None, step
+        assert f"/{step}/" in result, step
 
 
 def test_swipe_styles_only_swipe_mode_sets_a_clip():

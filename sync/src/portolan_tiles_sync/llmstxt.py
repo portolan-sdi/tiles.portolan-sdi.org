@@ -19,7 +19,7 @@ file, in source control, never written into the site tree) is the right
 place for *that* convention -- it covers an agent changing this codebase,
 not one using the deployed service.
 
-Every URL here is read from ``documents.ENDPOINTS`` or ``eox_imagery``
+Every URL here is read from ``documents.ENDPOINTS`` or ``imagery``
 rather than retyped, so this can never drift from the routes the edge
 actually serves or the licence text the hybrid pages show. Counts
 (catalogs, tilesets, styles) are deliberately NOT restated here --
@@ -65,7 +65,7 @@ def _zoom(value: Any) -> str:
 def build_llms_txt(
     basemap_sources: Mapping[str, Mapping[str, Any]],
     *,
-    eox_imagery: Mapping[str, Any],
+    imagery: Mapping[str, Any],
     font_families: Sequence[str],
 ) -> str:
     """A terse, link-led ``llms.txt`` (llmstxt.org shape: an H1, a one-line
@@ -76,7 +76,7 @@ def build_llms_txt(
     ``basemap_sources`` is ``pages._basemap_style_sources(full,
     warnings)``'s result -- the same data ``/basemaps/`` itself is built
     from, so the style list here can never name a style that has no page.
-    ``eox_imagery`` is ``pages.EOX_IMAGERY`` and ``font_families`` is
+    ``imagery`` is ``pages.HYBRID_IMAGERY`` and ``font_families`` is
     ``pages.HOSTED_FONT_FAMILIES``, both passed in rather than imported,
     so this module never imports ``pages`` (which imports this one) and
     the two never need to agree on an import order. Taking the font list
@@ -91,7 +91,6 @@ def build_llms_txt(
         f"[its own page]({e['basemap_page'].format(name=name)})"
         for name in names
     ) or "- (none published yet; see /index.json)"
-    eox = eox_imagery
     # "A, B and C" from the live list, so adding a family to the build
     # updates this file rather than leaving it to be noticed later.
     fams = list(font_families)
@@ -240,13 +239,16 @@ lists what data exists; this service serves tiles for it.
 - **The overlay styles ship no imagery of their own.** `portolan-hybrid`
   and `portolan-paper-hybrid` are overlays. Each draws lines,
   boundaries and labels over transparency, and is meant to sit on
-  satellite or aerial imagery that you supply. Each style's own page, and
-  the `/basemaps/` preview where built, stand that imagery in with EOX's
-  EOxCloudless Sentinel-2 mosaic, licensed {eox["license"]}
-  ({eox["license_url"]}), for non-commercial use only. Required
-  attribution for that specific imagery: "{eox["attribution"]}". This
-  service hosts and proxies none of it. To reuse either style, supply your
-  own imagery under your own provider's terms.
+  satellite or aerial imagery. Each style's own page, and the
+  `/basemaps/` preview where built, draw this service's own Sentinel-2
+  quarterly cloudless mosaic beneath them:
+  `{imagery["tile_url"]}`. That URL carries no time step, so it serves the
+  newest published quarter; it is Sentinel-2 resolution, so it has no
+  detail past zoom {imagery["max_zoom"]}. The imagery is licensed
+  {imagery["license"]} ({imagery["license_url"]}) -- free and open,
+  commercial use allowed. Required attribution:
+  "{imagery["attribution"]}". You may use that imagery under either style,
+  or supply your own.
 - **Keyless, CORS-open, rate-limited.** There is no account or API key.
   Every response carries `Access-Control-Allow-Origin: *`. A WAF rule
   returns `429` above 12,000 requests per 5 minutes from one IP. Two
@@ -261,8 +263,8 @@ lists what data exists; this service serves tiles for it.
   persistent. `{{build}}` changes on every basemap rebuild; use the style
   or TileJSON URL above instead and let the client resolve it.
 - Do not fetch anything under `manifest/`. It is never public.
-- Do not redistribute an overlay style's stand-in imagery, or reuse
-  EOX's tiles commercially, without meeting the licence above.
+- Do not use an overlay style's imagery without the Copernicus
+  attribution above.
 
 ## Optional
 

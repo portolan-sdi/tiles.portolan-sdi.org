@@ -1706,6 +1706,53 @@ MAX_RASTERS_UNRENDERABLE_BYTES_IN_INDEX = 64_000
 MAX_PRESET_IDS_IN_RASTER_ENTRY = 50
 MAX_PRESET_IDS_BYTES_IN_RASTER_ENTRY = 4_096
 
+#: How many asset keys a catalog-index raster entry's ``assets`` list
+#: carries. A band group is a handful of keys by construction
+#: (``mosaics.band_group_segment``) and a plain record has exactly one, so
+#: this is a ceiling against a malformed record rather than a budget any
+#: real one approaches.
+MAX_ASSET_KEYS_IN_RASTER_ENTRY = 16
+MAX_ASSET_KEYS_BYTES_IN_RASTER_ENTRY = 1_024
+
+
+def _raster_entry_assets(record: Mapping[str, Any]) -> list[str]:
+    """Which part of its collection a raster record renders, as a list of
+    one or more keys: a COG's ``asset_key`` (a band GROUP is already a list
+    of them -- ``mosaics.band_group_segment``'s own input), else a Zarr
+    record's ``variable``, which is the same answer for a store as an asset
+    key is for a collection of files (§18).
+
+    Why this is on the entry at all: every raster record of one collection
+    inherits that collection's title verbatim
+    (``rasters.candidates``), so a collection published as several band
+    records -- the Sentinel-2 quarterly mosaics publish a natural-colour
+    group and a single blue band -- read IDENTICALLY wherever that title is
+    shown, and only the preset id distinguished them. The asset keys are
+    the one field that says which is which, and they come from the
+    publisher's own STAC rather than from any band-name table of ours:
+    `B04` is red on Sentinel-2 and near-infrared on Landsat, so a
+    hardcoded map from key to colour would be wrong on some sensor.
+
+    Always a list, so a client needs no type check, and empty when the
+    record names neither -- the caller then writes no ``assets`` member at
+    all, the way it writes no ``temporal`` member rather than a false one."""
+    asset_key = record.get("asset_key")
+    keys: list[str]
+    if isinstance(asset_key, str):
+        keys = [asset_key]
+    elif isinstance(asset_key, list | tuple):
+        keys = [key for key in asset_key if isinstance(key, str) and key]
+    else:
+        keys = []
+    if not keys:
+        variable = record.get("variable")
+        keys = [variable] if isinstance(variable, str) and variable else []
+    return sanitize.bounded_id_list(
+        [key for key in keys if key],
+        count_limit=MAX_ASSET_KEYS_IN_RASTER_ENTRY,
+        total_byte_limit=MAX_ASSET_KEYS_BYTES_IN_RASTER_ENTRY,
+    )
+
 
 def _catalog_raster_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
     """One renderable raster's entry in ``catalogs/{catalog}/index.json``'s
@@ -1743,6 +1790,11 @@ def _catalog_raster_entry(raster_id: str, record: Mapping[str, Any]) -> dict[str
         "tiles_url": raster_tile_url_template(raster_id),
         "bounds": list(record.get("bounds") or DEFAULT_RASTER_BOUNDS),
     }
+    assets = _raster_entry_assets(record)
+    if assets:
+        # Absent rather than empty when the record names neither an asset
+        # key nor a variable, the same rule ``temporal`` follows below.
+        entry["assets"] = assets
     if record.get("steps"):
         # Review finding P3-k: otherwise finding a catalog's temporal
         # rasters means fetching one TileJSON per (record, preset). Present

@@ -8,35 +8,36 @@
 <h1>{{ style.title }}</h1>
 <p>{{ style.description }}</p>
 
-{% if eox %}
+{% if imagery %}
 <p class="notice">
 <strong>Supply your own imagery.</strong>
 This style is lines, boundaries, and labels only, drawn on top of the
 satellite or aerial imagery that you place beneath it.
 </p>
 <p class="notice">
-The map on this page uses EOX's EOxCloudless Sentinel-2 mosaic as a
-stand-in so that the style is visible. That imagery is licensed
-{{ eox.license }}
-(<a href="{{ eox.license_url }}" rel="noopener noreferrer nofollow">{{ eox.license_url }}</a>),
-for non-commercial use only, and EOX states that this binds direct use of
-its service endpoints. This service neither hosts nor proxies that
-imagery. To use this style yourself, supply your own imagery under your
-own provider's terms. The EOX terms above cover only the preview map on
-this page, not the style's own licence below.
-Required attribution for the imagery shown here:
-<em>{{ eox.attribution }}</em>.
+The map on this page draws this service's own Sentinel-2 quarterly
+cloudless mosaic beneath the style, so that the style is visible. You are
+welcome to use the same imagery: it is Copernicus Sentinel data, licensed
+{{ imagery.license }}
+(<a href="{{ imagery.license_url }}" rel="noopener noreferrer nofollow">{{ imagery.license_url }}</a>),
+which is free and open and permits commercial use. The snippets below show
+the tile URL. It serves the most recent published quarter, and it is
+imagery at Sentinel-2 resolution, so it runs out of detail past zoom
+{{ imagery.max_zoom }} &mdash; for street-level work, put your own
+higher-resolution imagery underneath instead. Required attribution for the
+imagery: <em>{{ imagery.attribution }}</em>. This covers the imagery only,
+not the style's own licence below.
 </p>
 {% endif %}
 
 <div id="basemap-detail-map" class="basemap-detail-map" role="region"
      aria-label="Live preview of the {{ style.title }} style."
      data-style-url="{{ style.style_url }}"
-     {% if eox %}
-     data-eox-tile-url="{{ eox.tile_url }}"
-     data-eox-tile-size="{{ eox.tile_size }}"
-     data-eox-max-zoom="{{ eox.max_zoom }}"
-     data-eox-attribution="{{ eox.attribution }}"
+     {% if imagery %}
+     data-imagery-tile-url="{{ imagery.tile_url }}"
+     data-imagery-tile-size="{{ imagery.tile_size }}"
+     data-imagery-max-zoom="{{ imagery.max_zoom }}"
+     data-imagery-attribution="{{ imagery.attribution }}"
      {% endif %}></div>
 <noscript><p class="notice">The live preview map requires JavaScript. The style URL, attribution, licence, and ready-to-paste snippets below are available without it.</p></noscript>
 

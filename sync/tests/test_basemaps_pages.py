@@ -13,6 +13,7 @@ on, the same way the existing basemap-adjacent tests in test_pages.py do.
 
 from __future__ import annotations
 
+import pathlib
 import re
 
 import pytest
@@ -405,7 +406,7 @@ def test_a_metadata_row_with_no_published_style_produces_no_link_or_page(tmp_pat
     assert not (tmp_path / "basemaps" / "portolan-bright").exists()
 
 
-# --- portolan-hybrid: EOX imagery, attribution, licence, widened CSP -------
+# --- portolan-hybrid: its imagery, attribution, licence and strict CSP -----
 
 
 def _csp_of(text: str) -> str:
@@ -416,58 +417,104 @@ def _csp_of(text: str) -> str:
     return _html.unescape(match.group(1))
 
 
-def test_hybrid_detail_page_carries_eox_attribution_and_cc_license_statement(tmp_path):
+def test_hybrid_detail_page_states_the_imagery_attribution_and_open_licence(tmp_path):
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "basemaps" / "portolan-hybrid" / "index.html").read_text()
-    assert pages.EOX_IMAGERY["attribution"] in text
-    assert "CC BY-NC-SA" in text
-    assert pages.EOX_IMAGERY["license_url"] in text
-    assert "non-commercial" in text.lower()
-    assert "supply your own imagery" in text.lower() or "supply their own imagery" in text.lower()
+    assert pages.HYBRID_IMAGERY["attribution"] in text
+    assert pages.HYBRID_IMAGERY["license_url"] in text
+    assert "Copernicus" in text
+    # The page used to have to warn a reader off: EOX's imagery was
+    # CC BY-NC-SA 4.0, non-commercial only, so it could not be offered for
+    # reuse. This imagery can be, and the page must not still say otherwise.
+    assert "non-commercial" not in text.lower()
+    assert "CC BY-NC-SA" not in text
+    assert "commercial use" in text.lower()
 
 
-def test_hybrid_pages_widen_csp_and_other_pages_stay_strict(tmp_path):
+def test_every_basemap_page_keeps_the_strict_csp(tmp_path):
+    """The hybrid pages used to widen ``connect-src`` to EOX's host, since
+    the imagery under the overlay came from a third party. It is now this
+    service's own raster tiles, same-origin, which ``connect-src 'self'``
+    already covers -- so no basemap page widens anything, and none names a
+    third-party host at all."""
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
-    hybrid_detail = (tmp_path / "basemaps" / "portolan-hybrid" / "index.html").read_text()
-    other_detail = (tmp_path / "basemaps" / "portolan-positron" / "index.html").read_text()
-    index_text = (tmp_path / "basemaps" / "index.html").read_text()
-
-    hybrid_csp = _csp_of(hybrid_detail)
-    other_csp = _csp_of(other_detail)
-    index_csp = _csp_of(index_text)
-
-    assert "tiles.maps.eox.at" in hybrid_csp
-    assert "tiles.maps.eox.at" in index_csp  # the index's hybrid card can load it too.
-    assert "tiles.maps.eox.at" not in other_csp
-    assert "default-src 'none'" in other_csp
-    assert "default-src 'none'" in hybrid_csp
+    for relative in (
+        ("basemaps", "portolan-hybrid", "index.html"),
+        ("basemaps", "portolan-positron", "index.html"),
+        ("basemaps", "index.html"),
+        ("basemaps", "customize", "index.html"),
+    ):
+        csp = _csp_of((tmp_path / pathlib.Path(*relative)).read_text())
+        assert csp == pages.CSP_CONTENT, relative
+        assert "eox" not in csp, relative
+        assert "connect-src 'self';" in csp, relative
 
 
-def test_basemaps_index_csp_stays_strict_with_no_hybrid_published(tmp_path):
+def test_the_hybrid_imagery_url_points_at_a_record_sources_overrides_pins(tmp_path):
+    """The hybrid pages' imagery URL names one raster ID, and that ID is
+    pinned by a ``sources/overrides.yaml`` entry (which is also where the
+    record's title and its ``natural`` preset come from). If that key is
+    ever renamed, the pages would quietly serve 404s -- so the two are
+    asserted to still agree here rather than discovered in production."""
+    overrides = (
+        pathlib.Path(__file__).resolve().parents[2] / "sources" / "overrides.yaml"
+    ).read_text()
+    assert f"{pages.HYBRID_IMAGERY_RASTER_ID}:" in overrides
+    assert f"{pages.HYBRID_IMAGERY_PRESET}:" in overrides
+    assert pages.HYBRID_IMAGERY_RASTER_ID in pages.HYBRID_IMAGERY["tile_url"]
+    assert f"/{pages.HYBRID_IMAGERY_PRESET}/" in pages.HYBRID_IMAGERY["tile_url"]
+    # No time step in the URL: a step-less raster URL serves the record's
+    # default step, which is its newest (contracts.md §17 R10(a)), so this
+    # tracks the latest published quarter without naming one.
+    assert pages.HYBRID_IMAGERY["tile_url"].endswith("/{z}/{x}/{y}.png")
+
+
+def test_a_missing_pinned_imagery_record_is_warned_about(tmp_path):
+    """The other half of the pin guard (review of PR #121). The test above
+    catches the override being RENAMED; it cannot catch the record going
+    away, because ``sources/overrides.yaml`` keeps its entry when the
+    upstream Item is archived. A run whose rasters no longer carry the
+    pinned id says so, rather than publishing three pages that request
+    tiles from a route answering 404."""
     full = _basemaps_full()
-    full["basemaps"]["protomaps"]["styles"] = [
-        name for name in full["basemaps"]["protomaps"]["styles"] if name != "portolan-hybrid"
-    ]
-    pages.write_pages(tmp_path, full)
-    text = (tmp_path / "basemaps" / "index.html").read_text()
-    assert "tiles.maps.eox.at" not in _csp_of(text)
+    full["rasters"] = {}
+
+    result = pages.write_pages(tmp_path, full)
+
+    assert any(
+        pages.HYBRID_IMAGERY_RASTER_ID in warning and "404" in warning
+        for warning in result.warnings
+    ), result.warnings
 
 
-def test_hybrid_detail_map_div_carries_eox_data_attributes(tmp_path):
+def test_a_present_pinned_imagery_record_is_not_warned_about(tmp_path):
+    # The guard must stay quiet on a healthy run, or it is noise every
+    # operator learns to skip.
+    full = _basemaps_full()
+    full["rasters"] = {pages.HYBRID_IMAGERY_RASTER_ID: {"kind": "cog-mosaic"}}
+
+    result = pages.write_pages(tmp_path, full)
+
+    assert not any(
+        pages.HYBRID_IMAGERY_RASTER_ID in warning for warning in result.warnings
+    ), result.warnings
+
+
+def test_hybrid_detail_map_div_carries_the_imagery_data_attributes(tmp_path):
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "basemaps" / "portolan-hybrid" / "index.html").read_text()
-    assert f'data-eox-tile-url="{pages.EOX_IMAGERY["tile_url"]}"' in text
-    assert 'data-eox-tile-size="256"' in text
+    assert f'data-imagery-tile-url="{pages.HYBRID_IMAGERY["tile_url"]}"' in text
+    assert 'data-imagery-tile-size="256"' in text
 
 
-def test_non_hybrid_detail_map_div_carries_no_eox_attributes(tmp_path):
+def test_non_hybrid_detail_map_div_carries_no_imagery_attributes(tmp_path):
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "basemaps" / "portolan-positron" / "index.html").read_text()
-    assert "data-eox-tile-url" not in text
+    assert "data-imagery-tile-url" not in text
 
 
 # --- only known hosts, across every basemaps page ---------------------------
@@ -597,14 +644,14 @@ def test_mode_switch_and_map_stage_markup_present(tmp_path):
     assert 'role="slider"' in text
 
 
-def test_both_maps_carry_eox_attributes_when_hybrid_is_published(tmp_path):
+def test_both_maps_carry_imagery_attributes_when_hybrid_is_published(tmp_path):
     # Item 3 of the brief: the index's right-hand map must be able to show
-    # EOX imagery under portolan-hybrid exactly like the left one and the
+    # imagery under portolan-hybrid exactly like the left one and the
     # detail page already do.
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "basemaps" / "index.html").read_text()
-    assert text.count(f'data-eox-tile-url="{pages.EOX_IMAGERY["tile_url"]}"') == 2
+    assert text.count(f'data-imagery-tile-url="{pages.HYBRID_IMAGERY["tile_url"]}"') == 2
 
 
 def test_index_maps_name_every_published_overlay_for_the_client(tmp_path):
@@ -612,8 +659,8 @@ def test_index_maps_name_every_published_overlay_for_the_client(tmp_path):
     # about to show by testing the name against data-overlay-styles. It used
     # to compare against the literal "portolan-hybrid", so the second overlay
     # drew its lines and labels over nothing while the page still carried
-    # EOX's attribution. Both of the index's maps need the list, for the same
-    # reason both carry the data-eox-* block.
+    # the imagery attribution. Both of the index's maps need the list, for the same
+    # reason both carry the data-imagery-* block.
     full = _basemaps_full(extra_styles=["portolan-paper", "portolan-paper-hybrid"])
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "basemaps" / "index.html").read_text()
@@ -624,7 +671,7 @@ def test_index_maps_name_every_published_overlay_for_the_client(tmp_path):
 
 
 def test_index_maps_carry_no_overlay_list_without_an_overlay(tmp_path):
-    # The attribute travels with the data-eox-* block: a page that can never
+    # The attribute travels with the data-imagery-* block: a page that can never
     # show imagery must not carry imagery config, per the CSP pairing that
     # _basemaps_index_context's own comment describes.
     full = _basemaps_full()
@@ -636,7 +683,7 @@ def test_index_maps_carry_no_overlay_list_without_an_overlay(tmp_path):
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "basemaps" / "index.html").read_text()
     assert "data-overlay-styles" not in text
-    assert "data-eox-tile-url" not in text
+    assert "data-imagery-tile-url" not in text
 
 
 def test_index_names_every_published_overlay_in_its_overlay_warning(tmp_path):
@@ -769,13 +816,13 @@ def test_openlayers_page_carries_the_pinned_cdn_assets_with_sri(tmp_path):
 
 def test_openlayers_page_keeps_the_strict_csp_and_loads_no_third_party_host(tmp_path):
     # Unlike the landing and hybrid detail pages, this one shows
-    # portolan-hybrid over a plain dark panel rather than EOX imagery, so it
+    # portolan-hybrid over a plain dark panel rather than raster imagery, so it
     # needs no widening at all: default-src 'none', connect-src 'self'.
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
     csp = _csp_of(_openlayers_page(tmp_path))
     assert csp == pages.CSP_CONTENT
-    assert "tiles.maps.eox.at" not in csp
+    assert csp == pages.CSP_CONTENT
     assert "connect-src 'self';" in csp
     assert pages.CDN_ORIGIN in csp
 
@@ -847,14 +894,19 @@ def test_llms_txt_lists_every_published_basemap_style_with_its_zoom_range(tmp_pa
     assert "/basemaps/styles/overture-" not in text
 
 
-def test_llms_txt_names_the_hybrid_license_verbatim(tmp_path):
+def test_llms_txt_names_the_hybrid_imagery_licence_and_url_verbatim(tmp_path):
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)
     text = (tmp_path / "llms.txt").read_text()
-    assert pages.EOX_IMAGERY["attribution"] in text
-    assert pages.EOX_IMAGERY["license_url"] in text
-    assert "CC BY-NC-SA" in text
-    assert "non-commercial" in text.lower()
+    assert pages.HYBRID_IMAGERY["attribution"] in text
+    assert pages.HYBRID_IMAGERY["license_url"] in text
+    assert pages.HYBRID_IMAGERY["tile_url"] in text
+    # An agent reading this file must not be told the old, wrong thing:
+    # that the overlay styles' imagery is non-commercial and cannot be
+    # reused. It is Copernicus data, and it can.
+    assert "Copernicus" in text
+    assert "non-commercial" not in text.lower()
+    assert "CC BY-NC-SA" not in text
 
 
 def test_llms_txt_names_no_published_basemaps_when_none_are_built(built_pages):

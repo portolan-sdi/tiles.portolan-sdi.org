@@ -1225,7 +1225,23 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   record's own per-preset TileJSONs carries (the record's own bounds,
   else `DEFAULT_RASTER_BOUNDS`), so a client — the catalog page's own
   preview map first of all — can frame a record from this document
-  alone, exactly as a tileset entry's own `bounds` already let it. An
+  alone, exactly as a tileset entry's own `bounds` already let it. It
+  also carries `assets`: which part of its collection that record
+  renders, as a list of one or more keys — a COG's `asset_key` (a band
+  GROUP is already a list of them), else a Zarr record's `variable`,
+  which answers the same question for a store. Always a list, so a
+  client needs no type check, and **absent** rather than empty when the
+  record names neither, the same rule `temporal` follows below. This
+  field is load-bearing for naming: every raster record of one
+  collection inherits that collection's title verbatim
+  (`rasters.candidates`), so a collection published as several band
+  records — the Sentinel-2 quarterly mosaics publish a natural-colour
+  group and a single blue band — is otherwise indistinguishable
+  wherever that title is shown. The keys are the publisher's own and
+  are never translated into band names: `B04` is red on Sentinel-2 and
+  near-infrared on Landsat, so no key-to-colour map of ours could be
+  right on both. A human-readable title remains available per record
+  through `sources/overrides.yaml`. An
   entry whose record carries a time axis (§18) also carries
   `"temporal": true`; an entry whose record has none carries no
   `temporal` member at all, never `false`, so one fetch of this document
@@ -1360,10 +1376,36 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   basemap leaves the preview exactly as it was before this feature; no
   new external origin is added to the page's CSP (the basemap's tiles,
   fonts, sprites and style are all served from this same origin already).
+- The **overlay basemap styles** (`portolan-hybrid`,
+  `portolan-paper-hybrid`) carry no background and no imagery of their
+  own, so every page that can show one — each style's own detail page,
+  `/basemaps/`, and `/basemaps/customize/` — draws imagery beneath it:
+  this service's own Sentinel-2 quarterly cloudless mosaic record
+  (`pages.HYBRID_IMAGERY`, pinned by a `sources/overrides.yaml` entry).
+  Its tile URL carries **no time step**, which is what keeps it current:
+  a step-less raster URL serves the record's default step (§17 R10(a)),
+  and the default step is the newest, so the pages track the latest
+  published quarter without naming a quarter anywhere. Consequences that
+  are binding, not incidental: **no basemap page widens its CSP** — the
+  imagery is same-origin, so `connect-src 'self'` already covers it, and
+  every one of these pages serves the strict `CSP_CONTENT`, naming no
+  third-party host at all; and the imagery is openly licensed
+  (Copernicus Sentinel data, commercial use allowed), so these pages
+  **state its attribution** and must not tell a reader the imagery is
+  non-commercial or that they have to supply their own. Every fact a
+  page shows about the imagery — tile URL, tile size, max zoom,
+  attribution, licence — comes from that one dict; nothing in the
+  templates or `assets/site.js` hard-codes any of it. Before 2027-01-02
+  this imagery was EOX's EOxCloudless service, a third-party stopgap
+  that required a widened `connect-src` and a non-commercial warning;
+  both are gone.
 - The same preview map also draws this catalog's own **raster records**
   (§18), not tilesets alone: one entry in the one picker per renderable
-  record, over the one map, with the record's `kind` and preset in the
-  entry's own text. A raster entry loads a MapLibre `{type: "raster"}`
+  record, over the one map, with the record's `kind`, preset and the
+  asset keys it renders in the entry's own text ("bands" for a group of
+  them, "asset" for one; §6's `assets`) — so two band records of one
+  collection, which share that collection's title verbatim, do not read
+  identically. A raster entry loads a MapLibre `{type: "raster"}`
   source straight from that record's TileJSON — the catalog index
   entry's `{preset}` template with a CONCRETE preset substituted, the
   first of that entry's own (sorted) `presets` list, since a raster
@@ -1380,6 +1422,26 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   published tilesets or rasters to preview in this catalog yet") is
   shown only when the catalog has NEITHER a tileset NOR a previewable
   raster record.
+- A raster entry whose record carries a **time axis** (§17/§18) also
+  carries `data-temporal="1"` and a `data-step-tiles-url` pattern: its
+  own `tiles_url` with the concrete preset substituted and a literal
+  `{step}` in the one position §17 accepts one, immediately before
+  `{z}/{x}/{y}`. Selecting such an entry reveals a **time-step picker**
+  and an explainer naming that pattern, both hidden for every record
+  without an axis, so a catalog with no temporal raster renders exactly
+  as it did. The step labels are NOT baked into the page and NOT copied
+  into the catalog index: `assets/site.js` fills the picker from the
+  entry's own per-preset TileJSON (`steps`/`default_step`, their one
+  exhaustive list, above), which is fetched **after** the map is already
+  showing — a preview is never delayed by a fetch of any kind, and the
+  default step it opens on is correct with or without a picker. The
+  picker opens on `default_step` and carries it as **no step segment at
+  all** rather than as its own label, since a default step and a
+  step-less URL are the same tiles (§17 R10(a)); only another step
+  switches the source to a `tiles` array, which restates the record's
+  `minzoom`/`maxzoom` because that form gives MapLibre no document to
+  read them from. Changing the step **must not move the map**: the view
+  is reframed on a change of record, never on a change of step.
 - The picker's raster entries are bounded like everything else a page
   renders: at most **50 entries and 25,000 B** of rendered `<option>`
   HTML, whichever comes first — a budget of its own, NOT carved out of

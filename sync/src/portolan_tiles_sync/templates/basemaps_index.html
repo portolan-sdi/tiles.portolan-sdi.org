@@ -100,22 +100,22 @@ MapLibre.</span>
      aria-label="Preview map. Use the style names below to switch which basemap it shows; the view (centre and zoom) stays the same across styles so they are easy to compare."
      data-basemap-switcher="left"
      {% if default_card %}data-default-style-url="{{ default_card.style_url }}" data-default-style-name="{{ default_card.name }}"{% endif %}
-     {% if eox %}
-     data-eox-tile-url="{{ eox.tile_url }}"
-     data-eox-tile-size="{{ eox.tile_size }}"
-     data-eox-max-zoom="{{ eox.max_zoom }}"
-     data-eox-attribution="{{ eox.attribution }}"
+     {% if imagery %}
+     data-imagery-tile-url="{{ imagery.tile_url }}"
+     data-imagery-tile-size="{{ imagery.tile_size }}"
+     data-imagery-max-zoom="{{ imagery.max_zoom }}"
+     data-imagery-attribution="{{ imagery.attribution }}"
      data-overlay-styles="{{ overlay_style_names }}"
      {% endif %}></div>
 <div id="basemap-switcher-map-right" class="basemap-switcher-map basemap-switcher-map-right" role="region"
      aria-label="Second preview map, shown in Swipe and Side-by-side mode."
      data-basemap-switcher="right"
      {% if default_right_card %}data-default-style-url="{{ default_right_card.style_url }}" data-default-style-name="{{ default_right_card.name }}"{% endif %}
-     {% if eox %}
-     data-eox-tile-url="{{ eox.tile_url }}"
-     data-eox-tile-size="{{ eox.tile_size }}"
-     data-eox-max-zoom="{{ eox.max_zoom }}"
-     data-eox-attribution="{{ eox.attribution }}"
+     {% if imagery %}
+     data-imagery-tile-url="{{ imagery.tile_url }}"
+     data-imagery-tile-size="{{ imagery.tile_size }}"
+     data-imagery-max-zoom="{{ imagery.max_zoom }}"
+     data-imagery-attribution="{{ imagery.attribution }}"
      data-overlay-styles="{{ overlay_style_names }}"
      {% endif %}></div>
 <div class="basemap-swipe-divider" data-basemap-swipe-divider tabindex="0" role="slider"
@@ -248,11 +248,12 @@ tokens for you.
 {% for card in overlay_cards %}<code>{{ card.name }}</code>{% if not loop.last %}{{ " and " if loop.revindex == 2 else ", " }}{% endif %}{% endfor %}
  {{ "is overlay-only. It has" if one else "are overlay-only. Each has" }} no
 background or imagery layer of its own, so loading {{ "it" if one else "one" }}
-alone shows roads, boundaries and labels over nothing. Add your own raster
-imagery source beneath {{ it }}.
+alone shows roads, boundaries and labels over nothing. The preview draws
+this service's own Sentinel-2 quarterly cloudless mosaic beneath
+{{ it }} &mdash; openly licensed Copernicus data, and the newest quarter
+published. Use that imagery or any other.
 {{ "Its own page has" if one else "Each style's own page has" }} a worked
-example and the EOX preview imagery's non-commercial license terms. This
-service does not host or proxy any imagery for {{ "it" if one else "either" }}.
+example and the imagery's licence terms.
 </p>
 {% endif %}
 <p>

@@ -1357,6 +1357,26 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   published tilesets or rasters to preview in this catalog yet") is
   shown only when the catalog has NEITHER a tileset NOR a previewable
   raster record.
+- A raster entry whose record carries a **time axis** (§17/§18) also
+  carries `data-temporal="1"` and a `data-step-tiles-url` pattern: its
+  own `tiles_url` with the concrete preset substituted and a literal
+  `{step}` in the one position §17 accepts one, immediately before
+  `{z}/{x}/{y}`. Selecting such an entry reveals a **time-step picker**
+  and an explainer naming that pattern, both hidden for every record
+  without an axis, so a catalog with no temporal raster renders exactly
+  as it did. The step labels are NOT baked into the page and NOT copied
+  into the catalog index: `assets/site.js` fills the picker from the
+  entry's own per-preset TileJSON (`steps`/`default_step`, their one
+  exhaustive list, above), which is fetched **after** the map is already
+  showing — a preview is never delayed by a fetch of any kind, and the
+  default step it opens on is correct with or without a picker. The
+  picker opens on `default_step` and carries it as **no step segment at
+  all** rather than as its own label, since a default step and a
+  step-less URL are the same tiles (§17 R10(a)); only another step
+  switches the source to a `tiles` array, which restates the record's
+  `minzoom`/`maxzoom` because that form gives MapLibre no document to
+  read them from. Changing the step **must not move the map**: the view
+  is reframed on a change of record, never on a change of step.
 - The picker's raster entries are bounded like everything else a page
   renders: at most **50 entries and 25,000 B** of rendered `<option>`
   HTML, whichever comes first — a budget of its own, NOT carved out of

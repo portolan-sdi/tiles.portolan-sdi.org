@@ -106,6 +106,59 @@
     });
   }
 
+  // --- a temporal raster's time axis (contracts.md §17/§18) ---------------
+
+  //: A step label as a URL path segment: contracts.md §1's segment grammar,
+  //: and never a dot run, which the edge rejects outright (issue #94). The
+  //: labels this picker offers come from the service's own TileJSON, so
+  //: they are already well-formed -- this is checked anyway, because a
+  //: value that reaches a URL path on the strength of "the caller checked"
+  //: is how a path segment gets smuggled in.
+  var STEP_LABEL_RE = /^[A-Za-z0-9._~:-]{1,200}$/;
+
+  // The step choices to offer for a record, read from its per-preset
+  // TileJSON (§8's "steps"/"default_step", the one exhaustive list of a
+  // record's labels -- deliberately NOT copied into the catalog index or
+  // baked into the page). Null for a document with no axis, which is every
+  // non-temporal preset's TileJSON: the picker then stays hidden.
+  function stepChoicesFromTileJson(doc) {
+    var steps = doc && doc.steps;
+    if (!Array.isArray(steps) || !steps.length) {
+      return null;
+    }
+    var labels = steps.filter(function (step) {
+      return typeof step === "string" && STEP_LABEL_RE.test(step);
+    });
+    if (!labels.length) {
+      return null;
+    }
+    // "steps" is oldest-first and "default_step" is its newest member
+    // (documents.py). A document that declares no default, or one whose
+    // default is not among the steps it also declares, still gets a usable
+    // picker rather than one with nothing selected.
+    var declared = doc.default_step;
+    var fallback = labels[labels.length - 1];
+    return {
+      steps: labels,
+      defaultStep: labels.indexOf(declared) !== -1 ? declared : fallback,
+    };
+  }
+
+  // One step's concrete tile URL, from the option's own
+  // data-step-tiles-url pattern (pages.py's _step_tiles_url_template: a
+  // "{step}" in the one position §17 accepts one). Null whenever either
+  // side is missing or the label is not a plain segment, so a bad value
+  // shows no tiles rather than requesting a reshaped path.
+  function stepTilesUrl(template, step) {
+    if (typeof template !== "string" || !template) {
+      return null;
+    }
+    if (typeof step !== "string" || !STEP_LABEL_RE.test(step)) {
+      return null;
+    }
+    return template.replace("{step}", step);
+  }
+
   // --- outline preview style (mirrors pages.py's _maplibre_source, but for
   // a generated outline rather than a published style) --------------------
 
@@ -117,9 +170,28 @@
     // is one MapLibre raster source built from that one URL, which is why
     // a raster option needs no layer ids and no published style.
     if (tileset.kind === "raster") {
+      // A chosen time step (contracts.md §17) has no TileJSON of its own --
+      // §8 publishes one document per preset, not one per step -- so it is
+      // added as a "tiles" array. In that form MapLibre has no document to
+      // read the zoom range from, so the range the record's own TileJSON
+      // declared is restated here; without it the preview would request
+      // zooms the record does not serve. The default step needs none of
+      // this: it is the step-less URL's own tiles (R10(a)), so it stays on
+      // the "url" branch this function has always used.
+      var source = { type: "raster", url: tileset.tilejsonUrl, tileSize: 256 };
+      if (tileset.stepTiles) {
+        source = { type: "raster", tiles: [tileset.stepTiles], tileSize: 256 };
+        var zoom = tileset.stepZoom;
+        if (zoom && typeof zoom.minzoom === "number") {
+          source.minzoom = zoom.minzoom;
+        }
+        if (zoom && typeof zoom.maxzoom === "number") {
+          source.maxzoom = zoom.maxzoom;
+        }
+      }
       return {
         version: 8,
-        sources: { preview: { type: "raster", url: tileset.tilejsonUrl, tileSize: 256 } },
+        sources: { preview: source },
         layers: [{ id: "preview-raster", type: "raster", source: "preview" }],
       };
     }
@@ -446,6 +518,32 @@
     // then B (a fast one): A's late answer must never overwrite B's.
     var loadGeneration = 0;
 
+    //: Set for the duration of one load() whose cause was a step change
+    //: rather than a change of record, so applyStyle leaves the view
+    //: where the reader put it.
+    var keepView = false;
+
+    //: The selected record's time axis, as its own per-preset TileJSON
+    //: declared it (contracts.md §8), plus the zoom range from that same
+    //: document: a chosen step is added as a "tiles" array rather than a
+    //: TileJSON "url", and in that form MapLibre has no document to read
+    //: minzoom/maxzoom out of -- left unset it would request zooms the
+    //: record does not serve. Null for every record with no axis, and
+    //: until the document is in hand.
+    var stepAxis = null;
+
+    //: The step the reader picked, or null for the record's default --
+    //: null, not the default's own label, because a default step and a
+    //: step-less URL are the same tiles by contract (§17 R10(a)), so the
+    //: default needs no step segment and gets the plain TileJSON path the
+    //: preview already used.
+    var currentStep = null;
+
+    //: Fix round 1, F2's token, for the step-axis fetch: a late TileJSON
+    //: for a record the reader has already navigated away from must not
+    //: repopulate the picker.
+    var stepFetchGeneration = 0;
+
     function selectedOption() {
       return picker.options[picker.selectedIndex] || null;
     }
@@ -487,6 +585,15 @@
           kind: option.getAttribute("data-kind"),
           tilejsonUrl: option.getAttribute("data-tilejson-url"),
           layers: parseLayersAttribute(option.getAttribute("data-layers")),
+          // Null for the default step, which is the step-less URL's own
+          // tiles (§17 R10(a)) -- so the common case still goes through
+          // the TileJSON "url" branch, exactly as before this picker
+          // existed.
+          stepTiles: stepTilesUrl(
+            option.getAttribute("data-step-tiles-url"),
+            currentStep
+          ),
+          stepZoom: stepAxis,
         })
       );
     }
@@ -498,17 +605,25 @@
       }
       showMap();
       map.setStyle(combined);
+      // Stepping through time must NOT move the map: the whole point of
+      // the step picker is watching one place across steps, and a refit
+      // on every change would throw the reader back out to the record's
+      // world bounds. Only a change of record reframes.
+      if (keepView) {
+        return;
+      }
       var bounds = parseBounds(option.getAttribute("data-bounds"));
       if (bounds) {
         map.fitBounds(bounds, { padding: 20, animate: false });
       }
     }
 
-    function load() {
+    function load(options) {
       var option = selectedOption();
       if (!option) {
         return;
       }
+      keepView = !!(options && options.keepView);
       var token = ++loadGeneration;
       runPreviewLoad({
         basemapPromise: basemapStylePromise,
@@ -567,16 +682,116 @@
       }
     }
 
+    // Refill the time-step picker for the selected record, and show the
+    // pattern a reader would paste into their own client.
+    //
+    // Unlike syncStylePicker this cannot finish synchronously: the step
+    // labels live in the record's own per-preset TileJSON (contracts.md
+    // §8's steps/default_step, their one exhaustive list), which is
+    // deliberately not copied into the catalog index or baked into the
+    // page. So the row is hidden FIRST and revealed only once that
+    // document is in hand -- the preview map itself is never made to wait
+    // on this fetch (fix round 1, F1: a preview is never delayed by a
+    // fetch of any kind), because the default step it already shows is
+    // correct with or without a picker.
+    function syncStepPicker() {
+      var row = document.getElementById("step-picker-row");
+      var stepPicker = document.getElementById("step-picker");
+      var help = document.getElementById("step-help");
+      if (!row || !stepPicker) {
+        return;
+      }
+      var token = ++stepFetchGeneration;
+      stepAxis = null;
+      currentStep = null;
+      row.hidden = true;
+      stepPicker.innerHTML = "";
+      if (help) {
+        help.hidden = true;
+      }
+      var option = selectedOption();
+      var pattern = option && option.getAttribute("data-step-tiles-url");
+      if (!option || !option.getAttribute("data-temporal") || !pattern) {
+        return;
+      }
+      var tilejsonUrl = option.getAttribute("data-tilejson-url");
+      if (!tilejsonUrl) {
+        return;
+      }
+      fetchStyleJson(tilejsonUrl).then(function (doc) {
+        // F2's rule, for this fetch: the reader may have picked another
+        // record while the document was in flight.
+        if (token !== stepFetchGeneration) {
+          return;
+        }
+        var choices = stepChoicesFromTileJson(doc);
+        if (!choices) {
+          return;
+        }
+        stepAxis = {
+          minzoom: typeof doc.minzoom === "number" ? doc.minzoom : null,
+          maxzoom: typeof doc.maxzoom === "number" ? doc.maxzoom : null,
+        };
+        choices.steps.forEach(function (step) {
+          var stepOption = document.createElement("option");
+          stepOption.value = step;
+          stepOption.textContent = step;
+          stepPicker.appendChild(stepOption);
+        });
+        // Opens on the default step -- the one the map is already showing,
+        // so revealing the picker never changes what the reader sees.
+        stepPicker.value = choices.defaultStep;
+        stepPicker.setAttribute("data-default-step", choices.defaultStep);
+        row.hidden = false;
+        if (help) {
+          var patternEl = document.getElementById("step-pattern");
+          if (patternEl) {
+            patternEl.textContent = pattern;
+          }
+          var note = document.getElementById("step-default-note");
+          if (note) {
+            note.textContent =
+              "This record serves " +
+              choices.steps.length +
+              " steps, from " +
+              choices.steps[0] +
+              " to " +
+              choices.steps[choices.steps.length - 1] +
+              ". Its default step is " +
+              choices.defaultStep +
+              ".";
+          }
+          help.hidden = false;
+        }
+      });
+    }
+
     picker.addEventListener("change", function () {
       syncStylePicker();
+      syncStepPicker();
       load();
     });
     var stylePickerEl = document.getElementById("style-picker");
     if (stylePickerEl) {
       stylePickerEl.addEventListener("change", load);
     }
+    var stepPickerEl = document.getElementById("step-picker");
+    if (stepPickerEl) {
+      stepPickerEl.addEventListener("change", function () {
+        // The default step is carried as null, not as its own label, so
+        // the common case keeps using the record's TileJSON rather than a
+        // step URL that resolves to the same tiles (§17 R10(a)).
+        var chosen = stepPickerEl.value;
+        currentStep =
+          chosen && chosen !== stepPickerEl.getAttribute("data-default-step")
+            ? chosen
+            : null;
+        load({ keepView: true });
+      });
+    }
     map.on("load", function () {
       syncStylePicker();
+      syncStepPicker();
       load();
     });
   }
@@ -2824,6 +3039,8 @@
       stylesNotice: stylesNotice,
       styleCount: styleCount,
       shouldInterceptClick: shouldInterceptClick,
+      stepChoicesFromTileJson: stepChoicesFromTileJson,
+      stepTilesUrl: stepTilesUrl,
       eoxSourceFromElement: eoxSourceFromElement,
       swipeStylesFor: swipeStylesFor,
       EOX_LAYER_ID: EOX_LAYER_ID,

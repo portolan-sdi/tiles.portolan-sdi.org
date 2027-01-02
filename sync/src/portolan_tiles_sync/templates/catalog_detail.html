@@ -68,8 +68,36 @@ or approximate.</p>
 <label for="style-picker">Style</label><br>
 <select id="style-picker"></select>
 </p>
+{# A raster record with a time axis (contracts.md §17/§18) publishes one
+   tile pyramid per step -- 36 quarters, for the Sentinel-2 mosaics this
+   service mirrors -- and the page used to offer only the default one,
+   with nothing said about the rest. Populated by site.js from the
+   selected <option>'s own per-preset TileJSON (§8's steps/default_step,
+   their one exhaustive list: no copy of the labels is baked into this
+   page), and hidden for every record without an axis, so a catalog with
+   no temporal raster looks exactly as it did. #}
+<p id="step-picker-row" hidden>
+<label for="step-picker">Time step</label><br>
+<select id="step-picker"></select>
+</p>
 <div id="preview-map" class="preview-map"{% if basemap_style_url %} data-basemap-url="{{ basemap_style_url }}"{% endif %}></div>
 <p id="preview-message" class="notice" hidden></p>
+{# The "pattern to use" for a temporal record, shown next to the picker
+   that demonstrates it. site.js fills the <pre> from the selected
+   option's data-step-tiles-url and names its default step; the prose
+   around it is the same for every record, so it is written here rather
+   than assembled in JavaScript. #}
+<details id="step-help" hidden>
+<summary>Step through time in your own client</summary>
+<p>This raster publishes one tile pyramid per time step. Add the step as
+a path segment immediately before <code>{z}/{x}/{y}</code>:</p>
+<pre id="step-pattern"></pre>
+<p id="step-default-note"></p>
+<p>Leave the step out and you get the default one, which is what the
+TileJSON above points at. The full list of steps is the
+<code>steps</code> array in that TileJSON, and the default is its
+<code>default_step</code>. A step that is not in that list is a 404.</p>
+</details>
 {% if raster_previews_remaining %}
 <p class="notice" id="raster-preview-note">This catalog has
 {{ raster_previews_remaining }} more raster{{ 's' if raster_previews_remaining != 1 }}

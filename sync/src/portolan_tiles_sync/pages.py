@@ -703,6 +703,43 @@ MAX_INLINE_RASTER_PREVIEWS = 50
 MAX_INLINE_RASTER_PREVIEW_BYTES = 25_000
 
 
+#: Where a step segment sits in a raster tile path (contracts.md §17): it
+#: is the segment IMMEDIATELY before ``{z}/{x}/{y}``, never anywhere else,
+#: and never a query parameter. Matched against the catalog index entry's
+#: own ``tiles_url`` template rather than rebuilt from parts, so the
+#: step-bearing pattern this page shows and the step-less one it already
+#: showed can never drift apart.
+_TILE_XYZ_SUFFIX = "/{z}/{x}/{y}."
+
+
+def _step_tiles_url_template(entry: Mapping[str, Any], preset: str) -> str | None:
+    """The ready-to-paste TEMPORAL tile-URL pattern for a raster entry that
+    has a time axis, or ``None`` for one that has not (issue: "the page
+    exposes nothing about the temporal stuff").
+
+    The entry's own ``tiles_url`` is a ``{preset}``/``{z}``/``{x}``/``{y}``
+    template; this substitutes the concrete preset the picker will use --
+    the same one ``tilejson_url`` gets, so a reader who pastes either lands
+    on the same record -- and inserts a literal ``{step}`` in the one place
+    §17 accepts one. ``{step}`` is left UNFILLED on purpose: the step
+    labels are the per-preset TileJSON's ``steps``/``default_step`` (§8),
+    which is their one exhaustive list, and the picker fills it in the
+    browser from exactly that document rather than from a copy baked into
+    this page.
+
+    ``None`` whenever the entry is not temporal or its template is not the
+    expected shape, so a record whose URL shape this function does not
+    recognise shows no pattern rather than a wrong one."""
+    if not entry.get("temporal"):
+        return None
+    template = entry.get("tiles_url")
+    if not isinstance(template, str) or _TILE_XYZ_SUFFIX not in template:
+        return None
+    return template.replace("{preset}", preset).replace(
+        _TILE_XYZ_SUFFIX, "/{step}" + _TILE_XYZ_SUFFIX
+    )
+
+
 def _raster_previews(
     catalog_doc: Mapping[str, Any], *, template: Template
 ) -> tuple[list[dict[str, Any]], int]:
@@ -756,6 +793,8 @@ def _raster_previews(
                 "title": entry.get("title") or entry.get("id"),
                 "kind": entry.get("kind"),
                 "preset": preset,
+                "temporal": bool(entry.get("temporal")),
+                "step_tiles_url": _step_tiles_url_template(entry, preset),
                 # A preset id is ``presets.PRESET_ID_RE`` (``[A-Za-z0-9.
                 # _~:@-]``) and a raster ID is sanitized to the §1 segment
                 # grammar, so substituting one into the other's own

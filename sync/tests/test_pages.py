@@ -217,6 +217,92 @@ def test_catalog_page_shows_a_raster_tile_url_and_the_preset_list(tmp_path):
     assert "natural" in html
 
 
+# --- a temporal raster's time axis on the catalog page ------------------------
+
+
+def _temporal_raster_record(**overrides: object) -> dict:
+    """A ``cog-mosaic`` record carrying a time axis (contracts.md §18's
+    ``"t"``), shaped like the Sentinel-2 quarterly mosaics this service
+    mirrors: a band group for ``asset_key``, and ``steps`` oldest-first
+    with ``default_step`` the newest of them."""
+    record: dict = {
+        "catalog": "unosat",
+        "collection_id": "cog-asset",
+        "collection_href": "https://registry.example.com/collection.json",
+        "title": "A Quarterly Mosaic",
+        "description": None,
+        "kind": "cog-mosaic",
+        "asset_key": ["B04", "B03", "B02"],
+        "variable": None,
+        "href": "https://unosat.example.org/data/cog.tif",
+        "read_url": "https://unosat.example.org/data/cog.tif",
+        "size": 1,
+        "etag": '"e"',
+        "last_modified": None,
+        "crs": "EPSG:3857",
+        "bounds": [-180.0, -90.0, 180.0, 90.0],
+        "minzoom": 0,
+        "maxzoom": 14,
+        "band_count": 3,
+        "dtype": "uint16",
+        "nodata": None,
+        "overview_count": 11,
+        "levels": None,
+        "presets": {"natural": {"title": None, "source": "rgb", "bidx": [1, 2, 3]}},
+        "attribution": None,
+        "license": None,
+        "status": "ok",
+        "first_seen": NOW_ISO,
+        "last_ok": NOW_ISO,
+        "last_probed": NOW_ISO,
+        "fail_count": 0,
+        "fail_reason": None,
+        "warnings": [],
+        "steps": ["2024.Q3", "2024.Q4", "2025.Q1"],
+        "default_step": "2025.Q1",
+    }
+    record.update(overrides)
+    return record
+
+
+def _catalog_html_for_rasters(tmp_path: Path, rasters: dict) -> str:
+    full, _gateway = build_full_and_gateway()
+    full = dict(full)
+    full["rasters"] = rasters
+    pages.write_pages(tmp_path, full)
+    return (tmp_path / "catalogs" / "unosat" / "index.html").read_text()
+
+
+# The page used to say nothing at all about a record's time axis: every step
+# but the default was reachable only by reading §17 and guessing where the
+# segment goes. The option now carries the pattern itself, so the picker can
+# offer the steps and the page can show a reader the URL to paste.
+def test_a_temporal_raster_option_carries_its_step_url_pattern(tmp_path):
+    html = _catalog_html_for_rasters(tmp_path, {"unosat/cog-asset": _temporal_raster_record()})
+    assert 'data-temporal="1"' in html
+    expected = f"{PUBLIC_BASE}/raster/unosat/cog-asset/natural/" + "{step}/{z}/{x}/{y}.png"
+    assert f'data-step-tiles-url="{expected}"' in html
+
+
+def test_a_non_temporal_raster_option_carries_no_time_axis_attributes(tmp_path):
+    html = _catalog_html_for_rasters(
+        tmp_path,
+        {"unosat/cog-asset": _temporal_raster_record(steps=None, default_step=None)},
+    )
+    assert "data-temporal" not in html
+    assert "data-step-tiles-url" not in html
+
+
+# Mirrors the style picker's own row -- hidden until the selected option has
+# something to put in it -- so a catalog with no temporal raster looks exactly
+# as it did.
+def test_the_catalog_page_ships_a_hidden_step_picker_and_pattern_explainer(tmp_path):
+    html = _catalog_html_for_rasters(tmp_path, {"unosat/cog-asset": _temporal_raster_record()})
+    assert 'id="step-picker"' in html
+    assert 'id="step-picker-row"' in html
+    assert 'id="step-pattern"' in html
+
+
 def test_write_pages_produces_the_expected_files(built_pages):
     out_dir, _full, _gateway = built_pages
     assert (out_dir / "index.html").exists()

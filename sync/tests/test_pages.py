@@ -100,14 +100,13 @@ ALLOWED_HOSTS = {
     # tracking issue (basemapmeta.OVERTURE_TRACKING_ISSUE_URL) on every
     # build, regardless of what basemaps the manifest publishes.
     "github.com",
-    # portolan-hybrid's pages link the EOX imagery's licence text itself
-    # (pages.EOX_IMAGERY["license_url"]) as a real <a href> -- the one EOX
-    # fact shown as a link rather than plain text, since it is the licence
-    # a reader actually needs to go read. This is a navigation link, not a
-    # resource load, so it is not in CSP_CONTENT_WITH_EOX's img-src/
-    # connect-src (that widening is for tiles.maps.eox.at only); it only
-    # needs acknowledging here.
-    "creativecommons.org",
+    # portolan-hybrid's pages link the imagery licence text itself
+    # (pages.HYBRID_IMAGERY["license_url"]) as a real <a href> -- the one
+    # imagery fact shown as a link rather than plain text, since it is the
+    # licence a reader actually needs to go read. A navigation link, not a
+    # resource load: the imagery tiles themselves are same-origin, so no
+    # page's CSP names any host but this one.
+    "sentinels.copernicus.eu",
 }
 
 

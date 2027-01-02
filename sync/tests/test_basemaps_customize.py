@@ -143,29 +143,29 @@ def test_with_no_token_map_directory_every_style_is_still_offered(tmp_path, monk
     assert 'data-style-name="protomaps-light"' in text
 
 
-def test_customize_page_widens_csp_and_carries_imagery_config_for_hybrid(tmp_path):
+def test_customize_page_carries_imagery_config_for_hybrid_without_widening_csp(tmp_path):
     # portolan-hybrid is offered, so the customizer must be able to draw the
-    # same EOX imagery under it as /basemaps/ and the hybrid detail page do:
-    # the CSP widens to CSP_CONTENT_WITH_EOX and the map element carries the
-    # data-eox-* attributes site.js's eoxSourceFromElement reads. The two
-    # always travel together (the context computes both from one needs_eox).
+    # same imagery under it as /basemaps/ and the hybrid detail page do: the
+    # map element carries the data-imagery-* attributes site.js's
+    # imagerySourceFromElement reads. That imagery is this service's own
+    # raster tiles, so unlike the EOX stopgap it needed no CSP widening at
+    # all -- connect-src 'self' covers it, as it does the style and token
+    # map this page already fetched.
     pages.write_pages(tmp_path, _basemaps_full())
     text = _page(tmp_path)
     csp = _csp_of(text)
-    assert csp == pages.CSP_CONTENT_WITH_EOX
-    assert "tiles.maps.eox.at" in csp
-    assert 'data-eox-tile-url="' in text
-    assert f'data-eox-attribution="{html.escape(pages.EOX_IMAGERY["attribution"])}"' in text
+    assert csp == pages.CSP_CONTENT
+    assert "connect-src 'self';" in csp
+    assert "eox" not in csp
+    assert f'data-imagery-tile-url="{html.escape(pages.HYBRID_IMAGERY["tile_url"])}"' in text
+    assert f'data-imagery-attribution="{html.escape(pages.HYBRID_IMAGERY["attribution"])}"' in text
 
 
 def test_customize_page_keeps_the_strict_csp_without_hybrid(tmp_path):
-    # Without an overlay among the offered styles both fetches the page makes
-    # -- the committed style and its token map -- are same-origin, so
-    # connect-src 'self' already covers them and nothing is widened, and no
-    # imagery config rides on the map element for site.js to act on.
-    #
-    # Every overlay widens the CSP, not just the first one, so this filters
-    # the whole overlay set rather than one name.
+    # Without an overlay among the offered styles, no imagery config rides
+    # on the map element for site.js to act on. The CSP is the same strict
+    # one either way now that the imagery is same-origin; what this pins is
+    # the attribute gate, for every overlay rather than just the first.
     from portolan_tiles_sync import basemapmeta
 
     full = _basemaps_full()
@@ -177,8 +177,7 @@ def test_customize_page_keeps_the_strict_csp_without_hybrid(tmp_path):
     csp = _csp_of(text)
     assert csp == pages.CSP_CONTENT
     assert "connect-src 'self';" in csp
-    assert "tiles.maps.eox.at" not in csp
-    assert "data-eox-tile-url" not in text
+    assert "data-imagery-tile-url" not in text
 
 
 def test_customize_page_is_a_full_viewport_app_not_a_document(tmp_path):

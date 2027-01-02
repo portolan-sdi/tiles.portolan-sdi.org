@@ -939,7 +939,7 @@ def test_a_vector_tileset_option_with_no_layers_still_has_no_preview():
     assert result is None
 
 
-# --- /basemaps/ switcher: click interception and the EOX imagery source
+# --- /basemaps/ switcher: click interception and the hybrid imagery source
 # (basemaps-pages design doc, 2026-12-17 switcher override) ----------------
 
 
@@ -962,7 +962,7 @@ def test_should_intercept_click_only_hijacks_a_plain_left_click(event, expected)
 
 def _fake_map_element(attrs):
     """A JS object literal standing in for the ``<div data-basemap-*>``
-    element ``eoxSourceFromElement`` reads -- just enough of the DOM
+    element ``imagerySourceFromElement`` reads -- just enough of the DOM
     element API (``getAttribute``) for the pure function under test,
     without a real DOM (this project's Node tests never pull one in)."""
     return (
@@ -972,36 +972,40 @@ def _fake_map_element(attrs):
     )
 
 
-def test_eox_source_from_element_is_null_with_no_tile_url_attribute():
+def test_imagery_source_from_element_is_null_with_no_tile_url_attribute():
     result = _run_node(
-        f"console.log(JSON.stringify(m.eoxSourceFromElement({_fake_map_element({})})));"
+        f"console.log(JSON.stringify(m.imagerySourceFromElement({_fake_map_element({})})));"
     )
     assert result is None
 
 
-def test_eox_source_from_element_builds_a_raster_source():
+def test_imagery_source_from_element_builds_a_raster_source():
     attrs = {
-        "data-eox-tile-url": "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg",
-        "data-eox-tile-size": "256",
-        "data-eox-max-zoom": "18",
-        "data-eox-attribution": "EOxCloudless https://cloudless.eox.at by EOX IT Services GmbH",
+        "data-imagery-tile-url": (
+            "https://tiles.portolan-sdi.org/raster/"
+            "sentinel-2-quarterly-cloudless-mosaics/mosaics/2025.Q4/mosaic/"
+            "B04-B03-B02/natural/{z}/{x}/{y}.png"
+        ),
+        "data-imagery-tile-size": "256",
+        "data-imagery-max-zoom": "14",
+        "data-imagery-attribution": "Contains modified Copernicus Sentinel data",
     }
     result = _run_node(
-        f"console.log(JSON.stringify(m.eoxSourceFromElement({_fake_map_element(attrs)})));"
+        f"console.log(JSON.stringify(m.imagerySourceFromElement({_fake_map_element(attrs)})));"
     )
     assert result == {
         "type": "raster",
-        "tiles": [attrs["data-eox-tile-url"]],
+        "tiles": [attrs["data-imagery-tile-url"]],
         "tileSize": 256,
-        "attribution": attrs["data-eox-attribution"],
-        "maxzoom": 18,
+        "attribution": attrs["data-imagery-attribution"],
+        "maxzoom": 14,
     }
 
 
-def test_eox_source_from_element_defaults_tile_size_when_malformed():
-    attrs = {"data-eox-tile-url": "https://tiles.maps.eox.at/{z}/{y}/{x}.jpg"}
+def test_imagery_source_from_element_defaults_tile_size_when_malformed():
+    attrs = {"data-imagery-tile-url": "https://tiles.portolan-sdi.org/r/{z}/{x}/{y}.png"}
     result = _run_node(
-        f"console.log(JSON.stringify(m.eoxSourceFromElement({_fake_map_element(attrs)})));"
+        f"console.log(JSON.stringify(m.imagerySourceFromElement({_fake_map_element(attrs)})));"
     )
     assert result["tileSize"] == 256
     assert "maxzoom" not in result

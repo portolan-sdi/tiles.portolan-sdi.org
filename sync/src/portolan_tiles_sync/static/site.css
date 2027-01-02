@@ -855,7 +855,7 @@ code {
    land fill -- so on /basemaps/openlayers/ the map element itself supplies
    the dark panel its white labels are legible against. site.js adds and
    removes this class as the style is switched; the landing and detail pages
-   solve the same problem with EOX imagery instead, which this page
+   solve the same problem with raster imagery instead, which this page
    deliberately does not pull in (see pages.py's
    _basemaps_openlayers_context). The colour is portolan-dark's own earth
    fill, so the overlay sits on the same value the Portolan dark style was
@@ -1079,7 +1079,7 @@ body.app-shell main.customize-shell {
    in the same corner. The right map's attribution stays inside its own
    share because the clip cuts the rest away, but the left map's bar is
    unclipped and runs the full width underneath it, so the two strings
-   collide. That bar is the one carrying the EOX attribution the hybrid
+   collide. That bar is the one carrying the imagery attribution the hybrid
    style's CC BY-NC-SA licence requires, so it has to stay readable:
    move it to the stage's other corner, where it sits over the left map
    it belongs to. The right map's zoom control lands exactly on the left

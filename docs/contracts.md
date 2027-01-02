@@ -1353,6 +1353,29 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   basemap leaves the preview exactly as it was before this feature; no
   new external origin is added to the page's CSP (the basemap's tiles,
   fonts, sprites and style are all served from this same origin already).
+- The **overlay basemap styles** (`portolan-hybrid`,
+  `portolan-paper-hybrid`) carry no background and no imagery of their
+  own, so every page that can show one — each style's own detail page,
+  `/basemaps/`, and `/basemaps/customize/` — draws imagery beneath it:
+  this service's own Sentinel-2 quarterly cloudless mosaic record
+  (`pages.HYBRID_IMAGERY`, pinned by a `sources/overrides.yaml` entry).
+  Its tile URL carries **no time step**, which is what keeps it current:
+  a step-less raster URL serves the record's default step (§17 R10(a)),
+  and the default step is the newest, so the pages track the latest
+  published quarter without naming a quarter anywhere. Consequences that
+  are binding, not incidental: **no basemap page widens its CSP** — the
+  imagery is same-origin, so `connect-src 'self'` already covers it, and
+  every one of these pages serves the strict `CSP_CONTENT`, naming no
+  third-party host at all; and the imagery is openly licensed
+  (Copernicus Sentinel data, commercial use allowed), so these pages
+  **state its attribution** and must not tell a reader the imagery is
+  non-commercial or that they have to supply their own. Every fact a
+  page shows about the imagery — tile URL, tile size, max zoom,
+  attribution, licence — comes from that one dict; nothing in the
+  templates or `assets/site.js` hard-codes any of it. Before 2027-01-02
+  this imagery was EOX's EOxCloudless service, a third-party stopgap
+  that required a widened `connect-src` and a non-commercial warning;
+  both are gone.
 - The same preview map also draws this catalog's own **raster records**
   (§18), not tilesets alone: one entry in the one picker per renderable
   record, over the one map, with the record's `kind`, preset and the

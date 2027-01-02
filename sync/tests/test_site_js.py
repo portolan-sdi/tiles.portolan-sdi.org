@@ -1078,12 +1078,41 @@ def test_step_tiles_url_refuses_a_step_that_could_smuggle_a_path_segment():
     # The step goes into a URL path. A label is §17's own step grammar, but
     # this function never trusts that its caller checked: a value carrying a
     # slash, a dot-run or a query would otherwise reshape the request.
-    for step in ("../../etc", "2024.Q3/9", "2024.Q3?x=1", "a#b", "a%2fb"):
+    #
+    # The bare dot runs are the cases this list promised and did not cover
+    # (review of PR #121): "../../etc" is refused for its SLASHES, so it
+    # passed while a plain ".." -- which the edge rejects outright, issue
+    # #94 -- was still accepted and built a URL with a literal "/../" in
+    # it. A dot is legal inside a label ("2025.Q4"), so only the runs are.
+    for step in (
+        "../../etc",
+        "2024.Q3/9",
+        "2024.Q3?x=1",
+        "a#b",
+        "a%2fb",
+        ".",
+        "..",
+        "...",
+        "2024..Q3",
+    ):
         result = _run_node(
             "console.log(JSON.stringify(m.stepTilesUrl("
             f"{json.dumps(_STEP_TEMPLATE)}, {json.dumps(step)})));"
         )
         assert result is None, step
+
+
+def test_step_tiles_url_still_accepts_an_ordinary_dotted_label():
+    # The other half of the dot-run guard: every real quarter label carries
+    # a dot, so a guard that refused dots outright would refuse the whole
+    # live sentinel-2 axis. These must still build a URL.
+    for step in ("2025.Q4", "2000-01", "x.y.z", "1999.12.31"):
+        result = _run_node(
+            "console.log(JSON.stringify(m.stepTilesUrl("
+            f"{json.dumps(_STEP_TEMPLATE)}, {json.dumps(step)})));"
+        )
+        assert result is not None, step
+        assert f"/{step}/" in result, step
 
 
 def test_swipe_styles_only_swipe_mode_sets_a_clip():

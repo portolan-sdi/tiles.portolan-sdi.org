@@ -114,7 +114,15 @@
   //: they are already well-formed -- this is checked anyway, because a
   //: value that reaches a URL path on the strength of "the caller checked"
   //: is how a path segment gets smuggled in.
-  var STEP_LABEL_RE = /^[A-Za-z0-9._~:-]{1,200}$/;
+  //:
+  //: The two lookaheads are what make the "never a dot run" claim true
+  //: rather than merely intended (review of PR #121): a dot is legal
+  //: INSIDE a label (every quarter is "2025.Q4"), so the charset has to
+  //: admit it, and a charset that admits a dot admits a label that is
+  //: nothing but dots. `(?!\.{1,2}$)` refuses exactly "." and "..", the
+  //: two that are path segments in their own right; `(?!.*\.\.)` refuses
+  //: any adjacent pair anywhere, which is the run the edge collapses.
+  var STEP_LABEL_RE = /^(?!\.{1,2}$)(?!.*\.\.)[A-Za-z0-9._~:-]{1,200}$/;
 
   // The step choices to offer for a record, read from its per-preset
   // TileJSON (§8's "steps"/"default_step", the one exhaustive list of a

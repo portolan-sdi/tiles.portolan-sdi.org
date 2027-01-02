@@ -1719,6 +1719,31 @@ def write_pages(out_dir: Path, full: Mapping[str, Any]) -> PagesWritten:
     basemap_sources = _basemap_style_sources(full, warnings)
     _warn_unknown_basemap_styles(list(basemap_sources), warnings)
     basemaps_context = _basemaps_index_context(full, basemap_sources)
+    # The hybrid basemaps' imagery is one PINNED raster id (review of
+    # PR #121). ``test_basemaps_pages`` asserts that id still has an
+    # ``overrides.yaml`` entry, which catches the override being RENAMED
+    # -- but not the record going away. ``overrides.yaml`` is
+    # admin-edited and does not drop its own entry when the upstream Item
+    # is archived, so that test keeps passing while all three basemap
+    # pages request tiles from a route that answers 404, discovered in
+    # production. This says so in the run's warnings instead.
+    #
+    # Gated on the context's OWN ``imagery``, not on the id alone: a run
+    # that publishes no overlay style draws no imagery and does not need
+    # the record, so warning there would be noise. Reusing the gate the
+    # pages themselves took means the two can never disagree.
+    #
+    # A WARNING, not a build failure: one absent record must not cost the
+    # whole site its build, and the pages degrade to a missing backdrop.
+    if basemaps_context.get("imagery") is not None and HYBRID_IMAGERY_RASTER_ID not in (
+        full.get("rasters") or {}
+    ):
+        warnings.append(
+            f"the hybrid basemaps' pinned imagery record "
+            f"{HYBRID_IMAGERY_RASTER_ID!r} is not in this run's rasters, so every "
+            "basemap page showing an overlay style will request tiles from a route "
+            "that answers 404; re-pin it in pages.HYBRID_IMAGERY_RASTER_ID"
+        )
     basemaps_index_html = env.get_template("basemaps_index.html").render(**basemaps_context)
     _write_page(
         out_dir,

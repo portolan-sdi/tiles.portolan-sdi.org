@@ -471,6 +471,37 @@ def test_the_hybrid_imagery_url_points_at_a_record_sources_overrides_pins(tmp_pa
     assert pages.HYBRID_IMAGERY["tile_url"].endswith("/{z}/{x}/{y}.png")
 
 
+def test_a_missing_pinned_imagery_record_is_warned_about(tmp_path):
+    """The other half of the pin guard (review of PR #121). The test above
+    catches the override being RENAMED; it cannot catch the record going
+    away, because ``sources/overrides.yaml`` keeps its entry when the
+    upstream Item is archived. A run whose rasters no longer carry the
+    pinned id says so, rather than publishing three pages that request
+    tiles from a route answering 404."""
+    full = _basemaps_full()
+    full["rasters"] = {}
+
+    result = pages.write_pages(tmp_path, full)
+
+    assert any(
+        pages.HYBRID_IMAGERY_RASTER_ID in warning and "404" in warning
+        for warning in result.warnings
+    ), result.warnings
+
+
+def test_a_present_pinned_imagery_record_is_not_warned_about(tmp_path):
+    # The guard must stay quiet on a healthy run, or it is noise every
+    # operator learns to skip.
+    full = _basemaps_full()
+    full["rasters"] = {pages.HYBRID_IMAGERY_RASTER_ID: {"kind": "cog-mosaic"}}
+
+    result = pages.write_pages(tmp_path, full)
+
+    assert not any(
+        pages.HYBRID_IMAGERY_RASTER_ID in warning for warning in result.warnings
+    ), result.warnings
+
+
 def test_hybrid_detail_map_div_carries_the_imagery_data_attributes(tmp_path):
     full = _basemaps_full()
     pages.write_pages(tmp_path, full)

@@ -980,10 +980,21 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   of every other step the build resolved an overview for. What stays a
   limitation is that the scalar cannot say WHICH: a step the build
   resolved none for -- an Item declaring no overview, an Item that could
-  not be read, an overview whose own probe failed -- still answers 204
-  between z0 and the record's own floor while the advertised `minzoom`
-  claims 0, so a client that builds a time slider from `steps` and
-  honours `minzoom` can still get empty tiles for those steps.
+  not be read, an overview whose own probe failed, an overview on a
+  refused host or scheme, or an overview that is not that step's ALONE
+  (two steps resolving one identical href cannot both be their own
+  date's pixels, so both are refused rather than one date's answering
+  for several) -- still answers 204 between z0 and the record's own
+  floor while the advertised `minzoom` claims 0, so a client that builds
+  a time slider from `steps` and honours `minzoom` can still get empty
+  tiles for those steps. **And one whole shape of stepped mosaic is
+  never attempted at all**: per-step resolution is ITEM-LEVEL only
+  (`manifest.py` gates it on `target.item_id is not None`), so an
+  ordinary auto-detected stepped mosaic, whose overview is the one
+  COLLECTION-level asset, gets no per-step map however many overviews
+  its Items declare. The fix below is therefore narrower than "every
+  stepped mosaic now renders below its floor": it covers the item-level
+  override shape, which is the one the live record uses.
   The scalar is kept at 0 deliberately: the engine ENFORCES the
   advertised floor before it considers the overview at all
   (`app.py`'s `if parsed.z < zmin` gate precedes `_overview_target`), so
@@ -1108,11 +1119,14 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   href. Never keyed: a STEPPED mosaic's per-step overview COGs -- a
   publisher's own STAC Items can and do declare one per step
   (`sentinel-2-quarterly-cloudless-mosaics`'s quarters each carry their
-  own `overview`-role asset, task-11), but this service's build only
-  ever CONSUMES the `default_step`'s (docs/contracts.md's "overview
-  dataset" section, §18), so only that one href is ever resolved to key
-  here; consuming and keying the REST is a follow-up, not a STAC
-  limitation. Nor are the
+  own `overview`-role asset, task-11), and since issue #108 the build
+  RESOLVES every one of them, publishing the non-default steps' as §18's
+  `o.s`. They are still not keyed here, and the reason is no longer "the
+  build never reads them" -- that premise stopped being true the moment
+  it started resolving them. The reason that survives is the shard
+  budget: keying N steps x one overview apiece per stepped record buys a
+  lookup nothing asks for, since the engine reaches a step's overview
+  through `o.s` by step label, never by href. Nor are the
   per-step `items.parquet` URLs of a **partition-per-file** STEPPED
   record (one parquet per partition, the steps being separate item
   mirrors rather than values of one column): a stepped record's
@@ -2163,7 +2177,13 @@ written `{}`, exactly as `"p"` and `"t"` are. `"u"` is the DEFAULT step's
 own overview (the dataset a step-less URL renders, R10(a)), so the default
 step never appears in `"s"`; `"z"` and `"p"` are shared by every step. A
 non-default step with no `"s"` entry answers R10(b)'s 204 below the switch
-zoom rather than the default step's pixels. `"z"`
+zoom rather than the default step's pixels. Every URL in `"s"` is
+**distinct**, and distinct from `"u"`: a step whose resolved overview
+repeats another step's, or the default's, is refused its entry at build
+time, because one COG cannot be two dates' own pixels and answering
+several steps from it is the stale-pixels failure R10 exists to prevent.
+A publisher's Items declaring a relative `overview.tif` while sitting as
+flat siblings is the layout that produces it. `"z"`
 is the item index's own `minzoom` — which is *not* the record's `"z"[0]`
 for such a record: with an overview behind it, the record's own `minzoom`
 is **0** (§18's kind-agnostic meaning, "the lowest zoom this record serves
@@ -2205,10 +2225,16 @@ alone. Such a record is **trimmed, never skipped**
 (`documents.trim_raster_time_axes`, run on the FULL record before
 `full.json`, the per-preset TileJSONs (§8), WMTS (§15) and OGC (§16) are
 written from it, so that all four and the engine see one axis): steps are
-dropped from the **oldest** end, `steps`, `step_urls` and a stepped
-mosaic's `step_mosaics` (the per-step documents §6 publishes) in lockstep,
-until the compact form fits — so everything still advertised is still
-servable. `default_step` is the newest step (§6) and therefore never
+dropped from the **oldest** end, `steps`, `step_urls`, a stepped
+mosaic's `step_mosaics` (the per-step documents §6 publishes) and its
+`step_overview_hrefs` (§18's `o.s`) in lockstep, until the compact form
+fits — so everything still advertised is still servable. `o.s` is in that
+list for a sharper reason than coherence: its entries are pure compact
+weight, so omitting it would leave the loop shedding each label while
+keeping that step's ~200-byte overview URL. A wide axis of long hrefs
+would then be ground step by step to nothing, STILL not fit, and be
+removed whole — a record lost for bytes no reader could ever have
+requested. `default_step` is the newest step (§6) and therefore never
 moves, nor does the `read_url` that names it. One warning names the
 record and how many steps were dropped. Skipping the record instead was
 the bug this rule fixes: the compact record vanished while the full one

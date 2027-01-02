@@ -1519,6 +1519,8 @@ def _extended_axis_overview_fixture(
     *,
     labels: tuple[str, ...] = ("2025.Q4", "2026.Q1"),
     steps_without_overview: tuple[str, ...] = (),
+    shared_overview: bool = False,
+    steps_with_insecure_overview: tuple[str, ...] = (),
 ):
     """The regression task-11 review IMPORTANT 1 exists for: the SAME
     item-level override as ``_item_level_overview_fixture``, but the
@@ -1543,8 +1545,17 @@ def _extended_axis_overview_fixture(
     ``labels`` extends the axis past two quarters (issue #108's per-step
     overviews need three to tell "one step missing" from "all but the
     default missing"); ``steps_without_overview`` names the labels whose
-    Item declares no ``overview`` asset at all. The defaults are the
-    original two-quarter shape, byte for byte."""
+    Item declares no ``overview`` asset at all.
+
+    ``shared_overview`` makes every step's Item declare the SAME
+    overview href -- what a publisher gets for free by writing a
+    RELATIVE ``overview.tif`` into flat sibling Item JSON, and the one
+    layout in which per-step resolution succeeds for every step while
+    still being one date's pixels. ``steps_with_insecure_overview``
+    names labels whose overview href is ``http://``, so the per-step
+    half of the ``_cog_skip_reason`` host/scheme gate gets exercised
+    rather than only the default step's. The defaults are the original
+    two-quarter shape, byte for byte."""
     directory = tmp_path / "two-quarters"
     directory.mkdir()
     quarters = {}
@@ -1570,7 +1581,15 @@ def _extended_axis_overview_fixture(
         quarters[label] = {
             "items_path": items_path,
             "item_href": f"https://example.com/s2/mosaics/quarter={label}/{label}.json",
-            "overview_href": f"https://example.com/s2/mosaics/quarter={label}/overview.tif",
+            "overview_href": (
+                "https://example.com/s2/mosaics/overview.tif"
+                if shared_overview
+                else (
+                    f"http://example.com/s2/mosaics/quarter={label}/overview.tif"
+                    if label in steps_with_insecure_overview
+                    else f"https://example.com/s2/mosaics/quarter={label}/overview.tif"
+                )
+            ),
         }
 
     documents = {}
@@ -1834,6 +1853,76 @@ def test_a_per_step_overview_that_cannot_be_probed_is_dropped(tmp_path, monkeypa
     assert record.get("step_overview_hrefs", {}) == {}
     assert any(
         "per-step overview COG(s) could not be probed" in warning and "2025.Q4" in warning
+        for warning in result.warnings
+    ), result.warnings
+
+
+def test_steps_sharing_one_overview_href_get_no_per_step_entries(tmp_path, monkeypatch):
+    """Review of PR #117: per-step resolution SUCCEEDING for every step is
+    not the same as every step having its own pixels. A publisher whose
+    Items sit as flat siblings and declare a relative ``overview.tif``
+    resolves all three quarters to ONE url -- each from its own Item's own
+    asset, so every gate upstream of this one passes. Publishing that map
+    would answer all three quarters below the floor with one date's pixels
+    under a confident 200, which is the stale-pixels failure R10 exists to
+    prevent and strictly worse than the 204 it replaces. So the shared
+    href is refused and those steps keep their 204."""
+    fixture = _extended_axis_overview_fixture(
+        tmp_path, labels=("2025.Q4", "2026.Q1", "2026.Q2"), shared_overview=True
+    )
+    _patch_item_fetch(monkeypatch, fixture["documents"])
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    record = result.full["rasters"]["s2/mosaics/2025.Q4/mosaic/B04-B03-B02"]
+    # The default step still gets its overview and its floor of 0: o.u is
+    # one known date's pixels for a step-less request, which is R10(a) and
+    # exactly right.
+    assert record["overview_href"] == "https://example.com/s2/mosaics/overview.tif"
+    assert record["minzoom"] == 0
+    # The load-bearing assertion: NOT {"2025.Q4": <that same url>, ...}.
+    assert record.get("step_overview_hrefs", {}) == {}
+    assert any(
+        "one COG cannot be two dates' own pixels" in warning for warning in result.warnings
+    ), result.warnings
+
+
+def test_a_per_step_overview_on_a_refused_scheme_is_dropped(tmp_path, monkeypatch):
+    """The per-step half of the ``_cog_skip_reason`` host/scheme gate,
+    which the default step's own overview has had a test since task-11.
+    An ``http://`` overview never reaches the probe batch, so the step
+    keeps its hard floor rather than publishing a url the engine would
+    refuse to open."""
+    fixture = _extended_axis_overview_fixture(
+        tmp_path,
+        labels=("2025.Q4", "2026.Q1", "2026.Q2"),
+        steps_with_insecure_overview=("2025.Q4",),
+    )
+    _patch_item_fetch(monkeypatch, fixture["documents"])
+
+    result = _run(
+        _prepare(
+            registry_parquet=str(fixture["parquet_path"]),
+            registry_catalogs=str(fixture["catalogs_path"]),
+            client=fixture["client"],
+            sources_dir=fixture["sources_dir"],
+        )
+    )
+
+    record = result.full["rasters"]["s2/mosaics/2025.Q4/mosaic/B04-B03-B02"]
+    # The https step keeps its entry; the http one has none.
+    assert record["step_overview_hrefs"] == {
+        "2026.Q1": fixture["overview_href_by_step"]["2026.Q1"]
+    }
+    assert any(
+        "per-step overview asset(s) skipped (refused host or scheme)" in warning
         for warning in result.warnings
     ), result.warnings
 

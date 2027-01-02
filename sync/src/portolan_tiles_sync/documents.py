@@ -1532,7 +1532,16 @@ def trim_raster_time_axes(
     ``step_mosaics`` is popped in lockstep with ``steps`` too (P3-d): a
     dropped step's whole per-step document tree would otherwise still be
     built and published every run, unreachable -- the engine refuses any
-    step absent from the manifest's own axis."""
+    step absent from the manifest's own axis.
+
+    ``step_overview_hrefs`` is trimmed in lockstep as well (review of
+    PR #117), and for a sharper reason than tidiness: it is the ONE
+    per-step map whose entries are pure compact-record WEIGHT. Leaving a
+    dropped step's ``o.s`` href behind means the loop sheds the label it
+    can see while keeping the ~100-200-byte URL it cannot, so a wide
+    axis of long hrefs grinds every step off the record and is STILL
+    over the cap -- trimming the axis to nothing and then removing the
+    record outright, for bytes no reader could ever have requested."""
     collected = warnings if warnings is not None else []
 
     def _compact_size(record: Mapping[str, Any]) -> int | None:
@@ -1566,6 +1575,11 @@ def trim_raster_time_axes(
                     label: payload
                     for label, payload in step_mosaics.items()
                     if label != oldest
+                }
+            step_overviews = record.get("step_overview_hrefs")
+            if isinstance(step_overviews, Mapping):
+                record["step_overview_hrefs"] = {
+                    label: href for label, href in step_overviews.items() if label != oldest
                 }
             dropped += 1
             after = _compact_size(record)

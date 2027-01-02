@@ -2758,32 +2758,52 @@ def _non_default_step_overviews(
     record its fallback. A quarterly collection nine years deep would
     otherwise spend the whole of ``guard.MAX_WARNINGS_PER_KIND`` saying
     the same sentence 36 times, burying the default-step half it exists
-    to surface. So: at most one line, naming the steps."""
+    to surface. So: at most one line, naming the steps.
+
+    That line COUNTS THE THREE CAUSES SEPARATELY (review of PR #117).
+    ``_default_step_overview`` writes three differently-worded warnings
+    here for a reason: a step that is not linked at all, a step whose
+    Item could not be READ, and a step whose Item honestly declares no
+    overview mean different things to an operator -- the middle one may
+    be a transient fetch or auth failure worth chasing, the last is
+    simply what the publisher's data says. Folding all three into "declare
+    no readable overview" would let a read failure masquerade as benign
+    absence, 35 steps at a time. One line, three counts."""
     resolved: dict[str, str] = {}
-    unresolved: list[str] = []
+    unlinked: list[str] = []
+    unreadable: list[str] = []
+    no_overview: list[str] = []
     for step in steps:
         if step == default_step:
             continue
         item_href = items.href_for(collection, step)
         if item_href is None:
-            unresolved.append(step)
+            unlinked.append(step)
             continue
         # A read FAILURE is an ``Exception``, never a ``Mapping``, so one
         # check covers both it and a document that is not a STAC Item.
         document = items.document(item_href)
         if not isinstance(document, Mapping):
-            unresolved.append(step)
+            unreadable.append(step)
             continue
         _, overview_href = mosaics_mod.item_mirror_assets(document, item_href)
         if overview_href is None:
-            unresolved.append(step)
+            no_overview.append(step)
             continue
         resolved[step] = overview_href
-    if unresolved:
+    clauses = [
+        (f"{len(unlinked)} not linked as Items (rel=item)", unlinked),
+        (f"{len(unreadable)} whose own Item could not be read", unreadable),
+        (f"{len(no_overview)} whose own Item declares no overview", no_overview),
+    ]
+    present = [(text, labels) for text, labels in clauses if labels]
+    if present:
+        detail = "; ".join(f"{text}: {', '.join(labels)}" for text, labels in present)
+        total = sum(len(labels) for _, labels in present)
         warnings.append(
-            f"mosaic {raster_id!r}: {len(unresolved)} of {len(steps)} step(s) declare no "
-            f"readable overview of their own ({', '.join(unresolved)}); those steps answer "
-            "204 below the record's item floor rather than another date's pixels"
+            f"mosaic {raster_id!r}: {total} of {len(steps)} step(s) have no usable "
+            f"overview of their own -- {detail}; those steps answer 204 below the "
+            "record's item floor rather than another date's pixels"
         )
     return resolved
 
@@ -3617,18 +3637,48 @@ def _attach_mosaic_overviews(
             # does not model.
             per_step = probe_hrefs.step_overviews.get(raster_id) or {}
             step_hrefs: dict[str, str] = {}
+            # Gate 4, and the one that makes R10(b)'s promise true rather
+            # than merely intended (review of PR #117): a per-step href
+            # is only that step's OWN pixels if it is distinct. A
+            # publisher whose Items each declare a RELATIVE
+            # ``overview.tif`` while sitting as flat sibling JSON -- an
+            # ordinary STAC layout -- resolves every step to one
+            # identical URL, and nothing upstream of here notices,
+            # because each step did resolve its own Item's own asset.
+            # Publishing that map would answer every quarter below the
+            # floor with ONE date's pixels under a confident 200: the
+            # exact stale-pixels failure R10 exists to prevent, and
+            # worse than the 204 it replaces. So an href that repeats
+            # another step's, or that IS the default step's own
+            # ``overview_href`` (one known date's pixels), is refused and
+            # that step keeps its 204.
+            seen_hrefs: dict[str, str] = {}
+            shared: list[str] = []
             for step in sorted(per_step):
-                step_probe = raster_probes.get(per_step[step])
+                step_href = per_step[step]
+                step_probe = raster_probes.get(step_href)
                 if not isinstance(step_probe, probe_mod.CogProbe):
                     continue
                 if not (step_probe.has_internal_tiling and step_probe.overview_count >= 1):
                     continue
-                step_hrefs[step] = per_step[step]
-            if len(step_hrefs) != len(per_step):
-                dropped = sorted(set(per_step) - set(step_hrefs))
+                if step_href == href or step_href in seen_hrefs:
+                    shared.append(step)
+                    continue
+                seen_hrefs[step_href] = step
+                step_hrefs[step] = step_href
+            if shared:
                 warnings.append(
-                    f"mosaic {raster_id!r}: {len(dropped)} per-step overview COG(s) "
-                    f"could not be probed or carry no pyramid ({', '.join(dropped)}); "
+                    f"mosaic {raster_id!r}: {len(shared)} step(s) resolve an overview "
+                    f"another step or the default step already claims "
+                    f"({', '.join(shared)}); one COG cannot be two dates' own pixels, so "
+                    "those steps answer 204 below the record's item floor rather than "
+                    "another date's pixels"
+                )
+            unusable = sorted(set(per_step) - set(step_hrefs) - set(shared))
+            if unusable:
+                warnings.append(
+                    f"mosaic {raster_id!r}: {len(unusable)} per-step overview COG(s) "
+                    f"could not be probed or carry no pyramid ({', '.join(unusable)}); "
                     "those steps keep the hard minzoom floor"
                 )
             record["step_overview_hrefs"] = step_hrefs

@@ -702,6 +702,64 @@ def test_catalog_index_marks_a_temporal_raster_and_only_a_temporal_one():
     assert "temporal" not in entries["unosat/fwi-rp10"]
 
 
+def test_catalog_index_entry_names_the_assets_the_record_renders():
+    """Every raster record of one collection inherits that collection's
+    title verbatim (``rasters.candidates``), so a collection published as
+    several band records read identically on the catalog page and only the
+    preset told them apart. The entry now names the record's own asset
+    keys -- the one thing that says WHICH asset of the collection it is --
+    always as a list, so a client needs no type check."""
+    group = _raster_record(
+        collection_id="mosaics",
+        kind="cog-mosaic",
+        asset_key=["B04", "B03", "B02"],
+        presets={"natural": {"bidx": [1, 2, 3]}},
+    )
+    single = _raster_record(
+        collection_id="blue", asset_key="B02", presets={"blue": {"bidx": [1]}}
+    )
+    full, _gateway = _full_with_rasters(
+        {"unosat/mosaics": group, "unosat/blue": single}
+    )
+    doc = documents.build_catalog_index("unosat", full)
+
+    entries = {entry["id"]: entry for entry in doc["rasters"]}
+    assert entries["unosat/mosaics"]["assets"] == ["B04", "B03", "B02"]
+    assert entries["unosat/blue"]["assets"] == ["B02"]
+
+
+def test_catalog_index_entry_names_a_zarr_variable_when_there_is_no_asset_key():
+    """A Zarr record addresses a VARIABLE where a COG addresses an asset
+    (§18); it is the same "which part of the collection is this" answer, so
+    it goes in the same field rather than a second one the page would have
+    to know about."""
+    record = _raster_record(
+        collection_id="store",
+        kind="zarr",
+        asset_key=None,
+        variable="lst",
+        presets={"lst": {"bidx": [1]}},
+    )
+    full, _gateway = _full_with_rasters({"unosat/store/lst": record})
+    doc = documents.build_catalog_index("unosat", full)
+    entries = {entry["id"]: entry for entry in doc["rasters"]}
+    assert entries["unosat/store/lst"]["assets"] == ["lst"]
+
+
+def test_catalog_index_entry_carries_no_assets_member_when_it_knows_of_none():
+    # Absent rather than an empty list, the same way ``temporal`` is absent
+    # rather than false: nothing to say, nothing written.
+    record = _raster_record(
+        collection_id="bare",
+        asset_key=None,
+        variable=None,
+        presets={"d": {"bidx": [1]}},
+    )
+    full, _gateway = _full_with_rasters({"unosat/bare": record})
+    doc = documents.build_catalog_index("unosat", full)
+    assert "assets" not in doc["rasters"][0]
+
+
 def test_catalog_index_rasters_only_lists_this_catalogs_own_records():
     full, _gateway = build_full_and_gateway()
     full["rasters"] = {

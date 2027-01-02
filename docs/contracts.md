@@ -1202,7 +1202,23 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   record's own per-preset TileJSONs carries (the record's own bounds,
   else `DEFAULT_RASTER_BOUNDS`), so a client — the catalog page's own
   preview map first of all — can frame a record from this document
-  alone, exactly as a tileset entry's own `bounds` already let it. An
+  alone, exactly as a tileset entry's own `bounds` already let it. It
+  also carries `assets`: which part of its collection that record
+  renders, as a list of one or more keys — a COG's `asset_key` (a band
+  GROUP is already a list of them), else a Zarr record's `variable`,
+  which answers the same question for a store. Always a list, so a
+  client needs no type check, and **absent** rather than empty when the
+  record names neither, the same rule `temporal` follows below. This
+  field is load-bearing for naming: every raster record of one
+  collection inherits that collection's title verbatim
+  (`rasters.candidates`), so a collection published as several band
+  records — the Sentinel-2 quarterly mosaics publish a natural-colour
+  group and a single blue band — is otherwise indistinguishable
+  wherever that title is shown. The keys are the publisher's own and
+  are never translated into band names: `B04` is red on Sentinel-2 and
+  near-infrared on Landsat, so no key-to-colour map of ours could be
+  right on both. A human-readable title remains available per record
+  through `sources/overrides.yaml`. An
   entry whose record carries a time axis (§18) also carries
   `"temporal": true`; an entry whose record has none carries no
   `temporal` member at all, never `false`, so one fetch of this document
@@ -1339,8 +1355,11 @@ from the link's `pmtiles:layers` (it is the default-visible list, not the full l
   fonts, sprites and style are all served from this same origin already).
 - The same preview map also draws this catalog's own **raster records**
   (§18), not tilesets alone: one entry in the one picker per renderable
-  record, over the one map, with the record's `kind` and preset in the
-  entry's own text. A raster entry loads a MapLibre `{type: "raster"}`
+  record, over the one map, with the record's `kind`, preset and the
+  asset keys it renders in the entry's own text ("bands" for a group of
+  them, "asset" for one; §6's `assets`) — so two band records of one
+  collection, which share that collection's title verbatim, do not read
+  identically. A raster entry loads a MapLibre `{type: "raster"}`
   source straight from that record's TileJSON — the catalog index
   entry's `{preset}` template with a CONCRETE preset substituted, the
   first of that entry's own (sorted) `presets` list, since a raster

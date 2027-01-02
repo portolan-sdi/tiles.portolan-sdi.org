@@ -6,5 +6,11 @@ data-tilejson-url="{{ p.tilejson_url }}"
 {% if p.temporal and p.step_tiles_url %}data-temporal="1"
 data-step-tiles-url="{{ p.step_tiles_url }}"{% endif %}
 {% if p.bounds %}data-bounds="{{ p.bounds|join(',') }}"{% endif %}
->{{ p.title }} ({{ p.kind }}, preset {{ p.preset }})</option>
+{# A record inherits its collection's title verbatim, so the asset keys are
+   what tell one band record of a collection from another. "bands" for a
+   group and "asset" for one key: a band group is bands by construction
+   (mosaics.band_group_segment), where a lone key may be any asset at all.
+   The keys themselves are the publisher's own -- no table of ours turns
+   B04 into "red", since that is true of Sentinel-2 and false of Landsat. #}
+>{{ p.title }}{% if p.assets %} &mdash; {{ 'bands' if p.assets|length > 1 else 'asset' }} {{ p.assets|join(', ') }}{% endif %} ({{ p.kind }}, preset {{ p.preset }})</option>
 

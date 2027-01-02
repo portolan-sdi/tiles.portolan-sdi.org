@@ -793,6 +793,11 @@ def _raster_previews(
                 "title": entry.get("title") or entry.get("id"),
                 "kind": entry.get("kind"),
                 "preset": preset,
+                # Which asset(s) of the collection this record renders
+                # (``documents._raster_entry_assets``): without it every
+                # record of one collection reads identically here, since
+                # they all inherit the collection's own title.
+                "assets": [a for a in (entry.get("assets") or []) if isinstance(a, str)],
                 "temporal": bool(entry.get("temporal")),
                 "step_tiles_url": _step_tiles_url_template(entry, preset),
                 # A preset id is ``presets.PRESET_ID_RE`` (``[A-Za-z0-9.

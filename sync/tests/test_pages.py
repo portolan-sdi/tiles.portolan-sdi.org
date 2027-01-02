@@ -303,6 +303,46 @@ def test_the_catalog_page_ships_a_hidden_step_picker_and_pattern_explainer(tmp_p
     assert 'id="step-pattern"' in html
 
 
+# --- naming the asset a raster record renders --------------------------------
+
+
+# Every raster record of one collection inherits that collection's title
+# verbatim, so a collection published as several band records read
+# identically in the picker and only the preset id told them apart. The
+# option now names the record's own asset keys.
+def test_a_band_group_option_names_the_bands_it_renders(tmp_path):
+    html = _catalog_html_for_rasters(
+        tmp_path, {"unosat/cog-asset": _temporal_raster_record()}
+    )
+    assert (
+        "A Quarterly Mosaic &mdash; bands B04, B03, B02 (cog-mosaic, preset natural)"
+        in html
+    )
+
+
+def test_a_single_asset_option_names_that_one_asset(tmp_path):
+    html = _catalog_html_for_rasters(
+        tmp_path,
+        {
+            "unosat/cog-asset": _temporal_raster_record(
+                asset_key="B02", presets={"blue": {"title": None, "bidx": [1]}}
+            )
+        },
+    )
+    assert "A Quarterly Mosaic &mdash; asset B02 (cog-mosaic, preset blue)" in html
+
+
+def test_an_option_for_a_record_with_no_asset_key_reads_as_it_always_did(tmp_path):
+    # No asset key and no variable: nothing to name, and the option keeps
+    # exactly the text it had before this field existed.
+    html = _catalog_html_for_rasters(
+        tmp_path, {"unosat/cog-asset": _temporal_raster_record(asset_key=None)}
+    )
+    assert "A Quarterly Mosaic (cog-mosaic, preset natural)" in html
+    assert "&mdash; asset" not in html
+    assert "&mdash; bands" not in html
+
+
 def test_write_pages_produces_the_expected_files(built_pages):
     out_dir, _full, _gateway = built_pages
     assert (out_dir / "index.html").exists()
